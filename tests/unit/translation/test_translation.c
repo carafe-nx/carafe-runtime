@@ -18,7 +18,8 @@ enum {
     TEST_PAGE_SIZE = 4096,
     TEST_ENGINE_VIEW_SIZE = 2 * 1024 * 1024,
     TEST_ENTRY_POINT = 0x401000,
-    TEST_WOW64_LIMIT = 0x30000000
+    TEST_WOW64_LIMIT = 0x30000000,
+    TEST_ROOT_PID = 100
 };
 
 struct GuestProcess {
@@ -40,6 +41,7 @@ typedef struct BridgeFixture {
     unsigned int removed_ranges;
     uint64_t removed_pid;
     int fail_wow64_initialize;
+    int fail_attach;
     int fail_code_map;
     int fail_code_unmap;
     TranslationFexEngineView initializer_view;
@@ -48,6 +50,8 @@ typedef struct BridgeFixture {
 
 static void create_process(RuntimeContext *runtime, GuestProcess *process)
 {
+    if (process->pid == TEST_ROOT_PID)
+        return;
     GuestMemoryContext *context;
     uint64_t limit = process->machine == TRANSLATION_MACHINE_WOW64 ? TEST_WOW64_LIMIT : 0;
     CHECK(memory_context_create(runtime, process, limit, &context) == RUNTIME_STATUS_OK);
@@ -108,6 +112,8 @@ static RuntimeStatus initialize_wow64(void *data)
 static GuestMemoryContext *memory_context(RuntimeContext *runtime, GuestProcess *process)
 {
     GuestMemoryContext *context;
+    if (process && process->pid == TEST_ROOT_PID)
+        process = NULL;
     CHECK(memory_context_get(runtime, process, &context) == RUNTIME_STATUS_OK);
     return context;
 }
@@ -119,6 +125,7 @@ static RuntimeStatus enter(void *data, const TranslationGuest *guest, uintptr_t 
     CHECK(guest->machine == guest->process->machine);
     CHECK(entry == TEST_ENTRY_POINT);
     CHECK(fixture->active_context == memory_context_id(memory_context(fixture->runtime, guest->process)));
+    CHECK(fixture->attached_threads > fixture->entries);
     ++fixture->entries;
     return RUNTIME_STATUS_OK;
 }
@@ -127,7 +134,7 @@ static RuntimeStatus attach_thread(void *data)
 {
     BridgeFixture *fixture = data;
     ++fixture->attached_threads;
-    return RUNTIME_STATUS_OK;
+    return fixture->fail_attach ? RUNTIME_STATUS_OUT_OF_MEMORY : RUNTIME_STATUS_OK;
 }
 
 static RuntimeStatus handle_exception(void *data, GuestProcess *process, void *exception_context)
@@ -145,7 +152,8 @@ static RuntimeStatus set_code_range(void *data, const TranslationGuest *guest, u
     BridgeFixture *fixture = data;
     CHECK(guest->machine == TRANSLATION_MACHINE_ARM64EC && guest->pid == guest->process->pid);
     CHECK(address && !(address % TEST_PAGE_SIZE) && size == TEST_PAGE_SIZE);
-    CHECK(memory_context_id(memory_context(fixture->runtime, guest->process)) != 0);
+    CHECK((memory_context_id(memory_context(fixture->runtime, guest->process)) == 0) ==
+          (guest->pid == TEST_ROOT_PID));
     if (enable) {
         if (fixture->fail_code_map)
             return RUNTIME_STATUS_OUT_OF_MEMORY;
@@ -183,7 +191,13 @@ static const TranslationFexBridge bridge_operations = {
     .protect_code = protect_code
 };
 
-static void start_runtime(BridgeFixture *fixture)
+static bool is_root_guest(void *data, const GuestProcess *process)
+{
+    (void)data;
+    return process && process->pid == TEST_ROOT_PID;
+}
+
+static void start_runtime(BridgeFixture *fixture, bool root_only)
 {
     CHECK(runtime_create(&fixture->runtime) == RUNTIME_STATUS_OK);
     CHECK(runtime_register_module(fixture->runtime, &processes_fixture) == RUNTIME_STATUS_OK);
@@ -196,8 +210,12 @@ static void start_runtime(BridgeFixture *fixture)
 #endif
     CHECK(translation_get_jit_hot_path(fixture->runtime) == NULL);
     CHECK(runtime_initialize(fixture->runtime) == RUNTIME_STATUS_OK);
-    CHECK(translation_register_fex_bridge(fixture->runtime, &bridge_operations, fixture) == RUNTIME_STATUS_OK);
-    CHECK(translation_register_fex_bridge(fixture->runtime, &bridge_operations, fixture) ==
+    TranslationFexBridge operations = bridge_operations;
+    operations.is_root_guest = is_root_guest;
+    if (root_only)
+        operations.switch_memory_context = NULL;
+    CHECK(translation_register_fex_bridge(fixture->runtime, &operations, fixture) == RUNTIME_STATUS_OK);
+    CHECK(translation_register_fex_bridge(fixture->runtime, &operations, fixture) ==
           RUNTIME_STATUS_ALREADY_EXISTS);
 }
 
@@ -214,11 +232,19 @@ static void test_hot_path_and_wow64(BridgeFixture *fixture, GuestProcess *wow64,
     CHECK(hot_path != NULL);
 
     select_guest(fixture, arm64ec);
+    fixture->fail_attach = 1;
+    CHECK(hot_path->execute(runtime, arm64ec, TEST_ENTRY_POINT) == RUNTIME_STATUS_OUT_OF_MEMORY);
+    CHECK(fixture->entries == 0 && fixture->wow64_initializations == 0);
+    fixture->fail_attach = 0;
     CHECK(hot_path->execute(runtime, arm64ec, TEST_ENTRY_POINT) == RUNTIME_STATUS_OK);
     CHECK(fixture->entries == 1 && fixture->wow64_initializations == 0);
 
     select_guest(fixture, wow64);
     uint64_t child_context = fixture->active_context;
+    fixture->fail_attach = 1;
+    CHECK(hot_path->execute(runtime, wow64, TEST_ENTRY_POINT) == RUNTIME_STATUS_OUT_OF_MEMORY);
+    CHECK(fixture->wow64_initializations == 0 && fixture->switch_count == 0);
+    fixture->fail_attach = 0;
     fixture->fail_wow64_initialize = 1;
     CHECK(hot_path->execute(runtime, wow64, TEST_ENTRY_POINT) == RUNTIME_STATUS_IO_ERROR);
     CHECK(fixture->active_context == child_context && fixture->entries == 1);
@@ -231,6 +257,35 @@ static void test_hot_path_and_wow64(BridgeFixture *fixture, GuestProcess *wow64,
     CHECK(fixture->switches[2] == 0 && fixture->switches[3] == child_context);
     CHECK(hot_path->handle_exception(runtime, wow64, &fixture->exceptions) == RUNTIME_STATUS_OK);
     CHECK(fixture->exceptions == 1);
+}
+
+static void test_root_bootstrap(void)
+{
+    BridgeFixture fixture = {0};
+    start_runtime(&fixture, true);
+    RuntimeContext *runtime = fixture.runtime;
+    const TranslationHotPath *hot_path = hot_path_get_translation(runtime_hot_path(runtime));
+    GuestProcess wow64_child = {101, TRANSLATION_MACHINE_WOW64};
+    CHECK(runtime_notify_process_created(runtime, &wow64_child) == RUNTIME_STATUS_OK);
+    select_guest(&fixture, &wow64_child);
+    CHECK(hot_path->execute(runtime, &wow64_child, TEST_ENTRY_POINT) == RUNTIME_STATUS_NOT_SUPPORTED);
+    CHECK(fixture.wow64_initializations == 0 && fixture.entries == 0);
+
+    GuestProcess wow64_root = {TEST_ROOT_PID, TRANSLATION_MACHINE_WOW64};
+    select_guest(&fixture, &wow64_root);
+    CHECK(hot_path->execute(runtime, &wow64_root, TEST_ENTRY_POINT) == RUNTIME_STATUS_OK);
+    CHECK(fixture.wow64_initializations == 1 && fixture.entries == 1 && fixture.switch_count == 0);
+
+    GuestProcess arm64ec_root = {TEST_ROOT_PID, TRANSLATION_MACHINE_ARM64EC};
+    select_guest(&fixture, &arm64ec_root);
+    CHECK(hot_path->execute(runtime, &arm64ec_root, TEST_ENTRY_POINT) == RUNTIME_STATUS_OK);
+    CHECK(fixture.wow64_initializations == 1 && fixture.entries == 2 && fixture.switch_count == 0);
+    TranslationFexMemory jit = {.size = TEST_PAGE_SIZE};
+    CHECK(translation_fex_unix_call(TRANSLATION_FEX_ALLOCATE, &jit) == 0);
+    CHECK(fixture.published_ranges == 1 && jit.rx && jit.rw && jit.rx != jit.rw);
+    CHECK(translation_fex_unix_call(TRANSLATION_FEX_RELEASE, &jit) == 0);
+    CHECK(fixture.removed_ranges == 1 && fixture.removed_pid == TEST_ROOT_PID);
+    CHECK(runtime_destroy(runtime) == RUNTIME_STATUS_OK);
 }
 
 static RuntimeStatus capture_stats(void *data, const char *line)
@@ -276,11 +331,12 @@ static void test_unix_table(BridgeFixture *fixture, GuestProcess *wow64)
     for (size_t index = 0; index < sizeof(unsupported) / sizeof(unsupported[0]); ++index)
         CHECK((uint32_t)translation_fex_unix_call(unsupported[index], NULL) == UINT32_C(0xc00000bb));
     TranslationFexQuery query = {.version = 2, .size = sizeof(query)};
+    const unsigned int attachments_before = fixture->attached_threads;
     CHECK((uint32_t)translation_fex_unix_call(7, &query) == UINT32_C(0xc0000059));
     query.version = 3;
     CHECK(translation_fex_unix_call(7, &query) == 0);
     CHECK(translation_fex_unix_call(11, NULL) == 0);
-    CHECK(fixture->attached_threads == 2);
+    CHECK(fixture->attached_threads == attachments_before + 2);
 
     test_stats_and_heap(fixture->runtime);
     select_guest(fixture, wow64);
@@ -547,7 +603,7 @@ static void test_fex_options(void)
 int main(void)
 {
     BridgeFixture fixture = {0};
-    start_runtime(&fixture);
+    start_runtime(&fixture, false);
     GuestProcess wow64 = {101, TRANSLATION_MACHINE_WOW64};
     GuestProcess first_arm64ec = {201, TRANSLATION_MACHINE_ARM64EC};
     GuestProcess second_arm64ec = {202, TRANSLATION_MACHINE_ARM64EC};
@@ -567,5 +623,6 @@ int main(void)
     CHECK(runtime_initialize(fixture.runtime) == RUNTIME_STATUS_OK);
     CHECK(translation_register_fex_bridge(fixture.runtime, &bridge_operations, &fixture) == RUNTIME_STATUS_OK);
     CHECK(runtime_destroy(fixture.runtime) == RUNTIME_STATUS_OK);
+    test_root_bootstrap();
     return EXIT_SUCCESS;
 }

@@ -105,6 +105,10 @@ static Fixture start_runtime(void)
     OK(processes_guest_thread_create(fixture.runtime, fixture.root.id, fixture.root.id,
                                       &root_thread_info, &fixture.root_thread));
     OK(processes_guest_thread_synchronization(fixture.runtime, fixture.root_thread.id, &fixture.observer));
+    const GuestClientId root_client = {fixture.root.id, fixture.root_thread.id};
+    const GuestProcessEnvironment root_environment = {.native_peb = 0x100000000};
+    const GuestThreadEnvironment root_thread = {.native_teb = 0x100010000};
+    OK(processes_guest_publish_bootstrap(fixture.runtime, root_client, &root_environment, &root_thread, 0x140001000));
     OK(processes_guest_process_arm(fixture.runtime, fixture.root.id));
     return fixture;
 }
@@ -160,6 +164,7 @@ static SynchronizationWaitReason wait_now(const Fixture *fixture, ServerObject *
 static void test_active_teb(const Fixture *fixture)
 {
     CHECK(processes_guest_memory_pid(fixture->root_identity) == 0);
+    CHECK(processes_guest_execution_mode(fixture->root_identity) == GUEST_EXECUTION_ARM64EC_X64);
     CHECK(processes_guest_memory_pid(NULL) == 0);
     GuestClientId active = {.process_id = fixture->root.id + 4, .thread_id = fixture->root_thread.id};
     CHECK(processes_current_process_id(&active, fixture->root.id) == active.process_id);
@@ -175,6 +180,87 @@ static void test_active_teb(const Fixture *fixture)
     OK(dispatch(fixture, fixture->root_identity, PROCESSES_QUERY_THREAD, &request, sizeof(request),
                  &record, sizeof(record)));
     CHECK(record.client_id.thread_id == fixture->root_thread.id);
+    CHECK(record.environment.native_teb == 0x100010000 && record.entry_point == 0x140001000);
+}
+
+static void test_pe_execution_mode(void)
+{
+    const struct {
+        GuestMachine machine;
+        uint16_t optional_magic;
+        GuestExecutionMode mode;
+    } supported[] = {
+        {GUEST_MACHINE_X86, GUEST_PE32_MAGIC, GUEST_EXECUTION_WOW64_X86},
+        {GUEST_MACHINE_X64, GUEST_PE32_PLUS_MAGIC, GUEST_EXECUTION_ARM64EC_X64},
+        {GUEST_MACHINE_ARM64EC, GUEST_PE32_PLUS_MAGIC, GUEST_EXECUTION_ARM64EC_X64},
+        {GUEST_MACHINE_ARM64, GUEST_PE32_PLUS_MAGIC, GUEST_EXECUTION_NATIVE_ARM64}
+    };
+    for (size_t index = 0; index < sizeof(supported) / sizeof(supported[0]); ++index) {
+        GuestExecutionMode mode;
+        OK(processes_guest_pe_execution_mode(supported[index].machine, supported[index].optional_magic, &mode));
+        CHECK(mode == supported[index].mode);
+        const uint16_t wrong_magic = supported[index].optional_magic == GUEST_PE32_MAGIC ?
+            GUEST_PE32_PLUS_MAGIC : GUEST_PE32_MAGIC;
+        CHECK(processes_guest_pe_execution_mode(supported[index].machine, wrong_magic, &mode) ==
+              RUNTIME_STATUS_NOT_SUPPORTED);
+        CHECK(mode == supported[index].mode);
+    }
+    GuestExecutionMode mode;
+    CHECK(processes_guest_pe_execution_mode(0, GUEST_PE32_MAGIC, &mode) == RUNTIME_STATUS_NOT_SUPPORTED);
+}
+
+static void test_child_bootstrap(const Fixture *fixture, GuestMachine machine)
+{
+    const bool wow64 = machine == GUEST_MACHINE_X86;
+    GuestObjectHandle child = create_child(fixture, machine);
+    RuntimeContext *runtime = fixture->runtime;
+    GuestThreadCreateInfo creation = {.access = THREAD_ACCESS};
+    GuestObjectHandle thread;
+    OK(processes_guest_thread_create(runtime, fixture->root.id, child.id, &creation, &thread));
+    const GuestClientId client = {child.id, thread.id};
+    GuestProcessEnvironment process_environment = {.native_peb = 0x100000000, .process_parameters = 0x180000};
+    GuestThreadEnvironment thread_environment = {.native_teb = 0x100010000, .tls_slots = 0x100014000};
+    const uint64_t entry = wow64 ? 0x00401000 : 0x140001000;
+
+    GuestProcessRecord before = query_process(fixture, child.handle);
+    CHECK(before.phase == GUEST_PROCESS_CREATED && before.memory_context_id != 0 && before.live_threads == 1);
+    CHECK(processes_guest_publish_bootstrap(runtime, (GuestClientId){fixture->root.id, thread.id},
+                                           &process_environment, &thread_environment, entry) == RUNTIME_STATUS_NOT_FOUND);
+    if (wow64) {
+        CHECK(processes_guest_publish_bootstrap(runtime, client, &process_environment, &thread_environment, entry) ==
+              RUNTIME_STATUS_INVALID_ARGUMENT);
+        process_environment.wow64_peb = 0x10000;
+        thread_environment.wow64_teb = 0x20000;
+        thread_environment.wow64_cpu_reserved = 0x100020000;
+        CHECK(processes_guest_publish_bootstrap(runtime, client, &process_environment, &thread_environment,
+                                               before.wow64_address_limit) == RUNTIME_STATUS_INVALID_ARGUMENT);
+    } else {
+        thread_environment.wow64_teb = 0x20000;
+        CHECK(processes_guest_publish_bootstrap(runtime, client, &process_environment, &thread_environment, entry) ==
+              RUNTIME_STATUS_INVALID_ARGUMENT);
+        thread_environment.wow64_teb = 0;
+    }
+    CHECK(query_thread(fixture, thread.handle).entry_point == 0);
+
+    OK(processes_guest_publish_bootstrap(runtime, client, &process_environment, &thread_environment, entry));
+    OK(processes_guest_process_arm(runtime, child.id));
+    uint32_t exit_code;
+    OK(processes_guest_thread_wait_until_runnable(runtime, thread.id, &exit_code));
+    GuestProcessRecord armed = query_process(fixture, child.handle);
+    CHECK(armed.phase == GUEST_PROCESS_ARMED && armed.memory_context_id == before.memory_context_id);
+    CHECK(armed.environment.native_peb == process_environment.native_peb);
+    CHECK(armed.environment.wow64_peb == process_environment.wow64_peb);
+    GuestThreadRecord initial = query_thread(fixture, thread.handle);
+    CHECK(initial.entry_point == entry && initial.environment.native_teb == thread_environment.native_teb);
+    CHECK(initial.environment.wow64_cpu_reserved == thread_environment.wow64_cpu_reserved);
+    CHECK(processes_guest_publish_bootstrap(runtime, client, &process_environment, &thread_environment, entry) ==
+          RUNTIME_STATUS_PERMISSION_DENIED);
+
+    OK(processes_guest_thread_exit(runtime, thread.id, 0));
+    CHECK(query_process(fixture, child.handle).phase == GUEST_PROCESS_EXITED);
+    CHECK(query_process(fixture, child.handle).memory_context_id == 0);
+    OK(processes_handle_close(runtime, fixture->root.id, thread.handle));
+    OK(processes_handle_close(runtime, fixture->root.id, child.handle));
 }
 
 typedef struct ObjectCounts {
@@ -525,17 +611,21 @@ static void test_last_thread_exits_before_arm(const Fixture *fixture)
 
 int main(void)
 {
+    test_pe_execution_mode();
     Fixture fixture = start_runtime();
     test_active_teb(&fixture);
     test_inheritance_and_rollback(&fixture);
     test_threads_and_process_exit(&fixture);
     test_duplicate_open_and_terminate(&fixture);
     test_last_thread_exits_before_arm(&fixture);
+    test_child_bootstrap(&fixture, GUEST_MACHINE_X86);
+    test_child_bootstrap(&fixture, GUEST_MACHINE_X64);
+    test_child_bootstrap(&fixture, GUEST_MACHINE_ARM64EC);
     stop_runtime(&fixture);
-    CHECK(lifecycle.count == 10);
+    CHECK(lifecycle.count == 16);
     CHECK(lifecycle.ids[0] == fixture.root.id && lifecycle.created[0]);
-    CHECK(lifecycle.ids[9] == fixture.root.id && !lifecycle.created[9]);
-    for (size_t index = 1; index < 9; index += 2) {
+    CHECK(lifecycle.ids[15] == fixture.root.id && !lifecycle.created[15]);
+    for (size_t index = 1; index < 15; index += 2) {
         CHECK(lifecycle.created[index] && !lifecycle.created[index + 1]);
         CHECK(lifecycle.ids[index] == lifecycle.ids[index + 1] && lifecycle.ids[index] != fixture.root.id);
     }

@@ -260,6 +260,27 @@ static RuntimeStatus select_execution_mode(GuestMachine machine, GuestExecutionM
     }
 }
 
+RuntimeStatus processes_guest_pe_execution_mode(GuestMachine machine, uint16_t optional_header_magic,
+                                                GuestExecutionMode *out_mode)
+{
+    if (!out_mode)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    GuestExecutionMode mode;
+    RuntimeStatus status = select_execution_mode(machine, &mode);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    const uint16_t expected_magic = mode == GUEST_EXECUTION_WOW64_X86 ? GUEST_PE32_MAGIC : GUEST_PE32_PLUS_MAGIC;
+    if (optional_header_magic != expected_magic)
+        return RUNTIME_STATUS_NOT_SUPPORTED;
+    *out_mode = mode;
+    return RUNTIME_STATUS_OK;
+}
+
+GuestExecutionMode processes_guest_execution_mode(const GuestProcess *process)
+{
+    return process->record.execution_mode;
+}
+
 static RuntimeStatus allocate_process(ProcessesDomain *domain, uint32_t parent_id, const GuestProcessCreateInfo *info,
                                       GuestProcess **out_process)
 {
@@ -439,6 +460,46 @@ void processes_finalize_locked(ProcessesDomain *domain, GuestProcess *process)
     unlink_process_locked(domain, process);
     processes_signal_exit(process->waitable);
     server_object_release(process->waitable);
+}
+
+RuntimeStatus processes_guest_publish_bootstrap(RuntimeContext *runtime, GuestClientId client_id,
+                                               const GuestProcessEnvironment *process_environment,
+                                               const GuestThreadEnvironment *thread_environment,
+                                               uint64_t entry_point)
+{
+    if (!process_environment || !process_environment->native_peb || !thread_environment ||
+        !thread_environment->native_teb || !entry_point)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+
+    ProcessesDomain *domain;
+    RuntimeStatus status = processes_domain_acquire(runtime, &domain);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+
+    GuestThread *thread = processes_find_thread_locked(domain, client_id.thread_id);
+    GuestProcess *process = processes_find_process_locked(domain, client_id.process_id);
+    if (!process || !thread || thread->process != process)
+        status = RUNTIME_STATUS_NOT_FOUND;
+    else if (process->record.phase != GUEST_PROCESS_CREATED || process->record.live_threads != 1 ||
+             thread->record.exited || thread->record.termination_requested)
+        status = RUNTIME_STATUS_PERMISSION_DENIED;
+    else if (process->record.execution_mode == GUEST_EXECUTION_WOW64_X86 &&
+             (!process_environment->wow64_peb || !thread_environment->wow64_teb ||
+              !thread_environment->wow64_cpu_reserved || entry_point >= process->record.wow64_address_limit ||
+              process_environment->wow64_peb >= process->record.wow64_address_limit ||
+              thread_environment->wow64_teb >= process->record.wow64_address_limit))
+        status = RUNTIME_STATUS_INVALID_ARGUMENT;
+    else if (process->record.execution_mode != GUEST_EXECUTION_WOW64_X86 &&
+             (process_environment->wow64_peb || thread_environment->wow64_teb || thread_environment->wow64_cpu_reserved))
+        status = RUNTIME_STATUS_INVALID_ARGUMENT;
+    else {
+        process->record.environment = *process_environment;
+        thread->record.environment = *thread_environment;
+        thread->record.entry_point = entry_point;
+    }
+
+    processes_domain_unlock(domain);
+    return status;
 }
 
 RuntimeStatus processes_guest_process_arm(RuntimeContext *runtime, uint32_t process_id)

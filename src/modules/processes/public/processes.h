@@ -17,6 +17,8 @@ enum {
     GUEST_MACHINE_X64 = 0x8664,
     GUEST_MACHINE_ARM64 = 0xaa64,
     GUEST_MACHINE_ARM64EC = 0xa641,
+    GUEST_PE32_MAGIC = 0x010b,
+    GUEST_PE32_PLUS_MAGIC = 0x020b,
     GUEST_STILL_ACTIVE = 0x103,
     GUEST_MAXIMUM_SUSPEND_COUNT = 127,
     GUEST_PROCESS_INHERIT_HANDLES = 0x00000004,
@@ -143,6 +145,13 @@ uint32_t processes_guest_process_id(const GuestProcess *process);
 /* Returns the PID that selects the guest's memory context, or zero for the root or NULL. */
 uint32_t processes_guest_memory_pid(const GuestProcess *process);
 
+/* Matches the optional-header width to the COFF machine of a guest executable. */
+RuntimeStatus processes_guest_pe_execution_mode(GuestMachine machine, uint16_t optional_header_magic,
+                                                GuestExecutionMode *out_mode);
+
+/* Returns the immutable execution mode of a borrowed, non-NULL process identity. */
+GuestExecutionMode processes_guest_execution_mode(const GuestProcess *process);
+
 /* A zero parent_id selects the root, registering it if none exists. Children
  * own a memory context and the returned handle belongs to the root or parent.
  * The root and shared WoW64 engine use memory context zero.
@@ -155,6 +164,12 @@ RuntimeStatus processes_guest_process_create(RuntimeContext *runtime, uint32_t p
 RuntimeStatus processes_guest_process_inherit_handles(RuntimeContext *runtime, uint32_t parent_id,
                                                       uint32_t child_id, const GuestInheritedHandles *info);
 RuntimeStatus processes_guest_process_arm(RuntimeContext *runtime, uint32_t process_id);
+
+/* Publishes the mapped environment and entry of the initial thread before arm. */
+RuntimeStatus processes_guest_publish_bootstrap(RuntimeContext *runtime, GuestClientId client_id,
+                                               const GuestProcessEnvironment *process_environment,
+                                               const GuestThreadEnvironment *thread_environment,
+                                               uint64_t entry_point);
 
 /* Roll back an unarmed launch after execution has quiesced. Keeps published
  * parent handles valid and reports the failure as their signaled exit status. */

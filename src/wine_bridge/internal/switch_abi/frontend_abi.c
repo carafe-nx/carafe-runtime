@@ -5,16 +5,21 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <switch/arm/thread_context.h>
+
 #include <ntstatus.h>
 #define WIN32_NO_STATUS
 #include <windef.h>
 #include <winbase.h>
 #include <winternl.h>
+#include <../dlls/ntdll/unix/horizon_mman.h>
 #include <../dlls/ntdll/unix/unix_private.h>
 
 #include "file_system.h"
 #include "logging.h"
 #include "../wine_bridge_internal.h"
+
+#undef far
 
 extern unixlib_handle_t __wine_unixlib_handle;
 extern unixlib_handle_t wine_nx_get_ntdll_unixlib_handle(void);
@@ -24,12 +29,25 @@ extern NTSTATUS WINAPI wine_nx_pe_unix_call_dispatcher(unixlib_handle_t handle, 
 extern void wine_nx_start_user_shared_data_clock(void);
 extern void wine_nx_load_apiset_dll(void);
 extern NTSTATUS wine_nx_prepare_arm64ec_ntdll(HMODULE module);
+extern NTSTATUS wine_nx_init_wow64_peb(RTL_USER_PROCESS_PARAMETERS *parameters, void *module);
+extern NTSTATUS wine_nx_loader_prepare_wow64(HMODULE *native_ntdll, void **initialize_thread, BOOL fex);
+extern NTSTATUS wine_nx_prepare_wow64_ntdll(HMODULE native_ntdll, HMODULE guest_ntdll);
 extern NTSTATUS wine_nx_loader_bootstrap(const UNICODE_STRING *name);
 extern NTSTATUS wine_nx_loader_fixup_main_imports(void);
 extern NTSTATUS wine_nx_loader_attach_main(void);
 extern void wine_nx_set_active_pe_teb(TEB *teb);
+extern void wine_nx_start_arm64ec_thread(PRTL_THREAD_START_ROUTINE entry, void *argument, BOOL suspend, TEB *teb)
+    __attribute__((noreturn));
+extern void (*wine_nx_wow64_thread_start)(PRTL_THREAD_START_ROUTINE entry, void *argument, BOOL suspend, TEB *teb);
+extern int wine_nx_fex_exception_attach(void);
+extern void wine_nx_fex_exception_detach(void);
+extern void wine_nx_fex_continue_context(const CONTEXT *context) __attribute__((noreturn));
+extern NTSTATUS wine_nx_set_fex_code_range(void *base, SIZE_T size, BOOL enable);
+extern NTSTATUS wine_nx_fex_protect_code(void *base, BOOL enable);
 extern void horizon_pin_current_thread(ULONG_PTR requested_mask);
+extern int horizon_mprotect(void *base, size_t size, int protection);
 extern void horizon_trace(const char *format, ...);
+extern __thread int horizon_suspend_pending;
 
 extern void *wine_nx_syscall_dispatcher_ptr;
 extern NTSTATUS (WINAPI *wine_nx_unix_call_dispatcher_ptr)(unixlib_handle_t, unsigned int, void *);
@@ -41,6 +59,25 @@ static const char live_log[] = "sdmc:/switch/wine/logs/autorun_runtime.log";
 
 enum { PE_COMMAND_CAPACITY = 32767, PE_NT_PREFIX_LENGTH = 4, RUNTIME_DIRECTORY_PERMISSIONS = 0777 };
 
+_Static_assert(GUEST_PE32_MAGIC == IMAGE_NT_OPTIONAL_HDR32_MAGIC &&
+               GUEST_PE32_PLUS_MAGIC == IMAGE_NT_OPTIONAL_HDR64_MAGIC, "Wine PE header magic");
+
+enum {
+    WOW64_USER_ADDRESS_END = 0x7fffffff,
+    WOW64_STACK_ENTRY_SPACE = 16,
+    WOW64_X86_CODE_SELECTOR = 0x23,
+    WOW64_X86_DATA_SELECTOR = 0x2b,
+    WOW64_X86_TEB_SELECTOR = 0x53,
+    WOW64_X86_INITIAL_FLAGS = 0x202,
+    WOW64_X87_CONTROL = 0x27f,
+    WOW64_X87_EMPTY_TAG = 0xffff,
+    WOW64_SSE_CONTROL = 0x1f80
+};
+
+int wine_nx_fex_active;
+static void *wow64_initialize_shared_process;
+static void *wow64_initialize_thread;
+
 static const char *resolve_guest_path(const char *path, char *buffer, size_t capacity)
 {
     if (strncmp(path, sd_prefix, sizeof(sd_prefix) - 1) != 0 || access(path, R_OK) == 0)
@@ -51,7 +88,7 @@ static const char *resolve_guest_path(const char *path, char *buffer, size_t cap
     return path;
 }
 
-static NTSTATUS read_guest_machine(const char *path, GuestMachine *machine)
+static NTSTATUS read_guest_machine(const char *path, GuestMachine *machine, GuestExecutionMode *mode)
 {
     FILE *image = fopen(path, "rb");
     if (!image)
@@ -67,14 +104,13 @@ static NTSTATUS read_guest_machine(const char *path, GuestMachine *machine)
                  fread(&magic, sizeof(magic), 1, image) == 1;
     if (fclose(image) != 0)
         return STATUS_IO_DEVICE_ERROR;
-    if (!valid || (file_header.Characteristics & IMAGE_FILE_DLL))
+    if (!valid || file_header.SizeOfOptionalHeader < sizeof(magic) ||
+        (file_header.Characteristics & IMAGE_FILE_DLL))
         return STATUS_INVALID_IMAGE_FORMAT;
-    if ((file_header.Machine == GUEST_MACHINE_X64 || file_header.Machine == GUEST_MACHINE_ARM64) &&
-        magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-        *machine = file_header.Machine;
-        return STATUS_SUCCESS;
-    }
-    return STATUS_IMAGE_MACHINE_TYPE_MISMATCH;
+    if (processes_guest_pe_execution_mode(file_header.Machine, magic, mode) != RUNTIME_STATUS_OK)
+        return STATUS_IMAGE_MACHINE_TYPE_MISMATCH;
+    *machine = file_header.Machine;
+    return STATUS_SUCCESS;
 }
 
 static RuntimeStatus connect_root(RuntimeContext *runtime, GuestMachine machine, GuestObjectHandle *process,
@@ -130,7 +166,7 @@ static NTSTATUS map_guest_image(const char *path, const UNICODE_STRING *name, Gu
         return status;
     status = virtual_map_main_module(section, machine);
     NTSTATUS closed = NtClose(section);
-    return NT_SUCCESS(status) ? closed : status;
+    return status == STATUS_SUCCESS || status == STATUS_IMAGE_NOT_AT_BASE ? closed : status;
 }
 
 static bool guest_nt_path(const char *path, WCHAR *buffer, size_t capacity)
@@ -236,7 +272,9 @@ static RuntimeStatus configure_peb(const WineFrontendLaunch *launch, TEB *teb, c
         --directory_length;
     static const WCHAR environment[] = {'S','y','s','t','e','m','R','o','o','t','=','C',':','\\',
                                         'w','i','n','d','o','w','s',0,0};
-    SIZE_T size = sizeof(RTL_USER_PROCESS_PARAMETERS) + sizeof(environment) +
+    static const WCHAR dll_path[] = {'C',':','\\','w','i','n','d','o','w','s','\\','s','y','s','t','e','m','3','2',
+                                     ';','C',':','\\','w','i','n','d','o','w','s',0};
+    SIZE_T size = sizeof(RTL_USER_PROCESS_PARAMETERS) + sizeof(environment) + sizeof(dll_path) +
                   (2 * path_length + command_length + directory_length + 4) * sizeof(WCHAR);
     RTL_USER_PROCESS_PARAMETERS *parameters = NULL;
     NTSTATUS allocated = NtAllocateVirtualMemory(NtCurrentProcess(), (void **)&parameters, 0, &size,
@@ -252,6 +290,7 @@ static RuntimeStatus configure_peb(const WineFrontendLaunch *launch, TEB *teb, c
     set_parameter_string(&cursor, &parameters->CurrentDirectory.DosPath, path, directory_length);
     set_parameter_string(&cursor, &parameters->WindowTitle, path, path_length);
     set_parameter_string(&cursor, &parameters->CommandLine, command, command_length);
+    set_parameter_string(&cursor, &parameters->DllPath, dll_path, ARRAY_SIZE(dll_path) - 1);
     free(command);
     parameters->Environment = cursor;
     parameters->EnvironmentSize = sizeof(environment);
@@ -296,31 +335,171 @@ static NTSTATUS install_arm64ec_cpu(void)
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS map_system_ntdll(const char *sd_path, HMODULE *out_module, SIZE_T *out_size)
+{
+    char packaged[FILE_SYSTEM_PATH_CAPACITY];
+    const char *path = resolve_guest_path(sd_path, packaged, sizeof(packaged));
+    WCHAR name[FILE_SYSTEM_PATH_CAPACITY];
+    if (!guest_nt_path(path, name, ARRAY_SIZE(name)))
+        return STATUS_OBJECT_PATH_SYNTAX_BAD;
+    UNICODE_STRING nt_name;
+    init_unicode_string(&nt_name, name);
+    HANDLE section;
+    NTSTATUS status = open_image_section(path, &nt_name, &section);
+    if (status != STATUS_SUCCESS)
+        return status;
+    status = NtMapViewOfSection(section, NtCurrentProcess(), (void **)out_module, 0, 0, NULL, out_size,
+                                ViewShare, 0, PAGE_EXECUTE_READ);
+    NTSTATUS closed = NtClose(section);
+    if (status != STATUS_SUCCESS && status != STATUS_IMAGE_NOT_AT_BASE)
+        return status;
+    if (closed != STATUS_SUCCESS)
+        return closed;
+    return virtual_relocate_module(*out_module);
+}
+
 static NTSTATUS prepare_arm64ec(TEB *teb)
 {
     NTSTATUS status = install_arm64ec_cpu();
-    if (!NT_SUCCESS(status))
+    if (status != STATUS_SUCCESS)
         return status;
     wine_nx_load_apiset_dll();
-    char packaged[FILE_SYSTEM_PATH_CAPACITY];
-    const char *path = resolve_guest_path("sdmc:/switch/wine/drive_c/windows/system32/ntdll.dll", packaged, sizeof(packaged));
-    HANDLE section;
-    status = open_image_section(path, NULL, &section);
-    if (!NT_SUCCESS(status))
-        return status;
     HMODULE ntdll = NULL;
     SIZE_T size = 0;
-    status = NtMapViewOfSection(section, NtCurrentProcess(), (void **)&ntdll, 0, 0, NULL, &size,
-                                ViewShare, 0, PAGE_EXECUTE_READ);
-    NTSTATUS closed = NtClose(section);
-    if (status == STATUS_IMAGE_NOT_AT_BASE)
-        status = virtual_relocate_module(ntdll);
-    if (!NT_SUCCESS(status) || !NT_SUCCESS(closed))
-        return NT_SUCCESS(status) ? closed : status;
+    status = map_system_ntdll("sdmc:/switch/wine/drive_c/windows/system32/ntdll.dll", &ntdll, &size);
+    if (status != STATUS_SUCCESS)
+        return status;
     status = wine_nx_prepare_arm64ec_ntdll(ntdll);
-    if (!NT_SUCCESS(status))
+    if (status != STATUS_SUCCESS)
         return status;
     return init_thread_stack(teb, 0, main_image_info.MaximumStackSize, main_image_info.CommittedStackSize);
+}
+
+static NTSTATUS call_wow64_initializer(void *entry, TEB *teb)
+{
+    ULONG_PTR result;
+    wine_nx_set_active_pe_teb(teb);
+    __asm__ volatile(
+        "mov x16, %[entry]\n\t"
+        "mov x17, %[teb]\n\t"
+        "mov x20, x18\n\t"
+        "mov x18, x17\n\t"
+        "mov x0, xzr\n\t"
+        "blr x16\n\t"
+        "mov x18, x20\n\t"
+        "mov %[result], x0\n\t"
+        : [result] "=r"(result)
+        : [entry] "r"(entry), [teb] "r"(teb)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+          "x13", "x14", "x15", "x16", "x17", "x20", "x30", "v0", "v1", "v2", "v3", "v4", "v5",
+          "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18",
+          "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+          "memory", "cc");
+    return (NTSTATUS)result;
+}
+
+static NTSTATUS initialize_x86_context(TEB *teb, uintptr_t entry, uintptr_t argument)
+{
+    WOW_TEB *guest_teb = get_wow_teb(teb);
+    if (!guest_teb || !teb->TlsSlots[WOW64_TLS_CPURESERVED] || !pLdrSystemDllInitBlock ||
+        !pLdrSystemDllInitBlock->pRtlUserThreadStart || guest_teb->Tib.StackBase < WOW64_STACK_ENTRY_SPACE ||
+        !entry || entry > UINT32_MAX || argument > UINT32_MAX)
+        return STATUS_INVALID_PARAMETER;
+
+    I386_CONTEXT *context = get_cpu_area(get_thread_data(), IMAGE_FILE_MACHINE_I386);
+    if (!context)
+        return STATUS_INVALID_PARAMETER;
+    *context = (I386_CONTEXT){
+        .ContextFlags = CONTEXT_I386_ALL,
+        .Eax = (DWORD)entry,
+        .Ebx = (DWORD)argument,
+        .Esp = guest_teb->Tib.StackBase - WOW64_STACK_ENTRY_SPACE,
+        .Eip = pLdrSystemDllInitBlock->pRtlUserThreadStart,
+        .SegCs = WOW64_X86_CODE_SELECTOR,
+        .SegDs = WOW64_X86_DATA_SELECTOR,
+        .SegEs = WOW64_X86_DATA_SELECTOR,
+        .SegGs = WOW64_X86_DATA_SELECTOR,
+        .SegSs = WOW64_X86_DATA_SELECTOR,
+        .SegFs = WOW64_X86_TEB_SELECTOR,
+        .EFlags = WOW64_X86_INITIAL_FLAGS,
+        .FloatSave = {.ControlWord = WOW64_X87_CONTROL, .TagWord = WOW64_X87_EMPTY_TAG}
+    };
+    const XMM_SAVE_AREA32 extended = {.ControlWord = WOW64_X87_CONTROL, .MxCsr = WOW64_SSE_CONTROL};
+    memcpy(context->ExtendedRegisters, &extended, sizeof(extended));
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS enter_x86_thread(BOOL suspend, TEB *teb)
+{
+    if (suspend) {
+        uint32_t exit_code = 0;
+        RuntimeStatus runnable = processes_guest_thread_wait_until_runnable(wine_bridge_active_runtime(),
+            HandleToULong(teb->ClientId.UniqueThread), &exit_code);
+        if (runnable == RUNTIME_STATUS_PERMISSION_DENIED)
+            return (NTSTATUS)exit_code;
+        if (runnable != RUNTIME_STATUS_OK)
+            return (NTSTATUS)wine_bridge_runtime_to_ntstatus(runnable);
+    }
+    call_wow64_initializer(wow64_initialize_thread, teb);
+    return STATUS_UNSUCCESSFUL;
+}
+
+static void start_x86_thread(PRTL_THREAD_START_ROUTINE entry, void *argument, BOOL suspend, TEB *teb)
+{
+    NTSTATUS status = initialize_x86_context(teb, (uintptr_t)entry, (uintptr_t)argument);
+    if (status == STATUS_SUCCESS && wine_nx_fex_exception_attach())
+        status = STATUS_NO_MEMORY;
+    if (status == STATUS_SUCCESS)
+        status = enter_x86_thread(suspend, teb);
+    horizon_trace("[WOW64] thread entry returned: %08x", (unsigned int)status);
+    NtTerminateThread(GetCurrentThread(), status);
+}
+
+static NTSTATUS resolve_wow64_initializers(HMODULE *native_ntdll)
+{
+    NTSTATUS status = wine_nx_loader_prepare_wow64(native_ntdll, &wow64_initialize_thread, TRUE);
+    if (status != STATUS_SUCCESS)
+        return status;
+    WCHAR name[] = {'w','o','w','6','4','.','d','l','l',0};
+    UNICODE_STRING module_name;
+    init_unicode_string(&module_name, name);
+    HMODULE wow64;
+    status = LdrGetDllHandle(NULL, 0, &module_name, &wow64);
+    if (status != STATUS_SUCCESS)
+        return status;
+    wow64_initialize_shared_process = RtlFindExportedRoutineByName(wow64, "__wine_switch_init_wow64_process");
+    return wow64_initialize_shared_process ? STATUS_SUCCESS : STATUS_PROCEDURE_NOT_FOUND;
+}
+
+static NTSTATUS prepare_wow64(TEB *teb, const UNICODE_STRING *name)
+{
+    NTSTATUS status = wine_nx_init_wow64_peb(teb->Peb->ProcessParameters, main_module);
+    if (status != STATUS_SUCCESS)
+        return status;
+    wine_nx_load_apiset_dll();
+    status = wine_nx_loader_bootstrap(name);
+    if (status != STATUS_SUCCESS)
+        return status;
+    HMODULE native_ntdll;
+    status = resolve_wow64_initializers(&native_ntdll);
+    if (status != STATUS_SUCCESS)
+        return status;
+
+    HMODULE guest_ntdll = NULL;
+    SIZE_T size = 0;
+    status = map_system_ntdll("sdmc:/switch/wine/drive_c/windows/syswow64/ntdll.dll", &guest_ntdll, &size);
+    if (status != STATUS_SUCCESS)
+        return status;
+    if ((uintptr_t)guest_ntdll > UINT32_MAX || size > UINT64_C(0x100000000) - (uintptr_t)guest_ntdll)
+        return STATUS_INVALID_ADDRESS;
+    status = wine_nx_prepare_wow64_ntdll(native_ntdll, guest_ntdll);
+    if (status != STATUS_SUCCESS)
+        return status;
+    status = init_thread_stack(teb, WOW64_USER_ADDRESS_END, main_image_info.MaximumStackSize,
+                               main_image_info.CommittedStackSize);
+    if (status != STATUS_SUCCESS)
+        return status;
+    return initialize_x86_context(teb, (uintptr_t)main_image_info.TransferAddress, (uintptr_t)wow_peb);
 }
 
 static RuntimeStatus report_startup_status(const char *step, NTSTATUS status)
@@ -331,14 +510,242 @@ static RuntimeStatus report_startup_status(const char *step, NTSTATUS status)
                RUNTIME_STATUS_NOT_SUPPORTED : RUNTIME_STATUS_IO_ERROR;
 }
 
-static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *path, GuestMachine machine)
+static RuntimeStatus identify_fex_guest(void *bridge, GuestProcess *process, TranslationGuest *out_guest)
+{
+    (void)bridge;
+    if (!process)
+        return RUNTIME_STATUS_NOT_FOUND;
+    GuestExecutionMode mode = processes_guest_execution_mode(process);
+    if (mode == GUEST_EXECUTION_NATIVE_ARM64)
+        return RUNTIME_STATUS_NOT_SUPPORTED;
+    *out_guest = (TranslationGuest){.process = process, .pid = processes_guest_process_id(process),
+        .machine = mode == GUEST_EXECUTION_WOW64_X86 ? TRANSLATION_MACHINE_WOW64 : TRANSLATION_MACHINE_ARM64EC};
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus identify_current_fex_guest(void *bridge, TranslationGuest *out_guest)
+{
+    return identify_fex_guest(bridge, wine_bridge_current_process(), out_guest);
+}
+
+static bool is_fex_root_guest(void *bridge, const GuestProcess *process)
+{
+    (void)bridge;
+    return process && !processes_guest_memory_pid(process);
+}
+
+static RuntimeStatus attach_fex_thread(void *bridge)
+{
+    (void)bridge;
+    int error = wine_nx_fex_exception_attach();
+    return !error ? RUNTIME_STATUS_OK : error == ENOMEM ? RUNTIME_STATUS_OUT_OF_MEMORY : RUNTIME_STATUS_IO_ERROR;
+}
+
+static RuntimeStatus initialize_shared_wow64(void *bridge)
+{
+    (void)bridge;
+    if (!wow64_initialize_shared_process)
+        return RUNTIME_STATUS_NOT_FOUND;
+    return report_startup_status("initialize shared WoW64",
+        call_wow64_initializer(wow64_initialize_shared_process, get_thread_data()->teb));
+}
+
+static RuntimeStatus enter_fex_guest(void *bridge, const TranslationGuest *guest, uintptr_t entry)
+{
+    (void)bridge;
+    struct thread_data *thread = get_thread_data();
+    TEB *teb = thread->teb;
+    if (guest->machine == TRANSLATION_MACHINE_ARM64EC)
+        wine_nx_start_arm64ec_thread((PRTL_THREAD_START_ROUTINE)entry, teb->Peb, thread->suspend, teb);
+
+    NTSTATUS status = enter_x86_thread(thread->suspend, teb);
+    horizon_trace("[WOW64] root entry returned: %08x", (unsigned int)status);
+    return RUNTIME_STATUS_IO_ERROR;
+}
+
+static RuntimeStatus update_fex_code_range(void *bridge, const TranslationGuest *guest,
+                                          uintptr_t address, size_t size, uint32_t enable)
+{
+    (void)bridge;
+    (void)guest;
+    return wine_nx_set_fex_code_range((void *)address, size, enable) == STATUS_SUCCESS ?
+        RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
+}
+
+int horizon_protect_fex_page(void *base, BOOL enable)
+{
+    return horizon_mprotect(base, MEMORY_PAGE_SIZE, enable ? PROT_READ : PROT_READ | PROT_WRITE);
+}
+
+static RuntimeStatus protect_fex_code(void *bridge, const TranslationGuest *guest,
+                                      uintptr_t address, uint32_t enable)
+{
+    (void)bridge;
+    (void)guest;
+    NTSTATUS status = wine_nx_fex_protect_code((void *)address, enable);
+    if (status == STATUS_NOT_SUPPORTED)
+        return RUNTIME_STATUS_NOT_SUPPORTED;
+    return status == STATUS_SUCCESS ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
+}
+
+enum {
+    FEX_EXCEPTION_MARKER = 0xfec0,
+    ARM_EXCEPTION_CLASS_SHIFT = 26,
+    ARM_EXCEPTION_ISS_MASK = 0xffff,
+    ARM_EXCEPTION_DATA_FAULT_MASK = 0x3f,
+    ARM_EXCEPTION_ALIGNMENT_FAULT = 0x21,
+    ARM_EXCEPTION_WRITE = 0x40,
+    ARM_EXCEPTION_USER_INSTRUCTION_ABORT = 0x20,
+    ARM_EXCEPTION_KERNEL_INSTRUCTION_ABORT = 0x21,
+    ARM_EXCEPTION_PC_ALIGNMENT = 0x22,
+    ARM_EXCEPTION_USER_DATA_ABORT = 0x24,
+    ARM_EXCEPTION_KERNEL_DATA_ABORT = 0x25,
+    ARM_EXCEPTION_SP_ALIGNMENT = 0x26,
+    ARM_EXCEPTION_BREAKPOINT = 0x3c,
+    ARM64EC_SUSPEND_BREAKPOINT = 0xcafe
+};
+
+_Static_assert(offsetof(ThreadExceptionDump, cpu_gprs) == 16 &&
+               offsetof(ThreadExceptionDump, fpu_gprs) == 288 &&
+               offsetof(ThreadExceptionDump, esr) == 812 &&
+               offsetof(ThreadExceptionDump, far) == 816, "FEX exception capture layout");
+_Static_assert(offsetof(CONTEXT, X) == 8 && offsetof(CONTEXT, V) == 272 && offsetof(CONTEXT, Fpcr) == 784,
+               "FEX exception restore layout");
+
+static EXCEPTION_RECORD describe_fex_exception(const ThreadExceptionDump *dump)
+{
+    EXCEPTION_RECORD record = {.ExceptionAddress = (void *)dump->pc.x};
+    unsigned int exception_class = dump->esr >> ARM_EXCEPTION_CLASS_SHIFT;
+    switch (exception_class) {
+    case ARM_EXCEPTION_USER_INSTRUCTION_ABORT:
+    case ARM_EXCEPTION_KERNEL_INSTRUCTION_ABORT:
+        record.ExceptionInformation[0] = EXCEPTION_EXECUTE_FAULT;
+        break;
+    case ARM_EXCEPTION_USER_DATA_ABORT:
+    case ARM_EXCEPTION_KERNEL_DATA_ABORT:
+        if ((dump->esr & ARM_EXCEPTION_DATA_FAULT_MASK) == ARM_EXCEPTION_ALIGNMENT_FAULT) {
+            record.ExceptionCode = STATUS_DATATYPE_MISALIGNMENT;
+            return record;
+        }
+        record.ExceptionInformation[0] = dump->esr & ARM_EXCEPTION_WRITE ? EXCEPTION_WRITE_FAULT : EXCEPTION_READ_FAULT;
+        break;
+    case ARM_EXCEPTION_PC_ALIGNMENT:
+    case ARM_EXCEPTION_SP_ALIGNMENT:
+        record.ExceptionCode = STATUS_DATATYPE_MISALIGNMENT;
+        return record;
+    case ARM_EXCEPTION_BREAKPOINT:
+        if ((dump->esr & ARM_EXCEPTION_ISS_MASK) == ARM64EC_SUSPEND_BREAKPOINT && is_arm64ec()) {
+            horizon_suspend_pending = 1;
+            record.ExceptionCode = STATUS_ILLEGAL_INSTRUCTION;
+        } else {
+            record.ExceptionCode = STATUS_BREAKPOINT;
+        }
+        return record;
+    default:
+        record.ExceptionCode = STATUS_ILLEGAL_INSTRUCTION;
+        return record;
+    }
+    record.ExceptionCode = STATUS_ACCESS_VIOLATION;
+    record.NumberParameters = 2;
+    record.ExceptionInformation[1] = dump->far.x;
+    return record;
+}
+
+static CONTEXT convert_fex_exception_context(const ThreadExceptionDump *dump)
+{
+    const uint32_t *header = (const uint32_t *)dump;
+    CONTEXT context = {.ContextFlags = CONTEXT_ARM64_FULL | CONTEXT_ARM64_X18,
+        .Cpsr = dump->pstate, .Fp = dump->fp.x, .Lr = dump->lr.x, .Sp = dump->sp.x, .Pc = dump->pc.x,
+        .Fpcr = header[1], .Fpsr = header[2]};
+    for (size_t index = 0; index < ARRAY_SIZE(dump->cpu_gprs); ++index)
+        context.X[index] = dump->cpu_gprs[index].x;
+    memcpy(context.V, dump->fpu_gprs, sizeof(context.V));
+    return context;
+}
+
+static RuntimeStatus handle_fex_exception(void *bridge, GuestProcess *guest, void *exception_context)
+{
+    (void)bridge;
+    (void)guest;
+    struct thread_data *thread = get_thread_data();
+    if (!thread || !thread->teb)
+        return RUNTIME_STATUS_NOT_SUPPORTED;
+
+    const ThreadExceptionDump *dump = exception_context;
+    EXCEPTION_RECORD record = describe_fex_exception(dump);
+    if (record.ExceptionCode == (DWORD)STATUS_ACCESS_VIOLATION)
+        record.ExceptionCode = virtual_handle_fault(thread, &record, (void *)dump->sp.x);
+    CONTEXT context = convert_fex_exception_context(dump);
+    if (record.ExceptionCode == STATUS_SUCCESS)
+        wine_nx_fex_continue_context(&context);
+
+    if (thread->jmp_buf &&
+        !(record.NumberParameters == 3 && record.ExceptionInformation[2] == (ULONG_PTR)STATUS_EXECUTABLE_MEMORY_WRITE)) {
+        context.X0 = (uintptr_t)thread->jmp_buf;
+        context.X1 = 1;
+        context.Pc = (uintptr_t)longjmp;
+        thread->jmp_buf = NULL;
+        wine_nx_fex_continue_context(&context);
+    }
+    return report_startup_status("dispatch guest exception", call_user_exception_dispatcher(thread, &record, &context));
+}
+
+void __libnx_exception_handler(ThreadExceptionDump *dump)
+{
+    if (wine_nx_fex_active && ((const uint32_t *)dump)[3] == FEX_EXCEPTION_MARKER)
+        wine_bridge_fex_exception(wine_bridge_active_runtime(), wine_bridge_current_process(), dump);
+    horizon_trace("[EXC] unhandled pc=%llx address=%llx esr=%08x",
+                  (unsigned long long)dump->pc.x, (unsigned long long)dump->far.x, dump->esr);
+}
+
+static RuntimeStatus configure_fex(RuntimeContext *runtime)
+{
+    static const TranslationFexBridge operations = {
+        .identify_guest = identify_fex_guest, .current_guest = identify_current_fex_guest,
+        .initialize_wow64_process = initialize_shared_wow64, .enter = enter_fex_guest,
+        .attach_thread = attach_fex_thread, .handle_exception = handle_fex_exception,
+        .set_code_range = update_fex_code_range, .protect_code = protect_fex_code,
+        .is_root_guest = is_fex_root_guest
+    };
+    RuntimeStatus status = wine_bridge_set_fex_callbacks(runtime, &operations, NULL);
+    if (status == RUNTIME_STATUS_OK)
+        status = attach_fex_thread(NULL);
+    if (status == RUNTIME_STATUS_OK)
+        wine_nx_fex_active = 1;
+    return status;
+}
+
+static RuntimeStatus publish_bootstrap(RuntimeContext *runtime, TEB *teb, GuestExecutionMode mode)
+{
+    const bool wow64 = mode == GUEST_EXECUTION_WOW64_X86;
+    const GuestClientId client = {HandleToULong(teb->ClientId.UniqueProcess), HandleToULong(teb->ClientId.UniqueThread)};
+    const GuestProcessEnvironment process = {.native_peb = (uintptr_t)teb->Peb,
+        .wow64_peb = wow64 ? (uintptr_t)wow_peb : 0,
+        .process_parameters = (uintptr_t)teb->Peb->ProcessParameters,
+        .environment = (uintptr_t)teb->Peb->ProcessParameters->Environment};
+    const GuestThreadEnvironment thread = {.native_teb = (uintptr_t)teb,
+        .wow64_teb = wow64 ? (uintptr_t)get_wow_teb(teb) : 0,
+        .tls_slots = (uintptr_t)teb->TlsSlots,
+        .wow64_cpu_reserved = wow64 ? (uintptr_t)teb->TlsSlots[WOW64_TLS_CPURESERVED] : 0};
+    return processes_guest_publish_bootstrap(runtime, client, &process, &thread,
+                                             (uintptr_t)main_image_info.TransferAddress);
+}
+
+static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *path,
+                                  GuestMachine machine, GuestExecutionMode mode)
 {
     WCHAR name[FILE_SYSTEM_PATH_CAPACITY];
     if (!guest_nt_path(path, name, ARRAY_SIZE(name)))
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     UNICODE_STRING nt_name;
     init_unicode_string(&nt_name, name);
-    main_image_info.Machine = machine;
+    const GuestMachine wine_machine = mode == GUEST_EXECUTION_ARM64EC_X64 ? GUEST_MACHINE_X64 : machine;
+    main_image_info.Machine = wine_machine;
+    if (mode != GUEST_EXECUTION_NATIVE_ARM64) {
+        RuntimeStatus configured = configure_fex(launch->runtime);
+        if (configured != RUNTIME_STATUS_OK)
+            return configured;
+    }
     wine_nx_init_paths();
     __wine_unixlib_handle = wine_nx_get_ntdll_unixlib_handle();
     wine_nx_syscall_dispatcher_ptr = __wine_syscall_dispatcher;
@@ -361,8 +768,9 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
     horizon_trace("[BOOT] Wine init_environment");
     init_environment();
     NTSTATUS nt_status = map_guest_image(path, &nt_name, machine);
-    if (!NT_SUCCESS(nt_status))
+    if (nt_status != STATUS_SUCCESS)
         return report_startup_status("map main image", nt_status);
+    main_image_info.Machine = wine_machine;
     virtual_alloc_first_teb();
     TEB *teb = thread->teb;
     wine_nx_set_active_pe_teb(teb);
@@ -370,8 +778,11 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
     status = configure_peb(launch, teb, name + PE_NT_PREFIX_LENGTH);
     if (status != RUNTIME_STATUS_OK)
         return status;
+    get_teb_data(thread)->syscall_table = KeServiceDescriptorTable;
     wine_nx_start_user_shared_data_clock();
-    if (machine == GUEST_MACHINE_X64) {
+    if (mode == GUEST_EXECUTION_WOW64_X86) {
+        nt_status = prepare_wow64(teb, &nt_name);
+    } else if (mode == GUEST_EXECUTION_ARM64EC_X64) {
         nt_status = prepare_arm64ec(teb);
     } else {
         nt_status = wine_nx_loader_bootstrap(&nt_name);
@@ -380,9 +791,13 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
         if (NT_SUCCESS(nt_status))
             nt_status = wine_nx_loader_attach_main();
     }
-    if (!NT_SUCCESS(nt_status))
+    if (nt_status != STATUS_SUCCESS)
         return report_startup_status("prepare PE loader", nt_status);
-    get_teb_data(thread)->syscall_table = KeServiceDescriptorTable;
+    status = publish_bootstrap(launch->runtime, teb, mode);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    if (mode == GUEST_EXECUTION_WOW64_X86)
+        wine_nx_wow64_thread_start = start_x86_thread;
     horizon_pin_current_thread(0);
     SERVER_START_REQ(init_process_done)
     {
@@ -392,9 +807,12 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
         thread->suspend = reply->suspend;
     }
     SERVER_END_REQ;
-    if (!NT_SUCCESS(nt_status))
+    if (nt_status != STATUS_SUCCESS)
         return report_startup_status("complete initial process", nt_status);
     horizon_trace("[BOOT] enter PE %p", main_image_info.TransferAddress);
+    if (mode != GUEST_EXECUTION_NATIVE_ARM64)
+        return wine_bridge_fex_enter(launch->runtime, wine_bridge_current_process(),
+                                     (uintptr_t)main_image_info.TransferAddress);
     signal_start_thread(main_image_info.TransferAddress, teb->Peb, teb);
 }
 
@@ -418,14 +836,23 @@ static RuntimeStatus run_frontend(void *context, const WineFrontendLaunch *launc
     const char *path = resolve_guest_path(launch->argv[0], packaged, sizeof(packaged));
     horizon_trace("[BOOT] guest %s", path);
     GuestMachine machine;
-    NTSTATUS image_status = read_guest_machine(path, &machine);
+    GuestExecutionMode mode;
+    NTSTATUS image_status = read_guest_machine(path, &machine, &mode);
     if (image_status != STATUS_SUCCESS)
         return report_startup_status("read guest PE header", image_status);
+    horizon_trace("[BOOT] PE machine %04x", (unsigned int)machine);
     GuestObjectHandle process = {0}, thread = {0};
     WineBridgeConnection *connection = NULL;
     status = connect_root(launch->runtime, machine, &process, &thread, &connection);
     if (status == RUNTIME_STATUS_OK)
-        status = launch_wine(launch, path, machine);
+        status = launch_wine(launch, path, machine, mode);
+    if (wine_nx_fex_active) {
+        wine_nx_fex_active = 0;
+        wine_nx_fex_exception_detach();
+    }
+    wine_nx_wow64_thread_start = NULL;
+    wow64_initialize_thread = NULL;
+    wow64_initialize_shared_process = NULL;
     if (connection) {
         RuntimeStatus disconnected = wine_bridge_disconnect(connection);
         if (status == RUNTIME_STATUS_OK)

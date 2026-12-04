@@ -12,7 +12,7 @@ RuntimeStatus translation_allocate_engine_view(TranslationState *state, const Tr
     if (status != RUNTIME_STATUS_OK)
         return status;
     GuestMemoryContext *memory_context;
-    status = memory_context_get(state->runtime, owner.process, &memory_context);
+    status = translation_guest_memory(state, owner.process, &memory_context);
     if (status != RUNTIME_STATUS_OK)
         return status;
 

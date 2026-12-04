@@ -1,6 +1,7 @@
 #ifndef CARAFE_TRANSLATION_H
 #define CARAFE_TRANSLATION_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -25,7 +26,8 @@ typedef struct TranslationGuest {
 } TranslationGuest;
 
 /* The Wine bridge supplies the resolved FEX entry points and thread-local guest identity.
- * The context switch returns the previous context ID. The initializer may call the Unix table.
+ * The context switch returns the previous context ID. An adapter with no context switch
+ * must identify the root process for shared initialization. The initializer may call the Unix table.
  * Code-range callbacks update ARM64EC's code map. Code protection traps guest writes without
  * changing guest permissions. JIT code-range callbacks cannot reenter the JIT registry. */
 typedef struct TranslationFexBridge {
@@ -40,6 +42,7 @@ typedef struct TranslationFexBridge {
                                     uintptr_t address, size_t size, uint32_t enable);
     RuntimeStatus (*protect_code)(void *bridge, const TranslationGuest *guest,
                                    uintptr_t address, uint32_t enable);
+    bool (*is_root_guest)(void *bridge, const GuestProcess *process);
 } TranslationFexBridge;
 
 /* Copies callbacks into the active runtime. Call once before starting guest threads.

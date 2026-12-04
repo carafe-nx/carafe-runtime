@@ -149,7 +149,7 @@ static RuntimeStatus validate_owner(TranslationState *state, const TranslationGu
     if (status != RUNTIME_STATUS_OK || !out_owner->pid)
         return status;
     GuestMemoryContext *guest_memory;
-    return memory_context_get(state->runtime, out_owner->process, &guest_memory);
+    return translation_guest_memory(state, out_owner->process, &guest_memory);
 }
 
 static RuntimeStatus allocate_range(RuntimeContext *runtime, const TranslationGuest *guest, size_t size,

@@ -35,6 +35,8 @@ TranslationState *translation_active_state(const RuntimeContext *runtime);
 TranslationState *translation_unix_state(void);
 RuntimeStatus translation_current_guest(TranslationState *state, TranslationGuest *out_guest);
 RuntimeStatus translation_guest_owner(const TranslationGuest *guest, TranslationGuest *out_owner);
+RuntimeStatus translation_guest_memory(TranslationState *state, GuestProcess *process,
+                                        GuestMemoryContext **out_context);
 void translation_report_cleanup(RuntimeContext *runtime, RuntimeStatus status);
 void translation_lock(pthread_mutex_t *mutex);
 void translation_unlock(pthread_mutex_t *mutex);

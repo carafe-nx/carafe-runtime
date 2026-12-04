@@ -61,12 +61,24 @@ RuntimeStatus translation_current_guest(TranslationState *state, TranslationGues
     return state->operations.current_guest(state->bridge, out_guest);
 }
 
+static bool is_root_guest(const TranslationState *state, const GuestProcess *process)
+{
+    return state->operations.is_root_guest && state->operations.is_root_guest(state->bridge, process);
+}
+
+RuntimeStatus translation_guest_memory(TranslationState *state, GuestProcess *process,
+                                        GuestMemoryContext **out_context)
+{
+    return memory_context_get(state->runtime, is_root_guest(state, process) ? NULL : process, out_context);
+}
+
 RuntimeStatus translation_register_fex_bridge(RuntimeContext *runtime,
                                                const TranslationFexBridge *operations, void *bridge)
 {
     if (!runtime || !operations || !operations->identify_guest || !operations->current_guest ||
-        !operations->switch_memory_context || !operations->initialize_wow64_process ||
-        !operations->enter || !operations->attach_thread || !operations->handle_exception ||
+        (!operations->switch_memory_context && !operations->is_root_guest) ||
+        !operations->initialize_wow64_process || !operations->enter ||
+        !operations->attach_thread || !operations->handle_exception ||
         !operations->set_code_range || !operations->protect_code)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     TranslationState *state = translation_active_state(runtime);
@@ -79,14 +91,27 @@ RuntimeStatus translation_register_fex_bridge(RuntimeContext *runtime,
     return RUNTIME_STATUS_OK;
 }
 
-static RuntimeStatus initialize_shared_wow64(TranslationState *state)
+static RuntimeStatus run_shared_wow64_initializer(TranslationState *state, GuestProcess *process)
+{
+    uint64_t (*switch_context)(void *, uint64_t) = state->operations.switch_memory_context;
+    if (!switch_context) {
+        if (!is_root_guest(state, process))
+            return RUNTIME_STATUS_NOT_SUPPORTED;
+        return state->operations.initialize_wow64_process(state->bridge);
+    }
+
+    uint64_t previous_context = switch_context(state->bridge, 0);
+    RuntimeStatus status = state->operations.initialize_wow64_process(state->bridge);
+    switch_context(state->bridge, previous_context);
+    return status;
+}
+
+static RuntimeStatus initialize_shared_wow64(TranslationState *state, GuestProcess *process)
 {
     translation_lock(&state->initialize_mutex);
     RuntimeStatus status = RUNTIME_STATUS_OK;
     if (!state->wow64_initialized) {
-        uint64_t previous_context = state->operations.switch_memory_context(state->bridge, 0);
-        status = state->operations.initialize_wow64_process(state->bridge);
-        state->operations.switch_memory_context(state->bridge, previous_context);
+        status = run_shared_wow64_initializer(state, process);
         state->wow64_initialized = status == RUNTIME_STATUS_OK;
     }
     translation_unlock(&state->initialize_mutex);
@@ -106,12 +131,15 @@ static RuntimeStatus execute(RuntimeContext *runtime, GuestProcess *process, uin
         return status;
     if (guest.process != process || !guest.pid)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (guest.machine != TRANSLATION_MACHINE_WOW64 && guest.machine != TRANSLATION_MACHINE_ARM64EC)
+        return RUNTIME_STATUS_NOT_SUPPORTED;
+    status = state->operations.attach_thread(state->bridge);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
     if (guest.machine == TRANSLATION_MACHINE_WOW64) {
-        status = initialize_shared_wow64(state);
+        status = initialize_shared_wow64(state, process);
         if (status != RUNTIME_STATUS_OK)
             return status;
-    } else if (guest.machine != TRANSLATION_MACHINE_ARM64EC) {
-        return RUNTIME_STATUS_NOT_SUPPORTED;
     }
     return state->operations.enter(state->bridge, &guest, entry_point);
 }
