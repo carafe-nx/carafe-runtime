@@ -1,0 +1,411 @@
+#include "processes_internal.h"
+
+#include <stdlib.h>
+
+GuestThread *processes_find_thread_locked(const ProcessesDomain *domain, uint32_t thread_id)
+{
+    for (GuestProcess *process = domain->processes; process; process = process->next) {
+        for (GuestThread *thread = process->threads; thread; thread = thread->next) {
+            if (thread->record.client_id.thread_id == thread_id) {
+                return thread;
+            }
+        }
+    }
+    return NULL;
+}
+
+static GuestThread *find_thread_record_locked(const ProcessesDomain *domain, uint32_t thread_id)
+{
+    GuestThread *thread = processes_find_thread_locked(domain, thread_id);
+    if (thread) {
+        return thread;
+    }
+    for (GuestProcess *owner = domain->processes; owner; owner = owner->next) {
+        for (GuestHandleEntry *entry = owner->handles.entries; entry; entry = entry->next) {
+            if (entry->kind == GUEST_HANDLE_THREAD) {
+                thread = entry->record;
+                if (thread->record.client_id.thread_id == thread_id) {
+                    return thread;
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+static void destroy_thread(void *state)
+{
+    GuestThread *thread = state;
+    if (thread->synchronization && synchronization_thread_destroy(thread->synchronization) != RUNTIME_STATUS_OK) {
+        abort();
+    }
+    free(thread);
+}
+
+static const WaitableOps thread_wait_operations = {
+    .is_ready = processes_exit_ready,
+    .consume = processes_exit_consume,
+    .destroy = destroy_thread
+};
+
+static RuntimeStatus allocate_thread(ProcessesDomain *domain, GuestProcess *process,
+                                      const GuestThreadCreateInfo *info, GuestThread **out_thread)
+{
+    GuestThread *thread = calloc(1, sizeof(*thread));
+    if (!thread) {
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    }
+    thread->record = (GuestThreadRecord){
+        .client_id.process_id = process->record.process_id,
+        .environment = info->environment,
+        .entry_point = info->entry_point,
+        .suspend_count = info->suspended ? 1u : 0u,
+        .exit_code = GUEST_STILL_ACTIVE
+    };
+    thread->process = process;
+    thread->request_checkpoint = info->request_checkpoint;
+    thread->checkpoint_context = info->checkpoint_context;
+
+    RuntimeStatus status = processes_allocate_client_id_locked(domain, &thread->record.client_id.thread_id);
+    if (status == RUNTIME_STATUS_OK) {
+        status = synchronization_thread_create(domain->synchronization, &thread->synchronization);
+    }
+    if (status == RUNTIME_STATUS_OK) {
+        status = synchronization_waitable_create(domain->synchronization, &thread_wait_operations,
+                                                  &thread->wait_state, &thread->waitable);
+    }
+    if (status != RUNTIME_STATUS_OK) {
+        destroy_thread(thread);
+        return status;
+    }
+    *out_thread = thread;
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus create_thread_locked(ProcessesDomain *domain, GuestProcess *caller, GuestProcess *process,
+                                          const GuestThreadCreateInfo *info, GuestObjectHandle *out_thread)
+{
+    if (!processes_process_accepts_handles(caller) || !process) {
+        return RUNTIME_STATUS_NOT_FOUND;
+    }
+    if (process->record.phase >= GUEST_PROCESS_EXITING) {
+        return RUNTIME_STATUS_PERMISSION_DENIED;
+    }
+    if (process->record.live_threads == UINT32_MAX) {
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    }
+    GuestThread *thread;
+    RuntimeStatus status = allocate_thread(domain, process, info, &thread);
+    if (status != RUNTIME_STATUS_OK) {
+        return status;
+    }
+    status = processes_allocate_handle_locked(domain, caller, thread->waitable, GUEST_HANDLE_THREAD,
+                                              thread, info->access, false, &out_thread->handle);
+    if (status != RUNTIME_STATUS_OK) {
+        server_object_release(thread->waitable);
+        return status;
+    }
+    thread->next = process->threads;
+    process->threads = thread;
+    ++process->record.live_threads;
+    out_thread->id = thread->record.client_id.thread_id;
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus processes_guest_thread_create(RuntimeContext *runtime, uint32_t caller_id,
+                                            uint32_t process_id, const GuestThreadCreateInfo *info,
+                                            GuestObjectHandle *out_thread)
+{
+    if (!info || !out_thread) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    *out_thread = (GuestObjectHandle){0};
+    ProcessesDomain *domain;
+    RuntimeStatus status = processes_domain_acquire(runtime, &domain);
+    if (status == RUNTIME_STATUS_OK) {
+        status = create_thread_locked(domain, processes_find_caller_locked(domain, caller_id),
+                                      processes_find_process_locked(domain, process_id), info, out_thread);
+        processes_domain_unlock(domain);
+    }
+    return status;
+}
+
+RuntimeStatus processes_thread_create_for_handle(RuntimeContext *runtime, uint32_t caller_id,
+                                                 const GuestThreadCreateRequest *request,
+                                                 GuestObjectHandle *out_thread)
+{
+    ProcessesDomain *domain;
+    RuntimeStatus status = processes_domain_acquire(runtime, &domain);
+    if (status != RUNTIME_STATUS_OK) {
+        return status;
+    }
+    GuestProcess *caller = processes_find_caller_locked(domain, caller_id);
+    GuestProcess *process;
+    status = processes_resolve_process_locked(caller, request->process, GUEST_PROCESS_CREATE_THREAD_ACCESS, &process);
+    if (status == RUNTIME_STATUS_OK) {
+        status = create_thread_locked(domain, caller, process, &request->info, out_thread);
+    }
+    processes_domain_unlock(domain);
+    return status;
+}
+
+RuntimeStatus processes_guest_thread_open(RuntimeContext *runtime, uint32_t caller_id, uint32_t thread_id,
+                                          uint32_t access, ServerHandle *out_handle)
+{
+    ProcessesDomain *domain;
+    RuntimeStatus status = processes_domain_acquire(runtime, &domain);
+    if (status == RUNTIME_STATUS_OK) {
+        GuestThread *thread = find_thread_record_locked(domain, thread_id);
+        GuestProcess *caller = processes_find_caller_locked(domain, caller_id);
+        status = thread ? processes_allocate_handle_locked(domain, caller, thread->waitable,
+                                                            GUEST_HANDLE_THREAD, thread, access, false, out_handle) :
+                          RUNTIME_STATUS_NOT_FOUND;
+        processes_domain_unlock(domain);
+    }
+    return status;
+}
+
+RuntimeStatus processes_thread_query_for_handle(RuntimeContext *runtime, uint32_t caller_id,
+                                                const GuestThreadHandleRequest *request, GuestThreadRecord *out_thread)
+{
+    if (!out_thread) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    ProcessesDomain *domain;
+    RuntimeStatus status = processes_domain_acquire(runtime, &domain);
+    if (status == RUNTIME_STATUS_OK) {
+        GuestThread *thread;
+        status = processes_resolve_thread_locked(domain, processes_find_caller_locked(domain, caller_id),
+                                                 request->handle, request->calling_thread_id,
+                                                 GUEST_THREAD_QUERY_LIMITED_ACCESS, &thread);
+        if (status == RUNTIME_STATUS_OK) {
+            *out_thread = thread->record;
+        }
+        processes_domain_unlock(domain);
+    }
+    return status;
+}
+
+RuntimeStatus processes_guest_thread_query(RuntimeContext *runtime, uint32_t caller_id, ServerHandle handle,
+                                           GuestThreadRecord *out_record)
+{
+    GuestThreadHandleRequest request = {.handle = handle};
+    return processes_thread_query_for_handle(runtime, caller_id, &request, out_record);
+}
+
+static void request_checkpoint(GuestThread *thread)
+{
+    if (thread->request_checkpoint) {
+        thread->request_checkpoint(thread->checkpoint_context);
+    }
+}
+
+void processes_thread_request_exit_locked(GuestThread *thread, uint32_t exit_code)
+{
+    if (!thread->record.exited) {
+        bool first_request = !thread->record.termination_requested;
+        thread->record.termination_requested = true;
+        thread->requested_exit_code = exit_code;
+        if (first_request) {
+            request_checkpoint(thread);
+        }
+    }
+}
+
+static RuntimeStatus suspend_thread_locked(GuestThread *thread, uint32_t *out_previous)
+{
+    *out_previous = thread->record.suspend_count;
+    if (thread->record.exited || thread->record.termination_requested) {
+        return RUNTIME_STATUS_PERMISSION_DENIED;
+    }
+    if (thread->record.suspend_count == GUEST_MAXIMUM_SUSPEND_COUNT) {
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    }
+    if (thread->record.suspend_count++ == 0) {
+        request_checkpoint(thread);
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+static void resume_thread_locked(ProcessesDomain *domain, GuestThread *thread, uint32_t *out_previous)
+{
+    *out_previous = thread->record.suspend_count;
+    if (thread->record.suspend_count && --thread->record.suspend_count == 0) {
+        processes_wake_gate_locked(domain);
+    }
+}
+
+static RuntimeStatus operate_thread_locked(ProcessesDomain *domain, GuestThread *thread, uint32_t opcode,
+                                          uint32_t exit_code, uint32_t *out_previous)
+{
+    switch (opcode) {
+    case PROCESSES_SUSPEND_THREAD:
+        return out_previous ? suspend_thread_locked(thread, out_previous) : RUNTIME_STATUS_INVALID_ARGUMENT;
+    case PROCESSES_RESUME_THREAD:
+        if (!out_previous) {
+            return RUNTIME_STATUS_INVALID_ARGUMENT;
+        }
+        resume_thread_locked(domain, thread, out_previous);
+        return RUNTIME_STATUS_OK;
+    case PROCESSES_TERMINATE_THREAD:
+        processes_thread_request_exit_locked(thread, exit_code);
+        processes_wake_gate_locked(domain);
+        return RUNTIME_STATUS_OK;
+    default:
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+}
+
+static RuntimeStatus operate_thread(RuntimeContext *runtime, uint32_t thread_id, uint32_t opcode,
+                                    uint32_t exit_code, uint32_t *out_previous)
+{
+    ProcessesDomain *domain;
+    RuntimeStatus status = processes_domain_acquire(runtime, &domain);
+    if (status == RUNTIME_STATUS_OK) {
+        GuestThread *thread = processes_find_thread_locked(domain, thread_id);
+        status = thread ? operate_thread_locked(domain, thread, opcode, exit_code, out_previous) :
+                          RUNTIME_STATUS_NOT_FOUND;
+        processes_domain_unlock(domain);
+    }
+    return status;
+}
+
+RuntimeStatus processes_thread_operation_for_handle(RuntimeContext *runtime, uint32_t caller_id,
+                                                    uint32_t opcode, const GuestThreadHandleRequest *request,
+                                                    uint32_t exit_code, uint32_t *out_previous)
+{
+    ProcessesDomain *domain;
+    RuntimeStatus status = processes_domain_acquire(runtime, &domain);
+    if (status == RUNTIME_STATUS_OK) {
+        uint32_t access = opcode == PROCESSES_TERMINATE_THREAD ? GUEST_THREAD_TERMINATE_ACCESS :
+                                                               GUEST_THREAD_SUSPEND_RESUME_ACCESS;
+        GuestThread *thread;
+        status = processes_resolve_thread_locked(domain, processes_find_caller_locked(domain, caller_id),
+                                                 request->handle, request->calling_thread_id, access, &thread);
+        if (status == RUNTIME_STATUS_OK) {
+            status = operate_thread_locked(domain, thread, opcode, exit_code, out_previous);
+        }
+        processes_domain_unlock(domain);
+    }
+    return status;
+}
+
+RuntimeStatus processes_guest_thread_suspend(RuntimeContext *runtime, uint32_t thread_id, uint32_t *out_previous)
+{
+    return operate_thread(runtime, thread_id, PROCESSES_SUSPEND_THREAD, 0, out_previous);
+}
+
+RuntimeStatus processes_guest_thread_resume(RuntimeContext *runtime, uint32_t thread_id, uint32_t *out_previous)
+{
+    return operate_thread(runtime, thread_id, PROCESSES_RESUME_THREAD, 0, out_previous);
+}
+
+RuntimeStatus processes_guest_thread_terminate(RuntimeContext *runtime, uint32_t thread_id, uint32_t exit_code)
+{
+    return operate_thread(runtime, thread_id, PROCESSES_TERMINATE_THREAD, exit_code, NULL);
+}
+
+static RuntimeStatus wait_for_gate_locked(ProcessesDomain *domain, const GuestThread *thread, uint32_t *out_exit_code)
+{
+    while (thread->record.suspend_count && !thread->record.termination_requested && !thread->record.exited) {
+        if (pthread_cond_wait(&domain->runnable, &domain->lock) != 0) {
+            return RUNTIME_STATUS_INTERNAL_ERROR;
+        }
+    }
+    if (thread->record.exited || thread->record.termination_requested) {
+        *out_exit_code = thread->record.exited ? thread->record.exit_code : thread->requested_exit_code;
+        return RUNTIME_STATUS_PERMISSION_DENIED;
+    }
+    *out_exit_code = GUEST_STILL_ACTIVE;
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus processes_guest_thread_wait_until_runnable(RuntimeContext *runtime, uint32_t thread_id,
+                                                         uint32_t *out_exit_code)
+{
+    if (!out_exit_code) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    ProcessesDomain *domain;
+    RuntimeStatus status = processes_domain_acquire(runtime, &domain);
+    if (status != RUNTIME_STATUS_OK) {
+        return status;
+    }
+    GuestThread *thread = processes_find_thread_locked(domain, thread_id);
+    status = thread ? server_object_retain(thread->waitable) : RUNTIME_STATUS_NOT_FOUND;
+    if (status == RUNTIME_STATUS_OK) {
+        status = wait_for_gate_locked(domain, thread, out_exit_code);
+        server_object_release(thread->waitable);
+    }
+    processes_domain_unlock(domain);
+    return status;
+}
+
+RuntimeStatus processes_guest_thread_synchronization(RuntimeContext *runtime, uint32_t thread_id,
+                                                     SynchronizationThread **out_thread)
+{
+    if (!out_thread) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    ProcessesDomain *domain;
+    RuntimeStatus status = processes_domain_acquire(runtime, &domain);
+    if (status == RUNTIME_STATUS_OK) {
+        GuestThread *thread = processes_find_thread_locked(domain, thread_id);
+        if (thread) {
+            *out_thread = thread->synchronization;
+        } else {
+            status = RUNTIME_STATUS_NOT_FOUND;
+        }
+        processes_domain_unlock(domain);
+    }
+    return status;
+}
+
+static void unlink_thread_locked(GuestThread *thread)
+{
+    GuestThread **link = &thread->process->threads;
+    while (*link != thread) {
+        link = &(*link)->next;
+    }
+    *link = thread->next;
+    thread->next = NULL;
+    thread->process = NULL;
+}
+
+static RuntimeStatus exit_thread_locked(ProcessesDomain *domain, GuestThread *thread, uint32_t exit_code)
+{
+    RuntimeStatus status = synchronization_thread_destroy(thread->synchronization);
+    if (status != RUNTIME_STATUS_OK) {
+        return status;
+    }
+    thread->synchronization = NULL;
+    thread->record.exit_code = thread->record.termination_requested ? thread->requested_exit_code : exit_code;
+    thread->record.exited = true;
+    thread->record.suspend_count = 0;
+    thread->request_checkpoint = NULL;
+    thread->checkpoint_context = NULL;
+
+    GuestProcess *process = thread->process;
+    unlink_thread_locked(thread);
+    --process->record.live_threads;
+    process->last_thread_exit_code = thread->record.exit_code;
+    processes_wake_gate_locked(domain);
+    processes_signal_exit(thread->waitable);
+    server_object_release(thread->waitable);
+    if (process->armed) {
+        processes_finalize_locked(domain, process);
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus processes_guest_thread_exit(RuntimeContext *runtime, uint32_t thread_id, uint32_t exit_code)
+{
+    ProcessesDomain *domain;
+    RuntimeStatus status = processes_domain_acquire(runtime, &domain);
+    if (status == RUNTIME_STATUS_OK) {
+        GuestThread *thread = processes_find_thread_locked(domain, thread_id);
+        status = thread ? exit_thread_locked(domain, thread, exit_code) : RUNTIME_STATUS_NOT_FOUND;
+        processes_domain_unlock(domain);
+    }
+    return status;
+}

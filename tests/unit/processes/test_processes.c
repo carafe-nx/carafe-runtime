@@ -1,0 +1,521 @@
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "logging.h"
+#include "memory.h"
+#include "processes.h"
+#include "runtime.h"
+#include "synchronization.h"
+
+#define CHECK(condition) do { if (!(condition)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); \
+                                                exit(EXIT_FAILURE); } } while (0)
+#define OK(expression) CHECK((expression) == RUNTIME_STATUS_OK)
+
+enum {
+    TEST_OBJECT_TYPE = 1,
+    TEST_ACCESS = 1,
+    PROCESS_ACCESS = GUEST_PROCESS_QUERY_ACCESS | GUEST_PROCESS_TERMINATE_ACCESS |
+                     GUEST_PROCESS_CREATE_THREAD_ACCESS | GUEST_PROCESS_DUPLICATE_ACCESS | GUEST_SYNCHRONIZE_ACCESS,
+    THREAD_ACCESS = GUEST_THREAD_QUERY_ACCESS | GUEST_THREAD_TERMINATE_ACCESS |
+                    GUEST_THREAD_SUSPEND_RESUME_ACCESS | GUEST_SYNCHRONIZE_ACCESS
+};
+
+typedef struct Fixture {
+    RuntimeContext *runtime;
+    GuestObjectHandle root;
+    GuestObjectHandle root_thread;
+    GuestProcess *root_identity;
+    ServerObject *root_reference;
+    SynchronizationThread *observer;
+} Fixture;
+
+typedef struct LifecycleLog {
+    uint32_t ids[16];
+    bool created[16];
+    size_t count;
+} LifecycleLog;
+
+static LifecycleLog lifecycle;
+
+static void record_event(GuestProcess *process, bool created)
+{
+    CHECK(lifecycle.count < sizeof(lifecycle.ids) / sizeof(lifecycle.ids[0]));
+    lifecycle.ids[lifecycle.count] = processes_guest_process_id(process);
+    lifecycle.created[lifecycle.count++] = created;
+}
+
+static void on_process_created(RuntimeContext *runtime, GuestProcess *process)
+{
+    (void)runtime;
+    record_event(process, true);
+}
+
+static void on_process_exited(RuntimeContext *runtime, GuestProcess *process)
+{
+    (void)runtime;
+    record_event(process, false);
+}
+
+static const char *const observer_dependencies[] = {"processes", NULL};
+
+static const RuntimeModule observer_module = {
+    .name = "process_test_observer",
+    .dependencies = observer_dependencies,
+    .on_process_created = on_process_created,
+    .on_process_exited = on_process_exited
+};
+
+static RuntimeStatus dispatch(const Fixture *fixture, GuestProcess *caller, uint32_t opcode, const void *input,
+                              size_t input_size, void *output, size_t output_size)
+{
+    ServerRequest request = {.opcode = opcode, .data = input, .size = input_size};
+    ServerReply reply = {.data = output, .capacity = output_size};
+    RuntimeStatus status = server_bus_dispatch(runtime_server_bus(fixture->runtime), fixture->runtime,
+                                               caller, &request, &reply);
+    CHECK(reply.size == (status == RUNTIME_STATUS_OK ? output_size : 0));
+    return status;
+}
+
+static GuestProcessCreateInfo process_info(GuestMachine machine)
+{
+    return (GuestProcessCreateInfo){
+        .environment = {.native_peb = 0x10000, .wow64_peb = 0x20000, .environment = 0x30000},
+        .image_machine = machine,
+        .access = PROCESS_ACCESS
+    };
+}
+
+static Fixture start_runtime(void)
+{
+    Fixture fixture = {0};
+    OK(runtime_create(&fixture.runtime));
+    OK(runtime_register_module(fixture.runtime, &observer_module));
+    OK(runtime_register_module(fixture.runtime, &carafe_module_processes));
+    OK(runtime_register_module(fixture.runtime, &carafe_module_memory));
+    OK(runtime_register_module(fixture.runtime, &synchronization_module));
+    OK(runtime_register_module(fixture.runtime, &logging_module));
+    OK(runtime_initialize(fixture.runtime));
+    GuestProcessCreateInfo root_info = process_info(GUEST_MACHINE_X64);
+    OK(dispatch(&fixture, NULL, PROCESSES_CREATE_PROCESS, &root_info, sizeof(root_info),
+                 &fixture.root, sizeof(fixture.root)));
+    OK(processes_guest_process_reference(fixture.runtime, fixture.root.id, fixture.root.handle,
+                                          &fixture.root_identity, &fixture.root_reference));
+    GuestThreadCreateInfo root_thread_info = {.access = THREAD_ACCESS};
+    OK(processes_guest_thread_create(fixture.runtime, fixture.root.id, fixture.root.id,
+                                      &root_thread_info, &fixture.root_thread));
+    OK(processes_guest_thread_synchronization(fixture.runtime, fixture.root_thread.id, &fixture.observer));
+    OK(processes_guest_process_arm(fixture.runtime, fixture.root.id));
+    return fixture;
+}
+
+static void stop_runtime(Fixture *fixture)
+{
+    OK(processes_guest_thread_exit(fixture->runtime, fixture->root_thread.id, 0));
+    server_object_release(fixture->root_reference);
+    OK(runtime_destroy(fixture->runtime));
+}
+
+static GuestObjectHandle create_child(const Fixture *fixture, GuestMachine machine)
+{
+    GuestProcessCreateInfo info = process_info(machine);
+    GuestObjectHandle child;
+    OK(dispatch(fixture, fixture->root_identity, PROCESSES_CREATE_PROCESS, &info, sizeof(info),
+                 &child, sizeof(child)));
+    return child;
+}
+
+static GuestProcessRecord query_process(const Fixture *fixture, ServerHandle handle)
+{
+    GuestProcessRecord record;
+    OK(dispatch(fixture, fixture->root_identity, PROCESSES_QUERY_PROCESS, &handle, sizeof(handle),
+                 &record, sizeof(record)));
+    return record;
+}
+
+static GuestThreadRecord query_thread(const Fixture *fixture, ServerHandle handle)
+{
+    GuestThreadHandleRequest request = {.handle = handle};
+    GuestThreadRecord record;
+    OK(dispatch(fixture, fixture->root_identity, PROCESSES_QUERY_THREAD, &request, sizeof(request),
+                 &record, sizeof(record)));
+    return record;
+}
+
+static ServerObject *get_handle(const Fixture *fixture, uint32_t process_id, ServerHandle handle, uint32_t access)
+{
+    ServerObject *object;
+    OK(processes_handle_lookup(fixture->runtime, process_id, handle, access, &object));
+    return object;
+}
+
+static SynchronizationWaitReason wait_now(const Fixture *fixture, ServerObject *object)
+{
+    SynchronizationSelectRequest request = {.thread = fixture->observer, .objects = &object, .count = 1};
+    SynchronizationWaitResult result;
+    OK(synchronization_select(&request, &result));
+    return result.reason;
+}
+
+static void test_active_teb(const Fixture *fixture)
+{
+    GuestClientId active = {.process_id = fixture->root.id + 4, .thread_id = fixture->root_thread.id};
+    CHECK(processes_current_process_id(&active, fixture->root.id) == active.process_id);
+    CHECK(processes_current_process_id(NULL, fixture->root.id) == fixture->root.id);
+    active.process_id = 0;
+    CHECK(processes_current_process_id(&active, fixture->root.id) == fixture->root.id);
+
+    GuestThreadHandleRequest request = {
+        .handle = GUEST_CURRENT_THREAD_HANDLE,
+        .calling_thread_id = fixture->root_thread.id
+    };
+    GuestThreadRecord record;
+    OK(dispatch(fixture, fixture->root_identity, PROCESSES_QUERY_THREAD, &request, sizeof(request),
+                 &record, sizeof(record)));
+    CHECK(record.client_id.thread_id == fixture->root_thread.id);
+}
+
+typedef struct ObjectCounts {
+    size_t closed;
+    size_t destroyed;
+} ObjectCounts;
+
+static void count_close(ServerObject *object)
+{
+    ObjectCounts *counts = server_object_data(object);
+    ++counts->closed;
+}
+
+static void count_destroy(ServerObject *object)
+{
+    ObjectCounts *counts = server_object_data(object);
+    ++counts->destroyed;
+}
+
+static const ServerObjectOps counted_object_operations = {.close = count_close, .destroy = count_destroy};
+
+static void test_inheritance_and_rollback(const Fixture *fixture)
+{
+    GuestObjectHandle child = create_child(fixture, GUEST_MACHINE_X86);
+    GuestProcessRecord record = query_process(fixture, child.handle);
+    CHECK(record.phase == GUEST_PROCESS_CREATED && record.parent_process_id == fixture->root.id);
+    CHECK(record.process_id == child.id && record.memory_context_id != 0 && record.exit_code == GUEST_STILL_ACTIVE);
+
+    GuestSystemInfo system;
+    OK(dispatch(fixture, fixture->root_identity, PROCESSES_QUERY_SYSTEM, &child.handle, sizeof(child.handle),
+                 &system, sizeof(system)));
+    CHECK(system.image_machine == GUEST_MACHINE_X86 && system.native_machine == GUEST_MACHINE_ARM64);
+    CHECK(system.execution_mode == GUEST_EXECUTION_WOW64_X86 && system.guest_pointer_bits == 32);
+    CHECK(system.wow64_address_limit == MEMORY_WIDE_BASE);
+    GuestProcessEnvironment environment;
+    OK(dispatch(fixture, fixture->root_identity, PROCESSES_QUERY_ENVIRONMENT, &child.handle, sizeof(child.handle),
+                 &environment, sizeof(environment)));
+    CHECK(environment.wow64_peb == process_info(GUEST_MACHINE_X86).environment.wow64_peb);
+
+    ObjectCounts marked = {0};
+    ObjectCounts standard = {0};
+    ServerObject *marked_object;
+    ServerObject *standard_object;
+    OK(server_object_create(TEST_OBJECT_TYPE, &counted_object_operations, &marked, &marked_object));
+    OK(server_object_create(TEST_OBJECT_TYPE, &counted_object_operations, &standard, &standard_object));
+    ServerHandle marked_handle;
+    ServerHandle standard_handle;
+    OK(processes_handle_allocate(fixture->runtime, fixture->root.id, marked_object, TEST_ACCESS, true, &marked_handle));
+    OK(processes_handle_allocate(fixture->runtime, fixture->root.id, standard_object,
+                                  TEST_ACCESS, false, &standard_handle));
+
+    ServerHandle explicit_handles[] = {marked_handle, UINT64_C(0x10000)};
+    GuestInheritedHandles inherit = {
+        .process_flags = GUEST_PROCESS_INHERIT_HANDLES,
+        .handles = explicit_handles,
+        .handle_count = sizeof(explicit_handles) / sizeof(explicit_handles[0])
+    };
+    CHECK(processes_guest_process_inherit_handles(fixture->runtime, fixture->root.id, child.id, &inherit) ==
+          RUNTIME_STATUS_NOT_FOUND);
+    ServerObject *lookup;
+    CHECK(processes_handle_lookup(fixture->runtime, child.id, marked_handle, TEST_ACCESS, &lookup) ==
+          RUNTIME_STATUS_NOT_FOUND);
+    CHECK(marked.closed == 1 && marked.destroyed == 0);
+
+    inherit.handles = NULL;
+    inherit.handle_count = 0;
+    inherit.standard_handles = &standard_handle;
+    inherit.standard_handle_count = 1;
+    OK(processes_guest_process_inherit_handles(fixture->runtime, fixture->root.id, child.id, &inherit));
+    lookup = get_handle(fixture, child.id, marked_handle, TEST_ACCESS);
+    CHECK(lookup == marked_object);
+    server_object_release(lookup);
+    lookup = get_handle(fixture, child.id, standard_handle, TEST_ACCESS);
+    CHECK(lookup == standard_object);
+    server_object_release(lookup);
+
+    GuestProcess *identity;
+    ServerObject *process_reference;
+    OK(processes_guest_process_reference(fixture->runtime, fixture->root.id, child.handle,
+                                          &identity, &process_reference));
+    GuestMemoryContext *memory;
+    OK(memory_context_get(fixture->runtime, identity, &memory));
+    CHECK(memory_context_id(memory) == record.memory_context_id);
+    CHECK(wait_now(fixture, process_reference) == SYNCHRONIZATION_TIMED_OUT);
+    const uint32_t failure_code = UINT32_C(0xc0000001);
+    OK(processes_guest_process_destroy_failed(fixture->runtime, child.id, failure_code));
+    CHECK(wait_now(fixture, process_reference) == SYNCHRONIZATION_SIGNALED);
+    CHECK(memory_context_get(fixture->runtime, identity, &memory) == RUNTIME_STATUS_NOT_FOUND);
+    record = query_process(fixture, child.handle);
+    CHECK(record.phase == GUEST_PROCESS_EXITED && record.exit_code == failure_code && record.memory_context_id == 0);
+    bool exiting;
+    uint32_t exit_code;
+    OK(processes_guest_process_is_exiting(fixture->runtime, child.id, &exiting, &exit_code));
+    CHECK(exiting && exit_code == failure_code);
+    CHECK(marked.closed == 2 && standard.closed == 1);
+    lookup = get_handle(fixture, fixture->root.id, standard_handle, TEST_ACCESS);
+    CHECK(lookup == standard_object);
+    server_object_release(lookup);
+    server_object_release(process_reference);
+    OK(processes_handle_close(fixture->runtime, fixture->root.id, child.handle));
+    OK(processes_handle_close(fixture->runtime, fixture->root.id, marked_handle));
+    OK(processes_handle_close(fixture->runtime, fixture->root.id, standard_handle));
+    server_object_release(marked_object);
+    server_object_release(standard_object);
+    CHECK(marked.closed == 3 && marked.destroyed == 1 && standard.closed == 2 && standard.destroyed == 1);
+}
+
+typedef struct ThreadGate {
+    RuntimeContext *runtime;
+    uint32_t thread_id;
+    uint32_t exit_code;
+    RuntimeStatus status;
+} ThreadGate;
+
+static void *wait_at_gate(void *argument)
+{
+    ThreadGate *gate = argument;
+    gate->status = processes_guest_thread_wait_until_runnable(gate->runtime, gate->thread_id, &gate->exit_code);
+    return NULL;
+}
+
+static void count_checkpoint(void *argument)
+{
+    unsigned int *count = argument;
+    ++*count;
+}
+
+typedef struct CleanupCheck {
+    const Fixture *fixture;
+    ServerHandle process;
+    ServerObject *waitable;
+    unsigned int count;
+} CleanupCheck;
+
+typedef struct BlockingWait {
+    SynchronizationSelectRequest request;
+    SynchronizationWaitResult result;
+    RuntimeStatus status;
+} BlockingWait;
+
+static void *wait_for_exit(void *argument)
+{
+    BlockingWait *wait = argument;
+    wait->status = synchronization_select(&wait->request, &wait->result);
+    return NULL;
+}
+
+static void check_cleanup_order(void *argument)
+{
+    CleanupCheck *cleanup = argument;
+    CHECK(query_process(cleanup->fixture, cleanup->process).phase == GUEST_PROCESS_EXITING);
+    CHECK(wait_now(cleanup->fixture, cleanup->waitable) == SYNCHRONIZATION_TIMED_OUT);
+    ++cleanup->count;
+}
+
+static GuestObjectHandle create_thread(const Fixture *fixture, GuestObjectHandle child, bool suspended,
+                                       unsigned int *checkpoints)
+{
+    GuestThreadCreateRequest request = {
+        .process = child.handle,
+        .info = {
+            .environment = {.native_teb = 0x40000, .wow64_teb = 0x50000, .tls_slots = 0x60000},
+            .entry_point = 0x70000,
+            .access = THREAD_ACCESS,
+            .suspended = suspended,
+            .request_checkpoint = count_checkpoint,
+            .checkpoint_context = checkpoints
+        }
+    };
+    GuestObjectHandle thread;
+    OK(dispatch(fixture, fixture->root_identity, PROCESSES_CREATE_THREAD, &request, sizeof(request),
+                 &thread, sizeof(thread)));
+    return thread;
+}
+
+static void test_threads_and_process_exit(const Fixture *fixture)
+{
+    GuestObjectHandle child = create_child(fixture, GUEST_MACHINE_X64);
+    unsigned int checkpoints = 0;
+    GuestObjectHandle main_thread = create_thread(fixture, child, true, &checkpoints);
+    GuestObjectHandle worker = create_thread(fixture, child, true, &checkpoints);
+    OK(processes_guest_process_arm(fixture->runtime, child.id));
+    CHECK(query_process(fixture, child.handle).phase == GUEST_PROCESS_ARMED);
+    GuestThreadRecord thread = query_thread(fixture, main_thread.handle);
+    CHECK(thread.suspend_count == 1 && thread.environment.native_teb == 0x40000);
+    CHECK(thread.client_id.thread_id == main_thread.id && thread.client_id.process_id == child.id);
+
+    pthread_t host;
+    ThreadGate gate = {.runtime = fixture->runtime, .thread_id = main_thread.id};
+    CHECK(pthread_create(&host, NULL, wait_at_gate, &gate) == 0);
+    GuestThreadHandleRequest request = {.handle = main_thread.handle};
+    uint32_t previous;
+    OK(dispatch(fixture, fixture->root_identity, PROCESSES_SUSPEND_THREAD, &request,
+                 sizeof(request), &previous, sizeof(previous)));
+    CHECK(previous == 1);
+    OK(processes_guest_thread_resume(fixture->runtime, main_thread.id, &previous));
+    CHECK(previous == 2);
+    OK(dispatch(fixture, fixture->root_identity, PROCESSES_RESUME_THREAD, &request,
+                 sizeof(request), &previous, sizeof(previous)));
+    CHECK(previous == 1 && pthread_join(host, NULL) == 0);
+    CHECK(gate.status == RUNTIME_STATUS_OK && gate.exit_code == GUEST_STILL_ACTIVE);
+
+    ServerObject *thread_waitable = get_handle(fixture, fixture->root.id, worker.handle, GUEST_SYNCHRONIZE_ACCESS);
+    ServerObject *process_waitable = get_handle(fixture, fixture->root.id, child.handle, GUEST_SYNCHRONIZE_ACCESS);
+    CHECK(wait_now(fixture, process_waitable) == SYNCHRONIZATION_TIMED_OUT);
+    const uint32_t worker_code = 41;
+    const uint32_t process_code = 42;
+    OK(processes_guest_process_terminate_others(fixture->runtime, child.id, main_thread.id, worker_code));
+    OK(processes_guest_process_terminate_others(fixture->runtime, child.id, main_thread.id, worker_code + 10));
+    CHECK(checkpoints == 1);
+    CHECK(!query_thread(fixture, main_thread.handle).termination_requested);
+    CHECK(query_thread(fixture, worker.handle).termination_requested);
+    CHECK(wait_now(fixture, thread_waitable) == SYNCHRONIZATION_TIMED_OUT);
+    uint32_t requested_code;
+    CHECK(processes_guest_thread_wait_until_runnable(fixture->runtime, worker.id, &requested_code) ==
+          RUNTIME_STATUS_PERMISSION_DENIED);
+    CHECK(requested_code == worker_code);
+    OK(processes_guest_thread_exit(fixture->runtime, worker.id, 0));
+    CHECK(wait_now(fixture, thread_waitable) == SYNCHRONIZATION_SIGNALED);
+    CHECK(query_thread(fixture, worker.handle).exit_code == worker_code);
+    ServerHandle exited_worker;
+    OK(processes_guest_thread_open(fixture->runtime, fixture->root.id, worker.id,
+                                    GUEST_THREAD_QUERY_LIMITED_ACCESS, &exited_worker));
+    CHECK(query_thread(fixture, exited_worker).exited);
+    OK(processes_handle_close(fixture->runtime, fixture->root.id, exited_worker));
+    CHECK(wait_now(fixture, process_waitable) == SYNCHRONIZATION_TIMED_OUT);
+
+    CleanupCheck cleanup = {.fixture = fixture, .process = child.handle, .waitable = process_waitable};
+    SynchronizationThread *exit_observer;
+    OK(synchronization_thread_create(synchronization_get_domain(fixture->runtime), &exit_observer));
+    BlockingWait wait = {.request = {
+        .thread = exit_observer,
+        .objects = &process_waitable,
+        .count = 1,
+        .timeout_nanoseconds = SYNCHRONIZATION_INFINITE
+    }};
+    CHECK(pthread_create(&host, NULL, wait_for_exit, &wait) == 0);
+    OK(processes_guest_process_queue_exited_thread(fixture->runtime, child.id, check_cleanup_order, &cleanup));
+    OK(processes_guest_process_begin_exit(fixture->runtime, child.id, main_thread.id, process_code));
+    bool exiting;
+    OK(processes_guest_process_is_exiting(fixture->runtime, child.id, &exiting, &requested_code));
+    CHECK(exiting && requested_code == process_code);
+    OK(processes_guest_thread_exit(fixture->runtime, main_thread.id, 0));
+    CHECK(pthread_join(host, NULL) == 0);
+    CHECK(wait.status == RUNTIME_STATUS_OK && wait.result.reason == SYNCHRONIZATION_SIGNALED);
+    OK(synchronization_thread_destroy(exit_observer));
+    CHECK(cleanup.count == 1 && wait_now(fixture, process_waitable) == SYNCHRONIZATION_SIGNALED);
+    CHECK(wait_now(fixture, process_waitable) == SYNCHRONIZATION_SIGNALED);
+    GuestProcessRecord process = query_process(fixture, child.handle);
+    CHECK(process.phase == GUEST_PROCESS_EXITED && process.live_threads == 0 && process.exit_code == process_code);
+    server_object_release(thread_waitable);
+    server_object_release(process_waitable);
+    OK(processes_handle_close(fixture->runtime, fixture->root.id, worker.handle));
+    OK(processes_handle_close(fixture->runtime, fixture->root.id, main_thread.handle));
+    OK(processes_handle_close(fixture->runtime, fixture->root.id, child.handle));
+}
+
+static void test_duplicate_open_and_terminate(const Fixture *fixture)
+{
+    GuestObjectHandle child = create_child(fixture, GUEST_MACHINE_ARM64EC);
+    GuestOpenRequest open = {.id = child.id, .access = GUEST_PROCESS_QUERY_LIMITED_ACCESS};
+    ServerHandle child_query;
+    OK(dispatch(fixture, fixture->root_identity, PROCESSES_OPEN_PROCESS, &open, sizeof(open),
+                 &child_query, sizeof(child_query)));
+    GuestTerminateRequest terminate = {.handle = child_query, .exit_code = 73};
+    CHECK(dispatch(fixture, fixture->root_identity, PROCESSES_TERMINATE_PROCESS,
+                   &terminate, sizeof(terminate), NULL, 0) == RUNTIME_STATUS_PERMISSION_DENIED);
+
+    unsigned int checkpoints = 0;
+    GuestObjectHandle thread = create_thread(fixture, child, false, &checkpoints);
+    open = (GuestOpenRequest){.id = thread.id, .access = GUEST_THREAD_QUERY_LIMITED_ACCESS};
+    ServerHandle thread_query;
+    OK(dispatch(fixture, fixture->root_identity, PROCESSES_OPEN_THREAD, &open, sizeof(open),
+                 &thread_query, sizeof(thread_query)));
+    CHECK(query_thread(fixture, thread_query).client_id.thread_id == thread.id);
+    OK(processes_guest_process_arm(fixture->runtime, child.id));
+
+    GuestHandleDuplicate duplicate = {
+        .source_process = GUEST_CURRENT_PROCESS_HANDLE,
+        .destination_process = child.handle,
+        .source_handle = thread_query,
+        .options = GUEST_DUPLICATE_SAME_ACCESS | GUEST_DUPLICATE_CLOSE_SOURCE
+    };
+    ServerHandle child_thread_handle;
+    OK(dispatch(fixture, fixture->root_identity, PROCESSES_DUPLICATE_HANDLE, &duplicate, sizeof(duplicate),
+                 &child_thread_handle, sizeof(child_thread_handle)));
+    GuestThreadRecord thread_record;
+    OK(processes_guest_thread_query(fixture->runtime, child.id, child_thread_handle, &thread_record));
+    CHECK(thread_record.client_id.thread_id == thread.id);
+    CHECK(processes_guest_thread_query(fixture->runtime, fixture->root.id, thread_query, &thread_record) ==
+          RUNTIME_STATUS_NOT_FOUND);
+
+    terminate.handle = thread.handle;
+    OK(dispatch(fixture, fixture->root_identity, PROCESSES_TERMINATE_THREAD, &terminate, sizeof(terminate), NULL, 0));
+    CHECK(checkpoints == 1);
+    terminate.handle = child.handle;
+    OK(dispatch(fixture, fixture->root_identity, PROCESSES_TERMINATE_PROCESS, &terminate, sizeof(terminate), NULL, 0));
+    OK(processes_guest_thread_exit(fixture->runtime, thread.id, 0));
+    CHECK(query_process(fixture, child_query).exit_code == terminate.exit_code);
+    CHECK(query_thread(fixture, thread.handle).exit_code == terminate.exit_code);
+    OK(processes_handle_close(fixture->runtime, fixture->root.id, thread.handle));
+    OK(processes_handle_close(fixture->runtime, fixture->root.id, child.handle));
+    OK(processes_handle_close(fixture->runtime, fixture->root.id, child_query));
+}
+
+static void test_last_thread_exits_before_arm(const Fixture *fixture)
+{
+    GuestObjectHandle child = create_child(fixture, GUEST_MACHINE_X64);
+    unsigned int checkpoints = 0;
+    GuestObjectHandle thread = create_thread(fixture, child, false, &checkpoints);
+    ServerObject *waitable = get_handle(fixture, fixture->root.id, child.handle, GUEST_SYNCHRONIZE_ACCESS);
+    const uint32_t exit_code = 17;
+    OK(processes_guest_thread_exit(fixture->runtime, thread.id, exit_code));
+    CHECK(wait_now(fixture, waitable) == SYNCHRONIZATION_TIMED_OUT);
+    OK(processes_guest_process_arm(fixture->runtime, child.id));
+    CHECK(wait_now(fixture, waitable) == SYNCHRONIZATION_SIGNALED);
+    CHECK(query_process(fixture, child.handle).exit_code == exit_code);
+
+    ServerHandle open_handle;
+    OK(processes_guest_process_open(fixture->runtime, fixture->root.id, child.id,
+                                     GUEST_PROCESS_QUERY_LIMITED_ACCESS, &open_handle));
+    CHECK(query_process(fixture, open_handle).phase == GUEST_PROCESS_EXITED);
+    OK(processes_handle_close(fixture->runtime, fixture->root.id, thread.handle));
+    OK(processes_handle_close(fixture->runtime, fixture->root.id, open_handle));
+    OK(processes_handle_close(fixture->runtime, fixture->root.id, child.handle));
+    server_object_release(waitable);
+}
+
+int main(void)
+{
+    Fixture fixture = start_runtime();
+    test_active_teb(&fixture);
+    test_inheritance_and_rollback(&fixture);
+    test_threads_and_process_exit(&fixture);
+    test_duplicate_open_and_terminate(&fixture);
+    test_last_thread_exits_before_arm(&fixture);
+    stop_runtime(&fixture);
+    CHECK(lifecycle.count == 10);
+    CHECK(lifecycle.ids[0] == fixture.root.id && lifecycle.created[0]);
+    CHECK(lifecycle.ids[9] == fixture.root.id && !lifecycle.created[9]);
+    for (size_t index = 1; index < 9; index += 2) {
+        CHECK(lifecycle.created[index] && !lifecycle.created[index + 1]);
+        CHECK(lifecycle.ids[index] == lifecycle.ids[index + 1] && lifecycle.ids[index] != fixture.root.id);
+    }
+    return EXIT_SUCCESS;
+}

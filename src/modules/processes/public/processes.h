@@ -1,0 +1,272 @@
+#ifndef CARAFE_PROCESSES_H
+#define CARAFE_PROCESSES_H
+
+#include <stdbool.h>
+
+#include "server_bus.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct SynchronizationThread SynchronizationThread;
+typedef uint16_t GuestMachine;
+
+enum {
+    GUEST_MACHINE_X86 = 0x014c,
+    GUEST_MACHINE_X64 = 0x8664,
+    GUEST_MACHINE_ARM64 = 0xaa64,
+    GUEST_MACHINE_ARM64EC = 0xa641,
+    GUEST_STILL_ACTIVE = 0x103,
+    GUEST_MAXIMUM_SUSPEND_COUNT = 127,
+    GUEST_PROCESS_INHERIT_HANDLES = 0x00000004,
+    GUEST_PROCESS_TERMINATE_ACCESS = 0x0001,
+    GUEST_PROCESS_CREATE_THREAD_ACCESS = 0x0002,
+    GUEST_PROCESS_DUPLICATE_ACCESS = 0x0040,
+    GUEST_PROCESS_QUERY_ACCESS = 0x0400,
+    GUEST_PROCESS_QUERY_LIMITED_ACCESS = 0x1000,
+    GUEST_THREAD_TERMINATE_ACCESS = 0x0001,
+    GUEST_THREAD_SUSPEND_RESUME_ACCESS = 0x0002,
+    GUEST_THREAD_QUERY_ACCESS = 0x0040,
+    GUEST_THREAD_QUERY_LIMITED_ACCESS = 0x0800,
+    GUEST_SYNCHRONIZE_ACCESS = 0x00100000,
+    GUEST_DUPLICATE_CLOSE_SOURCE = 0x0001,
+    GUEST_DUPLICATE_SAME_ACCESS = 0x0002
+};
+
+#define GUEST_CURRENT_PROCESS_HANDLE UINT64_MAX
+#define GUEST_CURRENT_THREAD_HANDLE (UINT64_MAX - UINT64_C(1))
+
+typedef enum GuestExecutionMode {
+    GUEST_EXECUTION_WOW64_X86,
+    GUEST_EXECUTION_ARM64EC_X64,
+    GUEST_EXECUTION_NATIVE_ARM64
+} GuestExecutionMode;
+
+typedef enum GuestProcessPhase {
+    GUEST_PROCESS_CREATED,
+    GUEST_PROCESS_ARMED,
+    GUEST_PROCESS_EXITING,
+    GUEST_PROCESS_EXITED
+} GuestProcessPhase;
+
+typedef struct GuestProcessEnvironment {
+    uint64_t native_peb;
+    uint64_t wow64_peb;
+    uint64_t process_parameters;
+    uint64_t environment;
+} GuestProcessEnvironment;
+
+typedef struct GuestThreadEnvironment {
+    uint64_t native_teb;
+    uint64_t wow64_teb;
+    uint64_t tls_slots;
+    uint64_t wow64_cpu_reserved;
+} GuestThreadEnvironment;
+
+/* Normalized ClientId fields read by the adapter from the active native TEB. */
+typedef struct GuestClientId {
+    uint32_t process_id;
+    uint32_t thread_id;
+} GuestClientId;
+
+typedef struct GuestProcessRecord {
+    uint32_t process_id;
+    uint32_t parent_process_id;
+    uint32_t exit_code;
+    uint32_t live_threads;
+    uint64_t memory_context_id;
+    uint64_t wow64_address_limit;
+    GuestMachine image_machine;
+    GuestExecutionMode execution_mode;
+    GuestProcessPhase phase;
+    GuestProcessEnvironment environment;
+} GuestProcessRecord;
+
+typedef struct GuestThreadRecord {
+    GuestClientId client_id;
+    GuestThreadEnvironment environment;
+    uint64_t entry_point;
+    uint32_t suspend_count;
+    uint32_t exit_code;
+    bool termination_requested;
+    bool exited;
+} GuestThreadRecord;
+
+typedef struct GuestProcessCreateInfo {
+    GuestProcessEnvironment environment;
+    uint64_t wow64_address_limit;
+    GuestMachine image_machine;
+    uint32_t access;
+} GuestProcessCreateInfo;
+
+typedef struct GuestThreadCreateInfo {
+    GuestThreadEnvironment environment;
+    uint64_t entry_point;
+    uint32_t access;
+    bool suspended;
+    void (*request_checkpoint)(void *context);
+    void *checkpoint_context;
+} GuestThreadCreateInfo;
+
+typedef struct GuestObjectHandle {
+    ServerHandle handle;
+    uint32_t id;
+} GuestObjectHandle;
+
+typedef struct GuestInheritedHandles {
+    uint32_t process_flags;
+    const ServerHandle *handles;
+    size_t handle_count;
+    const ServerHandle *standard_handles;
+    size_t standard_handle_count;
+} GuestInheritedHandles;
+
+typedef struct GuestHandleDuplicate {
+    ServerHandle source_process;
+    ServerHandle destination_process;
+    ServerHandle source_handle;
+    uint32_t calling_thread_id;
+    uint32_t access;
+    uint32_t options;
+    bool inheritable;
+} GuestHandleDuplicate;
+
+extern const RuntimeModule carafe_module_processes;
+
+/* Returns the active TEB PID if nonzero, or the supplied root guest PID. */
+uint32_t processes_current_process_id(const GuestClientId *active_teb, uint32_t root_process_id);
+
+/* Returns the immutable PID of a borrowed core process identity, or zero for NULL. */
+uint32_t processes_guest_process_id(const GuestProcess *process);
+
+/* A zero parent_id selects the root, registering it if none exists. Children
+ * own a memory context and the returned handle belongs to the root or parent.
+ * The root and shared WoW64 engine use memory context zero.
+ * Lifecycle hooks run before return and must not invoke creation or finalization. */
+RuntimeStatus processes_guest_process_create(RuntimeContext *runtime, uint32_t parent_id,
+                                             const GuestProcessCreateInfo *info, GuestObjectHandle *out_process);
+
+/* Copies handles at identical guest values before arm. A nonempty explicit list
+ * overrides the inheritable set. Missing standard handles are skipped. */
+RuntimeStatus processes_guest_process_inherit_handles(RuntimeContext *runtime, uint32_t parent_id,
+                                                      uint32_t child_id, const GuestInheritedHandles *info);
+RuntimeStatus processes_guest_process_arm(RuntimeContext *runtime, uint32_t process_id);
+
+/* Roll back an unarmed launch after execution has quiesced. Keeps published
+ * parent handles valid and reports the failure as their signaled exit status. */
+RuntimeStatus processes_guest_process_destroy_failed(RuntimeContext *runtime, uint32_t process_id,
+                                                     uint32_t exit_code);
+
+/* Transfers data to cleanup on success. Queue before reporting the thread gone.
+ * Cleanup runs outside the process lock before signaling exit. If cleanup joins
+ * its native thread, the execution owner must report exit from another thread. */
+RuntimeStatus processes_guest_process_queue_exited_thread(RuntimeContext *runtime, uint32_t process_id,
+                                                          void (*cleanup)(void *), void *data);
+RuntimeStatus processes_guest_process_is_exiting(RuntimeContext *runtime, uint32_t process_id,
+                                                 bool *out_exiting, uint32_t *out_exit_code);
+RuntimeStatus processes_guest_process_begin_exit(RuntimeContext *runtime, uint32_t process_id,
+                                                 uint32_t excluded_thread_id, uint32_t exit_code);
+RuntimeStatus processes_guest_process_terminate_others(RuntimeContext *runtime, uint32_t process_id,
+                                                       uint32_t excluded_thread_id, uint32_t exit_code);
+RuntimeStatus processes_guest_process_terminate_handle(RuntimeContext *runtime, uint32_t caller_id,
+                                                       ServerHandle handle, uint32_t exit_code);
+RuntimeStatus processes_guest_process_query(RuntimeContext *runtime, uint32_t caller_id,
+                                            ServerHandle handle, GuestProcessRecord *out_record);
+RuntimeStatus processes_guest_process_open(RuntimeContext *runtime, uint32_t caller_id,
+                                           uint32_t process_id, uint32_t access, ServerHandle *out_handle);
+
+/* Retains the process identity for dispatch. Release out_reference after using
+ * out_process. Do not dispatch guest requests after execution has stopped. */
+RuntimeStatus processes_guest_process_reference(RuntimeContext *runtime, uint32_t caller_id, ServerHandle handle,
+                                                GuestProcess **out_process, ServerObject **out_reference);
+
+/* The checkpoint callback may wake or interrupt the host worker. It is borrowed
+ * until thread exit and must not block or reenter the processes module. */
+RuntimeStatus processes_guest_thread_create(RuntimeContext *runtime, uint32_t caller_id,
+                                            uint32_t process_id, const GuestThreadCreateInfo *info,
+                                            GuestObjectHandle *out_thread);
+RuntimeStatus processes_guest_thread_open(RuntimeContext *runtime, uint32_t caller_id, uint32_t thread_id,
+                                          uint32_t access, ServerHandle *out_handle);
+RuntimeStatus processes_guest_thread_query(RuntimeContext *runtime, uint32_t caller_id, ServerHandle handle,
+                                           GuestThreadRecord *out_record);
+RuntimeStatus processes_guest_thread_suspend(RuntimeContext *runtime, uint32_t thread_id, uint32_t *out_previous);
+RuntimeStatus processes_guest_thread_resume(RuntimeContext *runtime, uint32_t thread_id, uint32_t *out_previous);
+RuntimeStatus processes_guest_thread_terminate(RuntimeContext *runtime, uint32_t thread_id, uint32_t exit_code);
+
+/* Waits at a start or stop gate. Returns PERMISSION_DENIED with the requested
+ * exit code if guest execution must not continue. */
+RuntimeStatus processes_guest_thread_wait_until_runnable(RuntimeContext *runtime, uint32_t thread_id,
+                                                         uint32_t *out_exit_code);
+
+/* Borrows the wait token until exit. The owner must return from all token calls
+ * before reporting exit. Report exit only once no guest code can execute and
+ * from outside any native thread that process cleanup must join. */
+RuntimeStatus processes_guest_thread_synchronization(RuntimeContext *runtime, uint32_t thread_id,
+                                                     SynchronizationThread **out_thread);
+RuntimeStatus processes_guest_thread_exit(RuntimeContext *runtime, uint32_t thread_id, uint32_t exit_code);
+
+/* The guest table takes its own reference. Lookup returns an owned reference
+ * if all required access bits are granted. A close callback must not reenter. */
+RuntimeStatus processes_handle_allocate(RuntimeContext *runtime, uint32_t process_id, ServerObject *object,
+                                        uint32_t access, bool inheritable, ServerHandle *out_handle);
+RuntimeStatus processes_handle_lookup(RuntimeContext *runtime, uint32_t process_id, ServerHandle handle,
+                                      uint32_t required_access, ServerObject **out_object);
+RuntimeStatus processes_handle_close(RuntimeContext *runtime, uint32_t process_id, ServerHandle handle);
+RuntimeStatus processes_handle_set_inheritable(RuntimeContext *runtime, uint32_t process_id,
+                                               ServerHandle handle, bool inheritable);
+RuntimeStatus processes_handle_duplicate(RuntimeContext *runtime, uint32_t caller_id,
+                                         const GuestHandleDuplicate *info, ServerHandle *out_handle);
+
+/* Native bridge payloads. Pointers are borrowed for dispatch. Handle values
+ * are relative to the dispatching process. Only creation can use a NULL caller. */
+typedef enum ProcessesOpcode {
+    PROCESSES_CREATE_THREAD = 2,
+    PROCESSES_TERMINATE_THREAD = 8,
+    PROCESSES_QUERY_THREAD = 14,
+    PROCESSES_SUSPEND_THREAD = 17,
+    PROCESSES_RESUME_THREAD = 18,
+    PROCESSES_DUPLICATE_HANDLE = 23,
+    PROCESSES_OPEN_PROCESS = 27,
+    PROCESSES_OPEN_THREAD = 28,
+    PROCESSES_CREATE_PROCESS = 512,
+    PROCESSES_QUERY_PROCESS = 513,
+    PROCESSES_TERMINATE_PROCESS = 514,
+    PROCESSES_QUERY_ENVIRONMENT = 515,
+    PROCESSES_QUERY_SYSTEM = 516
+} ProcessesOpcode;
+
+typedef struct GuestThreadCreateRequest {
+    ServerHandle process;
+    GuestThreadCreateInfo info;
+} GuestThreadCreateRequest;
+
+typedef struct GuestOpenRequest {
+    uint32_t id;
+    uint32_t access;
+} GuestOpenRequest;
+
+typedef struct GuestThreadHandleRequest {
+    ServerHandle handle;
+    uint32_t calling_thread_id;
+} GuestThreadHandleRequest;
+
+typedef struct GuestTerminateRequest {
+    ServerHandle handle;
+    uint32_t exit_code;
+    uint32_t calling_thread_id;
+} GuestTerminateRequest;
+
+typedef struct GuestSystemInfo {
+    GuestMachine image_machine;
+    GuestMachine native_machine;
+    GuestExecutionMode execution_mode;
+    uint32_t guest_pointer_bits;
+    uint64_t wow64_address_limit;
+} GuestSystemInfo;
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
