@@ -17,6 +17,7 @@ ARCHIVE_MAGIC = b"CRFRUN01"
 ARCHIVE_INDEX_LIMIT = 16 << 20
 BUFFER_SIZE = 1 << 20
 DXVK_DLLS = ("d3d8.dll", "d3d9.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll")
+EXCLUDED_WINE_DLLS = frozenset({"winebox64.dll", "winebox64ec.dll"})
 
 
 def read_json(path):
@@ -56,6 +57,10 @@ def file_inventory(root):
     return sorted(path for path in root.rglob("*") if path.is_file())
 
 
+def ignore_excluded_wine_dlls(_directory, names):
+    return [name for name in names if name.casefold() in EXCLUDED_WINE_DLLS]
+
+
 def manifest_path(folder, name):
     path = PurePosixPath(folder) / name
     if (
@@ -75,6 +80,8 @@ class WineLayout:
         self.replaced = set()
         for entry in self.manifest["files"]:
             relative = manifest_path(entry["path"], entry["name"])
+            if entry["name"].casefold() in EXCLUDED_WINE_DLLS:
+                continue
             if relative in self.entries:
                 raise ValueError(f"Duplicate Horizon DLL manifest entry: {relative}")
             self.entries[relative] = entry
@@ -144,7 +151,7 @@ def stage_layout(args):
     check_header(elf, 0, b"\x7fELF\x02\x01")
     check_header(elf, 18, b"\xb7\x00")
 
-    shutil.copytree(args.prebuilt, wine_root.parent, dirs_exist_ok=True)
+    shutil.copytree(args.prebuilt, wine_root.parent, dirs_exist_ok=True, ignore=ignore_excluded_wine_dlls)
     wine = WineLayout(wine_root)
     native_system = "drive_c/windows/system32"
     guest_system = "drive_c/windows/syswow64"
