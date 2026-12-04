@@ -1,0 +1,6 @@
+add_executable(test_networking test_networking.c)
+target_link_libraries(test_networking PRIVATE
+    carafe_core carafe_module_networking carafe_module_async_io carafe_module_synchronization
+)
+add_test(NAME carafe_networking COMMAND test_networking)
+set_tests_properties(carafe_networking PROPERTIES TIMEOUT 10)
