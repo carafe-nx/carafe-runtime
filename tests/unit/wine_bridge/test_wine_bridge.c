@@ -599,8 +599,8 @@ static void test_repeat_guest_exit(RuntimeContext *runtime, const TestGuest *roo
         WindowingDesktopScope child_scope, wow64_scope;
         OK(windowing_get_scope(runtime, child.process, 0, &child_scope));
         OK(windowing_get_scope(runtime, wow64.process, 0, &wow64_scope));
-        CHECK(child_scope.station != root_scope.station && child_scope.desktop != root_scope.desktop &&
-              child_scope.desktop != wow64_scope.desktop);
+        CHECK(child_scope.station == root_scope.station && child_scope.desktop == root_scope.desktop);
+        CHECK(wow64_scope.station == root_scope.station && wow64_scope.desktop == root_scope.desktop);
 
         const WindowingCreateWindow window = {.thread_id = child.thread.id, .bounds = {0, 0, 640, 480}, .visible = true};
         WindowingHandle child_window;
