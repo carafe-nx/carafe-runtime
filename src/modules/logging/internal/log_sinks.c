@@ -1,0 +1,315 @@
+#include "log_sinks.h"
+
+#include <inttypes.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    MEBIBYTE = 1024 * 1024,
+    URGENT_RESERVE_BYTES = 256 * 1024,
+    TERMINAL_RESERVE_BYTES = 64 * 1024,
+    LOG_RUNTIME_BUFFER_BYTES = 64 * 1024,
+    LOG_RECORD_CAPACITY = 1024,
+    LOG_STARTUP_COPY_CHUNK_BYTES = 4096,
+    LOG_BUDGET_MARKER_CAPACITY = 128,
+    LOG_CONTENTION_MARKER_CAPACITY = 96
+};
+
+typedef enum LoggingPriority {
+    LOGGING_NORMAL,
+    LOGGING_URGENT,
+    LOGGING_TERMINAL_EXIT,
+    LOGGING_TERMINAL_FINAL,
+    LOGGING_TERMINAL_VERDICT
+} LoggingPriority;
+
+static char runtime_file_buffer[LOG_RUNTIME_BUFFER_BYTES];
+
+RuntimeStatus logging_merge_status(RuntimeStatus first, RuntimeStatus second)
+{
+    if (first == RUNTIME_STATUS_OK || second == RUNTIME_STATUS_IO_ERROR ||
+        (first == RUNTIME_STATUS_LIMIT_REACHED && second != RUNTIME_STATUS_OK)) {
+        return second;
+    }
+    return first;
+}
+
+static bool starts_with(const char *line, const char *prefix)
+{
+    return strncmp(line, prefix, strlen(prefix)) == 0;
+}
+
+static LoggingPriority classify_line(const char *line)
+{
+    if (starts_with(line, "[EXIT]")) {
+        return LOGGING_TERMINAL_EXIT;
+    }
+    if (starts_with(line, "[LIFECYCLE] final")) {
+        return LOGGING_TERMINAL_FINAL;
+    }
+    if (starts_with(line, "[LIFECYCLE] verdict")) {
+        return LOGGING_TERMINAL_VERDICT;
+    }
+    if (starts_with(line, "[EXC]") || starts_with(line, "[FAIL]") || starts_with(line, "[PE32 TEST]")) {
+        return LOGGING_URGENT;
+    }
+    return LOGGING_NORMAL;
+}
+
+static uint64_t budget_after_reserve(uint64_t budget, uint64_t reserve)
+{
+    return budget > reserve ? budget - reserve : 0;
+}
+
+static bool record_fits(const LoggingSink *sink, uint64_t limit, size_t size)
+{
+    return sink->bytes_written <= limit && size <= limit - sink->bytes_written;
+}
+
+static RuntimeStatus flush_sink(const LoggingSink *sink)
+{
+    return sink->file && fflush(sink->file) != 0 ? RUNTIME_STATUS_IO_ERROR : RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus write_bytes(LoggingSink *sink, const char *bytes, size_t size)
+{
+    size_t written = fwrite(bytes, 1, size, sink->file);
+    sink->bytes_written += written;
+    return written == size ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
+}
+
+static RuntimeStatus note_budget_reached(LoggingSink *sink, uint64_t budget, uint64_t urgent_limit)
+{
+    if (sink->budget_noted) {
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    }
+    sink->budget_noted = true;
+    char marker[LOG_BUDGET_MARKER_CAPACITY];
+    int marker_size = snprintf(marker, sizeof(marker),
+                               "[LOG] the log reached its %" PRIu64 " MiB budget; only terminal lines follow\n",
+                               budget / MEBIBYTE);
+    if (marker_size < 0 || (size_t)marker_size >= sizeof(marker)) {
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    }
+    if (!record_fits(sink, urgent_limit, (size_t)marker_size)) {
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    }
+    RuntimeStatus status = write_bytes(sink, marker, (size_t)marker_size);
+    status = logging_merge_status(status, flush_sink(sink));
+    return logging_merge_status(status, RUNTIME_STATUS_LIMIT_REACHED);
+}
+
+static RuntimeStatus write_terminal(LoggingSink *sink, uint64_t budget, LoggingPriority priority,
+                                    const char *bytes, size_t size)
+{
+    unsigned int record = 1u << (priority - LOGGING_TERMINAL_EXIT);
+    if ((sink->terminal_records & record) || !record_fits(sink, budget, size)) {
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    }
+    RuntimeStatus status = write_bytes(sink, bytes, size);
+    if (status == RUNTIME_STATUS_OK) {
+        sink->terminal_records |= record;
+    }
+    return status;
+}
+
+static RuntimeStatus write_budgeted(LoggingSink *sink, uint64_t budget, LoggingPriority priority,
+                                    const char *bytes, size_t size)
+{
+    if (priority >= LOGGING_TERMINAL_EXIT) {
+        return write_terminal(sink, budget, priority, bytes, size);
+    }
+    uint64_t urgent_limit = budget_after_reserve(budget, TERMINAL_RESERVE_BYTES);
+    uint64_t limit = priority == LOGGING_URGENT ? urgent_limit
+                                               : budget_after_reserve(urgent_limit, URGENT_RESERVE_BYTES);
+    if (record_fits(sink, limit, size)) {
+        return write_bytes(sink, bytes, size);
+    }
+    return priority == LOGGING_NORMAL ? note_budget_reached(sink, budget, urgent_limit)
+                                       : RUNTIME_STATUS_LIMIT_REACHED;
+}
+
+static RuntimeStatus write_line(LoggingSink *sink, uint64_t budget, LoggingPriority priority,
+                                const char *record, size_t size)
+{
+    if (!sink->file) {
+        return RUNTIME_STATUS_OK;
+    }
+    RuntimeStatus status = write_budgeted(sink, budget, priority, record, size);
+    return priority == LOGGING_NORMAL ? status : logging_merge_status(status, flush_sink(sink));
+}
+
+RuntimeStatus logging_sinks_write(LoggingSinks *sinks, const char *line)
+{
+    if (!sinks->runtime.file) {
+        return RUNTIME_STATUS_NOT_FOUND;
+    }
+    char record[LOG_RECORD_CAPACITY];
+    size_t size = 0;
+    while (size < sizeof(record) - 2 && line[size]) {
+        ++size;
+    }
+    bool clipped = line[size] != '\0';
+    memcpy(record, line, size);
+    record[size++] = '\n';
+    LoggingPriority priority = classify_line(line);
+    RuntimeStatus status = write_line(&sinks->runtime, sinks->sink_budget, priority, record, size);
+    status = logging_merge_status(status, write_line(&sinks->mirror, sinks->sink_budget, priority, record, size));
+    return logging_merge_status(status, clipped ? RUNTIME_STATUS_LIMIT_REACHED : RUNTIME_STATUS_OK);
+}
+
+RuntimeStatus logging_sinks_report_dropped(LoggingSinks *sinks, unsigned int dropped_lines)
+{
+    if (!sinks->runtime.file || !dropped_lines) {
+        return RUNTIME_STATUS_OK;
+    }
+    char marker[LOG_CONTENTION_MARKER_CAPACITY];
+    int size = snprintf(marker, sizeof(marker), "[LOG] %u lines dropped while the card was busy\n", dropped_lines);
+    if (size < 0 || (size_t)size >= sizeof(marker)) {
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    }
+    return write_budgeted(&sinks->runtime, sinks->sink_budget, LOGGING_URGENT, marker, (size_t)size);
+}
+
+RuntimeStatus logging_sinks_open(LoggingSinks *sinks, const char *path, uint64_t budget_bytes)
+{
+    if (sinks->runtime.file) {
+        return RUNTIME_STATUS_ALREADY_EXISTS;
+    }
+    size_t path_size = strlen(path) + 1;
+    char *saved_path = malloc(path_size);
+    if (!saved_path) {
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    }
+    memcpy(saved_path, path, path_size);
+    FILE *file = fopen(path, "wb");
+    if (!file) {
+        free(saved_path);
+        return RUNTIME_STATUS_IO_ERROR;
+    }
+    LoggingSink runtime = { .file = file };
+    if (setvbuf(file, runtime_file_buffer, _IOFBF, sizeof(runtime_file_buffer)) != 0) {
+        int close_result = fclose(file);
+        free(saved_path);
+        return close_result == 0 ? RUNTIME_STATUS_OUT_OF_MEMORY : RUNTIME_STATUS_IO_ERROR;
+    }
+    sinks->runtime = runtime;
+    sinks->runtime_path = saved_path;
+    sinks->sink_budget = budget_bytes / 2;
+    return RUNTIME_STATUS_OK;
+}
+
+static const char *path_basename(const char *path)
+{
+    const char *basename = path;
+    for (; *path; ++path) {
+        if (*path == '/' || *path == '\\') {
+            basename = path + 1;
+        }
+    }
+    return basename;
+}
+
+RuntimeStatus logging_sinks_report_stream_limit(LoggingSinks *sinks, const char *tag, const char *file)
+{
+    const char *path = sinks->runtime_path;
+    size_t directory_size = (size_t)(path_basename(path) - path);
+    char marker[LOG_RECORD_CAPACITY];
+    if (directory_size >= sizeof(marker)) {
+        directory_size = sizeof(marker) - 1;
+    }
+    int size = snprintf(marker, sizeof(marker), "%s (further output only in %.*s%s)",
+                        tag, (int)directory_size, path, file);
+    if (size < 0) {
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    }
+    return logging_merge_status(logging_sinks_write(sinks, marker), RUNTIME_STATUS_LIMIT_REACHED);
+}
+
+static unsigned char fold_ascii(unsigned char character)
+{
+    return character >= 'A' && character <= 'Z' ? (unsigned char)(character + ('a' - 'A')) : character;
+}
+
+static bool same_basename(const char *left, const char *right)
+{
+    while (*left && fold_ascii((unsigned char)*left) == fold_ascii((unsigned char)*right)) {
+        ++left;
+        ++right;
+    }
+    return *left == *right;
+}
+
+static RuntimeStatus copy_startup_log(LoggingSink *sink, uint64_t budget, FILE *source)
+{
+    char chunk[LOG_STARTUP_COPY_CHUNK_BYTES];
+    size_t size;
+    while ((size = fread(chunk, 1, sizeof(chunk), source)) != 0) {
+        RuntimeStatus status = write_budgeted(sink, budget, LOGGING_URGENT, chunk, size);
+        if (status != RUNTIME_STATUS_OK) {
+            return status;
+        }
+    }
+    return ferror(source) ? RUNTIME_STATUS_IO_ERROR : RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus close_sink(LoggingSink *sink)
+{
+    int result = sink->file ? fclose(sink->file) : 0;
+    *sink = (LoggingSink){0};
+    return result == 0 ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
+}
+
+static RuntimeStatus replace_mirror(LoggingSinks *sinks, const char *path, FILE *source)
+{
+    RuntimeStatus status = close_sink(&sinks->mirror);
+    if (status != RUNTIME_STATUS_OK) {
+        return status;
+    }
+    sinks->mirror.file = fopen(path, "wb");
+    if (!sinks->mirror.file) {
+        return RUNTIME_STATUS_IO_ERROR;
+    }
+    status = copy_startup_log(&sinks->mirror, sinks->sink_budget, source);
+    status = logging_merge_status(status, flush_sink(&sinks->mirror));
+    if (status == RUNTIME_STATUS_IO_ERROR) {
+        return logging_merge_status(status, close_sink(&sinks->mirror));
+    }
+    return status;
+}
+
+RuntimeStatus logging_sinks_open_mirror(LoggingSinks *sinks, const char *path)
+{
+    if (!sinks->runtime.file) {
+        return RUNTIME_STATUS_NOT_FOUND;
+    }
+    const char *basename = path_basename(path);
+    if (!*basename || same_basename(basename, "autorun_runtime.log") ||
+        same_basename(basename, path_basename(sinks->runtime_path))) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    if (flush_sink(&sinks->runtime) != RUNTIME_STATUS_OK) {
+        return RUNTIME_STATUS_IO_ERROR;
+    }
+    FILE *source = fopen(sinks->runtime_path, "rb");
+    if (!source) {
+        return RUNTIME_STATUS_IO_ERROR;
+    }
+    RuntimeStatus status = replace_mirror(sinks, path, source);
+    return logging_merge_status(status, fclose(source) == 0 ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR);
+}
+
+RuntimeStatus logging_sinks_flush(LoggingSinks *sinks)
+{
+    RuntimeStatus status = flush_sink(&sinks->runtime);
+    return logging_merge_status(status, flush_sink(&sinks->mirror));
+}
+
+RuntimeStatus logging_sinks_close(LoggingSinks *sinks)
+{
+    RuntimeStatus status = close_sink(&sinks->runtime);
+    status = logging_merge_status(status, close_sink(&sinks->mirror));
+    free(sinks->runtime_path);
+    *sinks = (LoggingSinks){0};
+    return status;
+}

@@ -1,0 +1,6 @@
+add_executable(test_logging test_logging.c)
+target_link_libraries(test_logging PRIVATE carafe_core carafe_module_logging)
+if(CMAKE_EXECUTABLE_FORMAT STREQUAL "ELF")
+    target_compile_definitions(test_logging PRIVATE CARAFE_TEST_ELF_DISCOVERY)
+endif()
+add_test(NAME carafe_logging COMMAND test_logging)
