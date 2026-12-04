@@ -81,6 +81,7 @@ enum {
     WIRE_CREATE_COMPLETION = 264,
     WIRE_ADD_COMPLETION = 266,
     WIRE_REMOVE_COMPLETION = 267,
+    WIRE_GET_THREAD_COMPLETION = 268,
     WIRE_QUERY_COMPLETION = 269,
     WIRE_SET_COMPLETION_INFO = 270,
     WIRE_ADD_FD_COMPLETION = 271,
@@ -1279,6 +1280,22 @@ typedef struct WireRemoveCompletionReply {
 } WireRemoveCompletionReply;
 _Static_assert(sizeof(WireRemoveCompletionReply) == 40, "remove_completion_reply wire size");
 
+typedef struct WireGetThreadCompletionRequest {
+    WineBridgeRequestHeader header;
+    char pad_12[4];
+} WireGetThreadCompletionRequest;
+_Static_assert(sizeof(WireGetThreadCompletionRequest) == 16, "get_thread_completion_request wire size");
+
+typedef struct WireGetThreadCompletionReply {
+    WineBridgeReplyHeader header;
+    uint64_t ckey;
+    uint64_t cvalue;
+    uint64_t information;
+    uint32_t status;
+    char pad_36[4];
+} WireGetThreadCompletionReply;
+_Static_assert(sizeof(WireGetThreadCompletionReply) == 40, "get_thread_completion_reply wire size");
+
 typedef struct WireQueryCompletionRequest {
     WineBridgeRequestHeader header;
     uint32_t handle;
@@ -1399,6 +1416,7 @@ typedef union WireFixedRequest {
     WireCreateCompletionRequest create_completion;
     WireAddCompletionRequest add_completion;
     WireRemoveCompletionRequest remove_completion;
+    WireGetThreadCompletionRequest get_thread_completion;
     WireQueryCompletionRequest query_completion;
     WireSetCompletionInfoRequest set_completion_info;
     WireAddFdCompletionRequest add_fd_completion;
@@ -1484,6 +1502,7 @@ typedef union WireFixedReply {
     WireCreateCompletionReply create_completion;
     WireAddCompletionReply add_completion;
     WireRemoveCompletionReply remove_completion;
+    WireGetThreadCompletionReply get_thread_completion;
     WireQueryCompletionReply query_completion;
     WireSetCompletionInfoReply set_completion_info;
     WireAddFdCompletionReply add_fd_completion;

@@ -44,12 +44,16 @@ if [[ $phase == dxwrapper ]]; then
 fi
 [[ $phase == runtime ]]
 
-for feature in LOADER CONFIG OVERLAY ORCHESTRATOR DXWRAPPER MONO; do
+for feature in LOADER CONFIG OVERLAY ORCHESTRATOR DXWRAPPER MONO WINE_UNIX; do
     option=CARAFE_ENABLE_$feature
     cmake_arguments+=("-D$option=${!option:-OFF}")
 done
 
 cmake_build=$cache/cmake
+if [[ ${CARAFE_ENABLE_WINE_UNIX:-OFF} == ON ]]; then
+    bash components/wine_unix/build.sh "$component_cache"
+    cmake_arguments+=("-DCARAFE_WINE_UNIX_DIR=$component_cache/wine_unix")
+fi
 if [[ ${CARAFE_ENABLE_LOADER:-OFF} == ON ]]; then
     cmake_arguments+=("-DCARAFE_LOADER_LAYOUT_DIR=$cmake_build/loader-layout")
 fi

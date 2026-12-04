@@ -4,6 +4,7 @@
 #include <stdatomic.h>
 
 #include "file_system.h"
+#include "synchronization.h"
 #include "wine_bridge.h"
 
 enum {
@@ -23,6 +24,7 @@ enum {
 #define WINE_BRIDGE_STATUS_NOT_SUPPORTED UINT32_C(0xc00000bb)
 #define WINE_BRIDGE_STATUS_DEVICE_BUSY UINT32_C(0x80000011)
 #define WINE_BRIDGE_STATUS_IO_DEVICE_ERROR UINT32_C(0xc0000185)
+#define WINE_BRIDGE_ASYNC_APC UINTPTR_MAX
 
 typedef struct PendingDescriptor {
     struct PendingDescriptor *next;
@@ -41,6 +43,7 @@ struct WineBridgeConnection {
     GuestProcess *process;
     ServerObject *process_reference;
     uint32_t thread_id;
+    SynchronizationThread *synchronization_thread;
     struct WineBridgeConnection *next;
     DescriptorQueue outgoing;
     DescriptorQueue incoming;
@@ -50,6 +53,12 @@ struct WineBridgeConnection {
     void *resolver_context;
     WineBridgeResolveHandleFd resolve_queued_fd;
     void *queued_resolver_context;
+    WineBridgeSessionOps session;
+    void *session_context;
+    uint32_t completion_wait_cookie;
+    uint32_t async_apc_cookie;
+    AsyncOperationId async_apc_operation;
+    bool async_apc_completed;
 };
 
 extern const WineBridgeProtocolCodec wine_bridge_protocol_963;
@@ -57,8 +66,10 @@ void wine_bridge_fd_connect(WineBridgeConnection *connection);
 RuntimeStatus wine_bridge_fd_disconnect(WineBridgeConnection *connection);
 RuntimeStatus wine_bridge_fd_process_exit(GuestProcess *process);
 RuntimeStatus wine_bridge_fd_shutdown(RuntimeContext *runtime);
+RuntimeStatus wine_bridge_fd_wake_async(RuntimeContext *runtime, const AsyncOperation *operation);
 void wine_bridge_protocol_process_exit(GuestProcess *process);
 void wine_bridge_protocol_shutdown(RuntimeContext *runtime);
+RuntimeStatus wine_bridge_protocol_disconnect(WineBridgeConnection *connection);
 RuntimeStatus wine_bridge_protocol_bind_delivery(RuntimeContext *runtime, GuestProcess *process,
                                                  const AsyncDeliveryOps *delivery,
                                                  void *context);

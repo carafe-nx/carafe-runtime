@@ -9,6 +9,8 @@
 
 enum {
     WIRE_APC_RESULT_SIZE = 40,
+    WIRE_APC_CALL_SIZE = 64,
+    WIRE_APC_ASYNC_IO = 2,
     WIRE_SELECT_NONE = 0,
     WIRE_SELECT_WAIT,
     WIRE_SELECT_WAIT_ALL,
@@ -31,8 +33,25 @@ enum {
 };
 
 #define WIRE_STATUS_ALERTED UINT32_C(0x00000101)
+#define WIRE_STATUS_KERNEL_APC UINT32_C(0x00000100)
 #define WIRE_STATUS_THREAD_TERMINATING UINT32_C(0xc000004b)
 #define WIRE_STATUS_OBJECT_NAME_NOT_FOUND UINT32_C(0xc0000034)
+
+typedef struct WireAsyncApcCall {
+    uint32_t type;
+    uint32_t status;
+    uint64_t user;
+    uint64_t iosb;
+    uint32_t information;
+    uint8_t padding[36];
+} WireAsyncApcCall;
+_Static_assert(sizeof(WireAsyncApcCall) == WIRE_APC_CALL_SIZE, "async APC call wire size");
+
+typedef struct WireAsyncApcResult {
+    uint32_t type;
+    uint32_t status;
+    uint32_t information;
+} WireAsyncApcResult;
 
 static WineBridgeNtStatus publish_process_handle(WireFrame *frame, WireHandleKind kind, ServerHandle native, uint32_t id,
                                                uint32_t *out_handle)
@@ -56,6 +75,8 @@ static WineBridgeNtStatus close_wire_handle(WireFrame *frame, uint32_t cookie)
     status = wire_remove(frame, cookie, handle.kind, &handle);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
+    if (cookie == frame->connection->completion_wait_cookie)
+        frame->connection->completion_wait_cookie = 0;
     switch (handle.kind) {
     case WIRE_HANDLE_PROCESS:
     case WIRE_HANDLE_THREAD:
@@ -443,14 +464,15 @@ static RuntimeStatus select_handles(WireFrame *frame, SynchronizationSelectReque
         return RUNTIME_STATUS_OK;
     }
     case WIRE_SELECT_SIGNAL_AND_WAIT: {
-        if (size != 2 * sizeof(*handles))
+        if (size != sizeof(*handles) && size != 2 * sizeof(*handles))
             return RUNTIME_STATUS_INVALID_ARGUMENT;
         memcpy(handles, operation, size);
         RuntimeStatus status = reference_waitable(frame, handles[0], WIRE_SYNCHRONIZE, &objects[0]);
         if (status != RUNTIME_STATUS_OK)
             return status;
         request->count = 1;
-        return reference_waitable(frame, handles[1], WIRE_MODIFY_STATE, &request->signal);
+        return size == sizeof(*handles) ? RUNTIME_STATUS_OK :
+            reference_waitable(frame, handles[1], WIRE_MODIFY_STATE, &request->signal);
     }
     case WIRE_SELECT_KEYED_WAIT:
     case WIRE_SELECT_KEYED_RELEASE: {
@@ -472,23 +494,116 @@ static RuntimeStatus select_handles(WireFrame *frame, SynchronizationSelectReque
 
 static WineBridgeNtStatus select_result(WireFrame *frame, SynchronizationWaitResult result)
 {
+    frame->output.select.signaled = 1;
     switch (result.reason) {
     case SYNCHRONIZATION_SIGNALED:
-        frame->output.select.signaled = (int32_t)result.index;
-        return WINE_BRIDGE_STATUS_SUCCESS;
+        return (WineBridgeNtStatus)result.index;
     case SYNCHRONIZATION_ABANDONED:
-        frame->output.select.signaled = WIRE_ABANDONED_WAIT + (int32_t)result.index;
-        return WINE_BRIDGE_STATUS_SUCCESS;
+        return WIRE_ABANDONED_WAIT + (WineBridgeNtStatus)result.index;
     case SYNCHRONIZATION_TIMED_OUT:
-        frame->output.select.signaled = WIRE_STATUS_TIMEOUT;
-        return WINE_BRIDGE_STATUS_SUCCESS;
+        return WIRE_STATUS_TIMEOUT;
     case SYNCHRONIZATION_ALERTED:
-        frame->output.select.signaled = WIRE_STATUS_ALERTED;
-        return WINE_BRIDGE_STATUS_SUCCESS;
+        return WIRE_STATUS_ALERTED;
     case SYNCHRONIZATION_THREAD_EXITED:
         return WIRE_STATUS_THREAD_TERMINATING;
     default:
         return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
+    }
+}
+
+static RuntimeStatus finish_async_apc(WireFrame *frame, AsyncQueue *queue)
+{
+    WineBridgeConnection *connection = frame->connection;
+    uint32_t cookie = frame->input.select.prev_apc;
+    if (!cookie)
+        return connection->async_apc_operation || connection->async_apc_completed ?
+            RUNTIME_STATUS_INVALID_ARGUMENT : RUNTIME_STATUS_OK;
+    if ((!connection->async_apc_operation && !connection->async_apc_completed) ||
+        cookie != connection->async_apc_cookie)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WireAsyncApcResult result;
+    memcpy(&result, frame->data.data, sizeof(result));
+    if (result.type != WIRE_APC_ASYNC_IO || result.status == ASYNC_STATUS_ALERTED)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (connection->async_apc_completed) {
+        connection->async_apc_completed = false;
+        return RUNTIME_STATUS_OK;
+    }
+    RuntimeStatus status = async_queue_set_result(queue, wire_pid(frame), connection->async_apc_operation,
+                                                   (AsyncResult){result.status, result.information}, true);
+    if (status == RUNTIME_STATUS_OK)
+        connection->async_apc_operation = 0;
+    return status;
+}
+
+static void send_async_apc(WireFrame *frame, const AsyncOperation *operation, AsyncResult result, bool completed)
+{
+    WineBridgeConnection *connection = frame->connection;
+    if (++connection->async_apc_cookie == 0)
+        ++connection->async_apc_cookie;
+    connection->async_apc_operation = completed ? 0 : operation->id;
+    connection->async_apc_completed = completed;
+    const WireAsyncApcCall call = {
+        .type = WIRE_APC_ASYNC_IO, .status = result.status,
+        .user = operation->registration.user, .iosb = completed ? 0 : operation->registration.iosb,
+        .information = (uint32_t)result.information
+    };
+    memcpy(frame->reply->data, &call, sizeof(call));
+    frame->reply->size = sizeof(call);
+    frame->output.select.apc_handle = connection->async_apc_cookie;
+    frame->output.select.signaled = 1;
+}
+
+static RuntimeStatus retry_pipe_write(WireFrame *frame, const AsyncOperation *operation,
+                                      WirePipeWrite *write, AsyncResult *out_result)
+{
+    WineBridgeConnection *connection = frame->connection;
+    RuntimeStatus status = named_pipes_retry(connection->runtime, connection->process, operation,
+                                             write->data, write->size, &write->transferred, out_result);
+    if (status == RUNTIME_STATUS_OK && out_result->status == ASYNC_STATUS_PENDING)
+        wire_keep_pipe_write(frame, operation->id, write);
+    else
+        free(write);
+    return status;
+}
+
+static WineBridgeNtStatus wait_for_selection(WireFrame *frame, SynchronizationSelectRequest request, AsyncQueue *queue)
+{
+    for (;;) {
+        SynchronizationWaitResult result;
+        WineBridgeNtStatus answer = wire_call(frame, true, SYNCHRONIZATION_SELECT, &request, sizeof(request),
+                                              &result, sizeof(result), NULL);
+        if (answer != WINE_BRIDGE_STATUS_SUCCESS)
+            return answer;
+        if (result.reason != SYNCHRONIZATION_KERNEL_APC || result.apc != WINE_BRIDGE_ASYNC_APC)
+            return select_result(frame, result);
+        AsyncOperation operation;
+        AsyncResult completion;
+        RuntimeStatus status = async_queue_take_ready(queue, wire_pid(frame), frame->connection->thread_id,
+                                                       &operation, &completion);
+        if (status == RUNTIME_STATUS_OK) {
+            if (frame->reply->capacity < WIRE_APC_CALL_SIZE) {
+                status = async_queue_set_result(queue, wire_pid(frame), operation.id,
+                                                (AsyncResult){WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL, 0}, true);
+                return status == RUNTIME_STATUS_OK ? WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL : wire_status(status);
+            }
+            WirePipeWrite *write = wire_take_pipe_write(frame, operation.id);
+            if (!write) {
+                send_async_apc(frame, &operation, completion, false);
+                return WIRE_STATUS_KERNEL_APC;
+            }
+            status = retry_pipe_write(frame, &operation, write, &completion);
+            if (status == RUNTIME_STATUS_OK && completion.status != ASYNC_STATUS_PENDING) {
+                send_async_apc(frame, &operation, completion, true);
+                return WIRE_STATUS_KERNEL_APC;
+            }
+        }
+        if (status != RUNTIME_STATUS_OK && status != RUNTIME_STATUS_NOT_FOUND)
+            return wire_status(status);
+        request.signal = NULL;
+        status = wire_timeout(frame->input.select.timeout, true, &request.timeout_nanoseconds);
+        if (status != RUNTIME_STATUS_OK)
+            return wire_status(status);
     }
 }
 
@@ -497,7 +612,7 @@ static WineBridgeNtStatus select_wait(WireFrame *frame)
     const WireSelectRequest *input = &frame->input.select;
     if (frame->data.size < WIRE_APC_RESULT_SIZE || input->size > frame->data.size - WIRE_APC_RESULT_SIZE)
         return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
-    if (input->prev_apc || input->flags & ~(WIRE_SELECT_ALERTABLE | WIRE_SELECT_INTERRUPTIBLE) ||
+    if (input->flags & ~(WIRE_SELECT_ALERTABLE | WIRE_SELECT_INTERRUPTIBLE) ||
         input->size != frame->data.size - WIRE_APC_RESULT_SIZE)
         return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
     ServerObject *objects[SYNCHRONIZATION_MAX_WAIT_OBJECTS];
@@ -508,15 +623,17 @@ static WineBridgeNtStatus select_wait(WireFrame *frame)
     if (status == RUNTIME_STATUS_OK)
         status = select_handles(frame, &request, objects,
                                 (const uint8_t *)frame->data.data + WIRE_APC_RESULT_SIZE, input->size);
-    WineBridgeNtStatus answer = wire_status(status);
-    SynchronizationWaitResult result;
+    AsyncQueue *queue = async_io_runtime_queue(frame->connection->runtime);
     if (status == RUNTIME_STATUS_OK)
-        answer = wire_call(frame, true, SYNCHRONIZATION_SELECT, &request, sizeof(request), &result, sizeof(result), NULL);
+        status = finish_async_apc(frame, queue);
+    WineBridgeNtStatus answer = wire_status(status);
+    if (status == RUNTIME_STATUS_OK)
+        answer = wait_for_selection(frame, request, queue);
     for (size_t index = 0; index < request.count; ++index)
         server_object_release(objects[index]);
     server_object_release(request.signal);
     server_object_release(request.keyed_event);
-    return answer == WINE_BRIDGE_STATUS_SUCCESS ? select_result(frame, result) : answer;
+    return answer;
 }
 
 static bool registry_access(uint32_t access, uint32_t required)

@@ -118,7 +118,8 @@ RuntimeStatus wine_bridge_run_frontend(RuntimeContext *runtime, int argc, char *
 const WineFrontendOps *wine_bridge_linked_frontend(void);
 
 /* Owns a reference to process and is confined to its client thread. The owner
- * must disconnect before runtime shutdown. A zero thread_id selects a client
+ * must disconnect before reporting its thread exit or shutting down the runtime.
+ * A zero thread_id selects a client
  * without a guest thread. Optional fd resolver context is borrowed. Disconnect
  * consumes the connection even if closing an unclaimed descriptor fails. */
 RuntimeStatus wine_bridge_connect(RuntimeContext *runtime, uint32_t caller_id, ServerHandle handle,
@@ -135,6 +136,28 @@ RuntimeStatus wine_bridge_set_fd_resolver(WineBridgeConnection *connection, Wine
 RuntimeStatus wine_bridge_set_queued_fd_resolver(WineBridgeConnection *connection, WineBridgeResolveHandleFd resolve,
                                                  void *context);
 
+typedef struct WineBridgeDesktopLocator {
+    uint64_t id;
+    uint64_t offset;
+} WineBridgeDesktopLocator;
+
+typedef struct WineBridgeSessionOps {
+    RuntimeStatus (*desktop_locator)(void *context, GuestProcess *process, ServerHandle desktop,
+                                     WineBridgeDesktopLocator *out_locator);
+    RuntimeStatus (*wait_completion)(void *context, GuestProcess *process, uint32_t thread_id, ServerHandle port,
+                                      ServerObject **out_waitable);
+    RuntimeStatus (*take_completion)(void *context, GuestProcess *process, uint32_t thread_id,
+                                      IoCompletionPacket *out_packet);
+} WineBridgeSessionOps;
+
+/* Copies connection-local providers and borrows context until disconnect or
+ * replacement. NULL clears the providers. Desktop locators name mapped session
+ * objects. The completion provider returns an owned waitable that reserves a
+ * packet for this thread on acquisition. The take callback results in one
+ * packet, NOT_FOUND if no packet is reserved, or an error such as a closed port. */
+RuntimeStatus wine_bridge_set_session_ops(WineBridgeConnection *connection, const WineBridgeSessionOps *operations,
+                                          void *context);
+
 /* Queue transfers ownership on success. Take transfers it back. The originating
  * connection and cookie must match. Disconnect and guest exit close unclaimed fds. */
 RuntimeStatus wine_bridge_queue_fd(WineBridgeConnection *connection, uint64_t cookie, int descriptor);
@@ -142,10 +165,10 @@ RuntimeStatus wine_bridge_take_fd(WineBridgeConnection *connection, uint64_t coo
 
 /* Send and queue duplicate a borrowed descriptor. Each direction is FIFO.
  * A successful receive or take transfers the queued duplicate to the caller. */
-RuntimeStatus horizon_server_send_fd(WineBridgeConnection *connection, int descriptor);
-RuntimeStatus horizon_server_receive_fd(WineBridgeConnection *connection, uint32_t *out_handle, int *out_descriptor);
-RuntimeStatus horizon_server_queue_fd(WineBridgeConnection *connection, int descriptor, uint32_t handle);
-RuntimeStatus horizon_server_take_client_fd(WineBridgeConnection *connection, int *out_descriptor);
+RuntimeStatus wine_bridge_server_send_fd(WineBridgeConnection *connection, int descriptor);
+RuntimeStatus wine_bridge_server_receive_fd(WineBridgeConnection *connection, uint32_t *out_handle, int *out_descriptor);
+RuntimeStatus wine_bridge_server_queue_fd(WineBridgeConnection *connection, int descriptor, uint32_t handle);
+RuntimeStatus wine_bridge_server_take_client_fd(WineBridgeConnection *connection, int *out_descriptor);
 
 /* Dispatch normalized, trusted in-process payloads to their ServerBus owners.
  * The fast operation uses the same payload types and falls back on BUSY. */
@@ -173,11 +196,12 @@ typedef struct WineBridgeUnixTable {
 RuntimeStatus wine_bridge_lookup_unix_library(const char *dll_name, bool wow64, WineBridgeUnixTable *out_table);
 WineBridgeNtStatus wine_bridge_call_unix_library(const WineBridgeUnixTable *table, uint32_t slot, void *arguments);
 
-/* The caller owns the resolved Wine callbacks and their context until runtime shutdown.
- * Bind delivery to a live guest before arming it or submitting overlapped I/O.
- * A failed partial bind requires the caller to roll back the guest launch. */
+/* The caller owns FEX callbacks and their context until runtime shutdown. */
 RuntimeStatus wine_bridge_set_fex_callbacks(RuntimeContext *runtime,
                                             const TranslationFexBridge *operations, void *context);
+/* Bind a newly created guest before creating threads or arming it. A failure
+ * after partial binding destroys the unstarted guest. Delivery context is
+ * borrowed until process exit. */
 RuntimeStatus wine_bridge_bind_process(RuntimeContext *runtime, GuestProcess *process,
                                        const AsyncDeliveryOps *delivery, void *delivery_context);
 
@@ -196,80 +220,80 @@ typedef struct WineBridgeNsiQuery {
 } WineBridgeNsiQuery;
 
 /* Direct VM operations take the owner of the view. NULL process selects context zero. */
-RuntimeStatus horizon_mmap(RuntimeContext *runtime, GuestProcess *process, const MemoryAllocationRequest *request,
+RuntimeStatus wine_bridge_mmap(RuntimeContext *runtime, GuestProcess *process, const MemoryAllocationRequest *request,
                             MemoryView *out_view);
-RuntimeStatus horizon_munmap(RuntimeContext *runtime, GuestProcess *process, MemoryView view);
-RuntimeStatus horizon_mprotect(RuntimeContext *runtime, GuestProcess *process, MemoryView view,
+RuntimeStatus wine_bridge_munmap(RuntimeContext *runtime, GuestProcess *process, MemoryView view);
+RuntimeStatus wine_bridge_mprotect(RuntimeContext *runtime, GuestProcess *process, MemoryView view,
                                 MemoryProtection protection);
-RuntimeStatus virtual_alloc_horizon_native(RuntimeContext *runtime, size_t size, size_t alignment,
+RuntimeStatus wine_bridge_alloc_native(RuntimeContext *runtime, size_t size, size_t alignment,
                                            void **out_address);
-RuntimeStatus virtual_free_horizon_native(RuntimeContext *runtime, void *address, size_t size);
-RuntimeStatus horizon_anon_mmap_fixed(RuntimeContext *runtime, GuestProcess *process,
+RuntimeStatus wine_bridge_free_native(RuntimeContext *runtime, void *address, size_t size);
+RuntimeStatus wine_bridge_anon_mmap_fixed(RuntimeContext *runtime, GuestProcess *process,
                                       const MemoryAllocationRequest *request, MemoryView *out_view);
-RuntimeStatus horizon_anon_mmap_alloc(RuntimeContext *runtime, GuestProcess *process,
+RuntimeStatus wine_bridge_anon_mmap_alloc(RuntimeContext *runtime, GuestProcess *process,
                                       const MemoryAllocationRequest *request, MemoryView *out_view);
-RuntimeStatus horizon_protect_fex_page(RuntimeContext *runtime, const TranslationGuest *guest,
+RuntimeStatus wine_bridge_protect_fex_page(RuntimeContext *runtime, const TranslationGuest *guest,
                                        uintptr_t address, uint32_t enable);
 
 /* Process lifecycle calls borrow their arguments and return the process owner's status. */
-RuntimeStatus horizon_guest_process_create(RuntimeContext *runtime, uint32_t parent_id,
+RuntimeStatus wine_bridge_guest_process_create(RuntimeContext *runtime, uint32_t parent_id,
                                              const GuestProcessCreateInfo *info, GuestObjectHandle *out_process);
-RuntimeStatus horizon_guest_process_inherit_handles(RuntimeContext *runtime, uint32_t parent_id, uint32_t child_id,
+RuntimeStatus wine_bridge_guest_process_inherit_handles(RuntimeContext *runtime, uint32_t parent_id, uint32_t child_id,
                                                       const GuestInheritedHandles *info);
-RuntimeStatus horizon_guest_process_arm(RuntimeContext *runtime, uint32_t process_id);
-RuntimeStatus horizon_guest_process_destroy_failed(RuntimeContext *runtime, uint32_t process_id, uint32_t exit_code);
-RuntimeStatus horizon_guest_process_queue_exited_thread(RuntimeContext *runtime, uint32_t process_id,
+RuntimeStatus wine_bridge_guest_process_arm(RuntimeContext *runtime, uint32_t process_id);
+RuntimeStatus wine_bridge_guest_process_destroy_failed(RuntimeContext *runtime, uint32_t process_id, uint32_t exit_code);
+RuntimeStatus wine_bridge_guest_process_queue_exited_thread(RuntimeContext *runtime, uint32_t process_id,
                                                           void (*cleanup)(void *), void *data);
-RuntimeStatus horizon_guest_process_is_exiting(RuntimeContext *runtime, uint32_t process_id,
+RuntimeStatus wine_bridge_guest_process_is_exiting(RuntimeContext *runtime, uint32_t process_id,
                                                  bool *out_exiting, uint32_t *out_exit_code);
-RuntimeStatus horizon_guest_process_begin_exit(RuntimeContext *runtime, uint32_t process_id,
+RuntimeStatus wine_bridge_guest_process_begin_exit(RuntimeContext *runtime, uint32_t process_id,
                                                  uint32_t excluded_thread_id, uint32_t exit_code);
-RuntimeStatus horizon_guest_process_terminate_others(RuntimeContext *runtime, uint32_t process_id,
+RuntimeStatus wine_bridge_guest_process_terminate_others(RuntimeContext *runtime, uint32_t process_id,
                                                        uint32_t excluded_thread_id, uint32_t exit_code);
-RuntimeStatus horizon_guest_process_terminate_handle(RuntimeContext *runtime, uint32_t caller_id,
+RuntimeStatus wine_bridge_guest_process_terminate_handle(RuntimeContext *runtime, uint32_t caller_id,
                                                        ServerHandle handle, uint32_t exit_code);
-RuntimeStatus horizon_guest_process_query(RuntimeContext *runtime, uint32_t caller_id, ServerHandle handle,
+RuntimeStatus wine_bridge_guest_process_query(RuntimeContext *runtime, uint32_t caller_id, ServerHandle handle,
                                             GuestProcessRecord *out_record);
 
 /* Direct FEX and surface operations use the same ownership as their module APIs. */
-RuntimeStatus wine_nx_fex_jit_create(RuntimeContext *runtime, const TranslationGuest *guest,
+RuntimeStatus wine_bridge_fex_jit_create(RuntimeContext *runtime, const TranslationGuest *guest,
                                      size_t size, TranslationCodeRange *out_range);
-RuntimeStatus wine_nx_fex_jit_close(RuntimeContext *runtime, const TranslationGuest *guest,
+RuntimeStatus wine_bridge_fex_jit_close(RuntimeContext *runtime, const TranslationGuest *guest,
                                     uintptr_t executable, size_t size);
-RuntimeStatus wine_nx_fex_jit_flush(RuntimeContext *runtime, const TranslationGuest *guest,
+RuntimeStatus wine_bridge_fex_jit_flush(RuntimeContext *runtime, const TranslationGuest *guest,
                                     uintptr_t executable, size_t size);
-RuntimeStatus wine_nx_fex_jit_find(RuntimeContext *runtime, const TranslationGuest *guest,
+RuntimeStatus wine_bridge_fex_jit_find(RuntimeContext *runtime, const TranslationGuest *guest,
                                    uintptr_t executable, TranslationCodeRange *out_range);
-RuntimeStatus wine_nx_fex_jit_size(RuntimeContext *runtime, const TranslationGuest *guest,
+RuntimeStatus wine_bridge_fex_jit_size(RuntimeContext *runtime, const TranslationGuest *guest,
                                    uintptr_t executable, size_t *out_size);
-RuntimeStatus wine_nx_fex_enter(RuntimeContext *runtime, GuestProcess *process, uintptr_t entry_point);
-RuntimeStatus wine_nx_fex_exception(RuntimeContext *runtime, GuestProcess *process, void *exception_context);
-WineBridgeNtStatus wine_nx_fex_protect_code(TranslationFexProtection *protection);
-WineBridgeNtStatus wine_nx_fex_exception_attach(void);
-RuntimeStatus wine_nx_vk_reserve_window(RuntimeContext *runtime, const GraphicsWindowRequest *request,
+RuntimeStatus wine_bridge_fex_enter(RuntimeContext *runtime, GuestProcess *process, uintptr_t entry_point);
+RuntimeStatus wine_bridge_fex_exception(RuntimeContext *runtime, GuestProcess *process, void *exception_context);
+WineBridgeNtStatus wine_bridge_fex_protect_code(TranslationFexProtection *protection);
+WineBridgeNtStatus wine_bridge_fex_exception_attach(void);
+RuntimeStatus wine_bridge_vk_reserve_window(RuntimeContext *runtime, const GraphicsWindowRequest *request,
                                        void **out_native_window);
-RuntimeStatus wine_nx_vk_take_window(RuntimeContext *runtime, GraphicsWindow window);
-RuntimeStatus wine_nx_vk_release_window(RuntimeContext *runtime, GraphicsWindow window);
-RuntimeStatus wine_nx_vk_swapchain_create(RuntimeContext *runtime, const GraphicsSwapchainRequest *request,
+RuntimeStatus wine_bridge_vk_take_window(RuntimeContext *runtime, GraphicsWindow window);
+RuntimeStatus wine_bridge_vk_release_window(RuntimeContext *runtime, GraphicsWindow window);
+RuntimeStatus wine_bridge_vk_swapchain_create(RuntimeContext *runtime, const GraphicsSwapchainRequest *request,
                                          GraphicsSwapchainResult *out_swapchain);
-RuntimeStatus wine_nx_vk_swapchain_made(RuntimeContext *runtime, const GraphicsSwapchainRequest *request,
+RuntimeStatus wine_bridge_vk_swapchain_made(RuntimeContext *runtime, const GraphicsSwapchainRequest *request,
                                        uint64_t native_swapchain, GraphicsSwapchain *out_swapchain);
-RuntimeStatus wine_nx_vk_swapchain_gone(RuntimeContext *runtime, GraphicsWindow window, GraphicsSwapchain swapchain);
-RuntimeStatus wine_nx_vk_swapchain_destroy(RuntimeContext *runtime, GraphicsWindow window, GraphicsSwapchain swapchain);
-RuntimeStatus wine_nx_vk_displace_screen(RuntimeContext *runtime, GraphicsWindow window);
-RuntimeStatus wine_nx_vk_present(RuntimeContext *runtime, const GraphicsPresentRequest *request);
-RuntimeStatus wine_nx_vk_submit(RuntimeContext *runtime, const GraphicsSubmitRequest *request);
-RuntimeStatus wine_nx_vk_export_memory(RuntimeContext *runtime, GuestProcess *process, uint64_t native_memory,
+RuntimeStatus wine_bridge_vk_swapchain_gone(RuntimeContext *runtime, GraphicsWindow window, GraphicsSwapchain swapchain);
+RuntimeStatus wine_bridge_vk_swapchain_destroy(RuntimeContext *runtime, GraphicsWindow window, GraphicsSwapchain swapchain);
+RuntimeStatus wine_bridge_vk_displace_screen(RuntimeContext *runtime, GraphicsWindow window);
+RuntimeStatus wine_bridge_vk_present(RuntimeContext *runtime, const GraphicsPresentRequest *request);
+RuntimeStatus wine_bridge_vk_submit(RuntimeContext *runtime, const GraphicsSubmitRequest *request);
+RuntimeStatus wine_bridge_vk_export_memory(RuntimeContext *runtime, GuestProcess *process, uint64_t native_memory,
                                        GraphicsSharedMemory *out_memory);
-RuntimeStatus wine_nx_vk_retain_memory_reference(RuntimeContext *runtime, GuestProcess *process,
+RuntimeStatus wine_bridge_vk_retain_memory_reference(RuntimeContext *runtime, GuestProcess *process,
                                                  GraphicsMemoryExport handle);
-RuntimeStatus wine_nx_vk_release_memory_reference(RuntimeContext *runtime, GuestProcess *process,
+RuntimeStatus wine_bridge_vk_release_memory_reference(RuntimeContext *runtime, GuestProcess *process,
                                                   GraphicsMemoryExport handle);
-RuntimeStatus wine_nx_gl_acquire_window(RuntimeContext *runtime, const GraphicsWindowRequest *request,
+RuntimeStatus wine_bridge_gl_acquire_window(RuntimeContext *runtime, const GraphicsWindowRequest *request,
                                        void **out_native_window);
-RuntimeStatus wine_nx_gl_release_window(RuntimeContext *runtime, GraphicsWindow window);
-RuntimeStatus wine_nx_gl_present(RuntimeContext *runtime, const GraphicsPresentRequest *request);
-RuntimeStatus wine_nx_window_picture_presented(RuntimeContext *runtime, GraphicsWindow window);
+RuntimeStatus wine_bridge_gl_release_window(RuntimeContext *runtime, GraphicsWindow window);
+RuntimeStatus wine_bridge_gl_present(RuntimeContext *runtime, const GraphicsPresentRequest *request);
+RuntimeStatus wine_bridge_window_picture_presented(RuntimeContext *runtime, GraphicsWindow window);
 
 #if CARAFE_ENABLE_OVERLAY
 #include "overlay.h"

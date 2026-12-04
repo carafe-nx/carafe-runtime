@@ -73,6 +73,14 @@ RuntimeStatus wine_bridge_connect(RuntimeContext *runtime, uint32_t caller_id, S
     }
     connection->runtime = runtime;
     connection->thread_id = thread_id;
+    if (thread_id) {
+        status = processes_guest_thread_synchronization(runtime, thread_id, &connection->synchronization_thread);
+        if (status != RUNTIME_STATUS_OK) {
+            server_object_release(connection->process_reference);
+            free(connection);
+            return status;
+        }
+    }
     wine_bridge_fd_connect(connection);
     GuestProcessRecord process;
     status = processes_guest_process_query(runtime, caller_id, handle, &process);
@@ -92,9 +100,10 @@ RuntimeStatus wine_bridge_disconnect(WineBridgeConnection *connection)
     if (!connection)
         return RUNTIME_STATUS_OK;
     RuntimeStatus status = wine_bridge_fd_disconnect(connection);
+    RuntimeStatus protocol_status = wine_bridge_protocol_disconnect(connection);
     server_object_release(connection->process_reference);
     free(connection);
-    return status;
+    return status == RUNTIME_STATUS_OK ? protocol_status : status;
 }
 
 GuestProcess *wine_bridge_connection_process(const WineBridgeConnection *connection)
@@ -110,6 +119,18 @@ RuntimeContext *wine_bridge_connection_runtime(const WineBridgeConnection *conne
 uint32_t wine_bridge_connection_thread(const WineBridgeConnection *connection)
 {
     return connection ? connection->thread_id : 0;
+}
+
+RuntimeStatus wine_bridge_set_session_ops(WineBridgeConnection *connection, const WineBridgeSessionOps *operations,
+                                          void *context)
+{
+    if (!connection || (operations && (operations->wait_completion == NULL) != (operations->take_completion == NULL)))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (connection->completion_wait_cookie)
+        return RUNTIME_STATUS_BUSY;
+    connection->session = operations ? *operations : (WineBridgeSessionOps){0};
+    connection->session_context = context;
+    return RUNTIME_STATUS_OK;
 }
 
 static bool valid_call(WineBridgeConnection *connection, const ServerRequest *request, ServerReply *reply)

@@ -68,6 +68,19 @@ static WineBridgeNtStatus named_scope(WireFrame *frame, bool station, bool creat
     return wire_status(wire_publish(frame, handle, false, output));
 }
 
+static RuntimeStatus locate_desktop(WireFrame *frame, WindowingHandle desktop, WireObjLocator *out_locator)
+{
+    WineBridgeConnection *connection = frame->connection;
+    if (!connection->session.desktop_locator)
+        return RUNTIME_STATUS_OK;
+    WineBridgeDesktopLocator location;
+    RuntimeStatus status = connection->session.desktop_locator(connection->session_context, connection->process,
+                                                               desktop, &location);
+    if (status == RUNTIME_STATUS_OK)
+        *out_locator = (WireObjLocator){.id = location.id, .offset = location.offset};
+    return status;
+}
+
 static WineBridgeNtStatus get_scope(WireFrame *frame, bool desktop)
 {
     uint32_t thread_id = frame->input.get_thread_desktop.tid;
@@ -77,6 +90,11 @@ static WineBridgeNtStatus get_scope(WireFrame *frame, bool desktop)
         desktop ? &request : NULL, desktop ? sizeof(request) : 0, &native, sizeof(native), NULL);
     if (status != WINE_BRIDGE_STATUS_SUCCESS)
         return status;
+    if (desktop) {
+        RuntimeStatus located = locate_desktop(frame, native, &frame->output.get_thread_desktop.locator);
+        if (located != RUNTIME_STATUS_OK)
+            return wire_status(located);
+    }
     WireHandle handle = {.native = native, .kind = desktop ? WIRE_HANDLE_DESKTOP : WIRE_HANDLE_STATION};
     return wire_status(wire_publish(frame, handle, true, desktop ? &frame->output.get_thread_desktop.handle :
                                                                    &frame->output.get_process_winstation.handle));
@@ -88,9 +106,19 @@ static WineBridgeNtStatus set_scope(WireFrame *frame, uint32_t cookie, bool desk
     RuntimeStatus status = wire_lookup(frame, cookie, desktop ? WIRE_HANDLE_DESKTOP : WIRE_HANDLE_STATION, &handle);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
+    WireObjLocator location = {0};
+    if (desktop) {
+        status = locate_desktop(frame, handle.native, &location);
+        if (status != RUNTIME_STATUS_OK)
+            return wire_status(status);
+    }
     WindowingServerThreadRequest request = {.thread_id = frame->connection->thread_id, .handle = handle.native};
-    return wire_call(frame, false, frame->header->opcode, desktop ? (const void *)&request : &handle.native,
-                     desktop ? sizeof(request) : sizeof(handle.native), NULL, 0, NULL);
+    WineBridgeNtStatus result = wire_call(frame, false, frame->header->opcode,
+                                           desktop ? (const void *)&request : &handle.native,
+                                           desktop ? sizeof(request) : sizeof(handle.native), NULL, 0, NULL);
+    if (desktop && result == WINE_BRIDGE_STATUS_SUCCESS)
+        frame->output.set_thread_desktop.locator = location;
+    return result;
 }
 
 static WineBridgeNtStatus close_scope(WireFrame *frame, uint32_t cookie, WireHandleKind kind)

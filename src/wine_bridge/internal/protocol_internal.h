@@ -62,6 +62,14 @@ typedef struct WireAttributes {
     WineBridgeBytes remaining;
 } WireAttributes;
 
+typedef struct WirePipeWrite {
+    struct WirePipeWrite *next;
+    AsyncOperationId id;
+    size_t size;
+    size_t transferred;
+    unsigned char data[];
+} WirePipeWrite;
+
 WineBridgeNtStatus wine_wire_objects(WireFrame *frame);
 WineBridgeNtStatus wine_wire_io(WireFrame *frame);
 WineBridgeNtStatus wine_wire_user(WireFrame *frame);
@@ -77,6 +85,9 @@ RuntimeStatus wire_utf16(WineBridgeBytes input, uint16_t **out_name, size_t *out
 RuntimeStatus wire_utf8(WineBridgeBytes input, char **out_name);
 RuntimeStatus wire_timeout(int64_t ticks, bool absolute, uint64_t *out_nanoseconds);
 RuntimeStatus wire_registration(WireFrame *frame, WireAsyncData data, WireHandleKind kind, AsyncRegistration *out);
+RuntimeStatus wire_submit_async(WireFrame *frame, const AsyncRegistration *registration, AsyncSubmission *out);
+void wire_keep_pipe_write(WireFrame *frame, AsyncOperationId id, WirePipeWrite *write);
+WirePipeWrite *wire_take_pipe_write(WireFrame *frame, AsyncOperationId id);
 RuntimeStatus wire_deliver_iosb(WireFrame *frame, const AsyncRegistration *registration, AsyncResult result);
 WineBridgeNtStatus wire_directory_entry(WireFrame *frame, uint32_t cookie, const uint16_t *mask, size_t length);
 

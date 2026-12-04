@@ -90,6 +90,22 @@ RuntimeStatus wine_bridge_fd_shutdown(RuntimeContext *runtime)
     return close_matching_connections(runtime, NULL);
 }
 
+RuntimeStatus wine_bridge_fd_wake_async(RuntimeContext *runtime, const AsyncOperation *operation)
+{
+    lock_descriptors();
+    RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
+    for (WineBridgeConnection *connection = connections; connection; connection = connection->next) {
+        if (connection->runtime != runtime || connection->thread_id != operation->registration.thread_id ||
+            processes_guest_process_id(connection->process) != operation->process_id ||
+            atomic_load_explicit(&connection->exited, memory_order_relaxed))
+            continue;
+        status = synchronization_queue_apc(connection->synchronization_thread, true, WINE_BRIDGE_ASYNC_APC);
+        break;
+    }
+    unlock_descriptors();
+    return status;
+}
+
 RuntimeStatus wine_bridge_fd_disconnect(WineBridgeConnection *connection)
 {
     lock_descriptors();
@@ -171,25 +187,25 @@ RuntimeStatus wine_bridge_take_fd(WineBridgeConnection *connection, uint64_t coo
                         RUNTIME_STATUS_INVALID_ARGUMENT;
 }
 
-RuntimeStatus horizon_server_send_fd(WineBridgeConnection *connection, int descriptor)
+RuntimeStatus wine_bridge_server_send_fd(WineBridgeConnection *connection, int descriptor)
 {
     return connection ? queue_descriptor(connection, &connection->incoming, 0, descriptor, true, false) :
                         RUNTIME_STATUS_INVALID_ARGUMENT;
 }
 
-RuntimeStatus horizon_server_receive_fd(WineBridgeConnection *connection, uint32_t *out_handle, int *out_descriptor)
+RuntimeStatus wine_bridge_server_receive_fd(WineBridgeConnection *connection, uint32_t *out_handle, int *out_descriptor)
 {
     return connection && out_handle ? take_descriptor(&connection->outgoing, false, 0, out_handle, out_descriptor) :
                                       RUNTIME_STATUS_INVALID_ARGUMENT;
 }
 
-RuntimeStatus horizon_server_queue_fd(WineBridgeConnection *connection, int descriptor, uint32_t handle)
+RuntimeStatus wine_bridge_server_queue_fd(WineBridgeConnection *connection, int descriptor, uint32_t handle)
 {
     return connection ? queue_descriptor(connection, &connection->outgoing, handle, descriptor, true, false) :
                         RUNTIME_STATUS_INVALID_ARGUMENT;
 }
 
-RuntimeStatus horizon_server_take_client_fd(WineBridgeConnection *connection, int *out_descriptor)
+RuntimeStatus wine_bridge_server_take_client_fd(WineBridgeConnection *connection, int *out_descriptor)
 {
     return connection ? take_descriptor(&connection->incoming, false, 0, NULL, out_descriptor) :
                         RUNTIME_STATUS_INVALID_ARGUMENT;

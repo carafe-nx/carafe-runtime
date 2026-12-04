@@ -290,16 +290,27 @@ RuntimeStatus wine_bridge_bind_process(RuntimeContext *runtime, GuestProcess *pr
     if (!runtime || runtime != bridge.runtime || !process)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     uint32_t process_id = processes_guest_process_id(process);
-    RuntimeStatus status = async_io_bind_process(runtime, process, process_id, delivery, delivery_context);
-    if (status == RUNTIME_STATUS_OK)
-        status = named_pipes_bind_process(runtime, process, process_id);
+    GuestProcessRecord record;
+    RuntimeStatus status = processes_guest_process_query(runtime, process_id, GUEST_CURRENT_PROCESS_HANDLE, &record);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    if (record.phase != GUEST_PROCESS_CREATED || record.live_threads)
+        return RUNTIME_STATUS_BUSY;
+    status = async_io_bind_process(runtime, process, process_id, delivery, delivery_context);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    status = named_pipes_bind_process(runtime, process, process_id);
     if (status == RUNTIME_STATUS_OK)
         status = networking_bind_process(runtime, process, process_id);
     if (status == RUNTIME_STATUS_OK)
         status = windowing_bind_process(runtime, process, process_id);
     if (status == RUNTIME_STATUS_OK)
         status = wine_bridge_protocol_bind_delivery(runtime, process, delivery, delivery_context);
-    return status;
+    if (status == RUNTIME_STATUS_OK)
+        return status;
+    RuntimeStatus cleanup = processes_guest_process_destroy_failed(runtime, process_id,
+                                                                   wine_bridge_runtime_to_ntstatus(status));
+    return cleanup == RUNTIME_STATUS_OK ? status : cleanup;
 }
 
 static int initialize_bridge(RuntimeContext *runtime)

@@ -3,6 +3,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "logging.h"
 #include "protocol_internal.h"
 
 enum {
@@ -39,12 +40,14 @@ typedef struct WireProcess {
     struct WireProcess *next;
     RuntimeContext *runtime;
     GuestProcess *process;
+    uint32_t process_id;
     WireSlot *slots;
     size_t count;
     size_t capacity;
     uint16_t free_slot;
     AsyncDeliveryOps delivery;
     void *delivery_context;
+    WirePipeWrite *pipe_writes;
 } WireProcess;
 
 typedef struct WireLayout {
@@ -106,6 +109,8 @@ static const WireLayout wire_layouts[] = {
     [WIRE_CREATE_COMPLETION] = {sizeof(WireCreateCompletionRequest), sizeof(WireCreateCompletionReply), wine_wire_io},
     [WIRE_ADD_COMPLETION] = {sizeof(WireAddCompletionRequest), sizeof(WireAddCompletionReply), wine_wire_io},
     [WIRE_REMOVE_COMPLETION] = {sizeof(WireRemoveCompletionRequest), sizeof(WireRemoveCompletionReply), wine_wire_io},
+    [WIRE_GET_THREAD_COMPLETION] = {sizeof(WireGetThreadCompletionRequest), sizeof(WireGetThreadCompletionReply),
+                                    wine_wire_io},
     [WIRE_QUERY_COMPLETION] = {sizeof(WireQueryCompletionRequest), sizeof(WireQueryCompletionReply), wine_wire_io},
     [WIRE_SET_COMPLETION_INFO] = {sizeof(WireSetCompletionInfoRequest), sizeof(WireSetCompletionInfoReply), wine_wire_io},
     [WIRE_ADD_FD_COMPLETION] = {sizeof(WireAddFdCompletionRequest), sizeof(WireAddFdCompletionReply), wine_wire_io},
@@ -163,6 +168,11 @@ static WireProcess **process_slot(GuestProcess *process)
 
 static void release_wire_process(WireProcess *state)
 {
+    while (state->pipe_writes) {
+        WirePipeWrite *write = state->pipe_writes;
+        state->pipe_writes = write->next;
+        free(write);
+    }
     for (size_t index = 0; index < state->count; ++index)
         free(state->slots[index].directory_entry);
     free(state->slots);
@@ -205,6 +215,7 @@ static WireProcess *ensure_wire_process(RuntimeContext *runtime, GuestProcess *p
         if (*slot) {
             (*slot)->runtime = runtime;
             (*slot)->process = process;
+            (*slot)->process_id = processes_guest_process_id(process);
         }
     }
     return *slot;
@@ -601,6 +612,129 @@ RuntimeStatus wire_deliver_iosb(WireFrame *frame, const AsyncRegistration *regis
     AsyncOperation operation = {.process_id = wire_pid(frame), .registration = *registration};
     write_iosb(context, &operation, &result);
     return RUNTIME_STATUS_OK;
+}
+
+static AsyncDeliveryOps wire_async_callbacks(RuntimeContext *runtime, uint32_t process_id, void **out_context)
+{
+    lock_handles();
+    const WireProcess *state = wire_processes;
+    while (state && (state->runtime != runtime || state->process_id != process_id))
+        state = state->next;
+    AsyncDeliveryOps callbacks = state ? state->delivery : (AsyncDeliveryOps){0};
+    *out_context = state ? state->delivery_context : NULL;
+    unlock_handles();
+    return callbacks;
+}
+
+static WirePipeWrite *take_pipe_write(RuntimeContext *runtime, uint32_t process_id, AsyncOperationId id)
+{
+    WirePipeWrite *write = NULL;
+    lock_handles();
+    WireProcess *state = wire_processes;
+    while (state && (state->runtime != runtime || state->process_id != process_id))
+        state = state->next;
+    if (state) {
+        WirePipeWrite **slot = &state->pipe_writes;
+        while (*slot && (*slot)->id != id)
+            slot = &(*slot)->next;
+        if (*slot) {
+            write = *slot;
+            *slot = write->next;
+        }
+    }
+    unlock_handles();
+    return write;
+}
+
+WirePipeWrite *wire_take_pipe_write(WireFrame *frame, AsyncOperationId id)
+{
+    return take_pipe_write(frame->connection->runtime, wire_pid(frame), id);
+}
+
+void wire_keep_pipe_write(WireFrame *frame, AsyncOperationId id, WirePipeWrite *write)
+{
+    RuntimeContext *runtime = frame->connection->runtime;
+    uint32_t process_id = wire_pid(frame);
+    lock_handles();
+    WireProcess *state = *process_slot(frame->connection->process);
+    if (state) {
+        write->id = id;
+        write->next = state->pipe_writes;
+        state->pipe_writes = write;
+    }
+    unlock_handles();
+    if (!state) {
+        free(write);
+        return;
+    }
+    AsyncResult result;
+    if (async_queue_get_result(async_io_runtime_queue(runtime), process_id, id, &result) == RUNTIME_STATUS_NOT_FOUND)
+        free(take_pipe_write(runtime, process_id, id));
+}
+
+static void write_async_iosb(void *runtime, const AsyncOperation *operation, const AsyncResult *result)
+{
+    free(take_pipe_write(runtime, operation->process_id, operation->id));
+    void *context;
+    AsyncDeliveryOps callbacks = wire_async_callbacks(runtime, operation->process_id, &context);
+    if (callbacks.write_iosb)
+        callbacks.write_iosb(context, operation, result);
+}
+
+static void reset_async_event(void *runtime, const AsyncOperation *operation)
+{
+    void *context;
+    AsyncDeliveryOps callbacks = wire_async_callbacks(runtime, operation->process_id, &context);
+    if (callbacks.reset_event)
+        callbacks.reset_event(context, operation);
+}
+
+static void signal_async_event(void *runtime, const AsyncOperation *operation)
+{
+    void *context;
+    AsyncDeliveryOps callbacks = wire_async_callbacks(runtime, operation->process_id, &context);
+    if (callbacks.signal_event)
+        callbacks.signal_event(context, operation);
+}
+
+static void queue_async_user_apc(void *runtime, const AsyncOperation *operation, const AsyncResult *result)
+{
+    void *context;
+    AsyncDeliveryOps callbacks = wire_async_callbacks(runtime, operation->process_id, &context);
+    if (callbacks.queue_user_apc)
+        callbacks.queue_user_apc(context, operation, result);
+}
+
+static void wake_async_select(void *runtime, const AsyncOperation *operation)
+{
+    RuntimeStatus status = wine_bridge_fd_wake_async(runtime, operation);
+    if (status != RUNTIME_STATUS_OK && status != RUNTIME_STATUS_NOT_FOUND && status != RUNTIME_STATUS_PERMISSION_DENIED)
+        (void)logging_write(runtime, "wine_bridge: failed to queue wire async APC");
+    void *context;
+    AsyncDeliveryOps callbacks = wire_async_callbacks(runtime, operation->process_id, &context);
+    if (callbacks.wake_system_apc)
+        callbacks.wake_system_apc(context, operation);
+}
+
+RuntimeStatus wire_submit_async(WireFrame *frame, const AsyncRegistration *registration, AsyncSubmission *out)
+{
+    static const AsyncDeliveryOps delivery = {
+        .write_iosb = write_async_iosb,
+        .reset_event = reset_async_event,
+        .signal_event = signal_async_event,
+        .queue_user_apc = queue_async_user_apc,
+        .wake_system_apc = wake_async_select
+    };
+    RuntimeContext *runtime = frame->connection->runtime;
+    uint32_t process_id = wire_pid(frame);
+    void *context;
+    AsyncDeliveryOps callbacks = wire_async_callbacks(runtime, process_id, &context);
+    if ((registration->iosb && !callbacks.write_iosb) ||
+        (registration->event && (!callbacks.reset_event || !callbacks.signal_event)) ||
+        (registration->apc && !callbacks.queue_user_apc) ||
+        !registration->thread_id || !registration->user)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    return async_queue_register(async_io_runtime_queue(runtime), process_id, registration, &delivery, runtime, out);
 }
 
 WineBridgeNtStatus wire_status(RuntimeStatus status)
