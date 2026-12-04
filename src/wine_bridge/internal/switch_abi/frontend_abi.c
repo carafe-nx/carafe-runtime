@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,6 +7,8 @@
 #include <unistd.h>
 
 #include <switch/arm/thread_context.h>
+#include <switch/kernel/svc.h>
+#include <switch/result.h>
 
 #include <ntstatus.h>
 #define WIN32_NO_STATUS
@@ -17,6 +20,7 @@
 
 #include "file_system.h"
 #include "logging.h"
+#include "registry.h"
 #include "../wine_bridge_internal.h"
 
 #undef far
@@ -26,7 +30,8 @@ extern unixlib_handle_t wine_nx_get_ntdll_unixlib_handle(void);
 extern void wine_nx_init_paths(void);
 extern void __wine_syscall_dispatcher(void);
 extern NTSTATUS WINAPI wine_nx_pe_unix_call_dispatcher(unixlib_handle_t handle, unsigned int code, void *arguments);
-extern void wine_nx_start_user_shared_data_clock(void);
+extern int carafe_wine_start_user_shared_data_clock(void);
+extern int carafe_wine_stop_user_shared_data_clock(void);
 extern void wine_nx_load_apiset_dll(void);
 extern NTSTATUS wine_nx_prepare_arm64ec_ntdll(HMODULE module);
 extern NTSTATUS wine_nx_init_wow64_peb(RTL_USER_PROCESS_PARAMETERS *parameters, void *module);
@@ -54,8 +59,9 @@ extern NTSTATUS (WINAPI *wine_nx_unix_call_dispatcher_ptr)(unixlib_handle_t, uns
 
 static const char sd_prefix[] = "sdmc:/switch/wine/drive_c/";
 static const char romfs_prefix[] = "romfs:/switch/wine/drive_c/";
-static const char log_directory[] = "sdmc:/switch/wine/logs";
-static const char live_log[] = "sdmc:/switch/wine/logs/autorun_runtime.log";
+static const char title_directory[] = "sdmc:/switch/carafe";
+static const char standalone_log_directory[] = "sdmc:/switch/wine/logs";
+static const char runtime_log_name[] = "autorun_runtime.log";
 
 enum { PE_COMMAND_CAPACITY = 32767, PE_NT_PREFIX_LENGTH = 4, RUNTIME_DIRECTORY_PERMISSIONS = 0777 };
 
@@ -113,6 +119,61 @@ static NTSTATUS read_guest_machine(const char *path, GuestMachine *machine, Gues
     return STATUS_SUCCESS;
 }
 
+static RuntimeStatus read_bundled_hive(void *context, const char *scope, const char *name,
+                                       const void **out_data, size_t *out_size)
+{
+    (void)context;
+    (void)scope;
+    char path[FILE_SYSTEM_PATH_CAPACITY];
+    int length = snprintf(path, sizeof(path), "romfs:/switch/wine/horizon-dlls/%s", name);
+    if (length < 0 || (size_t)length >= sizeof(path))
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return errno == ENOENT ? RUNTIME_STATUS_NOT_FOUND : RUNTIME_STATUS_IO_ERROR;
+    struct stat information;
+    RuntimeStatus status = RUNTIME_STATUS_IO_ERROR;
+    void *data = NULL;
+    size_t size = 0;
+    if (!fstat(fileno(file), &information) && information.st_size > 0 &&
+        (uintmax_t)information.st_size <= SIZE_MAX) {
+        size = (size_t)information.st_size;
+        data = malloc(size);
+        status = !data ? RUNTIME_STATUS_OUT_OF_MEMORY :
+                 fread(data, 1, size, file) == size ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
+    }
+    if (fclose(file))
+        status = RUNTIME_STATUS_IO_ERROR;
+    if (status != RUNTIME_STATUS_OK) {
+        free(data);
+        return status;
+    }
+    *out_data = data;
+    *out_size = size;
+    return RUNTIME_STATUS_OK;
+}
+
+static void release_bundled_hive(void *context, const void *data, size_t size)
+{
+    (void)context;
+    (void)size;
+    free((void *)data);
+}
+
+static RuntimeStatus bind_root_registry(RuntimeContext *runtime, GuestProcess *guest)
+{
+    const RegistryStoreOptions options = {.persistence = {
+        .read = read_bundled_hive, .release = release_bundled_hive
+    }};
+    RegistryStore *store;
+    RuntimeStatus status = registry_store_create(&options, &store);
+    if (status == RUNTIME_STATUS_OK) {
+        status = registry_bind_guest(runtime, guest, store);
+        registry_store_release(store);
+    }
+    return status;
+}
+
 static RuntimeStatus connect_root(RuntimeContext *runtime, GuestMachine machine, GuestObjectHandle *process,
                                   GuestObjectHandle *thread, WineBridgeConnection **connection)
 {
@@ -125,7 +186,9 @@ static RuntimeStatus connect_root(RuntimeContext *runtime, GuestMachine machine,
     status = processes_guest_process_reference(runtime, process->id, process->handle, &guest, &reference);
     if (status != RUNTIME_STATUS_OK)
         return status;
-    status = wine_bridge_bind_process(runtime, guest, NULL, NULL);
+    status = bind_root_registry(runtime, guest);
+    if (status == RUNTIME_STATUS_OK)
+        status = wine_bridge_bind_process(runtime, guest, NULL, NULL);
     server_object_release(reference);
     if (status != RUNTIME_STATUS_OK)
         return status;
@@ -779,7 +842,11 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
     if (status != RUNTIME_STATUS_OK)
         return status;
     get_teb_data(thread)->syscall_table = KeServiceDescriptorTable;
-    wine_nx_start_user_shared_data_clock();
+    int clock_error = carafe_wine_start_user_shared_data_clock();
+    if (clock_error) {
+        horizon_trace("[BOOT] shared data clock start: %d", clock_error);
+        return clock_error == ENOMEM || clock_error == EAGAIN ? RUNTIME_STATUS_OUT_OF_MEMORY : RUNTIME_STATUS_IO_ERROR;
+    }
     if (mode == GUEST_EXECUTION_WOW64_X86) {
         nt_status = prepare_wow64(teb, &nt_name);
     } else if (mode == GUEST_EXECUTION_ARM64EC_X64) {
@@ -816,16 +883,45 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
     signal_start_thread(main_image_info.TransferAddress, teb->Peb, teb);
 }
 
+static bool ensure_directory(const char *path)
+{
+    return mkdir(path, RUNTIME_DIRECTORY_PERMISSIONS) == 0 || errno == EEXIST;
+}
+
+static RuntimeStatus open_runtime_log(RuntimeContext *runtime)
+{
+    static const char *const directories[] = {
+        "sdmc:/switch", "sdmc:/switch/wine", "sdmc:/switch/wine/drive_c"
+    };
+    for (size_t index = 0; index < ARRAY_SIZE(directories); ++index)
+        if (!ensure_directory(directories[index]))
+            return RUNTIME_STATUS_IO_ERROR;
+
+    uint64_t program_id = 0;
+    char directory[FILE_SYSTEM_PATH_CAPACITY];
+    if (R_SUCCEEDED(svcGetInfo(&program_id, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)) && program_id) {
+        int length = snprintf(directory, sizeof(directory), "%s/%016" PRIx64, title_directory, program_id);
+        if (length < 0 || (size_t)length > sizeof(directory) - sizeof("/logs"))
+            return RUNTIME_STATUS_LIMIT_REACHED;
+        if (!ensure_directory(title_directory) || !ensure_directory(directory))
+            return RUNTIME_STATUS_IO_ERROR;
+        memcpy(directory + length, "/logs", sizeof("/logs"));
+    } else {
+        memcpy(directory, standalone_log_directory, sizeof(standalone_log_directory));
+    }
+    if (!ensure_directory(directory))
+        return RUNTIME_STATUS_IO_ERROR;
+    char path[FILE_SYSTEM_PATH_CAPACITY];
+    int length = snprintf(path, sizeof(path), "%s/%s", directory, runtime_log_name);
+    if (length < 0 || (size_t)length >= sizeof(path))
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    return logging_open(runtime, path, 0);
+}
+
 static RuntimeStatus run_frontend(void *context, const WineFrontendLaunch *launch)
 {
     (void)context;
-    static const char *const directories[] = {
-        "sdmc:/switch", "sdmc:/switch/wine", "sdmc:/switch/wine/drive_c", log_directory
-    };
-    for (size_t index = 0; index < ARRAY_SIZE(directories); ++index)
-        if (mkdir(directories[index], RUNTIME_DIRECTORY_PERMISSIONS) != 0 && errno != EEXIST)
-            return RUNTIME_STATUS_IO_ERROR;
-    RuntimeStatus status = logging_open(launch->runtime, live_log, 0);
+    RuntimeStatus status = open_runtime_log(launch->runtime);
     if (status != RUNTIME_STATUS_OK)
         return status;
     if (!launch->argc || !launch->argv[0][0]) {
@@ -846,6 +942,12 @@ static RuntimeStatus run_frontend(void *context, const WineFrontendLaunch *launc
     status = connect_root(launch->runtime, machine, &process, &thread, &connection);
     if (status == RUNTIME_STATUS_OK)
         status = launch_wine(launch, path, machine, mode);
+    int clock_error = carafe_wine_stop_user_shared_data_clock();
+    if (clock_error) {
+        horizon_trace("[BOOT] shared data clock stop: %d", clock_error);
+        if (status == RUNTIME_STATUS_OK)
+            status = RUNTIME_STATUS_IO_ERROR;
+    }
     if (wine_nx_fex_active) {
         wine_nx_fex_active = 0;
         wine_nx_fex_exception_detach();

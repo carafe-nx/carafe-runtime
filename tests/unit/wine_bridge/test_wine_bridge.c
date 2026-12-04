@@ -857,6 +857,7 @@ enum {
     PROTOCOL_COMMIT_MAPPING_RANGE = 73,
     PROTOCOL_GET_MAPPING_FILENAME = 75,
     PROTOCOL_CREATE_KEY = 86,
+    PROTOCOL_GET_TOKEN_SID = 229,
     PROTOCOL_SET_VALUE = 91,
     PROTOCOL_QUERY_VALUE = 92,
     PROTOCOL_CREATE_TIMER = 100,
@@ -1633,6 +1634,24 @@ static void test_wire_registry(RuntimeContext *runtime, const TestGuest *guest)
     registry_store_release(store);
 
     WineBridgeConnection *connection = guest->connection;
+    uint32_t sid_reply[2];
+    uint8_t sid[28];
+    const uint8_t expected_sid[] = {
+        1, 5, 0, 0, 0, 0, 0, 5,
+        21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xe8, 0x03, 0, 0
+    };
+    const uint32_t process_token[] = {UINT32_C(0xfffffffc), 1, 0};
+    const uint32_t effective_token[] = {UINT32_C(0xfffffffa), 1, 0};
+    const uint32_t invalid_token[] = {UINT32_C(0xfffffffb), 1, 0};
+    expect_raw(connection, PROTOCOL_GET_TOKEN_SID, process_token, 3, NULL, 0, sid_reply, 2, NULL, 0,
+               WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL, 0);
+    CHECK(sid_reply[0] == sizeof(sid));
+    expect_raw(connection, PROTOCOL_GET_TOKEN_SID, effective_token, 3, NULL, 0, sid_reply, 2, sid, sizeof(sid),
+               NT_SUCCESS, sizeof(sid));
+    CHECK(sid_reply[0] == sizeof(sid) && !memcmp(sid, expected_sid, sizeof(sid)));
+    expect_raw(connection, PROTOCOL_GET_TOKEN_SID, invalid_token, 3, NULL, 0, sid_reply, 2, sid, sizeof(sid),
+               NT_INVALID_HANDLE, 0);
+
     uint8_t attributes[128];
     WineBridgeBytes key_name = make_attributes(attributes, sizeof(attributes), 0, 0, "\\Registry\\Machine\\Wire");
     const uint32_t create[] = {3, REGISTRY_KEY_VOLATILE, 0};

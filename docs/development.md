@@ -40,7 +40,9 @@ The build preserves full compatibility with `carafe` and `carafe-lab`:
 
 With Wine Unix enabled, the Switch runtime takes the executable and arguments from the loader
 or `romfs:/carafe/carafe.json`. A standalone launch can also use `carafe.json` in its working
-directory. The startup path writes its runtime log to `sdmc:/switch/wine/logs/autorun_runtime.log`.
+directory. The startup path writes its runtime log to
+`sdmc:/switch/carafe/<title-id>/logs/autorun_runtime.log` when Horizon reports a title ID.
+Without a title ID it uses `sdmc:/switch/wine/logs/autorun_runtime.log`.
 The Switch CMake build writes `wine-nx-runtime.map` alongside its ELF in the build volume.
 
 ## Testing strategy

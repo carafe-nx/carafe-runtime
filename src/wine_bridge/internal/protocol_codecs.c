@@ -96,6 +96,7 @@ static const WireLayout wire_layouts[] = {
     [WIRE_SET_KEY_VALUE] = {sizeof(WireSetKeyValueRequest), sizeof(WireSetKeyValueReply), wine_wire_objects},
     [WIRE_GET_KEY_VALUE] = {sizeof(WireGetKeyValueRequest), sizeof(WireGetKeyValueReply), wine_wire_objects},
     [WIRE_DELETE_KEY_VALUE] = {sizeof(WireDeleteKeyValueRequest), sizeof(WireDeleteKeyValueReply), wine_wire_objects},
+    [WIRE_GET_TOKEN_SID] = {sizeof(WireGetTokenSidRequest), sizeof(WireGetTokenSidReply), wine_wire_objects},
     [WIRE_CREATE_TIMER] = {sizeof(WireCreateTimerRequest), sizeof(WireCreateTimerReply), wine_wire_objects},
     [WIRE_OPEN_TIMER] = {sizeof(WireOpenTimerRequest), sizeof(WireOpenTimerReply), wine_wire_objects},
     [WIRE_SET_TIMER] = {sizeof(WireSetTimerRequest), sizeof(WireSetTimerReply), wine_wire_objects},

@@ -36,6 +36,10 @@ enum {
 #define WIRE_STATUS_KERNEL_APC UINT32_C(0x00000100)
 #define WIRE_STATUS_THREAD_TERMINATING UINT32_C(0xc000004b)
 #define WIRE_STATUS_OBJECT_NAME_NOT_FOUND UINT32_C(0xc0000034)
+#define WIRE_CURRENT_PROCESS_TOKEN (UINT32_MAX - UINT32_C(3))
+#define WIRE_CURRENT_EFFECTIVE_TOKEN (UINT32_MAX - UINT32_C(5))
+
+enum { WIRE_TOKEN_USER = 1 };
 
 typedef struct WireAsyncApcCall {
     uint32_t type;
@@ -740,6 +744,25 @@ static WineBridgeNtStatus registry_operation(WireFrame *frame, uint32_t cookie, 
     return answer;
 }
 
+static WineBridgeNtStatus local_user_token_sid(WireFrame *frame)
+{
+    const WireGetTokenSidRequest *request = &frame->input.get_token_sid;
+    if (frame->data.size)
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    if (request->handle != WIRE_CURRENT_PROCESS_TOKEN && request->handle != WIRE_CURRENT_EFFECTIVE_TOKEN)
+        return WINE_BRIDGE_STATUS_INVALID_HANDLE;
+    if (request->which_sid != WIRE_TOKEN_USER)
+        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
+    size_t size;
+    const uint8_t *sid = registry_local_user_sid(&size);
+    frame->output.get_token_sid.sid_length = (uint32_t)size;
+    if (frame->reply->capacity < size)
+        return WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL;
+    memcpy(frame->reply->data, sid, size);
+    frame->reply->size = size;
+    return WINE_BRIDGE_STATUS_SUCCESS;
+}
+
 static WineBridgeNtStatus registry_request(WireFrame *frame)
 {
     switch (frame->header->opcode) {
@@ -786,6 +809,8 @@ WineBridgeNtStatus wine_wire_objects(WireFrame *frame)
 {
     uint32_t opcode = frame->header->opcode;
     switch (opcode) {
+    case WIRE_GET_TOKEN_SID:
+        return local_user_token_sid(frame);
     case WIRE_NEW_THREAD:
         return new_thread(frame);
     case WIRE_SELECT:

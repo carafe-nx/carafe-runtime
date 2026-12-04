@@ -16,6 +16,9 @@ typedef uint64_t RegistryKey;
 
 enum { REGISTRY_ABSOLUTE_PATH = 0 };
 
+/* Returns the borrowed binary SID of the runtime's local registry user and its byte size. */
+const uint8_t *registry_local_user_sid(size_t *out_size);
+
 typedef enum RegistryEncoding {
     REGISTRY_UTF8 = 0,
     REGISTRY_UTF16 = 1

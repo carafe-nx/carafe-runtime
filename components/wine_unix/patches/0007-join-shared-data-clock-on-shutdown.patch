@@ -1,0 +1,87 @@
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -5546,18 +5546,30 @@
+     __atomic_store_n( &data->TickCountQuad, tick_count, __ATOMIC_RELEASE );
+ }
+ 
++#ifdef CARAFE_WINE_RUNTIME
++static pthread_t usd_clock;
++static BOOL usd_clock_started;
++static BOOL usd_clock_running;
++#endif
++
+ static void *usd_clock_thread( void *arg )
+ {
++#ifndef CARAFE_WINE_RUNTIME
+     extern volatile int wine_nx_quit_requested __attribute__((weak));
+     extern void wine_nx_quit_point( void ) __attribute__((weak));
+ 
++#endif
+     (void)arg;
+     for (;;)
+     {
+         usleep( 1000 );
++#ifdef CARAFE_WINE_RUNTIME
++        if (!__atomic_load_n( &usd_clock_running, __ATOMIC_ACQUIRE )) break;
++#else
+         /* This writes the guest's shared data page every tick, so it has to
+          * stop before that memory is taken apart. */
+         if (&wine_nx_quit_requested && wine_nx_quit_requested && &wine_nx_quit_point) wine_nx_quit_point();
++#endif
+         usd_update_time();
+     }
+     return NULL;
+@@ -5570,11 +5582,21 @@
+  * Horizon server does not, so GetTickCount, GetTickCount64 and
+  * QueryInterruptTime read zero forever without this thread.
+  */
++#ifdef CARAFE_WINE_RUNTIME
++int carafe_wine_start_user_shared_data_clock(void)
++#else
+ void wine_nx_start_user_shared_data_clock(void)
++#endif
+ {
+     KUSER_SHARED_DATA *data = (KUSER_SHARED_DATA *)user_shared_data;
+     SYSTEM_BASIC_INFORMATION info;
++#ifdef CARAFE_WINE_RUNTIME
++    int error;
++
++    if (usd_clock_started) return EBUSY;
++#else
+     pthread_t thread;
++#endif
+ 
+     virtual_get_system_info( &info, FALSE );
+     data->TickCountMultiplier   = 1 << 24;
+@@ -5586,9 +5608,30 @@
+     data->NativeProcessorArchitecture = PROCESSOR_ARCHITECTURE_ARM64;
+     init_shared_data_cpuinfo( data );
+     usd_update_time();
++#ifdef CARAFE_WINE_RUNTIME
++    __atomic_store_n( &usd_clock_running, TRUE, __ATOMIC_RELEASE );
++    error = pthread_create( &usd_clock, NULL, usd_clock_thread, NULL );
++    usd_clock_started = !error;
++    if (error) __atomic_store_n( &usd_clock_running, FALSE, __ATOMIC_RELEASE );
++    return error;
++#else
+     if (pthread_create( &thread, NULL, usd_clock_thread, NULL ))
+         ERR( "failed to start the shared user data clock\n" );
+-}
++#endif
++}
++
++#ifdef CARAFE_WINE_RUNTIME
++int carafe_wine_stop_user_shared_data_clock(void)
++{
++    int error;
++
++    if (!usd_clock_started) return 0;
++    __atomic_store_n( &usd_clock_running, FALSE, __ATOMIC_RELEASE );
++    error = pthread_join( usd_clock, NULL );
++    if (!error) usd_clock_started = FALSE;
++    return error;
++}
++#endif
+ #endif
+ 
+ /***********************************************************************

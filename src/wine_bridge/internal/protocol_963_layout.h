@@ -78,6 +78,7 @@ enum {
     WIRE_EMPTY_CLIPBOARD = 210,
     WIRE_SET_CLIPBOARD_DATA = 211,
     WIRE_GET_CLIPBOARD_DATA = 212,
+    WIRE_GET_TOKEN_SID = 229,
     WIRE_CREATE_COMPLETION = 264,
     WIRE_ADD_COMPLETION = 266,
     WIRE_REMOVE_COMPLETION = 267,
@@ -93,6 +94,21 @@ typedef struct WireRatio {
     uint16_t num;
     uint16_t den;
 } WireRatio;
+
+typedef struct WireGetTokenSidRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint32_t which_sid;
+    uint32_t padding;
+} WireGetTokenSidRequest;
+_Static_assert(sizeof(WireGetTokenSidRequest) == 24, "get_token_sid_request wire size");
+
+typedef struct WireGetTokenSidReply {
+    WineBridgeReplyHeader header;
+    uint32_t sid_length;
+    uint32_t padding;
+} WireGetTokenSidReply;
+_Static_assert(sizeof(WireGetTokenSidReply) == 16, "get_token_sid_reply wire size");
 
 typedef struct WireRectangle {
     int32_t left;
@@ -1395,6 +1411,7 @@ typedef union WireFixedRequest {
     WireSetKeyValueRequest set_key_value;
     WireGetKeyValueRequest get_key_value;
     WireDeleteKeyValueRequest delete_key_value;
+    WireGetTokenSidRequest get_token_sid;
     WireCreateTimerRequest create_timer;
     WireOpenTimerRequest open_timer;
     WireSetTimerRequest set_timer;
@@ -1481,6 +1498,7 @@ typedef union WireFixedReply {
     WireSetKeyValueReply set_key_value;
     WireGetKeyValueReply get_key_value;
     WireDeleteKeyValueReply delete_key_value;
+    WireGetTokenSidReply get_token_sid;
     WireCreateTimerReply create_timer;
     WireOpenTimerReply open_timer;
     WireSetTimerReply set_timer;

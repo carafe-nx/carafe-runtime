@@ -129,6 +129,17 @@ static RuntimeStatus make_base_path(RegistryStore *store, const char *path, cons
     return status;
 }
 
+const uint8_t *registry_local_user_sid(size_t *out_size)
+{
+    static const uint8_t local_user_sid[] = {
+        1, 5, 0, 0, 0, 0, 0, 5,
+        21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xe8, 0x03, 0, 0
+    };
+    if (out_size)
+        *out_size = sizeof(local_user_sid);
+    return local_user_sid;
+}
+
 static RuntimeStatus load_base_hives(RegistryStore *store)
 {
     RegistryNode *machine;
