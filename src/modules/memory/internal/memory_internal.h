@@ -1,0 +1,115 @@
+#ifndef CARAFE_MEMORY_INTERNAL_H
+#define CARAFE_MEMORY_INTERNAL_H
+
+#include <stdbool.h>
+
+#include "memory.h"
+#include "runtime.h"
+
+typedef struct RuntimeMemoryState RuntimeMemoryState;
+typedef struct MemoryAllocationRegion MemoryAllocationRegion;
+
+enum { MEMORY_KERNEL_RANGE_COUNT = 3 };
+
+typedef struct MemoryAddressRange {
+    uint64_t start;
+    uint64_t end;
+} MemoryAddressRange;
+
+typedef struct MemoryPlatformBacking {
+    int descriptor;
+    void *source;
+    uint64_t anchor;
+    void *reservation;
+    bool needs_cleanup;
+} MemoryPlatformBacking;
+
+struct GuestMemoryContext {
+    RuntimeMemoryState *state;
+    GuestMemoryContext *next;
+    GuestProcess *process;
+    HandleTable *handles;
+    uint64_t id;
+    uint64_t wow64_address_limit;
+    bool exiting;
+};
+
+struct MemoryAllocationRegion {
+    MemoryAllocationRegion *previous;
+    MemoryAllocationRegion *next;
+    GuestMemoryContext *owner;
+    MemoryView view;
+    MemoryProtection protection;
+    SectionObject *section;
+    void *alias;
+    void *reservation;
+    void *source;
+    bool section_view;
+    bool alias_mapped;
+    bool backing_charged;
+    bool source_mapped;
+};
+
+struct SectionObject {
+    RuntimeMemoryState *state;
+    size_t references;
+    size_t size;
+    MemoryProtection maximum_protection;
+    bool file_backed;
+    bool backing_ready;
+    void *file;
+    MemoryPlatformBacking anonymous;
+};
+
+struct RuntimeMemoryState {
+    RuntimeMemoryState *next;
+    RuntimeContext *runtime;
+    GuestMemoryContext root;
+    GuestMemoryContext *children;
+    uint64_t next_context_id;
+    uint64_t native_minimum_address;
+    MemoryAddressRange address_range;
+    MemoryAddressRange excluded_ranges[MEMORY_KERNEL_RANGE_COUNT];
+    void *low_window_reservation;
+    MemoryAllocationRegion regions;
+    MemoryNativeHeapStats heap;
+    MemorySectionBackingOps file_operations;
+    void *file_context;
+    size_t sections;
+};
+
+void memory_lock(void);
+void memory_unlock(void);
+RuntimeMemoryState *memory_find_state_locked(RuntimeContext *runtime);
+RuntimeStatus memory_start(RuntimeContext *runtime);
+void memory_stop(RuntimeContext *runtime);
+void memory_report_cleanup(RuntimeStatus status);
+RuntimeStatus memory_allocate_native(RuntimeContext *runtime, size_t size, size_t alignment, void **out_address);
+RuntimeStatus memory_release_native(RuntimeContext *runtime, void *address, size_t size);
+
+bool memory_round_size(size_t size, size_t *rounded);
+bool memory_valid_protection(MemoryProtection protection);
+RuntimeStatus memory_claim_region(GuestMemoryContext *context, const MemoryPlacement *placement,
+                                  uint64_t minimum_address, size_t size, MemoryAllocationRegion **out_region);
+RuntimeStatus memory_drop_region(MemoryAllocationRegion *region);
+MemoryAllocationRegion *memory_find_region(GuestMemoryContext *context, uint64_t address);
+RuntimeStatus memory_section_release_locked(SectionObject *section);
+RuntimeStatus memory_section_detach(MemoryAllocationRegion *region);
+
+bool memory_heap_can_charge(const RuntimeMemoryState *state, size_t size);
+void memory_heap_charge(RuntimeMemoryState *state, size_t size);
+void memory_heap_uncharge(RuntimeMemoryState *state, size_t size);
+RuntimeStatus memory_low_window_open(RuntimeMemoryState *state);
+void memory_low_window_close(RuntimeMemoryState *state);
+
+RuntimeStatus memory_platform_reserve(MemoryAllocationRegion *region, bool top_down, uint64_t *out_resume);
+RuntimeStatus memory_platform_release(MemoryAllocationRegion *region);
+RuntimeStatus memory_platform_protect(MemoryAllocationRegion *region, MemoryProtection protection);
+RuntimeStatus memory_platform_backing_create(SectionObject *section);
+RuntimeStatus memory_platform_backing_destroy(SectionObject *section);
+RuntimeStatus memory_platform_alias_map(MemoryAllocationRegion *region, size_t offset, MemoryProtection protection);
+RuntimeStatus memory_platform_alias_unmap(MemoryAllocationRegion *region);
+
+RuntimeStatus memory_register_server(ServerBus *bus);
+
+#endif
