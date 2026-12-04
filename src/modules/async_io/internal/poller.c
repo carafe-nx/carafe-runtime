@@ -132,6 +132,7 @@ static PendingAsyncOperation *dispatch_endpoint(AsyncQueue *queue, AsyncEndpoint
         if (result.status == ASYNC_STATUS_ALERTED) {
             pending->state = ASYNC_OPERATION_READY;
             pending->result = result;
+            atomic_fetch_add_explicit(&queue->ready_count, 1, memory_order_relaxed);
             if (pending->delivery.wake_system_apc) {
                 ++pending->wake_count;
                 return pending;

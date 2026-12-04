@@ -187,13 +187,16 @@ static void test_pending_retry_and_apc_order(void)
     CHECK(first.id && second.id > first.id);
     CHECK(first.result.status == ASYNC_STATUS_PENDING && second.result.status == ASYNC_STATUS_PENDING);
     CHECK(strcmp(observer.trace, "ESE") == 0);
+    CHECK(!async_io_any_ready(queue));
 
     CHECK(async_poller_notify(poller, endpoint_id, ASYNC_READ) == RUNTIME_STATUS_OK);
+    CHECK(async_io_any_ready(queue) && async_io_any_ready(queue));
     AsyncOperation operation;
     AsyncResult result;
     CHECK(async_queue_take_ready(queue, SECOND_PID, FIRST_THREAD, &operation, &result) == RUNTIME_STATUS_NOT_FOUND);
     CHECK(async_queue_take_ready(queue, FIRST_PID, SECOND_THREAD, &operation, &result) == RUNTIME_STATUS_NOT_FOUND);
     CHECK(take_ready(queue, FIRST_PID, FIRST_THREAD).id == first.id);
+    CHECK(!async_io_any_ready(queue));
     CHECK(async_poller_notify(poller, endpoint_id, ASYNC_READ) == RUNTIME_STATUS_OK);
     CHECK(async_queue_take_ready(queue, FIRST_PID, FIRST_THREAD, &operation, &result) == RUNTIME_STATUS_NOT_FOUND);
     CHECK(strcmp(observer.trace, "ESERW") == 0);
@@ -516,7 +519,7 @@ static void test_reentrant_cancel_from_wake(void)
     CHECK(async_queue_register(queue, FIRST_PID, &registration, &delivery, &completion, &submission) ==
           RUNTIME_STATUS_OK);
     CHECK(async_poller_notify(poller, endpoint, ASYNC_READ) == RUNTIME_STATUS_OK);
-    CHECK(completion.calls == 1);
+    CHECK(completion.calls == 1 && !async_io_any_ready(queue));
     async_queue_destroy(queue);
 }
 

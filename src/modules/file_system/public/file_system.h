@@ -99,6 +99,13 @@ typedef struct FileSystemInfo {
     bool directory;
 } FileSystemInfo;
 
+struct stat;
+
+/* Reads metadata from an existing regular-file descriptor owned by the guest.
+ * The backing path is borrowed. Returns NAME_NOT_FOUND if no descriptor matches. */
+FileSystemStatus file_system_stat_open_file(RuntimeContext *runtime, GuestProcess *process,
+                                            const char *path, struct stat *out_info);
+
 typedef struct FileSystemDirectoryEntry {
     FileSystemInfo info;
     uint16_t name_length;

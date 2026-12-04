@@ -96,6 +96,9 @@ RuntimeStatus async_queue_create(AsyncQueue **out_queue);
 void async_queue_destroy(AsyncQueue *queue);
 AsyncPoller *async_queue_poller(AsyncQueue *queue);
 
+/* Checks whether any retry APC is ready without claiming it. NULL is not ready. */
+bool async_io_any_ready(const AsyncQueue *queue);
+
 /* Registers one operation in the given PID. The out ID is zero for a terminal result.
  * Delivery callbacks for supplied IOSB, event and APC tokens are required.
  */

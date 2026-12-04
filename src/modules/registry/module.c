@@ -100,6 +100,19 @@ static void release_binding(RegistryGuestBinding *guest)
     free(guest);
 }
 
+RuntimeStatus registry_flush_all(RuntimeContext *context, GuestProcess *process)
+{
+    if (!context)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    RegistryStore *store;
+    RuntimeStatus status = registry_acquire_guest(context, process, &store);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    status = registry_store_flush_all(store);
+    registry_store_release(store);
+    return status;
+}
+
 static void registry_process_exited(RuntimeContext *context, GuestProcess *process)
 {
     registry_mutex_lock(&runtimes_mutex);

@@ -368,6 +368,25 @@ static FileSystemStatus current_info(FileSystemState *state, FileSystemOpenFile 
     return result ? file_system_status_from_errno(errno) : FILE_SYSTEM_SUCCESS;
 }
 
+FileSystemStatus file_system_stat_open_file(RuntimeContext *runtime, GuestProcess *process,
+                                            const char *path, struct stat *out_info)
+{
+    if (!runtime || !path || !out_info)
+        return FILE_SYSTEM_INVALID_PARAMETER;
+    FileSystemState *state = file_system_lock_state(runtime);
+    if (!state)
+        return FILE_SYSTEM_INVALID_PARAMETER;
+    FileSystemStatus status = FILE_SYSTEM_NAME_NOT_FOUND;
+    for (FileSystemOpenFile *file = state->files; file; file = file->next) {
+        if (file->process == process && file->descriptor >= 0 && !strcmp(file->path, path)) {
+            status = current_info(state, file, out_info);
+            break;
+        }
+    }
+    file_system_unlock_state();
+    return status;
+}
+
 static FileSystemStatus query_path(FileSystemState *state, GuestProcess *process, const char *name,
                                    FileSystemInfo *output)
 {

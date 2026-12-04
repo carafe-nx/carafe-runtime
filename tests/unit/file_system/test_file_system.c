@@ -285,6 +285,8 @@ static void test_cache_and_mutation(Fixture *fixture)
     join_path(path, fixture->drive_c, "data.bin");
     struct stat disk_info;
     CHECK(!stat(path, &disk_info) && !disk_info.st_size);
+    CHECK(file_system_stat_open_file(fixture->runtime, NULL, path, &disk_info) == FILE_SYSTEM_SUCCESS);
+    CHECK(disk_info.st_size == GAME_FILE_SIZE);
     CHECK(execute(fixture, NULL, FILE_SYSTEM_OP_QUERY_PATH, query, FILE_SYSTEM_SUCCESS).value.info.size == GAME_FILE_SIZE);
     CHECK(execute(fixture, NULL, FILE_SYSTEM_OP_READ, read, FILE_SYSTEM_SUCCESS).io.information == GAME_FILE_SIZE);
     CHECK(!memcmp(buffer, "abcdEFGH", GAME_FILE_SIZE));
@@ -320,6 +322,8 @@ static void test_cache_and_mutation(Fixture *fixture)
     execute(fixture, NULL, FILE_SYSTEM_OP_QUERY_PATH, query, FILE_SYSTEM_SUCCESS);
     close_file(fixture, NULL, reader);
     execute(fixture, NULL, FILE_SYSTEM_OP_QUERY_PATH, query, FILE_SYSTEM_NAME_NOT_FOUND);
+    join_path(path, fixture->drive_c, "different.bin");
+    CHECK(file_system_stat_open_file(fixture->runtime, NULL, path, &disk_info) == FILE_SYSTEM_NAME_NOT_FOUND);
 }
 
 typedef struct TestDevice {

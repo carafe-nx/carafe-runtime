@@ -78,7 +78,7 @@ struct RegistryStore {
     RegistryMutex persistence_mutex;
     atomic_size_t references;
     RegistryNode *root;
-    RegistryNode *mounted_hives;
+    RegistryNode *hives;
     RegistrySlot *slots;
     size_t slot_capacity;
     uint32_t slot_count;
@@ -94,6 +94,7 @@ void registry_mutex_destroy(RegistryMutex *mutex);
 void registry_mutex_lock(RegistryMutex *mutex);
 void registry_mutex_unlock(RegistryMutex *mutex);
 RuntimeStatus registry_store_retain(RegistryStore *store);
+RuntimeStatus registry_store_flush_all(RegistryStore *store);
 
 RuntimeStatus registry_decode_name(RegistryName name, size_t limit, RegistryWide *wide, uint16_t **allocation);
 bool registry_wide_valid(RegistryWide text);

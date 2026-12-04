@@ -508,7 +508,8 @@ static void test_server_and_guest_isolation(void)
     MemoryHive hives[] = {
         {"first", "system.reg", NULL, NULL, 0},
         {"first", "extra.reg", mounted_hive, NULL, 0},
-        {"second", "system.reg", NULL, NULL, 0}
+        {"second", "system.reg", NULL, NULL, 0},
+        {"first", "user.reg", NULL, NULL, 0}
     };
     MemoryProvider provider = {.hives = hives, .hive_count = sizeof(hives) / sizeof(*hives)};
     RegistryStoreOptions first_options = options_for(&provider, "first");
@@ -581,6 +582,21 @@ static void test_server_and_guest_isolation(void)
     CHECK_OK(server_call(runtime, &first, REGISTRY_OPCODE_LOAD_KEY, request, output, sizeof(output), &size));
     memcpy(&header, output, sizeof(header));
     request.key = header.key.key;
+    RegistryKey mounted = request.key;
+    create_key(first_store, mounted, "ChangedMount", 0);
+    create_key(first_store, 0, "\\Registry\\Machine\\ChangedSystem", 0);
+    create_key(first_store, 0, "\\Registry\\User\\S-1-5-21-0-0-0-1000\\ChangedUser", 0);
+    CHECK_STATUS(registry_flush_all(runtime, &unbound), RUNTIME_STATUS_NOT_FOUND);
+    provider.fail_write = true;
+    unsigned int previous_writes = provider.write_count;
+    CHECK_STATUS(registry_flush_all(runtime, &first), RUNTIME_STATUS_IO_ERROR);
+    CHECK(provider.write_count == previous_writes + 3);
+    provider.fail_write = false;
+    CHECK_OK(registry_flush_all(runtime, &sibling));
+    CHECK(hives[0].snapshot && strstr(hives[0].snapshot, "ChangedSystem"));
+    CHECK(hives[1].snapshot && strstr(hives[1].snapshot, "ChangedMount"));
+    CHECK(hives[3].snapshot && strstr(hives[3].snapshot, "ChangedUser"));
+    CHECK(!hives[2].snapshot);
     CHECK_OK(server_call(runtime, &first, REGISTRY_OPCODE_UNLOAD_KEY, request, NULL, 0, &size));
     request.key = key;
 

@@ -66,6 +66,7 @@ struct AsyncQueue {
     PendingAsyncOperation **tail;
     PendingAsyncOperation *delivering;
     AsyncOperationId last_id;
+    atomic_size_t ready_count;
     size_t cleanup_waiters;
     bool closing;
 };

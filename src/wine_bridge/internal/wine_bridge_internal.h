@@ -55,13 +55,26 @@ struct WineBridgeConnection {
     void *queued_resolver_context;
     WineBridgeSessionOps session;
     void *session_context;
+    IoCompletionReservation *completion_reservation;
+    ServerHandle completion_port;
     uint32_t completion_wait_cookie;
     uint32_t async_apc_cookie;
     AsyncOperationId async_apc_operation;
     bool async_apc_completed;
+    int bootstrap_descriptor;
 };
 
 extern const WineBridgeProtocolCodec wine_bridge_protocol_963;
+RuntimeContext *wine_bridge_active_runtime(void);
+GuestProcess *wine_bridge_current_process(void);
+WineBridgeConnection *wine_bridge_current_connection(void);
+RuntimeStatus wine_bridge_bind_current_connection(WineBridgeConnection *connection);
+RuntimeStatus wine_bridge_set_bootstrap_descriptor(WineBridgeConnection *connection, int descriptor);
+int wine_bridge_take_bootstrap_descriptor(WineBridgeConnection *connection);
+void wine_bridge_bind_session(WineBridgeConnection *connection);
+void wine_bridge_release_completion(WineBridgeConnection *connection);
+RuntimeStatus wine_bridge_publish_desktop_locator(WineBridgeConnection *connection, ServerHandle desktop,
+                                                  WineBridgeDesktopLocator locator);
 void wine_bridge_fd_connect(WineBridgeConnection *connection);
 RuntimeStatus wine_bridge_fd_disconnect(WineBridgeConnection *connection);
 RuntimeStatus wine_bridge_fd_process_exit(GuestProcess *process);

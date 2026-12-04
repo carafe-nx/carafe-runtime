@@ -11,6 +11,10 @@ add_library(carafe_wine_bridge OBJECT
     internal/server_transport.c
     internal/static_unix_libs.c
 )
+if(CARAFE_SWITCH AND CARAFE_ENABLE_WINE_UNIX)
+    file(GLOB switch_abi_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/internal/switch_abi/*.c")
+    target_sources(carafe_wine_bridge PRIVATE ${switch_abi_sources})
+endif()
 target_compile_definitions(carafe_wine_bridge PRIVATE _POSIX_C_SOURCE=200809L)
 
 target_include_directories(carafe_wine_bridge PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/public")

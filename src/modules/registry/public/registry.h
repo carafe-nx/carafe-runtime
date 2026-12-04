@@ -140,6 +140,8 @@ RuntimeStatus registry_delete_value(RegistryStore *store, RegistryKey key, Regis
 RuntimeStatus registry_load_key(RegistryStore *store, RegistryKey parent, RegistryName path,
                                 const char *hive_name, RegistryKeyInfo *info);
 RuntimeStatus registry_flush_key(RegistryStore *store, RegistryKey key);
+/* Saves all dirty hives bound to this guest, returning the first persistence error. */
+RuntimeStatus registry_flush_all(RuntimeContext *context, GuestProcess *process);
 RuntimeStatus registry_unload_key(RegistryStore *store, RegistryKey key);
 
 typedef enum RegistryOpcode {

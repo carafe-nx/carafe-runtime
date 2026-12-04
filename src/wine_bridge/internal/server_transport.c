@@ -1,11 +1,48 @@
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "synchronization.h"
 #include "wine_bridge_internal.h"
 
 _Static_assert(sizeof(WineBridgeRequestHeader) == 12, "Wine protocol-963 request header size");
 _Static_assert(sizeof(WineBridgeReplyHeader) == 8, "Wine protocol-963 reply header size");
+
+static _Thread_local WineBridgeConnection *current_connection;
+
+WineBridgeConnection *wine_bridge_current_connection(void)
+{
+    WineBridgeConnection *connection = current_connection;
+    return connection && !atomic_load_explicit(&connection->exited, memory_order_acquire) ? connection : NULL;
+}
+
+RuntimeStatus wine_bridge_bind_current_connection(WineBridgeConnection *connection)
+{
+    if (connection && (connection->runtime != wine_bridge_active_runtime() ||
+                       atomic_load_explicit(&connection->exited, memory_order_acquire)))
+        return RUNTIME_STATUS_NOT_FOUND;
+    current_connection = connection;
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus wine_bridge_set_bootstrap_descriptor(WineBridgeConnection *connection, int descriptor)
+{
+    if (!connection || descriptor < 0)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (connection->bootstrap_descriptor >= 0)
+        return RUNTIME_STATUS_ALREADY_EXISTS;
+    connection->bootstrap_descriptor = descriptor;
+    return RUNTIME_STATUS_OK;
+}
+
+int wine_bridge_take_bootstrap_descriptor(WineBridgeConnection *connection)
+{
+    if (!connection)
+        return -1;
+    int descriptor = connection->bootstrap_descriptor;
+    connection->bootstrap_descriptor = -1;
+    return descriptor;
+}
 
 uint32_t wine_bridge_server_protocol_version(void)
 {
@@ -73,6 +110,7 @@ RuntimeStatus wine_bridge_connect(RuntimeContext *runtime, uint32_t caller_id, S
     }
     connection->runtime = runtime;
     connection->thread_id = thread_id;
+    connection->bootstrap_descriptor = -1;
     if (thread_id) {
         status = processes_guest_thread_synchronization(runtime, thread_id, &connection->synchronization_thread);
         if (status != RUNTIME_STATUS_OK) {
@@ -91,6 +129,7 @@ RuntimeStatus wine_bridge_connect(RuntimeContext *runtime, uint32_t caller_id, S
         return status == RUNTIME_STATUS_OK ? RUNTIME_STATUS_NOT_FOUND : status;
     }
     connection->root_guest = !process.parent_process_id;
+    wine_bridge_bind_session(connection);
     *out_connection = connection;
     return RUNTIME_STATUS_OK;
 }
@@ -99,8 +138,14 @@ RuntimeStatus wine_bridge_disconnect(WineBridgeConnection *connection)
 {
     if (!connection)
         return RUNTIME_STATUS_OK;
+    if (current_connection == connection)
+        current_connection = NULL;
     RuntimeStatus status = wine_bridge_fd_disconnect(connection);
     RuntimeStatus protocol_status = wine_bridge_protocol_disconnect(connection);
+    wine_bridge_release_completion(connection);
+    int bootstrap = wine_bridge_take_bootstrap_descriptor(connection);
+    if (bootstrap >= 0 && close(bootstrap) && status == RUNTIME_STATUS_OK)
+        status = RUNTIME_STATUS_IO_ERROR;
     server_object_release(connection->process_reference);
     free(connection);
     return status == RUNTIME_STATUS_OK ? protocol_status : status;
@@ -128,6 +173,7 @@ RuntimeStatus wine_bridge_set_session_ops(WineBridgeConnection *connection, cons
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     if (connection->completion_wait_cookie)
         return RUNTIME_STATUS_BUSY;
+    wine_bridge_release_completion(connection);
     connection->session = operations ? *operations : (WineBridgeSessionOps){0};
     connection->session_context = context;
     return RUNTIME_STATUS_OK;
@@ -284,6 +330,8 @@ RuntimeStatus wine_bridge_protocol_call(WineBridgeConnection *connection, const 
     output.size = 0;
     WineBridgeNtStatus status = codec->dispatch(connection, header, fixed, segments, segment_count,
                                                &output, codec->context);
+    if (connection->completion_reservation && !connection->completion_wait_cookie)
+        wine_bridge_release_completion(connection);
     if (output.size > header->reply_size)
         return RUNTIME_STATUS_INTERNAL_ERROR;
     *out_header = (WineBridgeReplyHeader){.status = status, .reply_size = (uint32_t)output.size};

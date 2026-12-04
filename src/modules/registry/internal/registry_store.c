@@ -123,6 +123,8 @@ static RuntimeStatus make_base_path(RegistryStore *store, const char *path, cons
             return RUNTIME_STATUS_OUT_OF_MEMORY;
         }
         (*node)->protected_key = true;
+        (*node)->next_mount = store->hives;
+        store->hives = *node;
     }
     return status;
 }
@@ -246,7 +248,7 @@ static bool hive_in_use(const RegistryStore *store, const char *name)
         same_hive_name(name, user_hive_name) || same_hive_name(name, default_user_hive_name)) {
         return true;
     }
-    for (const RegistryNode *node = store->mounted_hives; node; node = node->next_mount) {
+    for (const RegistryNode *node = store->hives; node; node = node->next_mount) {
         if (same_hive_name(name, node->hive_name)) {
             return true;
         }
@@ -286,8 +288,8 @@ static RuntimeStatus mount_hive(RegistryStore *store, RegistryKey parent, Regist
         registry_free_node(store, node);
         return status;
     }
-    node->next_mount = store->mounted_hives;
-    store->mounted_hives = node;
+    node->next_mount = store->hives;
+    store->hives = node;
     *info = (RegistryKeyInfo){node->id, node->flags, true};
     return RUNTIME_STATUS_OK;
 }
@@ -369,6 +371,21 @@ RuntimeStatus registry_flush_key(RegistryStore *store, RegistryKey key)
     return status;
 }
 
+RuntimeStatus registry_store_flush_all(RegistryStore *store)
+{
+    registry_mutex_lock(&store->persistence_mutex);
+    registry_mutex_lock(&store->tree_mutex);
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+    for (RegistryNode *hive = store->hives; hive; hive = hive->next_mount) {
+        RuntimeStatus saved = save_hive(store, hive);
+        if (status == RUNTIME_STATUS_OK)
+            status = saved;
+    }
+    registry_mutex_unlock(&store->tree_mutex);
+    registry_mutex_unlock(&store->persistence_mutex);
+    return status;
+}
+
 RuntimeStatus registry_unload_key(RegistryStore *store, RegistryKey key)
 {
     if (!store) {
@@ -387,7 +404,7 @@ RuntimeStatus registry_unload_key(RegistryStore *store, RegistryKey key)
                 status = RUNTIME_STATUS_BUSY;
             }
             if (status == RUNTIME_STATUS_OK) {
-                RegistryNode **mount = &store->mounted_hives;
+                RegistryNode **mount = &store->hives;
                 while (*mount != node) {
                     mount = &(*mount)->next_mount;
                 }

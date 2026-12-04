@@ -68,6 +68,9 @@ void async_finish_operation(AsyncQueue *queue, PendingAsyncOperation **link, Asy
                             bool aborted, AsyncCompletionList *completions)
 {
     PendingAsyncOperation *pending = *link;
+    if (pending->state == ASYNC_OPERATION_READY) {
+        atomic_fetch_sub_explicit(&queue->ready_count, 1, memory_order_relaxed);
+    }
     *link = pending->next;
     if (!*link) {
         queue->tail = link;
@@ -179,6 +182,7 @@ RuntimeStatus async_queue_create(AsyncQueue **out_queue)
         return RUNTIME_STATUS_INTERNAL_ERROR;
     }
     queue->poller.queue = queue;
+    atomic_init(&queue->ready_count, 0);
     queue->tail = &queue->head;
     *out_queue = queue;
     return RUNTIME_STATUS_OK;
@@ -408,6 +412,11 @@ RuntimeStatus async_queue_set_result(AsyncQueue *queue, uint32_t process_id, Asy
     return status == RUNTIME_STATUS_OK ? async_deliver_completions(queue, &completions) : status;
 }
 
+bool async_io_any_ready(const AsyncQueue *queue)
+{
+    return queue && atomic_load_explicit(&queue->ready_count, memory_order_relaxed) != 0;
+}
+
 RuntimeStatus async_queue_take_ready(AsyncQueue *queue, uint32_t process_id, uint32_t thread_id,
                                       AsyncOperation *out_operation, AsyncResult *out_result)
 {
@@ -424,6 +433,7 @@ RuntimeStatus async_queue_take_ready(AsyncQueue *queue, uint32_t process_id, uin
         if (pending->state == ASYNC_OPERATION_READY && operation->process_id == process_id &&
             operation->registration.thread_id == thread_id) {
             pending->state = ASYNC_OPERATION_RUNNING;
+            atomic_fetch_sub_explicit(&queue->ready_count, 1, memory_order_relaxed);
             *out_operation = *operation;
             *out_result = pending->result;
             status = RUNTIME_STATUS_OK;

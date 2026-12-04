@@ -28,6 +28,94 @@ typedef struct WineBridgeState {
 
 static WineBridgeState bridge;
 static pthread_mutex_t bridge_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic(RuntimeContext *) active_runtime;
+static _Atomic(GuestProcess *) root_process;
+
+RuntimeContext *wine_bridge_active_runtime(void)
+{
+    return atomic_load_explicit(&active_runtime, memory_order_acquire);
+}
+
+GuestProcess *wine_bridge_current_process(void)
+{
+    WineBridgeConnection *connection = wine_bridge_current_connection();
+    return connection ? connection->process : atomic_load_explicit(&root_process, memory_order_acquire);
+}
+
+RuntimeStatus wine_bridge_publish_desktop_locator(WineBridgeConnection *connection, ServerHandle desktop,
+                                                  WineBridgeDesktopLocator locator)
+{
+    if (!connection)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    return windowing_set_desktop_locator(connection->runtime, connection->process, desktop,
+                                         (WindowingDesktopLocator){locator.id, locator.offset});
+}
+
+static RuntimeStatus locate_desktop(void *context, GuestProcess *process, ServerHandle desktop,
+                                    WineBridgeDesktopLocator *out_locator)
+{
+    WineBridgeConnection *connection = context;
+    WindowingDesktopLocator locator;
+    RuntimeStatus status = windowing_get_desktop_locator(connection->runtime, process, desktop, &locator);
+    if (status == RUNTIME_STATUS_OK)
+        *out_locator = (WineBridgeDesktopLocator){locator.id, locator.offset};
+    return status;
+}
+
+void wine_bridge_release_completion(WineBridgeConnection *connection)
+{
+    IoCompletionReservation *reservation = connection->completion_reservation;
+    connection->completion_reservation = NULL;
+    connection->completion_port = 0;
+    io_completion_reservation_release(reservation);
+}
+
+static RuntimeStatus reserve_completion(void *context, GuestProcess *process, uint32_t thread_id, ServerHandle port,
+                                         ServerObject **out_waitable)
+{
+    WineBridgeConnection *connection = context;
+    if (!thread_id)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (connection->completion_port != port) {
+        IoCompletionReservation *reservation;
+        RuntimeStatus status = async_io_reserve_completion(connection->runtime, process, port, &reservation);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+        wine_bridge_release_completion(connection);
+        connection->completion_reservation = reservation;
+        connection->completion_port = port;
+    }
+    ServerObject *waitable = io_completion_reservation_waitable(connection->completion_reservation);
+    RuntimeStatus status = server_object_retain(waitable);
+    if (status == RUNTIME_STATUS_OK)
+        *out_waitable = waitable;
+    return status;
+}
+
+static RuntimeStatus take_completion(void *context, GuestProcess *process, uint32_t thread_id,
+                                     IoCompletionPacket *out_packet)
+{
+    (void)process;
+    (void)thread_id;
+    WineBridgeConnection *connection = context;
+    if (!connection->completion_reservation)
+        return RUNTIME_STATUS_NOT_FOUND;
+    IoCompletionWait wait;
+    RuntimeStatus status = io_completion_reservation_take(connection->completion_reservation, out_packet, &wait);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    if (wait != IO_COMPLETION_TIMED_OUT)
+        wine_bridge_release_completion(connection);
+    return wait == IO_COMPLETION_PACKET ? RUNTIME_STATUS_OK : RUNTIME_STATUS_NOT_FOUND;
+}
+
+void wine_bridge_bind_session(WineBridgeConnection *connection)
+{
+    connection->session = (WineBridgeSessionOps){
+        .desktop_locator = locate_desktop, .wait_completion = reserve_completion, .take_completion = take_completion
+    };
+    connection->session_context = connection;
+}
 
 static void lock_bridge(void)
 {
@@ -224,6 +312,8 @@ RuntimeStatus wine_bridge_unmount_overlay(RuntimeContext *runtime)
 
 static void disconnect_modules(RuntimeContext *runtime)
 {
+    atomic_store_explicit(&active_runtime, NULL, memory_order_release);
+    atomic_store_explicit(&root_process, NULL, memory_order_release);
     report_cleanup(runtime, wine_bridge_fd_shutdown(runtime), "close runtime descriptors");
     wine_bridge_protocol_shutdown(runtime);
 #if CARAFE_ENABLE_OVERLAY
@@ -279,7 +369,9 @@ RuntimeStatus wine_bridge_wire_modules(RuntimeContext *runtime)
         return bridge.runtime == runtime ? RUNTIME_STATUS_OK : RUNTIME_STATUS_BUSY;
     bridge.runtime = runtime;
     RuntimeStatus status = connect_modules(runtime);
-    if (status != RUNTIME_STATUS_OK)
+    if (status == RUNTIME_STATUS_OK)
+        atomic_store_explicit(&active_runtime, runtime, memory_order_release);
+    else
         disconnect_modules(runtime);
     return status;
 }
@@ -306,8 +398,11 @@ RuntimeStatus wine_bridge_bind_process(RuntimeContext *runtime, GuestProcess *pr
         status = windowing_bind_process(runtime, process, process_id);
     if (status == RUNTIME_STATUS_OK)
         status = wine_bridge_protocol_bind_delivery(runtime, process, delivery, delivery_context);
-    if (status == RUNTIME_STATUS_OK)
+    if (status == RUNTIME_STATUS_OK) {
+        if (!record.parent_process_id)
+            atomic_store_explicit(&root_process, process, memory_order_release);
         return status;
+    }
     RuntimeStatus cleanup = processes_guest_process_destroy_failed(runtime, process_id,
                                                                    wine_bridge_runtime_to_ntstatus(status));
     return cleanup == RUNTIME_STATUS_OK ? status : cleanup;
@@ -342,6 +437,8 @@ static int register_bridge_handlers(ServerBus *bus, HotPath *hot_path)
 
 static void release_process_bridge_state(RuntimeContext *runtime, GuestProcess *process)
 {
+    GuestProcess *expected = process;
+    atomic_compare_exchange_strong_explicit(&root_process, &expected, NULL, memory_order_release, memory_order_relaxed);
     report_cleanup(runtime, wine_bridge_fd_process_exit(process), "close process descriptors");
     wine_bridge_protocol_process_exit(process);
     lock_bridge();
