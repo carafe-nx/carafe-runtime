@@ -1,0 +1,35 @@
+diff --git a/horizon-wine/source/ws2_32_unix_stub.c b/horizon-wine/source/ws2_32_unix_stub.c
+--- a/horizon-wine/source/ws2_32_unix_stub.c
++++ b/horizon-wine/source/ws2_32_unix_stub.c
+@@ -10,6 +10,7 @@
+  * matching Wine source: ws2_32_private.h, crypt32_private.h, etc.
+  */
+ 
++#ifndef CARAFE_CRYPT32_UNIX_ONLY
+ #include <arpa/inet.h>
+ #include <errno.h>
+ #include <limits.h>
+@@ -19,6 +20,7 @@
+ #include <strings.h>
+ #include <sys/socket.h>
+ #include <unistd.h>
++#endif
+ 
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+@@ -43,6 +45,7 @@
+     return STATUS_SUCCESS;
+ }
+ 
++#ifndef CARAFE_CRYPT32_UNIX_ONLY
+ /* Windows-side types, mirrored from ws2_32 (64-bit PE layout).  The real
+  * winsock headers can't be included next to the newlib socket headers. */
+ struct ws_addrinfo
+@@ -481,6 +484,7 @@
+ /* The x86 unix call gate calls these tables only below their sizes. */
+ const unsigned int wine_nx_ws2_32_wow64_unix_count = ARRAY_SIZE(wine_nx_ws2_32_wow64_unix_funcs);
+ 
++#endif
+ /* crypt32: enum unix_funcs in
+  * dlls/crypt32/crypt32_private.h. process_attach must succeed for DllMain
+  * to complete (it does global setup). The rest can fail until we have a
