@@ -368,6 +368,66 @@ static FileSystemStatus current_info(FileSystemState *state, FileSystemOpenFile 
     return result ? file_system_status_from_errno(errno) : FILE_SYSTEM_SUCCESS;
 }
 
+static FileSystemStatus descriptor_name(FileSystemState *state, const FileSystemOpenFile *file,
+                                        FileSystemDescriptor *descriptor)
+{
+    char name[FILE_SYSTEM_PATH_CAPACITY];
+    FileSystemStatus status = file_system_reverse_path(state, file->path, name, sizeof(name));
+    if (status != FILE_SYSTEM_SUCCESS)
+        return status;
+    size_t capacity = strlen(name) + 1;
+    uint16_t *wide = malloc(capacity * sizeof(*wide));
+    if (!wide)
+        return FILE_SYSTEM_NO_MEMORY;
+    if (!file_system_utf8_to_utf16(name, wide, capacity, &descriptor->name_length)) {
+        free(wide);
+        return FILE_SYSTEM_NAME_INVALID;
+    }
+    descriptor->name = wide;
+    return FILE_SYSTEM_SUCCESS;
+}
+
+FileSystemStatus file_system_export_descriptor(RuntimeContext *runtime, GuestProcess *process, ServerHandle handle,
+                                               uint32_t required_access, bool include_name,
+                                               FileSystemDescriptor *out_descriptor)
+{
+    if (!runtime || !out_descriptor)
+        return FILE_SYSTEM_INVALID_PARAMETER;
+    *out_descriptor = (FileSystemDescriptor){.descriptor = -1};
+    FileSystemState *state = file_system_lock_state(runtime);
+    if (!state)
+        return FILE_SYSTEM_INVALID_PARAMETER;
+    FileSystemOpenFile *file = file_system_find_open(state, process, handle);
+    FileSystemStatus status = FILE_SYSTEM_SUCCESS;
+    if (!file)
+        status = FILE_SYSTEM_INVALID_HANDLE;
+    else if (file->descriptor < 0 || file->route || file->directory)
+        status = FILE_SYSTEM_INVALID_DEVICE_REQUEST;
+    else if (required_access & ~file->access)
+        status = FILE_SYSTEM_ACCESS_DENIED;
+    else
+        status = file_system_drain_writes(state);
+    if (status == FILE_SYSTEM_SUCCESS && include_name)
+        status = descriptor_name(state, file, out_descriptor);
+    if (status == FILE_SYSTEM_SUCCESS) {
+#ifdef __SWITCH__
+        out_descriptor->descriptor = dup(file->descriptor);
+#else
+        out_descriptor->descriptor = fcntl(file->descriptor, F_DUPFD_CLOEXEC, 0);
+#endif
+        if (out_descriptor->descriptor < 0) {
+            status = file_system_status_from_errno(errno);
+            free(out_descriptor->name);
+            *out_descriptor = (FileSystemDescriptor){.descriptor = -1};
+        } else {
+            out_descriptor->access = file->access;
+            out_descriptor->options = file->options;
+        }
+    }
+    file_system_unlock_state();
+    return status;
+}
+
 FileSystemStatus file_system_stat_open_file(RuntimeContext *runtime, GuestProcess *process,
                                             const char *path, struct stat *out_info)
 {

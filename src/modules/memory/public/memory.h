@@ -1,6 +1,8 @@
 #ifndef CARAFE_MEMORY_H
 #define CARAFE_MEMORY_H
 
+#include <stdbool.h>
+
 #include "server_bus.h"
 
 #ifdef __cplusplus
@@ -13,6 +15,7 @@ extern "C" {
 
 typedef struct GuestMemoryContext GuestMemoryContext;
 typedef struct SectionObject SectionObject;
+typedef struct MemoryMappedSection MemoryMappedSection;
 typedef uint32_t MemoryProtection;
 
 enum {
@@ -151,6 +154,122 @@ RuntimeStatus memory_section_map(GuestMemoryContext *context, SectionObject *sec
                                  const MemoryPlacement *placement, size_t offset, size_t size,
                                  MemoryProtection protection, MemoryView *out_view);
 RuntimeStatus memory_section_unmap(GuestMemoryContext *context, uint64_t address);
+
+#define MEMORY_SEC_FILE UINT32_C(0x00800000)
+#define MEMORY_SEC_IMAGE UINT32_C(0x01000000)
+#define MEMORY_SEC_RESERVE UINT32_C(0x04000000)
+#define MEMORY_SEC_COMMIT UINT32_C(0x08000000)
+#define MEMORY_SEC_NOCACHE UINT32_C(0x10000000)
+#define MEMORY_SEC_WRITECOMBINE UINT32_C(0x40000000)
+#define MEMORY_SEC_LARGE_PAGES UINT32_C(0x80000000)
+
+enum {
+    MEMORY_IMAGE_CONTAINS_CODE = 1u << 0,
+    MEMORY_IMAGE_WINE_BUILTIN = 1u << 1,
+    MEMORY_IMAGE_WINE_PLACEHOLDER = 1u << 2,
+    MEMORY_IMAGE_HYBRID = 1u << 3,
+    MEMORY_IMAGE_MANAGED_NATIVE_READY = 1u << 0,
+    MEMORY_IMAGE_MANAGED_IL_ONLY = 1u << 1,
+    MEMORY_IMAGE_DYNAMICALLY_RELOCATED = 1u << 2,
+    MEMORY_IMAGE_MAPPED_FLAT = 1u << 3,
+    MEMORY_IMAGE_MANAGED_PREFER_32_BIT = 1u << 4
+};
+
+typedef struct MemoryImageInfo {
+    uint64_t base;
+    uint64_t map_address;
+    uint64_t stack_reserve;
+    uint64_t stack_commit;
+    uint32_t entry_point;
+    uint32_t map_size;
+    uint32_t alignment;
+    uint32_t zero_bits;
+    uint32_t subsystem;
+    uint16_t subsystem_minor;
+    uint16_t subsystem_major;
+    uint16_t os_version_major;
+    uint16_t os_version_minor;
+    uint16_t characteristics;
+    uint16_t dll_characteristics;
+    uint16_t machine;
+    uint8_t features;
+    uint8_t image_flags;
+    uint32_t loader_flags;
+    uint32_t header_size;
+    uint32_t header_map_size;
+    uint32_t file_size;
+    uint32_t checksum;
+    uint32_t debug_offset;
+    uint32_t debug_size;
+} MemoryImageInfo;
+
+typedef struct MemoryMappingName {
+    const uint16_t *text;
+    size_t units;
+} MemoryMappingName;
+
+typedef struct MemoryMappingCreate {
+    uint64_t size;
+    uint32_t flags;
+    int descriptor;
+    uint32_t descriptor_access;
+    MemoryMappingName name;
+    MemoryMappingName file_name;
+    bool case_insensitive;
+    bool open_existing;
+} MemoryMappingCreate;
+
+typedef struct MemoryMappingInfo {
+    uint64_t size;
+    uint32_t flags;
+    int descriptor;
+    uint32_t descriptor_access;
+    MemoryMappingName file_name;
+    MemoryImageInfo image;
+} MemoryMappingInfo;
+
+/* Reads PE headers without moving the descriptor cursor. An invalid image
+ * returns INVALID_ARGUMENT. The caller retains the descriptor. */
+RuntimeStatus memory_image_read(int descriptor, MemoryImageInfo *out_image);
+
+/* Duplicates a borrowed file descriptor, or creates anonymous backing for -1.
+ * Copies both names. A successful call returns one owned section reference.
+ * With open_existing, ALREADY_EXISTS may return an owned existing section. */
+RuntimeStatus memory_mapping_create(RuntimeContext *runtime, const MemoryMappingCreate *request,
+                                    MemoryMappedSection **out_mapping);
+RuntimeStatus memory_mapping_open(RuntimeContext *runtime, MemoryMappingName name, bool case_insensitive,
+                                  MemoryMappedSection **out_mapping);
+RuntimeStatus memory_mapping_retain(MemoryMappedSection *mapping);
+void memory_mapping_release(MemoryMappedSection *mapping);
+
+/* The descriptor and filename are borrowed while a section reference is held. */
+MemoryMappingInfo memory_mapping_info(const MemoryMappedSection *mapping);
+
+/* Registers an already mapped Wine view. Does not map or unmap host pages.
+ * Acquires a section reference until unmap or context teardown. */
+RuntimeStatus memory_mapping_register(GuestMemoryContext *context, MemoryMappedSection *mapping,
+                                      uint64_t base, uint64_t size, uint64_t offset, bool image);
+RuntimeStatus memory_mapping_register_builtin(GuestMemoryContext *context, const MemoryImageInfo *image,
+                                              MemoryMappingName file_name);
+RuntimeStatus memory_mapping_unregister(GuestMemoryContext *context, uint64_t base);
+/* Releases section references for all externally mapped views in the context. */
+void memory_mapping_clear_views(GuestMemoryContext *context);
+RuntimeStatus memory_mapping_lookup(GuestMemoryContext *context, uint64_t address,
+                                    MemoryMappedSection **out_mapping, uint64_t *out_base, uint64_t *out_size);
+RuntimeStatus memory_mapping_image_address(GuestMemoryContext *context, MemoryMappedSection *mapping,
+                                           uint64_t *out_address);
+RuntimeStatus memory_mapping_committed_range(GuestMemoryContext *context, uint64_t base, uint64_t offset,
+                                             uint64_t *out_size, bool *out_committed);
+RuntimeStatus memory_mapping_commit_range(GuestMemoryContext *context, uint64_t base, uint64_t offset,
+                                          uint64_t size);
+bool memory_mapping_same_file(const MemoryMappedSection *first, const MemoryMappedSection *second);
+
+#ifdef __SWITCH__
+/* Maps a slice of a live section descriptor. Fixed mappings may replace a
+ * reservation owned by this guest. Returns NOT_FOUND for non-section FDs. */
+RuntimeStatus memory_mapping_map_shared(GuestMemoryContext *context, int descriptor, uint64_t offset,
+                                        const MemoryAllocationRequest *request, bool replace, MemoryView *out_view);
+#endif
 
 /* Server requests use the following native payloads. VM clients on the hot path
  * call the memory port directly. */

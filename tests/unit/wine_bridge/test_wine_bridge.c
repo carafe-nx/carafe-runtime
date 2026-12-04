@@ -9,6 +9,7 @@
 
 #include "file_system.h"
 #include "logging.h"
+#include "memory.h"
 #include "named_pipes.h"
 #include "registry.h"
 #include "synchronization.h"
@@ -845,6 +846,16 @@ enum {
     PROTOCOL_CREATE_FILE = 44,
     PROTOCOL_OPEN_FILE = 45,
     PROTOCOL_GET_FD = 48,
+    PROTOCOL_CREATE_MAPPING = 63,
+    PROTOCOL_OPEN_MAPPING = 64,
+    PROTOCOL_GET_MAPPING_INFO = 65,
+    PROTOCOL_GET_IMAGE_MAP_ADDRESS = 66,
+    PROTOCOL_MAP_VIEW = 67,
+    PROTOCOL_MAP_IMAGE_VIEW = 68,
+    PROTOCOL_UNMAP_VIEW = 71,
+    PROTOCOL_GET_MAPPING_RANGE = 72,
+    PROTOCOL_COMMIT_MAPPING_RANGE = 73,
+    PROTOCOL_GET_MAPPING_FILENAME = 75,
     PROTOCOL_CREATE_KEY = 86,
     PROTOCOL_SET_VALUE = 91,
     PROTOCOL_QUERY_VALUE = 92,
@@ -1142,6 +1153,227 @@ static uint32_t take_wire_async_apc(WineBridgeConnection *connection, uint64_t u
     return output[0];
 }
 
+static uint32_t create_wire_mapping(WineBridgeConnection *connection, uint32_t file, uint32_t access,
+                                    uint32_t flags, uint32_t size, const WineBridgeBytes *name)
+{
+    uint32_t request[] = {access, flags, file ? FILE_SYSTEM_READ_DATA : 0, size, 0, file, 0};
+    uint32_t reply[2];
+    expect_raw(connection, PROTOCOL_CREATE_MAPPING, request, 7, name, name ? 1 : 0, reply, 2,
+               NULL, 0, NT_SUCCESS, 0);
+    CHECK(reply[0] && !reply[1]);
+    return reply[0];
+}
+
+static void map_wire_view(WineBridgeConnection *connection, uint32_t handle, uint32_t base, uint32_t size)
+{
+    uint32_t request[] = {handle, 4, 0, base, 0, size, 0, 0, 0};
+    expect_raw(connection, PROTOCOL_MAP_VIEW, request, 9, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+}
+
+static void unmap_wire_view(WineBridgeConnection *connection, uint32_t base)
+{
+    uint32_t request[] = {0, base, 0};
+    expect_raw(connection, PROTOCOL_UNMAP_VIEW, request, 3, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+}
+
+static int take_mapping_fd(WineBridgeConnection *connection, uint32_t mapping)
+{
+    uint32_t cookie;
+    int descriptor;
+    OK(wine_bridge_server_receive_fd(connection, &cookie, &descriptor));
+    CHECK(cookie == mapping);
+    return descriptor;
+}
+
+static void test_wire_anonymous_mapping(const TestGuest *guest)
+{
+    enum { MAP_ACCESS = 7, VIEW_BASE = 0x30030000, VIEW_SIZE = 0x2000, PAGE_SIZE = 0x1000 };
+    WineBridgeConnection *connection = guest->connection;
+    uint8_t attributes[64];
+    WineBridgeBytes name = make_attributes(attributes, sizeof(attributes), 0, 0, "TestSection");
+    uint32_t mapping = create_wire_mapping(connection, 0, MAP_ACCESS, MEMORY_SEC_RESERVE, PAGE_SIZE + 1, &name);
+    uint16_t name_buffer[32];
+    WineBridgeBytes open_name = path_data("testsection", name_buffer, 32);
+    uint32_t open[] = {MAP_ACCESS, 0x40, 0};
+    uint32_t opened[2];
+    expect_raw(connection, PROTOCOL_OPEN_MAPPING, open, 3, &open_name, 1, opened, 2, NULL, 0, NT_SUCCESS, 0);
+    CHECK(opened[0] && opened[0] != mapping);
+
+    uint32_t info[] = {mapping, 4, 0};
+    uint32_t reply[8];
+    RAW(connection, PROTOCOL_GET_MAPPING_INFO, info, reply);
+    CHECK(reply[0] == VIEW_SIZE && !reply[1] && reply[2] == MEMORY_SEC_RESERVE && !reply[6]);
+    const uint32_t get_fd[] = {mapping};
+    uint32_t metadata[4];
+    RAW(connection, PROTOCOL_GET_FD, get_fd, metadata);
+    CHECK(metadata[0] == WINE_BRIDGE_FD_FILE && !metadata[1] &&
+          metadata[2] == (FILE_SYSTEM_READ_DATA | FILE_SYSTEM_WRITE_DATA));
+    int descriptor = take_mapping_fd(connection, mapping);
+    unsigned char byte = 0x6a;
+    CHECK(pwrite(descriptor, &byte, 1, PAGE_SIZE) == 1);
+    CHECK(!close(descriptor));
+
+    info[0] = opened[0];
+    RAW(connection, PROTOCOL_GET_MAPPING_INFO, info, reply);
+    descriptor = take_mapping_fd(connection, opened[0]);
+    byte = 0;
+    CHECK(pread(descriptor, &byte, 1, PAGE_SIZE) == 1 && byte == 0x6a);
+    CHECK(!close(descriptor));
+    map_wire_view(connection, mapping, VIEW_BASE, VIEW_SIZE);
+    raw_close(connection, mapping);
+    raw_close(connection, opened[0]);
+
+    uint32_t range[] = {0, VIEW_BASE, 0, 0, 0, PAGE_SIZE, 0};
+    uint32_t range_reply[4];
+    expect_raw(connection, PROTOCOL_GET_MAPPING_RANGE, range, 5, NULL, 0, range_reply, 4, NULL, 0, NT_SUCCESS, 0);
+    CHECK(range_reply[0] == VIEW_SIZE && !range_reply[2]);
+    expect_raw(connection, PROTOCOL_COMMIT_MAPPING_RANGE, range, 7, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    expect_raw(connection, PROTOCOL_GET_MAPPING_RANGE, range, 5, NULL, 0, range_reply, 4, NULL, 0, NT_SUCCESS, 0);
+    CHECK(range_reply[0] == PAGE_SIZE && range_reply[2] == 1);
+    unmap_wire_view(connection, VIEW_BASE);
+    expect_raw(connection, PROTOCOL_OPEN_MAPPING, open, 3, &open_name, 1, opened, 2, NULL, 0,
+               UINT32_C(0xc0000034), 0);
+}
+
+static void test_wire_wow64_mapping(RuntimeContext *runtime, const TestGuest *parent)
+{
+    TestGuest child = create_guest(runtime, parent->object.id, GUEST_MACHINE_X86, NULL, NULL);
+    uint8_t attributes[64];
+    WineBridgeBytes name = make_attributes(attributes, sizeof(attributes), 0, 0, "Wow64Section");
+    uint32_t mapping = create_wire_mapping(child.connection, 0, 5, MEMORY_SEC_COMMIT, 0x2000, &name);
+    uint32_t out_of_bounds[] = {mapping, 4, 0, 0xfffff000, 0, 0x2000, 0, 0, 0};
+    expect_raw(child.connection, PROTOCOL_MAP_VIEW, out_of_bounds, 9, NULL, 0, NULL, 0, NULL, 0,
+               NT_INVALID_PARAMETER, 0);
+    map_wire_view(child.connection, mapping, 0xffffe000, 0x2000);
+    exit_child(runtime, parent, &child);
+    OK(processes_handle_close(runtime, parent->object.id, child.object.handle));
+
+    uint16_t name_buffer[32];
+    WineBridgeBytes open_name = path_data("Wow64Section", name_buffer, 32);
+    uint32_t open[] = {1, 0, 0};
+    uint32_t reply[2];
+    expect_raw(parent->connection, PROTOCOL_OPEN_MAPPING, open, 3, &open_name, 1, reply, 2, NULL, 0,
+               UINT32_C(0xc0000034), 0);
+}
+
+static void write_pe_value(uint8_t *target, uint64_t value, size_t width)
+{
+    for (size_t byte = 0; byte < width; ++byte)
+        target[byte] = (uint8_t)(value >> (byte * 8));
+}
+
+static void write_mapping_pe(int descriptor, bool pe32)
+{
+    uint8_t file[0x400] = {0};
+    uint8_t *nt = file + 0x80;
+    uint8_t *optional = nt + 24;
+    uint16_t optional_size = pe32 ? 224 : 240;
+    write_pe_value(file, 0x5a4d, 2);
+    write_pe_value(file + 60, 0x80, 4);
+    write_pe_value(nt, 0x4550, 4);
+    write_pe_value(nt + 4, pe32 ? 0x14c : 0x8664, 2);
+    write_pe_value(nt + 6, 1, 2);
+    write_pe_value(nt + 20, optional_size, 2);
+    write_pe_value(nt + 22, 0x2022, 2);
+    write_pe_value(optional, pe32 ? 0x10b : 0x20b, 2);
+    write_pe_value(optional + 4, 0x200, 4);
+    write_pe_value(optional + 16, 0x1030, 4);
+    write_pe_value(optional + (pe32 ? 28 : 24), pe32 ? 0x400000 : UINT64_C(0x140000000), pe32 ? 4 : 8);
+    write_pe_value(optional + 32, 0x1000, 4);
+    write_pe_value(optional + 40, 6, 2);
+    write_pe_value(optional + 42, 3, 2);
+    write_pe_value(optional + 48, 5, 2);
+    write_pe_value(optional + 50, 2, 2);
+    write_pe_value(optional + 56, 0x1f00, 4);
+    write_pe_value(optional + 60, 0x200, 4);
+    write_pe_value(optional + 64, 0xbeef, 4);
+    write_pe_value(optional + 68, 3, 2);
+    write_pe_value(optional + 70, 0x140, 2);
+    write_pe_value(optional + 72, pe32 ? 0x234000 : UINT64_C(0x100234000), pe32 ? 4 : 8);
+    write_pe_value(optional + (pe32 ? 76 : 80), pe32 ? 0x12000 : UINT64_C(0x100012000), pe32 ? 4 : 8);
+    write_pe_value(optional + optional_size + 12, 0x1000, 4);
+    write_pe_value(optional + optional_size + 16, 0x200, 4);
+    write_pe_value(optional + optional_size + 20, 0x200, 4);
+    write_pe_value(optional + optional_size + 36, 0x60000020, 4);
+    CHECK(write(descriptor, file, sizeof(file)) == (ssize_t)sizeof(file));
+}
+
+static void test_wire_file_mapping(RuntimeContext *runtime, const TestGuest *guest, uint32_t flags, bool pe32)
+{
+    bool image = (flags & MEMORY_SEC_IMAGE) != 0;
+    WineBridgeConnection *connection = guest->connection;
+    char host_path[] = "/tmp/carafe-wire-section-XXXXXX";
+    int descriptor = mkstemp(host_path);
+    CHECK(descriptor >= 0);
+    if (image)
+        write_mapping_pe(descriptor, pe32);
+    else
+        CHECK(write(descriptor, "data", 4) == 4);
+    CHECK(!close(descriptor));
+    char nt_path[FILE_SYSTEM_PATH_CAPACITY];
+    CHECK(file_system_host_to_nt(runtime, host_path, nt_path, sizeof(nt_path)) == FILE_SYSTEM_SUCCESS);
+    uint32_t file = raw_open_file(connection, nt_path, FILE_SYSTEM_READ_DATA, FILE_SYSTEM_OPEN_NON_DIRECTORY);
+    if (!image) {
+        uint32_t invalid[] = {5, MEMORY_SEC_IMAGE, FILE_SYSTEM_READ_DATA, 0, 0, file, 0};
+        uint32_t invalid_reply[2];
+        expect_raw(connection, PROTOCOL_CREATE_MAPPING, invalid, 7, NULL, 0, invalid_reply, 2, NULL, 0,
+                   UINT32_C(0xc000007b), 0);
+    }
+    uint32_t mapping = create_wire_mapping(connection, file, 5, flags, 0, NULL);
+    raw_close(connection, file);
+    CHECK(unlink(host_path) == 0);
+
+    uint32_t info[] = {mapping, 4, 0};
+    uint32_t reply[8];
+    uint8_t data[512];
+    uint16_t filename[128];
+    WineBridgeBytes expected_name = path_data(nt_path, filename, 128);
+    size_t expected_data = image ? 96 + expected_name.size : 0;
+    expect_raw(connection, PROTOCOL_GET_MAPPING_INFO, info, 3, NULL, 0, reply, 8, data, sizeof(data),
+               NT_SUCCESS, expected_data);
+    CHECK(reply[0] == (image ? 0x2000u : 4u) && !reply[1]);
+    CHECK(reply[2] == (MEMORY_SEC_FILE | (image ? MEMORY_SEC_IMAGE : 0)));
+    CHECK(!reply[3] && reply[4] == (image ? expected_name.size : 0) && !reply[5] && reply[6] == expected_data);
+    descriptor = take_mapping_fd(connection, mapping);
+    char magic[4];
+    CHECK(pread(descriptor, magic, sizeof(magic), 0) == (ssize_t)sizeof(magic));
+    CHECK(!memcmp(magic, image ? "MZ\0\0" : "data", sizeof(magic)));
+    CHECK(!close(descriptor));
+
+    uint32_t base = 0x400000;
+    if (image) {
+        uint32_t expected[] = {
+            pe32 ? 0x400000 : 0x40000000, pe32 ? 0 : 1, 0, 0,
+            0x234000, pe32 ? 0 : 1, 0x12000, pe32 ? 0 : 1,
+            0x1030, 0x2000, 0x1000, 0, 3, 0x00050002, 0x00030006, 0x01402022,
+            pe32 ? 0x0401014c : 0x04018664, 0, 0x200, 0x1000, 0x400, 0xbeef, 0, 0
+        };
+        CHECK(!memcmp(data, expected, sizeof(expected)));
+        CHECK(!memcmp(data + sizeof(expected), expected_name.data, expected_name.size));
+        uint32_t request[] = {mapping, pe32 ? base : 0x40000000, pe32 ? 0 : 1,
+                              0x2000, 0, 0, 0, 0x1030, pe32 ? 0x14c : 0x8664};
+        expect_raw(connection, PROTOCOL_MAP_IMAGE_VIEW, request, 9, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+        uint32_t address[2];
+        const uint32_t section[] = {mapping};
+        RAW(connection, PROTOCOL_GET_IMAGE_MAP_ADDRESS, section, address);
+        CHECK(address[0] == request[1] && address[1] == request[2]);
+    } else {
+        map_wire_view(connection, mapping, base, 0x1000);
+    }
+
+    uint32_t view[] = {UINT32_MAX, image && !pe32 ? 0x40000000 : base, image && !pe32 ? 1 : 0};
+    raw_close(connection, mapping);
+    uint32_t filename_reply[2];
+    expect_raw(connection, PROTOCOL_GET_MAPPING_FILENAME, view, 3, NULL, 0, filename_reply, 2, data, 2,
+               UINT32_C(0x80000005), 0);
+    CHECK(filename_reply[0] == expected_name.size);
+    expect_raw(connection, PROTOCOL_GET_MAPPING_FILENAME, view, 3, NULL, 0, filename_reply, 2, data, sizeof(data),
+               NT_SUCCESS, expected_name.size);
+    CHECK(filename_reply[0] == expected_name.size && !memcmp(data, expected_name.data, expected_name.size));
+    view[0] = 0;
+    expect_raw(connection, PROTOCOL_UNMAP_VIEW, view, 3, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+}
+
 static void finish_wire_async_apc(WineBridgeConnection *connection, uint32_t cookie, uint32_t information)
 {
     const uint32_t select[] = {2, 0, 0, 0, 0, 0, cookie};
@@ -1207,6 +1439,12 @@ static void test_wire_file_and_fd(RuntimeContext *runtime, const TestGuest *gues
     CHECK(close(transferred) == 0);
     OK(wine_bridge_set_fd_resolver(connection, NULL, NULL));
     OK(wine_bridge_set_queued_fd_resolver(connection, NULL, NULL));
+    RAW(connection, PROTOCOL_GET_FD, request_fd, fd_metadata);
+    OK(wine_bridge_server_receive_fd(connection, &cookie, &transferred));
+    CHECK(cookie == file[0] && fd_metadata[0] == WINE_BRIDGE_FD_FILE &&
+          fd_metadata[2] == FILE_SYSTEM_READ_DATA);
+    CHECK(pread(transferred, received, sizeof(received), 0) == (ssize_t)sizeof(received));
+    CHECK(!memcmp(received, payload, sizeof(payload)) && !close(transferred));
 
     OK(wine_bridge_server_send_fd(connection, descriptor));
     OK(wine_bridge_server_send_fd(connection, descriptor));
@@ -1246,6 +1484,24 @@ static void test_wire_file_and_fd(RuntimeContext *runtime, const TestGuest *gues
     CHECK(close(descriptor) == 0 && unlink(host_path) == 0 && rmdir(directory) == 0);
 }
 
+typedef struct PipeWriterDelivery {
+    sem_t ready;
+    sem_t complete;
+} PipeWriterDelivery;
+
+static void deliver_pipe_writer_iosb(void *context, const AsyncOperation *operation, const AsyncResult *result)
+{
+    PipeWriterDelivery *writer = context;
+    deliver_iosb(NULL, operation, result);
+    CHECK(sem_post(&writer->complete) == 0);
+}
+
+static void wake_pipe_writer(void *context, const AsyncOperation *operation)
+{
+    PipeWriterDelivery *writer = context;
+    wake_pipe_apc(&writer->ready, operation);
+}
+
 static void test_wire_pipe(RuntimeContext *runtime, const TestGuest *server, sem_t *ready)
 {
     enum { WIRE_PIPE_CAPACITY = 16 };
@@ -1278,7 +1534,12 @@ static void test_wire_pipe(RuntimeContext *runtime, const TestGuest *server, sem
     uint32_t output[2];
     expect_raw(connection, PROTOCOL_IOCTL, listen, 11, NULL, 0, output, 2, NULL, 0, ASYNC_STATUS_PENDING, 0);
     CHECK(iosb.status == ASYNC_STATUS_PENDING);
-    TestGuest client = create_guest(runtime, server->object.id, GUEST_MACHINE_X64, &delivery, ready);
+    PipeWriterDelivery writer;
+    CHECK(sem_init(&writer.ready, 0, 0) == 0 && sem_init(&writer.complete, 0, 0) == 0);
+    const AsyncDeliveryOps writer_delivery = {
+        .write_iosb = deliver_pipe_writer_iosb, .wake_system_apc = wake_pipe_writer
+    };
+    TestGuest client = create_guest(runtime, server->object.id, GUEST_MACHINE_X64, &writer_delivery, &writer);
     uint32_t endpoint = raw_open_file(client.connection, name, FILE_SYSTEM_WRITE_DATA, 0);
     wait_for_async_notification(ready);
     const uint32_t dequeue[] = {port[0], 0, 0};
@@ -1347,15 +1608,17 @@ static void test_wire_pipe(RuntimeContext *runtime, const TestGuest *server, sem
     expect_raw(connection, PROTOCOL_READ, read, 13, NULL, 0, output, 2, complete, WIRE_PIPE_CAPACITY,
                NT_SUCCESS, WIRE_PIPE_CAPACITY);
     memset(larger, 0, sizeof(larger));
-    wait_for_async_notification(ready);
+    wait_for_async_notification(&writer.ready);
     apc = take_wire_async_apc(client.connection, callback_user, 0, NT_SUCCESS, sizeof(larger));
     finish_wire_async_apc(client.connection, apc, sizeof(larger));
+    wait_for_async_notification(&writer.complete);
     CHECK(write_iosb.status == NT_SUCCESS && write_iosb.information == sizeof(larger));
     expect_raw(connection, PROTOCOL_READ, read, 13, NULL, 0, output, 2, complete + WIRE_PIPE_CAPACITY,
                sizeof(complete) - WIRE_PIPE_CAPACITY, NT_SUCCESS, sizeof(complete) - WIRE_PIPE_CAPACITY);
     CHECK(!strcmp(complete, "abcdefghijklmnopqrstuvwxyz"));
     raw_close(client.connection, endpoint);
     exit_child(runtime, server, &client);
+    CHECK(sem_destroy(&writer.complete) == 0 && sem_destroy(&writer.ready) == 0);
     OK(processes_handle_close(runtime, server->object.id, client.object.handle));
     raw_close(connection, pipe[0]);
     raw_close(connection, port[0]);
@@ -1646,6 +1909,12 @@ int main(void)
     test_wire_processes(runtime, &root);
     test_wire_file_and_fd(runtime, &root);
     test_wire_pipe(runtime, &root, &ready);
+    test_wire_anonymous_mapping(&root);
+    test_wire_wow64_mapping(runtime, &root);
+    test_wire_file_mapping(runtime, &root, MEMORY_SEC_COMMIT, false);
+    test_wire_file_mapping(runtime, &root, MEMORY_SEC_RESERVE, false);
+    test_wire_file_mapping(runtime, &root, MEMORY_SEC_IMAGE, true);
+    test_wire_file_mapping(runtime, &root, MEMORY_SEC_IMAGE, false);
     test_wire_completion_wait(runtime, &root);
     test_wire_registry(runtime, &root);
     test_wire_user(runtime, &root);

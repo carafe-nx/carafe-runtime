@@ -2,9 +2,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "logging.h"
 #include "named_pipes.h"
+#include "protocol_internal.h"
 #include "windowing.h"
 #include "wine_bridge_internal.h"
 
@@ -154,6 +156,26 @@ static void report_cleanup(RuntimeContext *runtime, RuntimeStatus status, const 
     (void)snprintf(message, sizeof(message), "wine_bridge: %s (%s)", operation, runtime_status_to_string(status));
     if (logging_write(runtime, message) != RUNTIME_STATUS_OK)
         (void)fprintf(stderr, "%s\n", message);
+}
+
+WineBridgeNtStatus wine_bridge_file_descriptor(WineBridgeConnection *connection, const WireHandle *handle,
+                                                uint32_t cookie, WireGetHandleFdReply *reply)
+{
+    FileSystemDescriptor file;
+    FileSystemStatus status = file_system_export_descriptor(connection->runtime, connection->process,
+                                                            handle->native, 0, false, &file);
+    if (status != FILE_SYSTEM_SUCCESS)
+        return status;
+    RuntimeStatus queued = wine_bridge_queue_fd(connection, cookie, file.descriptor);
+    if (queued != RUNTIME_STATUS_OK) {
+        if (close(file.descriptor))
+            report_cleanup(connection->runtime, RUNTIME_STATUS_IO_ERROR, "close unqueued file descriptor");
+        return wire_status(queued);
+    }
+    reply->type = WINE_BRIDGE_FD_FILE;
+    reply->access = handle->access & file.access;
+    reply->options = file.options;
+    return FILE_SYSTEM_SUCCESS;
 }
 
 static WindowingSurfaceKind windowing_surface_kind(GraphicsSurfaceSource source)
@@ -438,9 +460,15 @@ static int register_bridge_handlers(ServerBus *bus, HotPath *hot_path)
 static void release_process_bridge_state(RuntimeContext *runtime, GuestProcess *process)
 {
     GuestProcess *expected = process;
-    atomic_compare_exchange_strong_explicit(&root_process, &expected, NULL, memory_order_release, memory_order_relaxed);
+    bool root = atomic_compare_exchange_strong_explicit(&root_process, &expected, NULL,
+                                                        memory_order_release, memory_order_relaxed);
     report_cleanup(runtime, wine_bridge_fd_process_exit(process), "close process descriptors");
     wine_bridge_protocol_process_exit(process);
+    if (root) {
+        GuestMemoryContext *memory;
+        if (memory_context_get(runtime, NULL, &memory) == RUNTIME_STATUS_OK)
+            memory_mapping_clear_views(memory);
+    }
     lock_bridge();
     RuntimeStatus status = bridge.surface_owner == process ? withdraw_surface(&bridge) : RUNTIME_STATUS_OK;
     unlock_bridge();

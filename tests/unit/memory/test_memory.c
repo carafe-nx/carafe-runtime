@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -600,6 +601,67 @@ static void test_server_and_hot_path(RuntimeContext *runtime, GuestMemoryContext
     CHECK(memory->release(runtime, code, MEMORY_PAGE_SIZE) == RUNTIME_STATUS_OK);
 }
 
+static void test_mapping_lifetime(RuntimeContext *runtime, GuestMemoryContext *root)
+{
+    static const uint16_t name[] = {'S', 'e', 'c', 't', 'i', 'o', 'n'};
+    static const uint16_t lower[] = {'s', 'e', 'c', 't', 'i', 'o', 'n'};
+    enum { VIEW_BASE = 0x10000000 };
+    MemoryMappingCreate create = {.descriptor = -1, .flags = MEMORY_SEC_RESERVE,
+                                 .size = 2 * MEMORY_PAGE_SIZE, .name = {name, sizeof(name) / sizeof(*name)}};
+    MemoryMappedSection *mapping;
+    CHECK(memory_mapping_create(runtime, &create, &mapping) == RUNTIME_STATUS_OK);
+    MemoryMappingInfo info = memory_mapping_info(mapping);
+    CHECK(info.descriptor >= 0 && info.size == create.size && info.flags == create.flags);
+    unsigned char *first = mmap(NULL, info.size, PROT_READ | PROT_WRITE, MAP_SHARED, info.descriptor, 0);
+    unsigned char *second = mmap(NULL, info.size, PROT_READ | PROT_WRITE, MAP_SHARED, info.descriptor, 0);
+    CHECK(first != MAP_FAILED && second != MAP_FAILED);
+    first[MEMORY_PAGE_SIZE] = 0x53;
+    CHECK(second[MEMORY_PAGE_SIZE] == 0x53);
+    CHECK(!munmap(first, info.size) && !munmap(second, info.size));
+
+    GuestProcess process = {0};
+    GuestMemoryContext *child;
+    CHECK(memory_context_create(runtime, &process, NON_DEFAULT_WOW64_LIMIT, &child) == RUNTIME_STATUS_OK);
+    CHECK(memory_mapping_register(child, mapping, NON_DEFAULT_WOW64_LIMIT - MEMORY_PAGE_SIZE,
+                                  info.size, 0, false) == RUNTIME_STATUS_INVALID_ARGUMENT);
+    CHECK(memory_mapping_register(child, mapping, VIEW_BASE, info.size, 0, false) == RUNTIME_STATUS_OK);
+    CHECK(memory_mapping_register(child, mapping, VIEW_BASE + MEMORY_PAGE_SIZE, MEMORY_PAGE_SIZE, 0, false) ==
+          RUNTIME_STATUS_ALREADY_EXISTS);
+    CHECK(memory_mapping_register(root, mapping, VIEW_BASE, MEMORY_PAGE_SIZE, MEMORY_PAGE_SIZE, false) ==
+          RUNTIME_STATUS_OK);
+    CHECK(memory_mapping_commit_range(child, VIEW_BASE, MEMORY_PAGE_SIZE, MEMORY_PAGE_SIZE) == RUNTIME_STATUS_OK);
+    uint64_t committed_size;
+    bool committed;
+    CHECK(memory_mapping_committed_range(root, VIEW_BASE, 0, &committed_size, &committed) == RUNTIME_STATUS_OK);
+    CHECK(committed && committed_size == MEMORY_PAGE_SIZE);
+    memory_mapping_release(mapping);
+    CHECK(memory_mapping_unregister(root, VIEW_BASE) == RUNTIME_STATUS_OK);
+    CHECK(fcntl(info.descriptor, F_GETFD) >= 0);
+
+    MemoryMappingName lookup = {lower, sizeof(lower) / sizeof(*lower)};
+    CHECK(memory_mapping_open(runtime, lookup, false, &mapping) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(memory_mapping_open(runtime, lookup, true, &mapping) == RUNTIME_STATUS_OK);
+    memory_mapping_release(mapping);
+    CHECK(memory_context_destroy(runtime, &process) == RUNTIME_STATUS_OK);
+    CHECK(fcntl(info.descriptor, F_GETFD) == -1);
+    CHECK(memory_mapping_open(runtime, lookup, true, &mapping) == RUNTIME_STATUS_NOT_FOUND);
+}
+
+static void test_invalid_pe_headers(RuntimeContext *runtime)
+{
+    int descriptor = memfd_create("invalid-image", MFD_CLOEXEC);
+    CHECK(descriptor >= 0);
+    const unsigned char dos[64] = {[0] = 'M', [1] = 'Z', [60] = 0xff, [61] = 0xff};
+    CHECK(write(descriptor, dos, sizeof(dos)) == (ssize_t)sizeof(dos));
+    MemoryImageInfo info;
+    CHECK(memory_image_read(descriptor, &info) == RUNTIME_STATUS_INVALID_ARGUMENT);
+    MemoryMappingCreate create = {.descriptor = descriptor, .flags = MEMORY_SEC_IMAGE};
+    MemoryMappedSection *mapping;
+    CHECK(memory_mapping_create(runtime, &create, &mapping) == RUNTIME_STATUS_INVALID_ARGUMENT && !mapping);
+    CHECK(lseek(descriptor, 0, SEEK_CUR) == (off_t)sizeof(dos));
+    CHECK(!close(descriptor));
+}
+
 int main(void)
 {
     GuestMemoryContext *root;
@@ -613,6 +675,8 @@ int main(void)
     test_invalid_subranges(runtime, root);
     test_anonymous_aliases(runtime, root);
     test_file_aliases(runtime, root, &file);
+    test_mapping_lifetime(runtime, root);
+    test_invalid_pe_headers(runtime);
     test_address_limits(runtime, root);
     test_server_and_hot_path(runtime, root);
     CHECK(runtime_shutdown(runtime) == RUNTIME_STATUS_OK);

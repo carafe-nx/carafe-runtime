@@ -100,6 +100,7 @@ FileSystemState *file_system_lock_state(RuntimeContext *runtime);
 void file_system_unlock_state(void);
 RuntimeStatus file_system_register_handlers(ServerBus *bus);
 RuntimeStatus file_system_register_backing(RuntimeContext *runtime);
+FileSystemStatus file_system_reverse_path(FileSystemState *state, const char *path, char *output, size_t capacity);
 bool file_system_has_section(const FileSystemState *state, const FileSystemOpenFile *file);
 
 FileSystemStatus file_system_status_from_errno(int error);

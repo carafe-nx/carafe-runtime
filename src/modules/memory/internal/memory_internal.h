@@ -9,6 +9,11 @@
 typedef struct RuntimeMemoryState RuntimeMemoryState;
 typedef struct MemoryAllocationRegion MemoryAllocationRegion;
 typedef struct MemoryCodeBacking MemoryCodeBacking;
+typedef struct MemoryMappedView MemoryMappedView;
+#ifdef __SWITCH__
+typedef struct MemorySwitchAnchor MemorySwitchAnchor;
+typedef struct MemorySwitchSection MemorySwitchSection;
+#endif
 
 enum { MEMORY_KERNEL_RANGE_COUNT = 3 };
 
@@ -34,6 +39,7 @@ struct GuestMemoryContext {
     uint64_t wow64_address_limit;
     uint32_t guest_pid;
     bool exiting;
+    MemoryMappedView *mapped_views;
 };
 
 struct MemoryAllocationRegion {
@@ -51,6 +57,13 @@ struct MemoryAllocationRegion {
     bool alias_mapped;
     bool backing_charged;
     bool source_mapped;
+#ifdef __SWITCH__
+    MemoryMappedSection *shared_mapping;
+    MemorySwitchAnchor *shared_anchor;
+    uint64_t shared_offset;
+    bool shared_aliased;
+    bool shared_writable;
+#endif
 };
 
 struct SectionObject {
@@ -80,6 +93,7 @@ struct RuntimeMemoryState {
     MemorySectionBackingOps file_operations;
     void *file_context;
     size_t sections;
+    MemoryMappedSection *mappings;
 };
 
 void memory_lock(void);
@@ -88,6 +102,22 @@ RuntimeMemoryState *memory_find_state_locked(RuntimeContext *runtime);
 RuntimeStatus memory_start(RuntimeContext *runtime);
 void memory_stop(RuntimeContext *runtime);
 void memory_report_cleanup(RuntimeStatus status);
+void memory_mapping_clear_locked(GuestMemoryContext *context);
+#ifdef __SWITCH__
+int memory_switch_mapping_descriptor(uint64_t size);
+void *memory_switch_anonymous_lock_source(int descriptor);
+void memory_switch_anonymous_unlock_source(int descriptor, uint64_t anchor);
+bool memory_switch_is_anonymous(int descriptor);
+bool memory_switch_same_descriptor(int first, int second);
+RuntimeStatus memory_mapping_retain_locked(MemoryMappedSection *mapping);
+void memory_mapping_release_locked(MemoryMappedSection *mapping);
+RuntimeStatus memory_switch_section_create(int descriptor, uint64_t size, MemorySwitchSection **out_section);
+void memory_switch_section_destroy(RuntimeMemoryState *state, MemorySwitchSection *section);
+size_t memory_switch_section_slice(const MemorySwitchSection *section, uint64_t offset, size_t size);
+RuntimeStatus memory_switch_shared_attach(MemoryAllocationRegion *region, MemorySwitchSection *section,
+                                          uint64_t offset, MemoryProtection protection);
+RuntimeStatus memory_switch_shared_detach(MemoryAllocationRegion *region, bool flush);
+#endif
 RuntimeStatus memory_allocate_native(RuntimeContext *runtime, size_t size, size_t alignment, void **out_address);
 RuntimeStatus memory_release_native(RuntimeContext *runtime, void *address, size_t size);
 

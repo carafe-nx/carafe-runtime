@@ -236,7 +236,7 @@ static bool root_suffix(const char *path, const char *root, const char **out_suf
     return true;
 }
 
-static FileSystemStatus reverse_path(FileSystemState *state, const char *path, char *output, size_t capacity)
+FileSystemStatus file_system_reverse_path(FileSystemState *state, const char *path, char *output, size_t capacity)
 {
     const char *relative_c;
     const char *relative_z;
@@ -272,7 +272,7 @@ FileSystemStatus file_system_host_to_nt(RuntimeContext *runtime, const char *pat
     FileSystemState *state = file_system_lock_state(runtime);
     if (!state)
         return FILE_SYSTEM_INVALID_PARAMETER;
-    FileSystemStatus status = reverse_path(state, path, out_path, capacity);
+    FileSystemStatus status = file_system_reverse_path(state, path, out_path, capacity);
     file_system_unlock_state();
     return status;
 }

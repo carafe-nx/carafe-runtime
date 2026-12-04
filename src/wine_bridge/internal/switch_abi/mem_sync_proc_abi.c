@@ -154,6 +154,25 @@ static int populate_file_mapping(RuntimeContext *runtime, uint32_t guest_pid, co
     return result;
 }
 
+static RuntimeStatus map_shared_file(RuntimeContext *runtime, GuestProcess *process, int descriptor, off_t offset,
+                                     const MemoryAllocationRequest *request, int flags, MemoryView *view)
+{
+    GuestMemoryContext *context;
+    RuntimeStatus status = memory_context_get(runtime, processes_guest_memory_pid(process) ? process : NULL,
+                                              &context);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    status = memory_mapping_map_shared(context, descriptor, (uint64_t)offset, request,
+                                       (flags & MAP_FIXED) != 0, view);
+    if (status == RUNTIME_STATUS_ALREADY_EXISTS && request->placement.address &&
+        !(flags & (MAP_FIXED | MAP_FIXED_NOREPLACE | MAP_EXCL))) {
+        MemoryAllocationRequest unhinted = *request;
+        unhinted.placement.address = 0;
+        status = memory_mapping_map_shared(context, descriptor, (uint64_t)offset, &unhinted, false, view);
+    }
+    return status;
+}
+
 void *horizon_mmap(void *start, size_t size, int prot, int flags, int fd, off_t offset)
 {
     const uintptr_t address = (uintptr_t)start;
@@ -169,10 +188,6 @@ void *horizon_mmap(void *start, size_t size, int prot, int flags, int fd, off_t 
         errno = EINVAL;
         return MAP_FAILED;
     }
-    if (!anonymous && (flags & MAP_SHARED)) {
-        errno = ENODEV;
-        return MAP_FAILED;
-    }
     RuntimeContext *runtime = wine_bridge_active_runtime();
     GuestProcess *process = wine_bridge_current_process();
     MemoryAllocationRequest request = {
@@ -182,6 +197,15 @@ void *horizon_mmap(void *start, size_t size, int prot, int flags, int fd, off_t 
     };
     MemoryView view;
     horizon_lock_session_views();
+    if (!anonymous && (flags & MAP_SHARED)) {
+        request.protection = protection;
+        RuntimeStatus shared = map_shared_file(runtime, process, fd, offset, &request, flags, &view);
+        if (shared != RUNTIME_STATUS_NOT_FOUND || (protection & MEMORY_PROTECTION_WRITE)) {
+            horizon_unlock_session_views();
+            return vm_result(shared, ENODEV) ? MAP_FAILED : (void *)(uintptr_t)view.address;
+        }
+        request.protection = MEMORY_PROTECTION_READ | MEMORY_PROTECTION_WRITE;
+    }
     int result = vm_result(map_anonymous(runtime, process, &request, flags, &view), ENOMEM);
     if (!result && !anonymous)
         result = populate_file_mapping(runtime, processes_guest_memory_pid(process), &view,

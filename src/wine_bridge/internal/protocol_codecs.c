@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "logging.h"
 #include "protocol_internal.h"
@@ -36,6 +37,12 @@ typedef struct WireSlot {
     uint16_t next_free;
 } WireSlot;
 
+typedef struct WireStagedMappingFd {
+    struct WireStagedMappingFd *next;
+    WineBridgeConnection *connection;
+    uint32_t handle;
+} WireStagedMappingFd;
+
 typedef struct WireProcess {
     struct WireProcess *next;
     RuntimeContext *runtime;
@@ -48,6 +55,7 @@ typedef struct WireProcess {
     AsyncDeliveryOps delivery;
     void *delivery_context;
     WirePipeWrite *pipe_writes;
+    WireStagedMappingFd *mapping_descriptors;
 } WireProcess;
 
 typedef struct WireLayout {
@@ -95,7 +103,25 @@ static const WireLayout wire_layouts[] = {
     [WIRE_GET_TIMER_INFO] = {sizeof(WireGetTimerInfoRequest), sizeof(WireGetTimerInfoReply), wine_wire_objects},
     [WIRE_CREATE_FILE] = {sizeof(WireCreateFileRequest), sizeof(WireCreateFileReply), wine_wire_io},
     [WIRE_OPEN_FILE_OBJECT] = {sizeof(WireOpenFileObjectRequest), sizeof(WireOpenFileObjectReply), wine_wire_io},
-    [WIRE_GET_HANDLE_FD] = {sizeof(WireGetHandleFdRequest), sizeof(WireGetHandleFdReply), wine_wire_io},
+    [WIRE_GET_HANDLE_FD] = {sizeof(WireGetHandleFdRequest), sizeof(WireGetHandleFdReply), wine_wire_descriptor},
+    [WIRE_CREATE_MAPPING] = {sizeof(WireCreateMappingRequest), sizeof(WireMappingHandleReply), wine_wire_mapping},
+    [WIRE_OPEN_MAPPING] = {sizeof(WireOpenMappingRequest), sizeof(WireMappingHandleReply), wine_wire_mapping},
+    [WIRE_GET_MAPPING_INFO] = {sizeof(WireGetMappingInfoRequest), sizeof(WireGetMappingInfoReply), wine_wire_mapping},
+    [WIRE_GET_IMAGE_MAP_ADDRESS] = {sizeof(WireGetImageMapAddressRequest), sizeof(WireGetImageMapAddressReply),
+                                    wine_wire_mapping},
+    [WIRE_MAP_VIEW] = {sizeof(WireMapViewRequest), sizeof(WineBridgeReplyHeader), wine_wire_mapping},
+    [WIRE_MAP_IMAGE_VIEW] = {sizeof(WireMapImageViewRequest), sizeof(WineBridgeReplyHeader), wine_wire_mapping},
+    [WIRE_MAP_BUILTIN_VIEW] = {sizeof(WireGetImageMapAddressRequest), sizeof(WineBridgeReplyHeader), wine_wire_mapping},
+    [WIRE_GET_IMAGE_VIEW_INFO] = {sizeof(WireMappingAddressRequest), sizeof(WireGetImageViewInfoReply),
+                                 wine_wire_mapping},
+    [WIRE_UNMAP_VIEW] = {sizeof(WireMappingAddressRequest), sizeof(WineBridgeReplyHeader), wine_wire_mapping},
+    [WIRE_GET_MAPPING_COMMITTED_RANGE] = {offsetof(WireMappingRangeRequest, size),
+                                          sizeof(WireGetMappingCommittedRangeReply), wine_wire_mapping},
+    [WIRE_ADD_MAPPING_COMMITTED_RANGE] = {sizeof(WireMappingRangeRequest), sizeof(WineBridgeReplyHeader),
+                                          wine_wire_mapping},
+    [WIRE_IS_SAME_MAPPING] = {offsetof(WireMappingRangeRequest, size), sizeof(WineBridgeReplyHeader), wine_wire_mapping},
+    [WIRE_GET_MAPPING_FILENAME] = {sizeof(WireMappingAddressRequest), sizeof(WireGetMappingFilenameReply),
+                                    wine_wire_mapping},
     [WIRE_RECV_SOCKET] = {sizeof(WireRecvSocketRequest), sizeof(WireRecvSocketReply), wine_wire_io},
     [WIRE_SEND_SOCKET] = {sizeof(WireSendSocketRequest), sizeof(WireSendSocketReply), wine_wire_io},
     [WIRE_SOCKET_GET_EVENTS] = {sizeof(WireSocketGetEventsRequest), sizeof(WireSocketGetEventsReply), wine_wire_io},
@@ -145,6 +171,7 @@ static const WireLayout wire_layouts[] = {
 
 static pthread_mutex_t handle_lock = PTHREAD_MUTEX_INITIALIZER;
 static WireProcess *wire_processes;
+static atomic_size_t staged_mapping_fds;
 
 size_t wine_bridge_protocol_request_size(uint32_t opcode)
 {
@@ -178,8 +205,16 @@ static void release_wire_process(WireProcess *state)
         state->pipe_writes = write->next;
         free(write);
     }
-    for (size_t index = 0; index < state->count; ++index)
+    while (state->mapping_descriptors) {
+        WireStagedMappingFd *staged = state->mapping_descriptors;
+        state->mapping_descriptors = staged->next;
+        atomic_fetch_sub_explicit(&staged_mapping_fds, 1, memory_order_relaxed);
+        free(staged);
+    }
+    for (size_t index = 0; index < state->count; ++index) {
         free(state->slots[index].directory_entry);
+        memory_mapping_release(state->slots[index].handle.mapping);
+    }
     free(state->slots);
     free(state);
 }
@@ -333,6 +368,8 @@ static RuntimeStatus resolve_wire_slot(WireFrame *frame, uint32_t handle, WireHa
             WireProcess *state = *process_slot(frame->connection->process);
             free(slot->directory_entry);
             slot->directory_entry = NULL;
+            memory_mapping_release(slot->handle.mapping);
+            out_handle->mapping = NULL;
             slot->handle = (WireHandle){0};
             if (slot->generation < WIRE_GENERATION_MAXIMUM) {
                 ++slot->generation;
@@ -343,6 +380,65 @@ static RuntimeStatus resolve_wire_slot(WireFrame *frame, uint32_t handle, WireHa
     }
     unlock_handles();
     return status;
+}
+
+RuntimeStatus wire_reference_mapping(WireFrame *frame, uint32_t handle, WireHandle *out_handle)
+{
+    lock_handles();
+    WireSlot *slot = lookup_wire_slot(frame, handle, WIRE_HANDLE_MAPPING);
+    RuntimeStatus status = slot ? memory_mapping_retain(slot->handle.mapping) : RUNTIME_STATUS_NOT_FOUND;
+    if (status == RUNTIME_STATUS_OK)
+        *out_handle = slot->handle;
+    unlock_handles();
+    return status;
+}
+
+RuntimeStatus wire_stage_mapping_fd(WireFrame *frame, uint32_t handle, int descriptor)
+{
+    WireStagedMappingFd *staged = malloc(sizeof(*staged));
+    if (!staged)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    lock_handles();
+    WireProcess *state = *process_slot(frame->connection->process);
+    RuntimeStatus status = !state ? RUNTIME_STATUS_NOT_FOUND :
+        wine_bridge_server_queue_fd(frame->connection, descriptor, handle);
+    if (status == RUNTIME_STATUS_OK) {
+        *staged = (WireStagedMappingFd){state->mapping_descriptors, frame->connection, handle};
+        state->mapping_descriptors = staged;
+        atomic_fetch_add_explicit(&staged_mapping_fds, 1, memory_order_relaxed);
+    } else {
+        free(staged);
+    }
+    unlock_handles();
+    return status;
+}
+
+static void expire_mapping_fd(WireFrame *frame)
+{
+    if (!atomic_load_explicit(&staged_mapping_fds, memory_order_relaxed))
+        return;
+    lock_handles();
+    WireProcess *state = *process_slot(frame->connection->process);
+    if (state) {
+        WireStagedMappingFd **slot = &state->mapping_descriptors;
+        while (*slot && (*slot)->connection != frame->connection)
+            slot = &(*slot)->next;
+        if (*slot) {
+            WireStagedMappingFd *staged = *slot;
+            *slot = staged->next;
+            atomic_fetch_sub_explicit(&staged_mapping_fds, 1, memory_order_relaxed);
+            frame->mapping_fd_staged = frame->header->opcode == WIRE_GET_HANDLE_FD &&
+                frame->input.get_handle_fd.handle == staged->handle;
+            if (!frame->mapping_fd_staged) {
+                int descriptor;
+                RuntimeStatus status = wine_bridge_take_fd(frame->connection, staged->handle, &descriptor);
+                if (status == RUNTIME_STATUS_OK && close(descriptor))
+                    (void)logging_write(state->runtime, "wine_bridge: failed to close staged mapping descriptor");
+            }
+            free(staged);
+        }
+    }
+    unlock_handles();
 }
 
 static WineBridgeNtStatus encode_directory_entry(WireFrame *frame, const FileSystemDirectoryEntry *entry)
@@ -810,6 +906,7 @@ static WineBridgeNtStatus dispatch_wire(WineBridgeConnection *connection, const 
     frame.reply = reply;
     if (fixed.size)
         memcpy((unsigned char *)&frame.input + sizeof(*header), fixed.data, fixed.size);
+    expire_mapping_fd(&frame);
     WineBridgeNtStatus status = layout->dispatch(&frame);
     if (fixed_reply_size)
         memcpy(reply->fixed, (const unsigned char *)&frame.output + sizeof(WineBridgeReplyHeader), fixed_reply_size);

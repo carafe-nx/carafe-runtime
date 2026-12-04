@@ -3,6 +3,7 @@
 
 #include "protocol_963_layout.h"
 #include "wine_bridge_internal.h"
+#include "memory.h"
 
 enum {
     WIRE_OBJ_INHERIT = 0x02,
@@ -22,6 +23,147 @@ enum {
 #define WIRE_STATUS_OBJECT_NAME_EXISTS UINT32_C(0x40000000)
 #define WIRE_STATUS_INVALID_DEVICE_REQUEST UINT32_C(0xc0000010)
 
+enum {
+    WIRE_CREATE_MAPPING = 63,
+    WIRE_OPEN_MAPPING = 64,
+    WIRE_GET_MAPPING_INFO = 65,
+    WIRE_GET_IMAGE_MAP_ADDRESS = 66,
+    WIRE_MAP_VIEW = 67,
+    WIRE_MAP_IMAGE_VIEW = 68,
+    WIRE_MAP_BUILTIN_VIEW = 69,
+    WIRE_GET_IMAGE_VIEW_INFO = 70,
+    WIRE_UNMAP_VIEW = 71,
+    WIRE_GET_MAPPING_COMMITTED_RANGE = 72,
+    WIRE_ADD_MAPPING_COMMITTED_RANGE = 73,
+    WIRE_IS_SAME_MAPPING = 74,
+    WIRE_GET_MAPPING_FILENAME = 75
+};
+
+typedef struct WireCreateMappingRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+    uint32_t flags;
+    uint32_t file_access;
+    uint64_t size;
+    uint32_t file_handle;
+    uint32_t padding;
+} WireCreateMappingRequest;
+
+typedef struct WireOpenMappingRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+    uint32_t attributes;
+    uint32_t rootdir;
+} WireOpenMappingRequest;
+
+typedef struct WireMappingHandleReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    uint32_t padding;
+} WireMappingHandleReply;
+
+typedef struct WireGetMappingInfoRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint32_t access;
+    uint32_t padding;
+} WireGetMappingInfoRequest;
+
+typedef struct WireGetMappingInfoReply {
+    WineBridgeReplyHeader header;
+    uint64_t size;
+    uint32_t flags;
+    uint32_t shared_file;
+    uint32_t name_length;
+    uint32_t version_length;
+    uint32_t total;
+    uint32_t padding;
+} WireGetMappingInfoReply;
+
+typedef struct WireGetImageMapAddressRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+} WireGetImageMapAddressRequest;
+
+typedef struct WireGetImageMapAddressReply {
+    WineBridgeReplyHeader header;
+    uint64_t address;
+} WireGetImageMapAddressReply;
+
+typedef struct WireMapViewRequest {
+    WineBridgeRequestHeader header;
+    uint32_t mapping;
+    uint32_t access;
+    uint32_t padding;
+    uint64_t base;
+    uint64_t size;
+    uint64_t start;
+} WireMapViewRequest;
+
+typedef struct WireMapImageViewRequest {
+    WineBridgeRequestHeader header;
+    uint32_t mapping;
+    uint64_t base;
+    uint64_t size;
+    uint64_t offset;
+    uint32_t entry;
+    uint16_t machine;
+    uint16_t padding;
+} WireMapImageViewRequest;
+
+typedef struct WireMappingAddressRequest {
+    WineBridgeRequestHeader header;
+    uint32_t process;
+    uint64_t address;
+} WireMappingAddressRequest;
+
+typedef struct WireGetImageViewInfoReply {
+    WineBridgeReplyHeader header;
+    uint64_t base;
+    uint64_t size;
+} WireGetImageViewInfoReply;
+
+typedef struct WireMappingRangeRequest {
+    WineBridgeRequestHeader header;
+    uint32_t padding;
+    uint64_t base;
+    uint64_t offset;
+    uint64_t size;
+} WireMappingRangeRequest;
+
+typedef struct WireGetMappingCommittedRangeReply {
+    WineBridgeReplyHeader header;
+    uint64_t size;
+    uint32_t committed;
+    uint32_t padding;
+} WireGetMappingCommittedRangeReply;
+
+typedef struct WireGetMappingFilenameReply {
+    WineBridgeReplyHeader header;
+    uint32_t length;
+    uint32_t padding;
+} WireGetMappingFilenameReply;
+
+typedef union WireMappingRequest {
+    WireCreateMappingRequest create;
+    WireOpenMappingRequest open;
+    WireGetMappingInfoRequest info;
+    WireGetImageMapAddressRequest image_address;
+    WireMapViewRequest map;
+    WireMapImageViewRequest image;
+    WireMappingAddressRequest address;
+    WireMappingRangeRequest range;
+} WireMappingRequest;
+
+typedef union WireMappingReply {
+    WireMappingHandleReply handle;
+    WireGetMappingInfoReply info;
+    WireGetImageMapAddressReply image_address;
+    WireGetMappingFilenameReply filename;
+    WireGetImageViewInfoReply image_view;
+    WireGetMappingCommittedRangeReply committed_range;
+} WireMappingReply;
+
 typedef enum WireHandleKind {
     WIRE_HANDLE_NONE,
     WIRE_HANDLE_ANY,
@@ -29,6 +171,7 @@ typedef enum WireHandleKind {
     WIRE_HANDLE_THREAD,
     WIRE_HANDLE_WAITABLE,
     WIRE_HANDLE_FILE,
+    WIRE_HANDLE_MAPPING,
     WIRE_HANDLE_AFD,
     WIRE_HANDLE_NSI,
     WIRE_HANDLE_PIPE,
@@ -45,15 +188,17 @@ typedef struct WireHandle {
     uint32_t access;
     uint32_t options;
     uint32_t identity;
+    MemoryMappedSection *mapping;
 } WireHandle;
 
 typedef struct WireFrame {
     WineBridgeConnection *connection;
     const WineBridgeRequestHeader *header;
-    WireFixedRequest input;
-    WireFixedReply output;
+    union { WireFixedRequest input; WireMappingRequest mapping_input; };
+    union { WireFixedReply output; WireMappingReply mapping_output; };
     WineBridgeBytes data;
     WineBridgeProtocolReply *reply;
+    bool mapping_fd_staged;
 } WireFrame;
 
 typedef struct WireAttributes {
@@ -73,11 +218,17 @@ typedef struct WirePipeWrite {
 WineBridgeNtStatus wine_wire_objects(WireFrame *frame);
 WineBridgeNtStatus wine_wire_io(WireFrame *frame);
 WineBridgeNtStatus wine_wire_user(WireFrame *frame);
+WineBridgeNtStatus wine_wire_mapping(WireFrame *frame);
+WineBridgeNtStatus wine_wire_descriptor(WireFrame *frame);
+WineBridgeNtStatus wine_bridge_file_descriptor(WineBridgeConnection *connection, const WireHandle *handle,
+                                                uint32_t cookie, WireGetHandleFdReply *reply);
 WineBridgeNtStatus wire_status(RuntimeStatus status);
 WineBridgeNtStatus wire_call(WireFrame *frame, bool direct, uint32_t opcode, const void *input, size_t input_size,
                              void *output, size_t output_capacity, size_t *out_size);
 RuntimeStatus wire_publish(WireFrame *frame, WireHandle handle, bool canonical, uint32_t *out_handle);
 RuntimeStatus wire_lookup(WireFrame *frame, uint32_t handle, WireHandleKind kind, WireHandle *out_handle);
+RuntimeStatus wire_reference_mapping(WireFrame *frame, uint32_t handle, WireHandle *out_handle);
+RuntimeStatus wire_stage_mapping_fd(WireFrame *frame, uint32_t handle, int descriptor);
 RuntimeStatus wire_remove(WireFrame *frame, uint32_t handle, WireHandleKind kind, WireHandle *out_handle);
 RuntimeStatus wire_export_existing(WireFrame *frame, WireHandleKind kind, ServerHandle native, uint32_t *out_handle);
 RuntimeStatus wire_attributes(WineBridgeBytes data, WireAttributes *out_attributes);

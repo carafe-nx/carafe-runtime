@@ -6,6 +6,7 @@ add_library(carafe_wine_bridge OBJECT
     internal/frontend_entry.c
     internal/protocol_codecs.c
     internal/protocol_io.c
+    internal/protocol_mapping.c
     internal/protocol_objects.c
     internal/protocol_user.c
     internal/server_transport.c

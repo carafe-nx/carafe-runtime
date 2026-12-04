@@ -244,6 +244,20 @@ FileSystemStatus file_system_nt_to_host(RuntimeContext *runtime, GuestProcess *p
                                         bool modifying, char *out_path, size_t capacity);
 FileSystemStatus file_system_host_to_nt(RuntimeContext *runtime, const char *path, char *out_path, size_t capacity);
 
+typedef struct FileSystemDescriptor {
+    int descriptor;
+    uint32_t access;
+    uint32_t options;
+    uint16_t *name;
+    size_t name_length;
+} FileSystemDescriptor;
+
+/* Duplicates an open disk descriptor after checking access and draining writes.
+ * The caller owns the descriptor and optional UTF-16 NT name. */
+FileSystemStatus file_system_export_descriptor(RuntimeContext *runtime, GuestProcess *process, ServerHandle handle,
+                                               uint32_t required_access, bool include_name,
+                                               FileSystemDescriptor *out_descriptor);
+
 /* Both the direct API and the matching ServerBus opcode borrow native buffers for this call.
  * NULL process selects the runtime namespace. Handles are scoped to their opening process.
  * Offset sentinels select the handle cursor or EOF. Explicit offsets leave the cursor unchanged.

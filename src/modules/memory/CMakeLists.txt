@@ -3,13 +3,16 @@ carafe_add_module(NAME carafe_module_memory SOURCES
     internal/address_space.c
     internal/free_range.c
     internal/low_window.c
+    internal/mapping.c
     internal/native_heap.c
+    internal/pe_image.c
     internal/section.c
     internal/server.c
 )
+target_compile_definitions(carafe_module_memory PRIVATE _POSIX_C_SOURCE=200809L _FILE_OFFSET_BITS=64)
 
 if(CARAFE_SWITCH)
-    target_sources(carafe_module_memory PRIVATE internal/platform_switch.c)
+    target_sources(carafe_module_memory PRIVATE internal/mapping_descriptor_switch.c internal/platform_switch.c)
 else()
     find_package(Threads REQUIRED)
     target_sources(carafe_module_memory PRIVATE internal/platform_linux.c)

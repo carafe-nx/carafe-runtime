@@ -182,6 +182,7 @@ RuntimeStatus memory_context_destroy(RuntimeContext *runtime, GuestProcess *proc
         return RUNTIME_STATUS_NOT_FOUND;
     }
     child->exiting = true;
+    memory_mapping_clear_locked(child);
     RuntimeStatus status = clear_regions(child);
     if (status == RUNTIME_STATUS_OK)
         *position = child->next;
@@ -207,6 +208,7 @@ void memory_stop(RuntimeContext *runtime)
     GuestMemoryContext **child = &state->children;
     while (*child) {
         GuestMemoryContext *current = *child;
+        memory_mapping_clear_locked(current);
         RuntimeStatus status = clear_regions(current);
         if (status != RUNTIME_STATUS_OK) {
             memory_report_cleanup(status);
@@ -217,6 +219,7 @@ void memory_stop(RuntimeContext *runtime)
         current->next = retired;
         retired = current;
     }
+    memory_mapping_clear_locked(&state->root);
     memory_report_cleanup(clear_regions(&state->root));
     memory_unlock();
 
@@ -226,7 +229,7 @@ void memory_stop(RuntimeContext *runtime)
         retired = next;
     }
     memory_lock();
-    if (state->regions.next == &state->regions && !state->sections) {
+    if (state->regions.next == &state->regions && !state->sections && !state->mappings) {
         memory_low_window_close(state);
         free(state);
     } else {

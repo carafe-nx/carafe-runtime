@@ -473,6 +473,31 @@ static void test_file_section(Fixture *fixture)
     close_file(fixture, NULL, file);
 }
 
+static void test_export_descriptor(Fixture *fixture)
+{
+    const char name[] = "C:\\section.bin";
+    ServerHandle file = open_path(fixture, &fixture->first, name, FILE_SYSTEM_READ_DATA, ALL_SHARING,
+                                  FILE_SYSTEM_OPEN_NON_DIRECTORY, FILE_SYSTEM_OPEN_EXISTING, FILE_SYSTEM_SUCCESS);
+    FileSystemDescriptor exported;
+    CHECK(file_system_export_descriptor(fixture->runtime, &fixture->second, file, 0, false, &exported) ==
+          FILE_SYSTEM_INVALID_HANDLE);
+    CHECK(file_system_export_descriptor(fixture->runtime, &fixture->first, file, FILE_SYSTEM_WRITE_DATA, false,
+                                        &exported) == FILE_SYSTEM_ACCESS_DENIED);
+    CHECK(file_system_export_descriptor(fixture->runtime, &fixture->first, file, FILE_SYSTEM_READ_DATA, true,
+                                        &exported) == FILE_SYSTEM_SUCCESS);
+    CHECK(exported.descriptor >= 0 && exported.access == FILE_SYSTEM_READ_DATA &&
+          exported.options == FILE_SYSTEM_OPEN_NON_DIRECTORY);
+    const char expected[] = "\\??\\C:\\section.bin";
+    CHECK(exported.name_length == sizeof(expected) - 1);
+    for (size_t index = 0; index < exported.name_length; ++index)
+        CHECK(exported.name[index] == (uint16_t)expected[index]);
+    free(exported.name);
+    close_file(fixture, &fixture->first, file);
+    char data[3];
+    CHECK(pread(exported.descriptor, data, sizeof(data), 0) == (ssize_t)sizeof(data));
+    CHECK(!memcmp(data, "MAP", sizeof(data)) && !close(exported.descriptor));
+}
+
 static void remove_fixture(Fixture *fixture)
 {
     CHECK(runtime_destroy(fixture->runtime) == RUNTIME_STATUS_OK);
@@ -500,6 +525,7 @@ int main(void)
     test_identity(&fixture);
     test_cache_and_mutation(&fixture);
     test_file_section(&fixture);
+    test_export_descriptor(&fixture);
     test_devices(&fixture);
     test_overlay(&fixture);
     remove_fixture(&fixture);
