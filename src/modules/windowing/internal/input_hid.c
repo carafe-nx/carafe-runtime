@@ -60,7 +60,7 @@ static void map_gamepad(WindowingState *state, WindowingGamepad *out_pad)
     if (!out_pad->connected || state->osk.visible) {
         return;
     }
-    uint64_t buttons = raw_pad->buttons;
+    uint64_t buttons = raw_pad->buttons & ~state->display.swallowed_buttons;
     uint64_t osk_chord = WINDOWING_SWITCH_MINUS | WINDOWING_SWITCH_STICK_RIGHT;
     if ((buttons & osk_chord) == osk_chord) {
         buttons &= ~osk_chord;
@@ -142,6 +142,32 @@ RuntimeStatus windowing_submit_pad(RuntimeContext *context, const WindowingSwitc
     return status;
 }
 
+static void publish_display_sample(WindowingState *state, const WindowingDisplaySample *sample)
+{
+    bool previously_visible = state->osk.visible;
+    state->raw_pad = sample->pad;
+    windowing_update_display_locked(state, sample);
+    WindowingInputNotification notification = { .observer = state->input_observer };
+    if (previously_visible != state->osk.visible) {
+        notification.osk = state->osk;
+        notification.osk_changed = true;
+    }
+    update_gamepad(state, &notification);
+    windowing_unlock_state(state);
+    publish_notification(&notification);
+}
+
+RuntimeStatus windowing_submit_display_sample(RuntimeContext *context, const WindowingDisplaySample *sample)
+{
+    if (!sample)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingState *state;
+    RuntimeStatus status = windowing_lock_state(context, &state);
+    if (status == RUNTIME_STATUS_OK)
+        publish_display_sample(state, sample);
+    return status;
+}
+
 RuntimeStatus windowing_poll_switch_pad(RuntimeContext *context)
 {
 #ifdef __SWITCH__
@@ -151,15 +177,24 @@ RuntimeStatus windowing_poll_switch_pad(RuntimeContext *context)
         return status;
     }
     if (!state->pad_initialized) {
+        hidInitializeTouchScreen();
         padConfigureInput(1, HidNpadStyleSet_NpadStandard);
         padInitializeDefault(&state->pad);
         state->pad_initialized = true;
     }
     padUpdate(&state->pad);
     HidAnalogStickState left = padGetStickPos(&state->pad, 0), right = padGetStickPos(&state->pad, 1);
-    state->raw_pad = (WindowingSwitchPad){ padGetButtons(&state->pad),
-        (int16_t)left.x, (int16_t)left.y, (int16_t)right.x, (int16_t)right.y, padIsConnected(&state->pad) };
-    publish_gamepad(state);
+    HidTouchScreenState touch = {0};
+    bool touching = hidGetTouchScreenStates(&touch, 1) != 0 && touch.count > 0;
+    const WindowingDisplaySample sample = {
+        .pad = {padGetButtons(&state->pad), (int16_t)left.x, (int16_t)left.y,
+                (int16_t)right.x, (int16_t)right.y, padIsConnected(&state->pad)},
+        .now_ns = armTicksToNs(armGetSystemTick()),
+        .touch_x = touching ? (int32_t)touch.touches[0].x : 0,
+        .touch_y = touching ? (int32_t)touch.touches[0].y : 0,
+        .touching = touching
+    };
+    publish_display_sample(state, &sample);
     return status;
 #else
     (void)context;
@@ -215,8 +250,7 @@ RuntimeStatus windowing_set_osk(RuntimeContext *context, bool visible)
     }
     WindowingInputNotification notification = { .observer = state->input_observer };
     if (state->osk.visible != visible) {
-        state->osk.visible = visible;
-        ++state->osk.generation;
+        windowing_osk_visibility_locked(state, visible);
         notification.osk = state->osk;
         notification.osk_changed = true;
         update_gamepad(state, &notification);

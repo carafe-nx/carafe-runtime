@@ -28,12 +28,15 @@ RuntimeStatus graphics_claim_screen(GraphicsEngine *engine, const GraphicsWindow
             ? RUNTIME_STATUS_OK : RUNTIME_STATUS_BUSY;
     }
 
+    if (engine->display.editing)
+        return RUNTIME_STATUS_BUSY;
     GraphicsWindowSurfaceObserver *observer = &engine->surface_observer;
     if (observer->suspend_compositor) {
         RuntimeStatus status = observer->suspend_compositor(observer->context);
         if (status != RUNTIME_STATUS_OK)
             return status;
     }
+    graphics_display_detach(engine);
     RuntimeStatus status = engine->backend.acquire_window(engine->backend_context, native_window, request);
     if (status != RUNTIME_STATUS_OK) {
         if (observer->resume_compositor)
@@ -54,6 +57,7 @@ void graphics_yield_screen(GraphicsEngine *engine)
     engine->native_window = NULL;
     engine->screen = (GraphicsWindowRequest){0};
     engine->screen_source = GRAPHICS_SURFACE_NONE;
+    engine->display.dirty = true;
     if (engine->surface_observer.resume_compositor)
         engine->surface_observer.resume_compositor(engine->surface_observer.context);
 }

@@ -26,7 +26,7 @@ uint32_t orchestrator_target_priority(const OrchestratorTrackedThread *thread, u
     return thread->registration.base_priority;
 }
 
-RuntimeStatus orchestrator_lock_wait_started(Orchestrator *orchestrator, OrchestratorThreadId thread_id)
+static RuntimeStatus start_lock_wait(Orchestrator *orchestrator, OrchestratorThreadId thread_id)
 {
     if (orchestrator == NULL || thread_id == 0) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
@@ -47,7 +47,7 @@ RuntimeStatus orchestrator_lock_wait_started(Orchestrator *orchestrator, Orchest
     return status;
 }
 
-RuntimeStatus orchestrator_lock_wait_ended(Orchestrator *orchestrator, OrchestratorThreadId thread_id)
+static RuntimeStatus end_lock_wait(Orchestrator *orchestrator, OrchestratorThreadId thread_id)
 {
     if (orchestrator == NULL || thread_id == 0) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
@@ -62,4 +62,24 @@ RuntimeStatus orchestrator_lock_wait_ended(Orchestrator *orchestrator, Orchestra
     thread->lock_wait_depth--;
     return orchestrator_apply_priority(orchestrator, thread,
                                        orchestrator_target_priority(thread, thread->current_core_mask));
+}
+
+RuntimeStatus orchestrator_lock_wait_started(Orchestrator *orchestrator, OrchestratorThreadId thread_id)
+{
+    if (!orchestrator)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    orchestrator_lock(orchestrator);
+    RuntimeStatus status = start_lock_wait(orchestrator, thread_id);
+    orchestrator_unlock(orchestrator);
+    return status;
+}
+
+RuntimeStatus orchestrator_lock_wait_ended(Orchestrator *orchestrator, OrchestratorThreadId thread_id)
+{
+    if (!orchestrator)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    orchestrator_lock(orchestrator);
+    RuntimeStatus status = end_lock_wait(orchestrator, thread_id);
+    orchestrator_unlock(orchestrator);
+    return status;
 }

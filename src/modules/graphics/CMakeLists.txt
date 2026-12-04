@@ -1,6 +1,7 @@
 carafe_add_module(
     NAME carafe_module_graphics
     SOURCES module.c internal/surface_manager.c internal/vulkan_bridge.c
+            internal/display.c
             internal/opengl_bridge.c internal/dxvk_config.c internal/backend_switch.c
     DEPENDENCIES carafe_module_memory carafe_module_synchronization carafe_module_logging
 )

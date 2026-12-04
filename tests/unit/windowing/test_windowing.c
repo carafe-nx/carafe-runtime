@@ -517,6 +517,111 @@ static void test_input(RuntimeContext *context)
     OK(runtime_notify_process_exited(context, &guest));
 }
 
+static void test_display_input(RuntimeContext *context)
+{
+    enum { POLL_NS = 20000000, WHEEL_DELTA = 120 };
+    OK(windowing_set_keyboard_mouse_mode(context, true));
+    WindowingDisplaySample sample = {.pad = {.connected = true}};
+    OK(windowing_submit_display_sample(context, &sample));
+    sample.pad.buttons = WINDOWING_SWITCH_A | WINDOWING_SWITCH_X | WINDOWING_SWITCH_R;
+    sample.pad.right_x = INT16_MAX;
+    sample.now_ns += POLL_NS;
+    sample.wheel = WHEEL_DELTA;
+    sample.horizontal_wheel = -WHEEL_DELTA;
+    OK(windowing_submit_display_sample(context, &sample));
+    sample.pad.buttons = 0;
+    sample.pad.right_x = 0;
+    sample.wheel = sample.horizontal_wheel = 0;
+    sample.now_ns += POLL_NS;
+    OK(windowing_submit_display_sample(context, &sample));
+    WindowingDisplayInput input;
+    OK(windowing_take_display_input(context, &input));
+    CHECK(!input.buttons && input.pressed == WINDOWING_POINTER_LEFT && input.released == WINDOWING_POINTER_LEFT);
+    CHECK(input.dx > 0 && !input.dy && input.moved && !input.placed);
+    CHECK(input.wheel == WHEEL_DELTA && input.horizontal_wheel == -WHEEL_DELTA);
+    CHECK(input.key_count == 4 && input.keys[0].code == 0x10 && input.keys[0].down);
+    CHECK(input.keys[1].code == ' ' && input.keys[1].down);
+    CHECK(input.keys[2].code == ' ' && !input.keys[2].down);
+    CHECK(input.keys[3].code == 0x10 && !input.keys[3].down);
+    OK(windowing_take_display_input(context, &input));
+    CHECK(!input.key_count && !input.pressed && !input.released && !input.dx && !input.wheel);
+
+    sample.pad.right_x = INT16_MAX;
+    sample.now_ns += POLL_NS;
+    OK(windowing_submit_display_sample(context, &sample));
+    OK(windowing_pointer_set_position(context, 100, 200));
+    OK(windowing_take_display_input(context, &input));
+    CHECK(input.x > 100 && input.y == 200 && input.dx > 0);
+    OK(windowing_pointer_follow(context, 5, 6));
+    OK(windowing_take_display_input(context, &input));
+    CHECK(input.x == 5 && input.y == 6 && !input.dx && !input.moved);
+
+    sample.pad.right_x = 0;
+    sample.touching = true;
+    sample.touch_x = 25;
+    sample.touch_y = 500;
+    sample.now_ns += POLL_NS;
+    OK(windowing_submit_display_sample(context, &sample));
+    WindowingPointer pointer;
+    OK(windowing_pointer_poll(context, &pointer));
+    CHECK(pointer.x == 25 && pointer.y == 500 && pointer.moved && pointer.buttons == WINDOWING_POINTER_LEFT);
+    OK(windowing_take_display_input(context, &input));
+    CHECK(input.placed && input.x == 25 && input.y == 500);
+}
+
+static void test_floating_keyboard(RuntimeContext *context)
+{
+    enum { DISPLAY_WIDTH = 1280, DISPLAY_HEIGHT = 720, KEY_RELEASE_NS = 50000000 };
+    WindowingDisplaySample sample = {.pad = {.connected = true, .buttons = WINDOWING_SWITCH_MINUS |
+                                             WINDOWING_SWITCH_STICK_RIGHT | WINDOWING_SWITCH_A}};
+    OK(windowing_submit_display_sample(context, &sample));
+    WindowingOskFrame frame;
+    OK(windowing_osk_frame(context, DISPLAY_WIDTH, DISPLAY_HEIGHT, &frame));
+    CHECK(frame.x > 0 && frame.y > 0 && frame.generation);
+    size_t stride = ((size_t)frame.width + 3) * sizeof(uint32_t);
+    size_t bytes = stride * frame.height;
+    unsigned char *rgba = malloc(bytes), *bgra = malloc(bytes);
+    CHECK(rgba && bgra);
+    memset(rgba, 0x55, bytes);
+    uint32_t generation = 0;
+    CHECK(windowing_osk_copy(context, DISPLAY_WIDTH, DISPLAY_HEIGHT, rgba, (size_t)frame.width,
+                              true, &generation) == RUNTIME_STATUS_INVALID_ARGUMENT);
+    OK(windowing_osk_copy(context, DISPLAY_WIDTH, DISPLAY_HEIGHT, rgba, stride, true, &generation));
+    CHECK(generation == frame.generation);
+    OK(windowing_osk_copy(context, DISPLAY_WIDTH, DISPLAY_HEIGHT, bgra, stride, false, &generation));
+    bool differs = false;
+    for (uint32_t y = 0; y < frame.height; ++y) {
+        size_t row = y * stride;
+        CHECK(rgba[row + frame.width * sizeof(uint32_t)] == 0x55);
+        for (size_t column = 0; column < frame.width * sizeof(uint32_t); column += sizeof(uint32_t)) {
+            size_t pixel = row + column;
+            CHECK(rgba[pixel] == bgra[pixel + 2] && rgba[pixel + 1] == bgra[pixel + 1]);
+            CHECK(rgba[pixel + 2] == bgra[pixel] && rgba[pixel + 3] == bgra[pixel + 3]);
+            differs |= rgba[pixel] != bgra[pixel];
+        }
+    }
+    CHECK(differs);
+    free(rgba);
+    free(bgra);
+
+    WindowingDisplayInput input;
+    OK(windowing_take_display_input(context, &input));
+    CHECK(!input.key_count && !input.buttons);
+    sample.now_ns = KEY_RELEASE_NS;
+    sample.pad.buttons = 0;
+    OK(windowing_submit_display_sample(context, &sample));
+    sample.pad.buttons = WINDOWING_SWITCH_A;
+    OK(windowing_submit_display_sample(context, &sample));
+    OK(windowing_take_display_input(context, &input));
+    CHECK(input.key_count == 1 && input.keys[0].code == 'G' && input.keys[0].down && !input.buttons);
+    sample.now_ns += KEY_RELEASE_NS;
+    sample.pad.buttons = WINDOWING_SWITCH_MINUS;
+    OK(windowing_submit_display_sample(context, &sample));
+    OK(windowing_take_display_input(context, &input));
+    CHECK(input.key_count == 1 && input.keys[0].code == 'G' && !input.keys[0].down);
+    CHECK(windowing_osk_frame(context, DISPLAY_WIDTH, DISPLAY_HEIGHT, &frame) == RUNTIME_STATUS_NOT_FOUND);
+}
+
 int main(void)
 {
     RuntimeContext *context = start_runtime();
@@ -527,6 +632,10 @@ int main(void)
     test_clipboard_and_hooks(context);
     test_surface_selection(context);
     test_input(context);
+    test_display_input(context);
+    OK(runtime_destroy(context));
+    context = start_runtime();
+    test_floating_keyboard(context);
     OK(runtime_destroy(context));
     return EXIT_SUCCESS;
 }

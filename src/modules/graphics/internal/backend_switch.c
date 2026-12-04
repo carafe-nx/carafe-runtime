@@ -10,6 +10,53 @@
 extern bool nvk_switch_export_memory(VkDeviceMemory memory, uint32_t *out_nvmap_id, void **out_reference);
 extern void nvk_switch_release_memory_reference(void *reference);
 
+enum { SWITCH_FRAMEBUFFER_BUFFERS = 2 };
+
+static Framebuffer switch_framebuffer;
+
+static RuntimeStatus switch_open_framebuffer(void *context, uint32_t width, uint32_t height)
+{
+    (void)context;
+    NWindow *window = nwindowGetDefault();
+    if (!window)
+        return RUNTIME_STATUS_NOT_FOUND;
+    Result result = framebufferCreate(&switch_framebuffer, window, width, height, PIXEL_FORMAT_RGBA_8888,
+                                      SWITCH_FRAMEBUFFER_BUFFERS);
+    if (R_FAILED(result))
+        return RUNTIME_STATUS_IO_ERROR;
+    result = framebufferMakeLinear(&switch_framebuffer);
+    if (R_FAILED(result)) {
+        framebufferClose(&switch_framebuffer);
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus switch_begin_framebuffer(void *context, GraphicsFramebuffer *out_frame)
+{
+    (void)context;
+    uint32_t stride;
+    uint32_t *pixels = framebufferBegin(&switch_framebuffer, &stride);
+    if (!pixels)
+        return RUNTIME_STATUS_IO_ERROR;
+    *out_frame = (GraphicsFramebuffer){
+        pixels, GRAPHICS_DISPLAY_WIDTH, GRAPHICS_DISPLAY_HEIGHT, stride / sizeof(*pixels)
+    };
+    return RUNTIME_STATUS_OK;
+}
+
+static void switch_end_framebuffer(void *context)
+{
+    (void)context;
+    framebufferEnd(&switch_framebuffer);
+}
+
+static void switch_close_framebuffer(void *context)
+{
+    (void)context;
+    framebufferClose(&switch_framebuffer);
+}
+
 static RuntimeStatus vulkan_status(VkResult result)
 {
     switch (result) {
@@ -145,7 +192,11 @@ const GraphicsBackendOps graphics_platform_backend = {
     .submit = switch_submit,
     .export_memory = switch_export_memory,
     .release_memory = switch_release_memory,
-    .configure_shader_cache = switch_configure_cache
+    .configure_shader_cache = switch_configure_cache,
+    .open_framebuffer = switch_open_framebuffer,
+    .begin_framebuffer = switch_begin_framebuffer,
+    .end_framebuffer = switch_end_framebuffer,
+    .close_framebuffer = switch_close_framebuffer
 };
 
 #else

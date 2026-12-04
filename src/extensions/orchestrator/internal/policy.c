@@ -60,8 +60,10 @@ static size_t find_movable_client(const Orchestrator *orchestrator, const Orches
         return ORCHESTRATOR_MAX_THREADS;
     }
     for (size_t index = 0; index < orchestrator->thread_count; index++) {
-        const OrchestratorThreadRegistration *client = &orchestrator->threads[index].registration;
+        const OrchestratorTrackedThread *client_thread = &orchestrator->threads[index];
+        const OrchestratorThreadRegistration *client = &client_thread->registration;
         if (client->thread_id == server->registration.client_thread_id && !client->affinity_fixed &&
+            !client_thread->pipeline_home_mask &&
             (client->allowed_core_mask & ~server->registration.allowed_core_mask) == 0) {
             return index;
         }
@@ -89,7 +91,7 @@ static void measure_load(const Orchestrator *orchestrator, const OrchestratorCor
         const OrchestratorTrackedThread *thread = &orchestrator->threads[index];
         PolicyThread *entry = &work->threads[index];
         bool server = thread->registration.role == ORCHESTRATOR_SERVER_CONNECTION;
-        entry->movable = !server && !thread->registration.affinity_fixed;
+        entry->movable = !server && !thread->registration.affinity_fixed && !thread->pipeline_home_mask;
         entry->client_index = server ? find_movable_client(orchestrator, thread) : ORCHESTRATOR_MAX_THREADS;
         uint32_t demand = demand_of(thread);
         size_t owner = entry->client_index < ORCHESTRATOR_MAX_THREADS ? entry->client_index : index;

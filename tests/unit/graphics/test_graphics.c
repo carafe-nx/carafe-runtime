@@ -48,6 +48,9 @@ typedef struct FakeGraphics {
     pthread_cond_t present_condition;
     bool block_present;
     bool entered_present;
+    uint32_t *framebuffer;
+    unsigned int framebuffer_frames, framebuffer_opens, framebuffer_closes;
+    uint64_t overlay_generation;
 } FakeGraphics;
 
 typedef struct Fixture {
@@ -68,6 +71,7 @@ static RuntimeStatus acquire_window(void *context, void *native_window, const Gr
     CHECK(native_window == context);
     CHECK(request->width == WINDOW_WIDTH && request->height == WINDOW_HEIGHT);
     CHECK(backend->suspend_count > backend->resume_count);
+    CHECK(!backend->framebuffer);
     ++backend->acquisition_count;
     return RUNTIME_STATUS_OK;
 }
@@ -180,6 +184,39 @@ static void mesa_queue_created(void *context, const GraphicsMesaQueue *queue)
     ++backend->queue_count;
 }
 
+static RuntimeStatus open_framebuffer(void *context, uint32_t width, uint32_t height)
+{
+    FakeGraphics *backend = context;
+    CHECK(width == WINDOW_WIDTH && height == WINDOW_HEIGHT && !backend->framebuffer);
+    backend->framebuffer = calloc((size_t)(width + 1) * height, sizeof(*backend->framebuffer));
+    CHECK(backend->framebuffer);
+    ++backend->framebuffer_opens;
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus begin_framebuffer(void *context, GraphicsFramebuffer *frame)
+{
+    FakeGraphics *backend = context;
+    CHECK(backend->framebuffer);
+    *frame = (GraphicsFramebuffer){backend->framebuffer, WINDOW_WIDTH, WINDOW_HEIGHT, WINDOW_WIDTH + 1};
+    return RUNTIME_STATUS_OK;
+}
+
+static void end_framebuffer(void *context)
+{
+    FakeGraphics *backend = context;
+    ++backend->framebuffer_frames;
+}
+
+static void close_framebuffer(void *context)
+{
+    FakeGraphics *backend = context;
+    CHECK(backend->framebuffer);
+    free(backend->framebuffer);
+    backend->framebuffer = NULL;
+    ++backend->framebuffer_closes;
+}
+
 static const GraphicsBackendOps backend_operations = {
     .get_window = get_window,
     .acquire_window = acquire_window,
@@ -190,7 +227,11 @@ static const GraphicsBackendOps backend_operations = {
     .submit = submit,
     .export_memory = export_memory,
     .release_memory = release_memory,
-    .configure_shader_cache = configure_shader_cache
+    .configure_shader_cache = configure_shader_cache,
+    .open_framebuffer = open_framebuffer,
+    .begin_framebuffer = begin_framebuffer,
+    .end_framebuffer = end_framebuffer,
+    .close_framebuffer = close_framebuffer
 };
 
 static void initialize_fixture(Fixture *fixture)
@@ -516,6 +557,68 @@ static void test_direct_submission_mesa_observer_and_config(void)
     finish_fixture(&fixture);
 }
 
+static uint64_t overlay_generation(void *context)
+{
+    return ((FakeGraphics *)context)->overlay_generation;
+}
+
+static void draw_overlay(void *context, const GraphicsFramebuffer *frame)
+{
+    if (((FakeGraphics *)context)->overlay_generation)
+        frame->pixels[frame->stride_pixels + 1] = UINT32_MAX;
+}
+
+static void test_display_layers_framebuffer_and_exclusive_gl(void)
+{
+    Fixture fixture;
+    initialize_fixture(&fixture);
+    FakeGraphics *backend = &fixture.backend;
+    RuntimeContext *runtime = backend->runtime;
+    const GraphicsDisplayOverlay overlay = {overlay_generation, draw_overlay, backend};
+    CHECK_OK(graphics_compositor_enable(runtime));
+    GraphicsLayer *under, *over;
+    CHECK_OK(graphics_layer_create(runtime, 2, 2, &under));
+    CHECK_OK(graphics_layer_create(runtime, 1, 1, &over));
+    const uint32_t lower_pixels[] = {0, 0x00ff0000, 0, 0x0000ff00};
+    const uint32_t upper_pixels[] = {0x000000ff};
+    CHECK_OK(graphics_layer_update(runtime, under, lower_pixels, 2, 1, 0, 2, 2));
+    CHECK(graphics_layer_update(runtime, under, lower_pixels, 1, 1, 0, 2, 2) == RUNTIME_STATUS_INVALID_ARGUMENT);
+    CHECK_OK(graphics_layer_update(runtime, over, upper_pixels, 1, 0, 0, 1, 1));
+    CHECK_OK(graphics_layer_place(runtime, under, -1, 0, 2, 2));
+    CHECK_OK(graphics_layer_place(runtime, over, 0, 0, 1, 1));
+    CHECK_OK(graphics_framebuffer_present(runtime, &overlay));
+    CHECK(backend->framebuffer[0] == UINT32_C(0xffff0000));
+    CHECK(backend->framebuffer[WINDOW_WIDTH + 1] == UINT32_C(0xff00ff00));
+    CHECK_OK(graphics_framebuffer_present(runtime, &overlay));
+    CHECK(backend->framebuffer_frames == 1);
+    CHECK_OK(graphics_compositor_restack(runtime, (GraphicsLayer *[]){under, over}, 2));
+    CHECK_OK(graphics_framebuffer_present(runtime, &overlay));
+    CHECK(backend->framebuffer[0] == UINT32_C(0xff0000ff));
+    CHECK_OK(graphics_layer_place(runtime, under, 0, 0, 0, 0));
+    CHECK_OK(graphics_layer_destroy(runtime, over));
+    GraphicsFramebuffer fallback;
+    CHECK_OK(graphics_framebuffer_lock(runtime, &fallback));
+    fallback.pixels[0] = UINT32_C(0xffaabbcc);
+    void *native;
+    CHECK(graphics_gl_acquire_display(runtime, &fixture.first_process, &native) == RUNTIME_STATUS_BUSY);
+    CHECK_OK(graphics_framebuffer_present(runtime, &overlay));
+    CHECK(backend->framebuffer_frames == 2);
+    CHECK_OK(graphics_framebuffer_unlock(runtime));
+    CHECK_OK(graphics_gl_acquire_display(runtime, &fixture.first_process, &native));
+    CHECK(native == backend && backend->framebuffer_closes == 1);
+    CHECK(graphics_framebuffer_lock(runtime, &fallback) == RUNTIME_STATUS_BUSY);
+    CHECK(graphics_gl_release_display(runtime, &fixture.second_process) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK_OK(graphics_gl_release_display(runtime, &fixture.first_process));
+    CHECK_OK(graphics_framebuffer_present(runtime, &overlay));
+    CHECK(backend->framebuffer_opens == 2 && backend->framebuffer[0] == UINT32_C(0xffaabbcc));
+    backend->overlay_generation = 1;
+    CHECK_OK(graphics_framebuffer_present(runtime, &overlay));
+    CHECK(backend->framebuffer[WINDOW_WIDTH + 2] == UINT32_MAX);
+    CHECK_OK(graphics_layer_destroy(runtime, under));
+    finish_fixture(&fixture);
+    CHECK(backend->framebuffer_closes == 2);
+}
+
 int main(void)
 {
     test_reservation_and_swapchain_lifecycle();
@@ -523,5 +626,6 @@ int main(void)
     test_in_flight_present_blocks_retirement();
     test_shared_memory_and_guest_exit();
     test_direct_submission_mesa_observer_and_config();
+    test_display_layers_framebuffer_and_exclusive_gl();
     return EXIT_SUCCESS;
 }

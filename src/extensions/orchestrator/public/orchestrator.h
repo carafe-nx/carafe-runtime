@@ -59,7 +59,11 @@ typedef struct OrchestratorPlatformOps {
     RuntimeStatus (*set_affinity)(void *platform_data, uintptr_t native_thread,
                                   uint32_t preferred_core, uint32_t core_mask);
     RuntimeStatus (*set_priority)(void *platform_data, uintptr_t native_thread, uint32_t priority);
+    RuntimeStatus (*get_affinity)(void *platform_data, uintptr_t native_thread,
+                                  uint32_t *out_preferred_core, uint32_t *out_core_mask);
 } OrchestratorPlatformOps;
+
+#define ORCHESTRATOR_NO_PREFERRED_CORE UINT32_MAX
 
 typedef enum OrchestratorMode {
     ORCHESTRATOR_WATCHING,
@@ -79,8 +83,7 @@ typedef struct OrchestratorRebalanceResult {
 } OrchestratorRebalanceResult;
 
 /* Creates an owned scheduler, copies ops, and borrows platform_data. Include at least one
- * application core. Serialize all calls per instance, including platform callbacks, which
- * must not reenter it. Do not hold that serialization across the actual contended wait. */
+ * application core. Platform callbacks are serialized and must not reenter the instance. */
 RuntimeStatus orchestrator_create(const OrchestratorPlatformOps *ops, void *platform_data,
                                   uint32_t available_core_mask, Orchestrator **out_orchestrator);
 
@@ -115,6 +118,14 @@ RuntimeStatus orchestrator_mesa_queue_registered(Orchestrator *orchestrator, Orc
  * the notification and a later rebalance can retry restoring priority. */
 RuntimeStatus orchestrator_lock_wait_started(Orchestrator *orchestrator, OrchestratorThreadId thread_id);
 RuntimeStatus orchestrator_lock_wait_ended(Orchestrator *orchestrator, OrchestratorThreadId thread_id);
+
+/* Temporarily widen a registered application's affinity for pipeline compilation.
+ * A zero token means affinity was not changed. End uses the same native thread;
+ * successful tokens are one-shot. Runtime variants select the calling native thread. */
+RuntimeStatus orchestrator_pipeline_begin(Orchestrator *, uintptr_t native_thread, uint32_t *out_token);
+RuntimeStatus orchestrator_pipeline_end(Orchestrator *, uintptr_t native_thread, uint32_t token);
+RuntimeStatus orchestrator_current_pipeline_begin(RuntimeContext *, uint32_t *out_token);
+RuntimeStatus orchestrator_current_pipeline_end(RuntimeContext *, uint32_t token);
 
 /* Plans and applies placement from the latest samples. Pass NULL for unmeasured core load or
  * to omit the result. Returns the first platform error and retries unapplied changes later. */

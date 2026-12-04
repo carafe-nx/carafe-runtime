@@ -2,6 +2,18 @@
 
 #include <stdlib.h>
 
+void orchestrator_lock(Orchestrator *orchestrator)
+{
+    if (pthread_mutex_lock(&orchestrator->lock) != 0)
+        abort();
+}
+
+void orchestrator_unlock(Orchestrator *orchestrator)
+{
+    if (pthread_mutex_unlock(&orchestrator->lock) != 0)
+        abort();
+}
+
 RuntimeStatus orchestrator_create(const OrchestratorPlatformOps *ops, void *platform_data,
                                   uint32_t available_core_mask, Orchestrator **out_orchestrator)
 {
@@ -18,15 +30,22 @@ RuntimeStatus orchestrator_create(const OrchestratorPlatformOps *ops, void *plat
     if (orchestrator == NULL) {
         return RUNTIME_STATUS_OUT_OF_MEMORY;
     }
+    if (pthread_mutex_init(&orchestrator->lock, NULL) != 0) {
+        free(orchestrator);
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    }
     orchestrator->platform = *ops;
     orchestrator->platform_data = platform_data;
     orchestrator->available_core_mask = available_core_mask;
+    orchestrator->next_pipeline_token = 1;
     *out_orchestrator = orchestrator;
     return RUNTIME_STATUS_OK;
 }
 
 void orchestrator_destroy(Orchestrator *orchestrator)
 {
+    if (orchestrator && pthread_mutex_destroy(&orchestrator->lock) != 0)
+        abort();
     free(orchestrator);
 }
 
@@ -82,8 +101,7 @@ static void set_role_affinity(OrchestratorTrackedThread *thread)
     thread->desired_core_mask = current_at_home != 0 ? current_at_home : home;
 }
 
-RuntimeStatus orchestrator_thread_created(Orchestrator *orchestrator,
-                                          const OrchestratorThreadRegistration *registration)
+static RuntimeStatus track_thread(Orchestrator *orchestrator, const OrchestratorThreadRegistration *registration)
 {
     if (orchestrator == NULL || !valid_registration(orchestrator, registration)) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
@@ -115,6 +133,17 @@ RuntimeStatus orchestrator_thread_created(Orchestrator *orchestrator,
     return RUNTIME_STATUS_OK;
 }
 
+RuntimeStatus orchestrator_thread_created(Orchestrator *orchestrator,
+                                          const OrchestratorThreadRegistration *registration)
+{
+    if (!orchestrator)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    orchestrator_lock(orchestrator);
+    RuntimeStatus status = track_thread(orchestrator, registration);
+    orchestrator_unlock(orchestrator);
+    return status;
+}
+
 static void remove_thread(Orchestrator *orchestrator, size_t index)
 {
     orchestrator->threads[index] = orchestrator->threads[--orchestrator->thread_count];
@@ -123,7 +152,7 @@ static void remove_thread(Orchestrator *orchestrator, size_t index)
     }
 }
 
-RuntimeStatus orchestrator_thread_exited(Orchestrator *orchestrator, OrchestratorThreadId thread_id)
+static RuntimeStatus untrack_thread(Orchestrator *orchestrator, OrchestratorThreadId thread_id)
 {
     if (orchestrator == NULL || thread_id == 0) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
@@ -143,11 +172,22 @@ RuntimeStatus orchestrator_thread_exited(Orchestrator *orchestrator, Orchestrato
     return RUNTIME_STATUS_OK;
 }
 
+RuntimeStatus orchestrator_thread_exited(Orchestrator *orchestrator, OrchestratorThreadId thread_id)
+{
+    if (!orchestrator)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    orchestrator_lock(orchestrator);
+    RuntimeStatus status = untrack_thread(orchestrator, thread_id);
+    orchestrator_unlock(orchestrator);
+    return status;
+}
+
 void orchestrator_process_exited(Orchestrator *orchestrator, GuestProcess *process)
 {
     if (orchestrator == NULL || process == NULL) {
         return;
     }
+    orchestrator_lock(orchestrator);
     size_t index = 0;
     while (index < orchestrator->thread_count) {
         if (orchestrator->threads[index].registration.process == process) {
@@ -156,6 +196,7 @@ void orchestrator_process_exited(Orchestrator *orchestrator, GuestProcess *proce
             index++;
         }
     }
+    orchestrator_unlock(orchestrator);
 }
 
 RuntimeStatus orchestrator_thread_sample(Orchestrator *orchestrator, OrchestratorThreadId thread_id,
@@ -164,12 +205,12 @@ RuntimeStatus orchestrator_thread_sample(Orchestrator *orchestrator, Orchestrato
     if (orchestrator == NULL || thread_id == 0 || load_permille > ORCHESTRATOR_FULL_CORE_PERMILLE) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }
+    orchestrator_lock(orchestrator);
     OrchestratorTrackedThread *thread = orchestrator_find_thread(orchestrator, thread_id);
-    if (thread == NULL) {
-        return RUNTIME_STATUS_NOT_FOUND;
-    }
-    thread->load_permille = load_permille;
-    return RUNTIME_STATUS_OK;
+    if (thread)
+        thread->load_permille = load_permille;
+    orchestrator_unlock(orchestrator);
+    return thread ? RUNTIME_STATUS_OK : RUNTIME_STATUS_NOT_FOUND;
 }
 
 RuntimeStatus orchestrator_thread_stalled(Orchestrator *orchestrator, OrchestratorThreadId thread_id,
@@ -178,16 +219,16 @@ RuntimeStatus orchestrator_thread_stalled(Orchestrator *orchestrator, Orchestrat
     if (orchestrator == NULL || thread_id == 0) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }
+    orchestrator_lock(orchestrator);
     OrchestratorTrackedThread *thread = orchestrator_find_thread(orchestrator, thread_id);
-    if (thread == NULL) {
-        return RUNTIME_STATUS_NOT_FOUND;
-    }
-    thread->stalled = stalled;
-    return RUNTIME_STATUS_OK;
+    if (thread)
+        thread->stalled = stalled;
+    orchestrator_unlock(orchestrator);
+    return thread ? RUNTIME_STATUS_OK : RUNTIME_STATUS_NOT_FOUND;
 }
 
-RuntimeStatus orchestrator_mesa_queue_registered(Orchestrator *orchestrator, OrchestratorThreadId thread_id,
-                                                 OrchestratorThreadRole role)
+static RuntimeStatus register_mesa_queue(Orchestrator *orchestrator, OrchestratorThreadId thread_id,
+                                         OrchestratorThreadRole role)
 {
     if (orchestrator == NULL || thread_id == 0 ||
         (role != ORCHESTRATOR_MESA_COMPILER && role != ORCHESTRATOR_MESA_QUEUE)) {
@@ -206,6 +247,17 @@ RuntimeStatus orchestrator_mesa_queue_registered(Orchestrator *orchestrator, Orc
     thread->registration.role = role;
     set_role_affinity(thread);
     return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus orchestrator_mesa_queue_registered(Orchestrator *orchestrator, OrchestratorThreadId thread_id,
+                                                 OrchestratorThreadRole role)
+{
+    if (!orchestrator)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    orchestrator_lock(orchestrator);
+    RuntimeStatus status = register_mesa_queue(orchestrator, thread_id, role);
+    orchestrator_unlock(orchestrator);
+    return status;
 }
 
 static RuntimeStatus apply_affinity(Orchestrator *orchestrator, OrchestratorTrackedThread *thread)
@@ -253,12 +305,23 @@ RuntimeStatus orchestrator_rebalance(Orchestrator *orchestrator, const Orchestra
             return RUNTIME_STATUS_INVALID_ARGUMENT;
         }
     }
+    orchestrator_lock(orchestrator);
+    RuntimeStatus first_error = RUNTIME_STATUS_OK;
+    for (size_t index = 0; index < orchestrator->thread_count; ++index) {
+        OrchestratorTrackedThread *thread = &orchestrator->threads[index];
+        if (!thread->pipeline_token && thread->pipeline_home_mask) {
+            RuntimeStatus status = orchestrator_restore_pipeline(orchestrator, thread);
+            if (first_error == RUNTIME_STATUS_OK)
+                first_error = status;
+        }
+    }
     OrchestratorPlan plan;
     orchestrator_plan(orchestrator, sample, &plan);
     orchestrator->policy = plan.policy;
-    RuntimeStatus first_error = RUNTIME_STATUS_OK;
     for (size_t index = 0; index < orchestrator->thread_count; index++) {
         OrchestratorTrackedThread *thread = &orchestrator->threads[index];
+        if (thread->pipeline_home_mask)
+            continue;
         thread->desired_core_mask = plan.desired_core_masks[index];
         thread->peak_permille = plan.peaks_permille[index];
         RuntimeStatus status = apply_thread_plan(orchestrator, thread, &plan.result.affinities_changed);
@@ -269,5 +332,6 @@ RuntimeStatus orchestrator_rebalance(Orchestrator *orchestrator, const Orchestra
     if (out_result != NULL) {
         *out_result = plan.result;
     }
+    orchestrator_unlock(orchestrator);
     return first_error;
 }

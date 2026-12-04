@@ -1,11 +1,8 @@
 #include "graphics_internal.h"
 
-RuntimeStatus graphics_gl_acquire_window(RuntimeContext *runtime, const GraphicsWindowRequest *request,
-                                           void **out_native_window)
+static RuntimeStatus acquire_window(RuntimeContext *runtime, const GraphicsWindowRequest *request,
+                                    void **out_native_window)
 {
-    if (!request || !graphics_window_valid(request->window) || !request->width || !request->height ||
-        !out_native_window)
-        return RUNTIME_STATUS_INVALID_ARGUMENT;
     GraphicsEngine *engine;
     RuntimeStatus status = graphics_lock(runtime, &engine);
     if (status != RUNTIME_STATUS_OK)
@@ -29,10 +26,27 @@ RuntimeStatus graphics_gl_acquire_window(RuntimeContext *runtime, const Graphics
     return status;
 }
 
-RuntimeStatus graphics_gl_release_window(RuntimeContext *runtime, GraphicsWindow window)
+RuntimeStatus graphics_gl_acquire_window(RuntimeContext *runtime, const GraphicsWindowRequest *request,
+                                         void **out_native_window)
 {
-    if (!graphics_window_valid(window))
+    if (!request || !graphics_window_valid(request->window) || !request->width || !request->height ||
+        !out_native_window)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
+    return acquire_window(runtime, request, out_native_window);
+}
+
+RuntimeStatus graphics_gl_acquire_display(RuntimeContext *runtime, GuestProcess *process, void **out_native_window)
+{
+    if (!process || !out_native_window)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    const GraphicsWindowRequest request = {
+        .window = {.process = process}, .width = GRAPHICS_DISPLAY_WIDTH, .height = GRAPHICS_DISPLAY_HEIGHT
+    };
+    return acquire_window(runtime, &request, out_native_window);
+}
+
+static RuntimeStatus release_window(RuntimeContext *runtime, GraphicsWindow window)
+{
     GraphicsEngine *engine;
     RuntimeStatus status = graphics_lock(runtime, &engine);
     if (status != RUNTIME_STATUS_OK)
@@ -47,4 +61,14 @@ RuntimeStatus graphics_gl_release_window(RuntimeContext *runtime, GraphicsWindow
     }
     graphics_unlock();
     return status;
+}
+
+RuntimeStatus graphics_gl_release_window(RuntimeContext *runtime, GraphicsWindow window)
+{
+    return graphics_window_valid(window) ? release_window(runtime, window) : RUNTIME_STATUS_INVALID_ARGUMENT;
+}
+
+RuntimeStatus graphics_gl_release_display(RuntimeContext *runtime, GuestProcess *process)
+{
+    return process ? release_window(runtime, (GraphicsWindow){.process = process}) : RUNTIME_STATUS_INVALID_ARGUMENT;
 }

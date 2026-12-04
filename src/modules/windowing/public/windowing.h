@@ -314,6 +314,65 @@ RuntimeStatus windowing_get_switch_pad(RuntimeContext *, WindowingSwitchPad *);
 RuntimeStatus windowing_set_osk(RuntimeContext *, bool visible);
 RuntimeStatus windowing_get_osk(RuntimeContext *, WindowingOskState *);
 
+enum {
+    WINDOWING_DISPLAY_KEY_EVENTS = 768,
+    WINDOWING_POINTER_LEFT = 1u << 0,
+    WINDOWING_POINTER_RIGHT = 1u << 1,
+    WINDOWING_POINTER_MIDDLE = 1u << 2,
+    WINDOWING_POINTER_BACK = 1u << 3,
+    WINDOWING_POINTER_FORWARD = 1u << 4
+};
+
+typedef struct WindowingDisplayKeyEvent {
+    uint16_t code, down;
+} WindowingDisplayKeyEvent;
+
+typedef struct WindowingPointer {
+    int32_t x, y;
+    uint32_t buttons;
+    bool moved;
+} WindowingPointer;
+
+typedef struct WindowingDisplayInput {
+    WindowingDisplayKeyEvent keys[WINDOWING_DISPLAY_KEY_EVENTS];
+    uint32_t key_count, buttons, pressed, released;
+    int32_t x, y, dx, dy, wheel, horizontal_wheel;
+    bool moved, placed;
+} WindowingDisplayInput;
+
+typedef struct WindowingDisplaySample {
+    WindowingSwitchPad pad;
+    uint64_t now_ns;
+    int32_t touch_x, touch_y;
+    int32_t wheel, horizontal_wheel;
+    bool touching;
+} WindowingDisplaySample;
+
+typedef struct WindowingOskFrame {
+    int32_t x, y;
+    uint32_t width, height, generation;
+} WindowingOskFrame;
+
+/* Submit a native input sample in 1280x720 touch coordinates and monotonic time.
+ * Drain consumes button/key transitions, relative movement and wheel deltas. */
+RuntimeStatus windowing_submit_display_sample(RuntimeContext *, const WindowingDisplaySample *);
+RuntimeStatus windowing_pointer_poll(RuntimeContext *, WindowingPointer *);
+RuntimeStatus windowing_take_display_input(RuntimeContext *, WindowingDisplayInput *);
+RuntimeStatus windowing_pointer_follow(RuntimeContext *, int32_t x, int32_t y);
+RuntimeStatus windowing_pointer_set_position(RuntimeContext *, int32_t x, int32_t y);
+RuntimeStatus windowing_set_cursor_visible(RuntimeContext *, bool visible);
+
+/* Get visible overlay geometry, or NOT_FOUND when hidden. Copy into caller-owned
+ * BGRA or RGBA rows and return the generation copied. Stride is measured in bytes. */
+RuntimeStatus windowing_osk_frame(RuntimeContext *, uint32_t width, uint32_t height, WindowingOskFrame *);
+RuntimeStatus windowing_osk_copy(RuntimeContext *, uint32_t width, uint32_t height, void *pixels,
+                                 size_t stride_bytes, bool rgba, uint32_t *out_generation);
+
+/* Read a change counter and paint the current pointer and keyboard into an RGBA screen. */
+RuntimeStatus windowing_display_generation(RuntimeContext *, uint64_t *out_generation);
+RuntimeStatus windowing_draw_display(RuntimeContext *, uint32_t *pixels, uint32_t width, uint32_t height,
+                                     size_t stride_pixels);
+
 typedef struct WindowingKeyInput {
     uint8_t virtual_key, scan_code;
     bool down, extended;

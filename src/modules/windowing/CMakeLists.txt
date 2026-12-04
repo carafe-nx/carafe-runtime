@@ -4,10 +4,13 @@ carafe_add_module(NAME carafe_module_windowing SOURCES
     internal/window_tree.c
     internal/message_queue.c
     internal/input_hid.c
+    internal/display_input.c
+    internal/floating_keyboard.c
     internal/clipboard_hooks.c
     internal/server_handlers.c
     DEPENDENCIES carafe_module_synchronization carafe_module_processes
 )
+target_link_libraries(carafe_module_windowing PUBLIC m)
 if(NOT CARAFE_SWITCH)
     find_package(Threads REQUIRED)
     target_link_libraries(carafe_module_windowing PUBLIC Threads::Threads)

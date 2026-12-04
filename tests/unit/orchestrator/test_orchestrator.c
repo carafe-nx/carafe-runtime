@@ -20,6 +20,7 @@ struct GuestProcess {
 
 typedef struct MockPlatform {
     uint32_t core_masks[MOCK_HANDLE_COUNT];
+    uint32_t preferred_cores[MOCK_HANDLE_COUNT];
     uint32_t priorities[MOCK_HANDLE_COUNT];
     uint32_t affinity_calls;
     uint32_t priority_calls;
@@ -57,7 +58,8 @@ static RuntimeStatus mock_set_affinity(void *data, uintptr_t native_thread, uint
 {
     MockPlatform *platform = data;
     CHECK(native_thread < MOCK_HANDLE_COUNT);
-    CHECK(core < ORCHESTRATOR_CORE_COUNT && (mask & (UINT32_C(1) << core)) != 0);
+    CHECK(core == ORCHESTRATOR_NO_PREFERRED_CORE ||
+          (core < ORCHESTRATOR_CORE_COUNT && (mask & (UINT32_C(1) << core)) != 0));
     CHECK(mask != ORCHESTRATOR_SYSTEM_CORE || platform->priorities[native_thread] == SYSTEM_PRIORITY);
     platform->affinity_calls++;
     if (platform->fail_next_affinity) {
@@ -65,6 +67,16 @@ static RuntimeStatus mock_set_affinity(void *data, uintptr_t native_thread, uint
         return RUNTIME_STATUS_IO_ERROR;
     }
     platform->core_masks[native_thread] = mask;
+    platform->preferred_cores[native_thread] = core;
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus mock_get_affinity(void *data, uintptr_t thread, uint32_t *core, uint32_t *mask)
+{
+    MockPlatform *platform = data;
+    CHECK(thread < MOCK_HANDLE_COUNT);
+    *core = platform->preferred_cores[thread];
+    *mask = platform->core_masks[thread];
     return RUNTIME_STATUS_OK;
 }
 
@@ -83,7 +95,9 @@ static RuntimeStatus mock_set_priority(void *data, uintptr_t native_thread, uint
 
 static Orchestrator *create_orchestrator(MockPlatform *platform, uint32_t cores)
 {
-    const OrchestratorPlatformOps ops = {mock_set_affinity, mock_set_priority};
+    const OrchestratorPlatformOps ops = {
+        .set_affinity = mock_set_affinity, .set_priority = mock_set_priority, .get_affinity = mock_get_affinity
+    };
     Orchestrator *orchestrator;
     CHECK(orchestrator_create(&ops, platform, cores, &orchestrator) == RUNTIME_STATUS_OK);
     return orchestrator;
@@ -110,6 +124,11 @@ static void register_thread(Orchestrator *orchestrator, MockPlatform *platform,
 {
     CHECK(orchestrator_thread_created(orchestrator, thread) == RUNTIME_STATUS_OK);
     platform->core_masks[thread->native_thread] = thread->current_core_mask;
+    for (uint32_t core = 0; core < ORCHESTRATOR_CORE_COUNT; ++core)
+        if (thread->current_core_mask & (UINT32_C(1) << core)) {
+            platform->preferred_cores[thread->native_thread] = core;
+            break;
+        }
     platform->priorities[thread->native_thread] = thread->current_priority;
 }
 
@@ -510,6 +529,40 @@ static void the_runtime_descriptor_cleans_up_on_process_exit(void)
     CHECK(runtime_destroy(context) == RUNTIME_STATUS_OK);
 }
 
+static void pipeline_affinity_is_scoped_to_the_registered_native_thread(void)
+{
+    enum { CORE_ONE_INDEX = 1 };
+    MockPlatform platform = {0};
+    Orchestrator *orchestrator = create_orchestrator(&platform, ORCHESTRATOR_ALL_CORES);
+    add_thread(orchestrator, &platform, 1, ORCHESTRATOR_GAME_MAIN, CORE_ZERO | CORE_ONE, 900);
+    add_thread(orchestrator, &platform, 2, ORCHESTRATOR_GUEST_WORKER, CORE_TWO, 100);
+    platform.preferred_cores[1] = CORE_ONE_INDEX;
+    OrchestratorThreadRegistration fixed = registration(&game, 3, ORCHESTRATOR_GUEST_WORKER,
+                                                        CORE_TWO, ORCHESTRATOR_ALL_CORES);
+    fixed.affinity_fixed = true;
+    register_thread(orchestrator, &platform, &fixed);
+    uint32_t outer, inner;
+    CHECK(orchestrator_pipeline_begin(orchestrator, 1, &outer) == RUNTIME_STATUS_OK && outer);
+    CHECK(platform.core_masks[1] == ORCHESTRATOR_APPLICATION_CORES);
+    CHECK(platform.preferred_cores[1] == ORCHESTRATOR_NO_PREFERRED_CORE);
+    CHECK(orchestrator_pipeline_begin(orchestrator, 1, &inner) == RUNTIME_STATUS_OK && !inner);
+    CHECK(orchestrator_pipeline_begin(orchestrator, 3, &inner) == RUNTIME_STATUS_OK && !inner);
+    CHECK(orchestrator_pipeline_end(orchestrator, 2, outer) == RUNTIME_STATUS_NOT_FOUND);
+    (void)rebalance(orchestrator, NULL);
+    CHECK(platform.core_masks[1] == ORCHESTRATOR_APPLICATION_CORES);
+    CHECK(orchestrator_pipeline_end(orchestrator, 1, outer) == RUNTIME_STATUS_OK);
+    CHECK(platform.core_masks[1] == (CORE_ZERO | CORE_ONE) && platform.preferred_cores[1] == CORE_ONE_INDEX);
+    CHECK(orchestrator_pipeline_end(orchestrator, 1, outer) == RUNTIME_STATUS_NOT_FOUND);
+    platform.fail_next_affinity = true;
+    CHECK(orchestrator_pipeline_begin(orchestrator, 1, &inner) == RUNTIME_STATUS_IO_ERROR && !inner);
+    CHECK(orchestrator_pipeline_begin(orchestrator, 1, &inner) == RUNTIME_STATUS_OK && inner != outer);
+    platform.fail_next_affinity = true;
+    CHECK(orchestrator_pipeline_end(orchestrator, 1, inner) == RUNTIME_STATUS_IO_ERROR);
+    (void)rebalance(orchestrator, NULL);
+    CHECK(platform.core_masks[1] != ORCHESTRATOR_APPLICATION_CORES);
+    orchestrator_destroy(orchestrator);
+}
+
 int main(void)
 {
     replay_placement_and_release();
@@ -525,5 +578,6 @@ int main(void)
     refused_system_affinity_restores_priority_and_is_retried();
     exits_drop_telemetry_and_boosts_without_touching_dead_handles();
     the_runtime_descriptor_cleans_up_on_process_exit();
+    pipeline_affinity_is_scoped_to_the_registered_native_thread();
     return EXIT_SUCCESS;
 }

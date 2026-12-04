@@ -91,6 +91,7 @@ static int initialize_windowing(RuntimeContext *context)
         return status;
     }
     state->context = context;
+    windowing_initialize_display(&state->display);
     state->synchronization = synchronization;
 
     lock_mutex(&states_lock);

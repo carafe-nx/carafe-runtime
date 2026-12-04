@@ -43,6 +43,31 @@ typedef struct WindowingMessageList {
     WindowingQueuedMessage *head, **tail;
 } WindowingMessageList;
 
+enum { WINDOWING_TOUCH_WIDTH = 1280, WINDOWING_TOUCH_HEIGHT = 720, WINDOWING_OSK_EVENT_CAPACITY = 128 };
+
+typedef struct WindowingTimedKey {
+    WindowingDisplayKeyEvent event;
+    uint64_t due;
+} WindowingTimedKey;
+
+typedef struct WindowingFloatingKeyboard {
+    uint32_t selection_row, selection_column, repeating, ignored;
+    uint64_t repeat_at, last_due;
+    size_t read_key, pending_keys;
+    WindowingTimedKey keys[WINDOWING_OSK_EVENT_CAPACITY];
+    bool shifted, caps, at_top, touch_consumed;
+} WindowingFloatingKeyboard;
+
+typedef struct WindowingDisplayState {
+    WindowingFloatingKeyboard keyboard;
+    uint64_t generation, now_ns, pad_buttons, swallowed_buttons;
+    uint64_t held_keys[4], pressed_keys[4], released_keys[4], delivered_keys[4];
+    double x, y, motion_x, motion_y;
+    int32_t sent_x, sent_y, wheel, horizontal_wheel;
+    uint32_t buttons, pressed, released;
+    bool sampled, moved, placed, last_poll_moved, cursor_visible;
+} WindowingDisplayState;
+
 struct WindowingState {
     RuntimeContext *context;
     WindowingState *next;
@@ -56,12 +81,21 @@ struct WindowingState {
     WindowingSwitchPad raw_pad;
     WindowingGamepad gamepad;
     WindowingOskState osk;
+    WindowingDisplayState display;
     bool keyboard_mouse_mode;
 #ifdef __SWITCH__
     PadState pad;
     bool pad_initialized;
 #endif
 };
+
+void windowing_initialize_display(WindowingDisplayState *display);
+void windowing_update_display_locked(WindowingState *state, const WindowingDisplaySample *sample);
+void windowing_osk_visibility_locked(WindowingState *state, bool visible);
+bool windowing_osk_sample_locked(WindowingState *state, const WindowingDisplaySample *sample, uint32_t pressed);
+void windowing_draw_osk_locked(WindowingState *state, const WindowingOskFrame *frame, void *pixels,
+                               size_t stride, bool rgba);
+bool windowing_osk_layout(const WindowingState *state, uint32_t width, uint32_t height, WindowingOskFrame *frame);
 
 struct WindowingGuest {
     WindowingState *state;

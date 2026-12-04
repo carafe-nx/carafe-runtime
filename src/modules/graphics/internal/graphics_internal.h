@@ -2,6 +2,16 @@
 #define CARAFE_GRAPHICS_INTERNAL_H
 
 #include "graphics.h"
+#include <pthread.h>
+
+typedef struct GraphicsDisplay {
+    GraphicsLayer *bottom, *top;
+    GraphicsFramebuffer fallback;
+    pthread_t editor;
+    size_t layer_bytes;
+    uint64_t overlay_generation;
+    bool compositor_enabled, framebuffer_open, editing, dirty;
+} GraphicsDisplay;
 
 typedef struct GraphicsWindowReservation {
     struct GraphicsWindowReservation *next;
@@ -39,6 +49,7 @@ typedef struct GraphicsEngine {
     bool presenting;
     bool presenting_primary;
     bool waiting_for_present;
+    GraphicsDisplay display;
 } GraphicsEngine;
 
 extern const GraphicsBackendOps graphics_platform_backend;
@@ -46,6 +57,9 @@ extern const GraphicsBackendOps graphics_platform_backend;
 GraphicsEngine *graphics_engine(RuntimeContext *runtime);
 RuntimeStatus graphics_lock(RuntimeContext *runtime, GraphicsEngine **out_engine);
 void graphics_unlock(void);
+RuntimeStatus graphics_wait_for_framebuffer(GraphicsEngine *engine);
+void graphics_display_detach(GraphicsEngine *engine);
+void graphics_display_cleanup(GraphicsEngine *engine);
 void graphics_wake_idle_waiters(void);
 RuntimeStatus graphics_next_handle(uint64_t *out_handle);
 RuntimeStatus graphics_submit_hot(RuntimeContext *runtime, const void *commands, size_t command_size);

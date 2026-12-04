@@ -29,6 +29,21 @@ typedef struct GraphicsWindowRequest {
     uint32_t height;
 } GraphicsWindowRequest;
 
+enum { GRAPHICS_DISPLAY_WIDTH = 1280, GRAPHICS_DISPLAY_HEIGHT = 720 };
+
+typedef struct GraphicsLayer GraphicsLayer;
+
+typedef struct GraphicsFramebuffer {
+    uint32_t *pixels;
+    uint32_t width, height, stride_pixels;
+} GraphicsFramebuffer;
+
+typedef struct GraphicsDisplayOverlay {
+    uint64_t (*generation)(void *context);
+    void (*draw)(void *context, const GraphicsFramebuffer *frame);
+    void *context;
+} GraphicsDisplayOverlay;
+
 typedef struct GraphicsPublication {
     GraphicsWindow window;
     GraphicsSurfaceSource source;
@@ -130,7 +145,8 @@ typedef RuntimeStatus (*GraphicsDxvkSetting)(void *context, GraphicsDxvkTarget t
  * Destroy retires the native swapchain, including outstanding presentation
  * use supplied by the caller, before returning. Release callbacks consume one
  * owned reference. Window callbacks, swapchain callbacks and memory callbacks
- * may each be omitted as a group. */
+ * may each be omitted as a group, as can the four framebuffer callbacks.
+ * A successful begin borrows a writable RGBA buffer until end. */
 typedef struct GraphicsBackendOps {
     RuntimeStatus (*get_window)(void *context, void **out_native_window);
     RuntimeStatus (*acquire_window)(void *context, void *native_window,
@@ -147,7 +163,35 @@ typedef struct GraphicsBackendOps {
                                     void **out_reference);
     void (*release_memory)(void *context, void *reference);
     RuntimeStatus (*configure_shader_cache)(void *context, const GraphicsShaderCache *cache);
+    RuntimeStatus (*open_framebuffer)(void *context, uint32_t width, uint32_t height);
+    RuntimeStatus (*begin_framebuffer)(void *context, GraphicsFramebuffer *out_frame);
+    void (*end_framebuffer)(void *context);
+    void (*close_framebuffer)(void *context);
 } GraphicsBackendOps;
+
+RuntimeStatus graphics_compositor_enable(RuntimeContext *);
+
+/* The back buffer is borrowed until unlock on the same thread. Unlock marks it dirty.
+ * Release the buffer and quiesce display callers before runtime shutdown.
+ * Present displays pending changes without waiting for editing to finish. Optional
+ * overlay callbacks borrow the RGBA frame under the display lock and must not reenter graphics. */
+RuntimeStatus graphics_framebuffer_lock(RuntimeContext *, GraphicsFramebuffer *);
+RuntimeStatus graphics_framebuffer_unlock(RuntimeContext *);
+RuntimeStatus graphics_framebuffer_present(RuntimeContext *, const GraphicsDisplayOverlay *);
+
+/* The caller owns a hidden opaque BGRX layer. Restack lists layers topmost first.
+ * Updates read the rectangle at its original offsets in the source image. */
+RuntimeStatus graphics_layer_create(RuntimeContext *, uint32_t width, uint32_t height, GraphicsLayer **);
+RuntimeStatus graphics_layer_destroy(RuntimeContext *, GraphicsLayer *);
+RuntimeStatus graphics_layer_place(RuntimeContext *, GraphicsLayer *, int32_t x, int32_t y,
+                                   uint32_t width, uint32_t height);
+RuntimeStatus graphics_layer_update(RuntimeContext *, GraphicsLayer *, const uint32_t *,
+                                    uint32_t stride, int32_t left, int32_t top, int32_t right, int32_t bottom);
+RuntimeStatus graphics_compositor_restack(RuntimeContext *, GraphicsLayer *const *, size_t count);
+
+/* Acquire the display for OpenGL callers without a guest window ID. */
+RuntimeStatus graphics_gl_acquire_display(RuntimeContext *, GuestProcess *, void **out_native_window);
+RuntimeStatus graphics_gl_release_display(RuntimeContext *, GuestProcess *);
 
 /* One active runtime. Set the backend with all graphics callers quiescent.
  * Tables are copied and contexts are borrowed until removed or shutdown.

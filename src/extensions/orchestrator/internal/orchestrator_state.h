@@ -2,6 +2,7 @@
 #define CARAFE_ORCHESTRATOR_STATE_H
 
 #include <stddef.h>
+#include <pthread.h>
 
 #include "orchestrator.h"
 
@@ -19,6 +20,7 @@ typedef struct OrchestratorTrackedThread {
     uint32_t load_permille;
     uint32_t peak_permille;
     uint32_t lock_wait_depth;
+    uint32_t pipeline_token, pipeline_home_mask, pipeline_home_core;
     bool stalled;
 } OrchestratorTrackedThread;
 
@@ -30,9 +32,11 @@ typedef struct OrchestratorPolicyState {
 } OrchestratorPolicyState;
 
 struct Orchestrator {
+    pthread_mutex_t lock;
     OrchestratorPlatformOps platform;
     void *platform_data;
     uint32_t available_core_mask;
+    uint32_t next_pipeline_token;
     size_t thread_count;
     OrchestratorPolicyState policy;
     OrchestratorTrackedThread threads[ORCHESTRATOR_MAX_THREADS];
@@ -55,5 +59,9 @@ RuntimeStatus orchestrator_apply_priority(Orchestrator *orchestrator, Orchestrat
                                           uint32_t priority);
 uint32_t orchestrator_target_priority(const OrchestratorTrackedThread *thread, uint32_t mask);
 RuntimeStatus orchestrator_default_platform(OrchestratorPlatformOps *out_ops, uint32_t *out_core_mask);
+void orchestrator_lock(Orchestrator *);
+void orchestrator_unlock(Orchestrator *);
+uintptr_t orchestrator_current_native_thread(void);
+RuntimeStatus orchestrator_restore_pipeline(Orchestrator *, OrchestratorTrackedThread *);
 
 #endif

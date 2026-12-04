@@ -46,6 +46,17 @@ void graphics_wake_idle_waiters(void)
         abort();
 }
 
+RuntimeStatus graphics_wait_for_framebuffer(GraphicsEngine *engine)
+{
+    while (engine->display.editing) {
+        if (pthread_equal(engine->display.editor, pthread_self()))
+            return RUNTIME_STATUS_BUSY;
+        if (pthread_cond_wait(&graphics_present_idle, &graphics_lock_state) != 0)
+            return RUNTIME_STATUS_INTERNAL_ERROR;
+    }
+    return RUNTIME_STATUS_OK;
+}
+
 RuntimeStatus graphics_next_handle(uint64_t *out_handle)
 {
     if (!next_graphics_handle)
@@ -59,7 +70,10 @@ static bool backend_valid(const GraphicsBackendOps *operations)
     return (!operations->acquire_window == !operations->release_window) &&
         (!operations->get_window == !operations->acquire_window) &&
         (!operations->create_swapchain == !operations->destroy_swapchain) &&
-        (!operations->export_memory == !operations->release_memory);
+        (!operations->export_memory == !operations->release_memory) &&
+        (!operations->open_framebuffer == !operations->begin_framebuffer) &&
+        (!operations->open_framebuffer == !operations->end_framebuffer) &&
+        (!operations->open_framebuffer == !operations->close_framebuffer);
 }
 
 RuntimeStatus graphics_set_backend(RuntimeContext *runtime, const GraphicsBackendOps *operations,
@@ -71,7 +85,8 @@ RuntimeStatus graphics_set_backend(RuntimeContext *runtime, const GraphicsBacken
     RuntimeStatus status = graphics_lock(runtime, &engine);
     if (status != RUNTIME_STATUS_OK)
         return status;
-    if (engine->reservations || engine->memory_exports || engine->native_window || engine->presenting) {
+    if (engine->reservations || engine->memory_exports || engine->native_window || engine->presenting ||
+        engine->display.framebuffer_open || engine->display.compositor_enabled || engine->display.editing) {
         graphics_unlock();
         return RUNTIME_STATUS_BUSY;
     }
@@ -198,6 +213,7 @@ static void shutdown_graphics(RuntimeContext *runtime)
     }
     graphics_surface_cleanup(engine, NULL);
     graphics_memory_cleanup(engine, NULL);
+    graphics_display_cleanup(engine);
     *engine = (GraphicsEngine){0};
     graphics_unlock();
 }
