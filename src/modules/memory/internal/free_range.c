@@ -44,7 +44,7 @@ static RuntimeStatus reserve_in_gap(MemoryAllocationRegion *region, MemoryAddres
             break;
         region->view.address = candidate;
         uint64_t resume = 0;
-        RuntimeStatus status = memory_platform_reserve(region, top_down, &resume);
+        RuntimeStatus status = memory_platform_reserve(region, top_down, address ? NULL : &resume);
         if (status != RUNTIME_STATUS_ALREADY_EXISTS || address)
             return status;
         if (top_down)

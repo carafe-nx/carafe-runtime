@@ -525,6 +525,7 @@ static void test_addresses_and_futex(Fixture *fixture)
     CHECK(pthread_join(first_host, &exit_value) == 0 && exit_value == PTHREAD_CANCELED);
     CHECK_OK(fixture->direct->address_wake(fixture->domain, &address, UINT32_MAX, &woken));
     CHECK(woken == 0);
+    CHECK(synchronization_thread_alert(first.thread) == RUNTIME_STATUS_PERMISSION_DENIED);
     CHECK_OK(synchronization_thread_destroy(first.thread));
 
     const SynchronizationHotPath *hot_path = hot_path_get_synchronization(runtime_hot_path(fixture->runtime));

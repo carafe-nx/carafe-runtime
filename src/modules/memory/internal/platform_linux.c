@@ -3,6 +3,9 @@
 #endif
 
 #include <errno.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -43,6 +46,67 @@ static int native_protection(MemoryProtection protection)
     return native;
 }
 
+RuntimeStatus memory_low_window_open(RuntimeMemoryState *state)
+{
+    void *probe = mmap(NULL, MEMORY_PAGE_SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (probe == MAP_FAILED)
+        return system_status(errno);
+    uint64_t limit = (uintptr_t)probe + MEMORY_PAGE_SIZE;
+    if (munmap(probe, MEMORY_PAGE_SIZE))
+        return system_status(errno);
+    if (limit <= MEMORY_WIDE_BASE)
+        return RUNTIME_STATUS_NOT_SUPPORTED;
+    state->address_range = (MemoryAddressRange){MEMORY_LARGE_ALIGNMENT, limit};
+    state->native_minimum_address = MEMORY_WIDE_BASE;
+    return RUNTIME_STATUS_OK;
+}
+
+void memory_low_window_close(RuntimeMemoryState *state)
+{
+    (void)state;
+}
+
+static RuntimeStatus find_conflicting_mapping(FILE *maps, MemoryAddressRange requested, bool top_down,
+                                              uint64_t *out_resume)
+{
+    RuntimeStatus status = RUNTIME_STATUS_BUSY;
+    char *line = NULL;
+    size_t capacity = 0;
+    for (;;) {
+        if (getline(&line, &capacity, maps) < 0) {
+            if (!feof(maps))
+                status = system_status(errno);
+            break;
+        }
+        MemoryAddressRange mapped;
+        if (sscanf(line, "%" SCNx64 "-%" SCNx64, &mapped.start, &mapped.end) != 2) {
+            status = RUNTIME_STATUS_IO_ERROR;
+            break;
+        }
+        if (mapped.start >= requested.end)
+            break;
+        if (mapped.end <= requested.start)
+            continue;
+        *out_resume = top_down ? mapped.start : mapped.end;
+        status = RUNTIME_STATUS_ALREADY_EXISTS;
+        if (!top_down)
+            break;
+    }
+    free(line);
+    return status;
+}
+
+static RuntimeStatus reservation_conflict(MemoryAddressRange requested, bool top_down, uint64_t *out_resume)
+{
+    FILE *maps = fopen("/proc/self/maps", "r");
+    if (!maps)
+        return system_status(errno);
+    RuntimeStatus status = find_conflicting_mapping(maps, requested, top_down, out_resume);
+    if (fclose(maps))
+        return system_status(errno);
+    return status;
+}
+
 RuntimeStatus memory_platform_reserve(MemoryAllocationRegion *region, bool top_down, uint64_t *out_resume)
 {
     void *address = view_address(region);
@@ -55,9 +119,10 @@ RuntimeStatus memory_platform_reserve(MemoryAllocationRegion *region, bool top_d
             return system_status(errno);
         return RUNTIME_STATUS_NOT_SUPPORTED;
     }
-    if (errno == EEXIST)
-        *out_resume = top_down ? region->view.address + region->view.size - MEMORY_PAGE_SIZE
-                               : region->view.address + MEMORY_PAGE_SIZE;
+    if (errno == EEXIST && out_resume) {
+        MemoryAddressRange requested = {region->view.address, region->view.address + region->view.size};
+        return reservation_conflict(requested, top_down, out_resume);
+    }
     return system_status(errno);
 }
 

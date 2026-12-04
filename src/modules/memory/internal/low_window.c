@@ -1,9 +1,9 @@
 #include "memory_internal.h"
 
-#define MEMORY_RUNTIME_VIRTUAL_LIMIT UINT64_C(0x8000000000)
-
 #ifdef __SWITCH__
 #include <switch.h>
+
+#define MEMORY_RUNTIME_VIRTUAL_LIMIT UINT64_C(0x8000000000)
 
 static bool memory_platform_active;
 
@@ -63,17 +63,5 @@ void memory_low_window_close(RuntimeMemoryState *state)
         virtmemUnlock();
     }
     memory_platform_active = false;
-}
-#else
-RuntimeStatus memory_low_window_open(RuntimeMemoryState *state)
-{
-    state->address_range = (MemoryAddressRange){MEMORY_LARGE_ALIGNMENT, MEMORY_RUNTIME_VIRTUAL_LIMIT};
-    state->native_minimum_address = MEMORY_WIDE_BASE;
-    return RUNTIME_STATUS_OK;
-}
-
-void memory_low_window_close(RuntimeMemoryState *state)
-{
-    (void)state;
 }
 #endif

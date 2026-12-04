@@ -91,32 +91,6 @@ static void destroy_sleep(SyncSleep *sleep)
 #endif
 }
 
-static RuntimeStatus sleep_until(SyncSleep *sleep, uint64_t deadline)
-{
-    SyncPlatformLock *lock = &sleep->thread->domain->lock;
-#ifdef __SWITCH__
-    uint64_t now = sync_now();
-    uint64_t remaining = deadline == SYNCHRONIZATION_INFINITE ? deadline : deadline > now ? deadline - now : 0;
-    Result result = condvarWaitTimeout(&sleep->condition, lock, remaining);
-    if (R_SUCCEEDED(result) || (R_MODULE(result) == Module_Kernel && R_DESCRIPTION(result) == KernelError_TimedOut)) {
-        return RUNTIME_STATUS_OK;
-    }
-#else
-    int error;
-    if (deadline == SYNCHRONIZATION_INFINITE) {
-        error = pthread_cond_wait(&sleep->condition, lock);
-    } else {
-        struct timespec time = { (time_t)(deadline / SYNCHRONIZATION_NANOSECONDS_PER_SECOND),
-                                 (long)(deadline % SYNCHRONIZATION_NANOSECONDS_PER_SECOND) };
-        error = pthread_cond_timedwait(&sleep->condition, lock, &time);
-    }
-    if (error == 0 || error == ETIMEDOUT) {
-        return RUNTIME_STATUS_OK;
-    }
-#endif
-    return RUNTIME_STATUS_INTERNAL_ERROR;
-}
-
 void sync_complete_locked(SyncSleep *sleep, SynchronizationWaitReason reason, size_t index, uintptr_t apc)
 {
     sleep->result = (SynchronizationWaitResult){ reason, index, apc };
@@ -203,6 +177,35 @@ static void cancel_sleep(void *data)
 }
 #endif
 
+static RuntimeStatus sleep_until(SyncSleep *sleep, uint64_t deadline)
+{
+    SyncPlatformLock *lock = &sleep->thread->domain->lock;
+#ifdef __SWITCH__
+    uint64_t now = sync_now();
+    uint64_t remaining = deadline == SYNCHRONIZATION_INFINITE ? deadline : deadline > now ? deadline - now : 0;
+    Result result = condvarWaitTimeout(&sleep->condition, lock, remaining);
+    if (R_SUCCEEDED(result) || (R_MODULE(result) == Module_Kernel && R_DESCRIPTION(result) == KernelError_TimedOut)) {
+        return RUNTIME_STATUS_OK;
+    }
+#else
+    struct timespec time;
+    int error;
+    pthread_cleanup_push(cancel_sleep, sleep);
+    if (deadline == SYNCHRONIZATION_INFINITE) {
+        error = pthread_cond_wait(&sleep->condition, lock);
+    } else {
+        time = (struct timespec){ (time_t)(deadline / SYNCHRONIZATION_NANOSECONDS_PER_SECOND),
+                                 (long)(deadline % SYNCHRONIZATION_NANOSECONDS_PER_SECOND) };
+        error = pthread_cond_timedwait(&sleep->condition, lock, &time);
+    }
+    pthread_cleanup_pop(0);
+    if (error == 0 || error == ETIMEDOUT) {
+        return RUNTIME_STATUS_OK;
+    }
+#endif
+    return RUNTIME_STATUS_INTERNAL_ERROR;
+}
+
 static RuntimeStatus sleep_loop_locked(SyncSleep *sleep, uint64_t (*recheck)(SyncSleep *))
 {
     while (!sleep->completed) {
@@ -235,14 +238,7 @@ RuntimeStatus sync_sleep_locked(SyncSleep *sleep, uint64_t (*recheck)(SyncSleep 
 {
     SynchronizationThread *thread = sleep->thread;
     thread->sleep = sleep;
-    RuntimeStatus status;
-#ifndef __SWITCH__
-    pthread_cleanup_push(cancel_sleep, sleep);
-#endif
-    status = sleep_loop_locked(sleep, recheck);
-#ifndef __SWITCH__
-    pthread_cleanup_pop(0);
-#endif
+    RuntimeStatus status = sleep_loop_locked(sleep, recheck);
     if (!sleep->completed) {
         sleep->detach(sleep);
     }

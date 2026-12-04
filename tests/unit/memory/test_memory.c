@@ -132,16 +132,29 @@ static void test_free_ranges(GuestMemoryContext *root)
     CHECK(memory_release(root, coalesced) == RUNTIME_STATUS_OK);
 
     MemoryView first = allocate_view(root, 0, page, 0, MEMORY_PROTECTION_NONE);
-    CHECK(memory_release(root, first) == RUNTIME_STATUS_OK);
-    void *external = mmap(view_address(first), first.size, PROT_READ | PROT_WRITE,
-                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    CHECK(external == view_address(first));
-    *(unsigned char *)external = 0x9b;
+    const size_t external_size = 64 * MEMORY_LARGE_ALIGNMENT;
+    MemoryView occupied = allocate_view(root, first.address + page, external_size, 0, MEMORY_PROTECTION_NONE);
+    CHECK(memory_release(root, occupied) == RUNTIME_STATUS_OK);
+    unsigned char *external = mmap(view_address(occupied), occupied.size, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    CHECK(external == view_address(occupied));
+    external[0] = 0x9b;
+    external[occupied.size - 1] = 0x3c;
     MemoryView skipped = allocate_view(root, 0, page, 0, MEMORY_PROTECTION_NONE);
-    CHECK(skipped.address > first.address);
-    CHECK(*(unsigned char *)external == 0x9b);
+    CHECK(skipped.address >= occupied.address + occupied.size);
     CHECK(memory_release(root, skipped) == RUNTIME_STATUS_OK);
-    CHECK(munmap(external, first.size) == 0);
+
+    request = (MemoryAllocationRequest){.size = page, .placement = {.address = occupied.address}};
+    CHECK(memory_allocate(root, &request, &result) == RUNTIME_STATUS_ALREADY_EXISTS);
+    request.placement = (MemoryPlacement){.address_limit = occupied.address + occupied.size,
+                                          .flags = MEMORY_PLACEMENT_TOP_DOWN};
+    CHECK(memory_allocate(root, &request, &result) == RUNTIME_STATUS_OUT_OF_MEMORY);
+    CHECK(memory_release(root, first) == RUNTIME_STATUS_OK);
+    CHECK(memory_allocate(root, &request, &result) == RUNTIME_STATUS_OK);
+    CHECK(result.address == first.address);
+    CHECK(memory_release(root, result) == RUNTIME_STATUS_OK);
+    CHECK(external[0] == 0x9b && external[occupied.size - 1] == 0x3c);
+    CHECK(munmap(external, occupied.size) == 0);
 }
 
 static void test_anonymous_aliases(RuntimeContext *runtime, GuestMemoryContext *root)

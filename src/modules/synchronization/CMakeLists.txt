@@ -12,5 +12,7 @@ carafe_add_module(NAME carafe_module_synchronization SOURCES
 if(NOT CARAFE_SWITCH)
     find_package(Threads REQUIRED)
     target_link_libraries(carafe_module_synchronization PUBLIC Threads::Threads)
+    set_property(SOURCE internal/wait_engine.c APPEND PROPERTY COMPILE_OPTIONS
+        "$<$<C_COMPILER_ID:GNU,Clang>:-fexceptions>")
 endif()
 target_compile_definitions(carafe_module_synchronization PRIVATE _GNU_SOURCE)

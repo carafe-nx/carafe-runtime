@@ -57,7 +57,8 @@ static RuntimeStatus kernel_range_available(MemoryAddressRange requested, bool t
         if (end <= cursor)
             return RUNTIME_STATUS_IO_ERROR;
         if (region.type != MemType_Unmapped) {
-            *out_resume = top_down ? region.addr : end;
+            if (out_resume)
+                *out_resume = top_down ? region.addr : end;
             return RUNTIME_STATUS_ALREADY_EXISTS;
         }
         if (top_down ? region.addr <= requested.start : end >= requested.end)
@@ -73,7 +74,8 @@ RuntimeStatus memory_platform_reserve(MemoryAllocationRegion *region, bool top_d
     for (size_t index = 0; index < MEMORY_KERNEL_RANGE_COUNT; ++index) {
         const MemoryAddressRange *excluded = &state->excluded_ranges[index];
         if (excluded->start < excluded->end && excluded->start < requested.end && requested.start < excluded->end) {
-            *out_resume = top_down ? excluded->start : excluded->end;
+            if (out_resume)
+                *out_resume = top_down ? excluded->start : excluded->end;
             return RUNTIME_STATUS_ALREADY_EXISTS;
         }
     }
