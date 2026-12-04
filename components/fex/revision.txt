@@ -1,0 +1,6 @@
+URL=https://github.com/FEX-Emu/FEX.git
+REVISION=395b132f346b1a45def246d10c52245edba1ef02
+VERSION=FEX-2609
+HORIZON_URL=https://github.com/autorunhq/autorun.git
+HORIZON_REVISION=636913ca46a3638018b3ea56995d6852db9f0165
+HORIZON_PATH=horizon-wine/fex

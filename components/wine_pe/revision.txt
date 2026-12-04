@@ -1,0 +1,8 @@
+URL=https://github.com/autorunhq/autorun.git
+REVISION=636913ca46a3638018b3ea56995d6852db9f0165
+WINE_VERSION=11.18
+PREBUILT_URL=https://github.com/autorunhq/autorun-horizon-dlls.git
+PREBUILT_REVISION=5d6eccb82c266f037dd4305037c986b6303cd59a
+PREBUILT_PATH=switch
+PREBUILT_MANIFEST=switch/wine/horizon-dlls/manifest.json
+PREBUILT_WINE_SOURCE_REVISION=0f568da072d1f24fc131fc322205128657a9cdc5
