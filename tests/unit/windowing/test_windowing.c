@@ -1,0 +1,464 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "runtime.h"
+#include "synchronization.h"
+#include "windowing.h"
+
+#define CHECK(condition) do { \
+    if (!(condition)) { \
+        fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); \
+        exit(EXIT_FAILURE); \
+    } \
+} while (0)
+#define OK(expression) CHECK((expression) == RUNTIME_STATUS_OK)
+
+struct GuestProcess {
+    uint32_t process_id;
+};
+
+enum {
+    FIRST_THREAD = 11,
+    SECOND_THREAD = 22,
+    THIRD_THREAD = 33,
+    TEST_MESSAGE = 0x0401,
+    TEXT_FORMAT = 1,
+    TEST_HOOK = 3
+};
+
+static const WindowingRectangle full_bounds = { 0, 0, 100, 100 };
+
+static RuntimeContext *start_runtime(void)
+{
+    static const RuntimeModule logging = { .name = "logging" };
+    static const RuntimeModule graphics = { .name = "graphics" };
+    static const RuntimeModule processes = { .name = "processes" };
+    RuntimeContext *context;
+    OK(runtime_create(&context));
+    OK(runtime_register_module(context, &logging));
+    OK(runtime_register_module(context, &synchronization_module));
+    OK(runtime_register_module(context, &graphics));
+    OK(runtime_register_module(context, &processes));
+    OK(runtime_register_module(context, &windowing_module));
+    OK(runtime_initialize(context));
+    return context;
+}
+
+static void bind_guest(RuntimeContext *context, GuestProcess *guest)
+{
+    OK(runtime_notify_process_created(context, guest));
+    OK(windowing_bind_process(context, guest, guest->process_id));
+}
+
+static WindowingHandle create_window(RuntimeContext *context, GuestProcess *process, uint32_t thread,
+                                     WindowingHandle parent, WindowingRectangle bounds)
+{
+    WindowingHandle window;
+    WindowingCreateWindow create = { thread, parent, bounds, true };
+    OK(windowing_create_window(context, process, &create, &window));
+    return window;
+}
+
+static WindowingHandle create_window_on_bus(RuntimeContext *context, GuestProcess *process)
+{
+    WindowingCreateWindow create = { FIRST_THREAD, 0, full_bounds, true };
+    ServerRequest request = { WINDOWING_CREATE_WINDOW, &create, sizeof(create) };
+    WindowingHandle window;
+    ServerReply reply = { &window, sizeof(window), 0 };
+    OK(server_bus_dispatch(runtime_server_bus(context), context, process, &request, &reply));
+    CHECK(reply.size == sizeof(window));
+    CHECK(window != SERVER_HANDLE_INVALID);
+    request.size--;
+    CHECK(server_bus_dispatch(runtime_server_bus(context), context, process, &request, &reply) ==
+          RUNTIME_STATUS_INVALID_ARGUMENT);
+    CHECK(reply.size == 0);
+    return window;
+}
+
+static void test_guest_isolation(RuntimeContext *context)
+{
+    GuestProcess first = { 101 }, second = { 102 }, relaunched = { 101 };
+    bind_guest(context, &first);
+    WindowingDesktopScope first_scope;
+    OK(windowing_get_scope(context, &first, FIRST_THREAD, &first_scope));
+    CHECK(first_scope.station && first_scope.desktop && first_scope.station != first_scope.desktop);
+    WindowingHandle default_station;
+    OK(windowing_station(context, &first, "winsta0", false, &default_station));
+    CHECK(default_station == first_scope.station);
+
+    WindowingHandle first_window = create_window_on_bus(context, &first);
+    WindowingHandle first_child = create_window(context, &first, FIRST_THREAD, first_window, full_bounds);
+    WindowingHandle private_desktop;
+    OK(windowing_desktop(context, &first, first_scope.station, "Private", true, &private_desktop));
+    WindowingHandle same_desktop;
+    CHECK(windowing_desktop(context, &first, first_scope.station, "private", true, &same_desktop) ==
+          RUNTIME_STATUS_ALREADY_EXISTS);
+    CHECK(same_desktop == private_desktop);
+    OK(windowing_select_desktop(context, &first, SECOND_THREAD, private_desktop));
+    WindowingDesktopScope alternate_scope;
+    OK(windowing_get_scope(context, &first, SECOND_THREAD, &alternate_scope));
+    CHECK(alternate_scope.desktop == private_desktop && alternate_scope.station == first_scope.station);
+    WindowingCreateWindow bad_parent = { SECOND_THREAD, first_window, full_bounds, true };
+    WindowingHandle unused;
+    CHECK(windowing_create_window(context, &first, &bad_parent, &unused) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(windowing_select_desktop(context, &first, FIRST_THREAD, private_desktop) == RUNTIME_STATUS_BUSY);
+
+    bind_guest(context, &second);
+    WindowingDesktopScope second_scope;
+    OK(windowing_get_scope(context, &second, FIRST_THREAD, &second_scope));
+    CHECK(second_scope.station != first_scope.station && second_scope.desktop != first_scope.desktop);
+    CHECK(windowing_desktop(context, &second, first_scope.station, "Private", false, &unused) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(windowing_select_desktop(context, &second, FIRST_THREAD, first_scope.desktop) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(windowing_destroy_window(context, &second, first_window) == RUNTIME_STATUS_NOT_FOUND);
+    WindowingHandle second_window = create_window_on_bus(context, &second);
+    WindowingMessage marker = { .window = second_window, .code = TEST_MESSAGE };
+    OK(windowing_post_message(context, &second, FIRST_THREAD, &marker));
+    OK(windowing_post_quit(context, &first, FIRST_THREAD, 55));
+
+    OK(runtime_notify_process_exited(context, &first));
+    WindowingWindowInfo info;
+    CHECK(windowing_get_window(context, &first, first_child, &info) == RUNTIME_STATUS_NOT_FOUND);
+    OK(windowing_get_window(context, &second, second_window, &info));
+    CHECK(info.desktop == second_scope.desktop);
+    WindowingMessageFilter filter = { .thread_id = FIRST_THREAD, .remove = true };
+    OK(windowing_get_message(context, &second, &filter, &marker));
+    CHECK(marker.window == second_window && marker.code == TEST_MESSAGE);
+
+    bind_guest(context, &relaunched);
+    WindowingDesktopScope fresh_scope;
+    OK(windowing_get_scope(context, &relaunched, FIRST_THREAD, &fresh_scope));
+    CHECK(fresh_scope.station != first_scope.station && fresh_scope.desktop != first_scope.desktop);
+    CHECK(windowing_get_window(context, &relaunched, first_window, &info) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(windowing_get_message(context, &relaunched, &filter, &marker) == RUNTIME_STATUS_NOT_FOUND);
+    WindowingHandle fresh_window = create_window_on_bus(context, &relaunched);
+    CHECK(fresh_window != first_window && fresh_window != second_window && fresh_window != first_child);
+
+    OK(runtime_notify_process_exited(context, &relaunched));
+    OK(runtime_notify_process_exited(context, &second));
+}
+
+static void expect_wait(ServerObject *object, SynchronizationThread *thread, SynchronizationWaitReason expected)
+{
+    SynchronizationSelectRequest request = { .thread = thread, .objects = &object, .count = 1 };
+    SynchronizationWaitResult result;
+    OK(synchronization_select(&request, &result));
+    CHECK(result.reason == expected);
+}
+
+static WindowingMessage take_message(RuntimeContext *context, GuestProcess *guest, uint32_t thread_id)
+{
+    WindowingMessageFilter filter = { .thread_id = thread_id, .remove = true };
+    WindowingMessage message;
+    OK(windowing_get_message(context, guest, &filter, &message));
+    return message;
+}
+
+static void test_queue_and_paint(RuntimeContext *context)
+{
+    GuestProcess guest = { 201 };
+    bind_guest(context, &guest);
+    WindowingHandle parent = create_window(context, &guest, FIRST_THREAD, 0, full_bounds);
+    WindowingRectangle child_bounds = { 4, 4, 80, 80 };
+    WindowingHandle child = create_window(context, &guest, FIRST_THREAD, parent, child_bounds);
+    WindowingWindowInfo tree;
+    OK(windowing_get_window(context, &guest, parent, &tree));
+    CHECK(tree.first_child == child);
+    OK(windowing_get_window(context, &guest, child, &tree));
+    CHECK(tree.window.parent == parent);
+
+    SynchronizationThread *waiting_thread;
+    OK(synchronization_thread_create(synchronization_get_domain(context), &waiting_thread));
+    ServerObject *waitable;
+    OK(windowing_get_queue_waitable(context, &guest, FIRST_THREAD, &waitable));
+    OK(windowing_set_queue_mask(context, &guest, FIRST_THREAD, 0, WINDOWING_QUEUE_PAINT));
+    expect_wait(waitable, waiting_thread, SYNCHRONIZATION_TIMED_OUT);
+
+    WindowingInvalidation invalidate = { .window = parent, .bounds = { -10, -5, 10, 10 },
+        .flags = WINDOWING_PAINT_ERASE | WINDOWING_PAINT_CHILDREN };
+    OK(windowing_invalidate(context, &guest, &invalidate));
+    expect_wait(waitable, waiting_thread, SYNCHRONIZATION_SIGNALED);
+    WindowingQueueStatus queue;
+    OK(windowing_get_queue_status(context, &guest, FIRST_THREAD, WINDOWING_QUEUE_PAINT, &queue));
+    CHECK(queue.wake_bits == WINDOWING_QUEUE_PAINT && queue.changed_bits == WINDOWING_QUEUE_PAINT);
+    expect_wait(waitable, waiting_thread, SYNCHRONIZATION_TIMED_OUT);
+    invalidate.bounds = (WindowingRectangle){ 20, 20, 50, 50 };
+    invalidate.flags |= WINDOWING_PAINT_FRAME;
+    OK(windowing_invalidate(context, &guest, &invalidate));
+    expect_wait(waitable, waiting_thread, SYNCHRONIZATION_SIGNALED);
+    WindowingMessageFilter peek = { .thread_id = FIRST_THREAD, .categories = WINDOWING_QUEUE_PAINT };
+    WindowingMessage paint_message;
+    OK(windowing_get_message(context, &guest, &peek, &paint_message));
+    CHECK(paint_message.code == WINDOWING_WM_PAINT && paint_message.window == parent);
+    expect_wait(waitable, waiting_thread, SYNCHRONIZATION_TIMED_OUT);
+    OK(windowing_get_queue_status(context, &guest, FIRST_THREAD, 0, &queue));
+    CHECK(queue.wake_bits == WINDOWING_QUEUE_PAINT && !queue.changed_bits);
+    OK(windowing_invalidate(context, &guest, &invalidate));
+    expect_wait(waitable, waiting_thread, SYNCHRONIZATION_SIGNALED);
+
+    WindowingTimer timer = { .thread_id = FIRST_THREAD, .window = parent, .identifier = 7,
+        .period_ms = 25, .callback = 123 };
+    uint64_t timer_id;
+    OK(windowing_set_timer(context, &guest, &timer, &timer_id));
+    CHECK(timer_id == timer.identifier);
+    OK(windowing_get_queue_status(context, &guest, FIRST_THREAD, 0, &queue));
+    CHECK(queue.next_timer_ms == 25 && !(queue.wake_bits & WINDOWING_QUEUE_TIMER));
+    OK(windowing_advance_timers(context, 60));
+
+    WindowingMessage message = { .window = child, .parameter = 42, .code = TEST_MESSAGE };
+    OK(windowing_post_message(context, &guest, FIRST_THREAD, &message));
+    OK(windowing_post_quit(context, &guest, FIRST_THREAD, 12));
+    OK(windowing_submit_key(context, &guest, child, &(WindowingKeyInput){ 'A', 30, true, false }));
+    uint64_t token;
+    OK(windowing_send_message(context, &guest, SECOND_THREAD, &message, &token));
+    uint32_t expected = WINDOWING_QUEUE_SENT | WINDOWING_QUEUE_POSTED | WINDOWING_QUEUE_KEY |
+                        WINDOWING_QUEUE_PAINT | WINDOWING_QUEUE_TIMER;
+    OK(windowing_get_queue_status(context, &guest, FIRST_THREAD, WINDOWING_QUEUE_ALL, &queue));
+    CHECK((queue.wake_bits & expected) == expected && (queue.changed_bits & expected) == expected);
+    expect_wait(waitable, waiting_thread, SYNCHRONIZATION_TIMED_OUT);
+
+    WindowingMessageFilter filter = { .thread_id = FIRST_THREAD, .categories = WINDOWING_QUEUE_TIMER,
+        .first_code = WINDOWING_WM_TIMER, .last_code = WINDOWING_WM_TIMER };
+    OK(windowing_get_message(context, &guest, &filter, &message));
+    CHECK(message.category == WINDOWING_QUEUE_SENT && message.send_token == token);
+    OK(windowing_reply_message(context, &guest, FIRST_THREAD, token, 99));
+    OK(windowing_get_queue_status(context, &guest, SECOND_THREAD, 0, &queue));
+    CHECK(queue.wake_bits == WINDOWING_QUEUE_SEND_RESULT);
+    uint64_t result;
+    OK(windowing_take_send_result(context, &guest, SECOND_THREAD, token, &result));
+    CHECK(result == 99);
+    message = take_message(context, &guest, FIRST_THREAD);
+    CHECK(message.window == child && message.code == TEST_MESSAGE && message.category == WINDOWING_QUEUE_POSTED);
+    message = take_message(context, &guest, FIRST_THREAD);
+    CHECK(message.code == WINDOWING_WM_QUIT && message.parameter == 12);
+    message = take_message(context, &guest, FIRST_THREAD);
+    CHECK(message.code == WINDOWING_WM_KEYDOWN && message.category == WINDOWING_QUEUE_KEY && message.parameter == 'A');
+    message = take_message(context, &guest, FIRST_THREAD);
+    CHECK(message.window == parent && message.code == WINDOWING_WM_PAINT);
+    message = take_message(context, &guest, FIRST_THREAD);
+    CHECK(message.window == parent && message.code == WINDOWING_WM_PAINT);
+    WindowingPaint paint;
+    OK(windowing_take_paint(context, &guest, parent, &paint));
+    CHECK(paint.has_bounds && paint.bounds.left == 0 && paint.bounds.top == 0 &&
+          paint.bounds.right == 50 && paint.bounds.bottom == 50);
+    CHECK(paint.flags == (WINDOWING_PAINT_ERASE | WINDOWING_PAINT_FRAME));
+    message = take_message(context, &guest, FIRST_THREAD);
+    CHECK(message.window == child && message.code == WINDOWING_WM_PAINT);
+    OK(windowing_take_paint(context, &guest, child, &paint));
+    CHECK(paint.has_bounds && paint.bounds.left == 4 && paint.bounds.top == 4 && paint.bounds.right == 50);
+    message = take_message(context, &guest, FIRST_THREAD);
+    CHECK(message.code == WINDOWING_WM_TIMER && message.parameter == timer_id && message.detail == 123);
+    OK(windowing_get_queue_status(context, &guest, FIRST_THREAD, 0, &queue));
+    CHECK(!queue.wake_bits && queue.next_timer_ms == 75);
+    OK(windowing_kill_timer(context, &guest, FIRST_THREAD, parent, timer_id));
+    OK(windowing_get_queue_status(context, &guest, FIRST_THREAD, 0, &queue));
+    CHECK(queue.next_timer_ms == WINDOWING_NO_TIMER_DEADLINE);
+
+    OK(windowing_position_window(context, &guest, parent, (WindowingRectangle){ 20, 10, 120, 110 }, true));
+    OK(windowing_get_window(context, &guest, child, &tree));
+    CHECK(tree.window.bounds.left == 24 && tree.window.bounds.top == 14);
+    message = take_message(context, &guest, FIRST_THREAD);
+    CHECK(message.window == parent && message.code == WINDOWING_WM_PAINT);
+    OK(windowing_take_paint(context, &guest, parent, &paint));
+    message = take_message(context, &guest, FIRST_THREAD);
+    CHECK(message.window == child && message.code == WINDOWING_WM_PAINT);
+    OK(windowing_take_paint(context, &guest, child, &paint));
+    CHECK(paint.has_bounds && paint.bounds.left == 24 && paint.bounds.top == 14);
+
+    OK(windowing_send_message(context, &guest, SECOND_THREAD,
+                              &(WindowingMessage){ .window = child, .code = TEST_MESSAGE }, &token));
+    WindowingHandle surviving_child = create_window(context, &guest, THIRD_THREAD, child, child_bounds);
+    OK(windowing_exit_thread(context, &guest, FIRST_THREAD));
+    CHECK(windowing_take_send_result(context, &guest, SECOND_THREAD, token, &result) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(windowing_get_window(context, &guest, child, &tree) == RUNTIME_STATUS_NOT_FOUND);
+    OK(windowing_get_window(context, &guest, surviving_child, &tree));
+    CHECK(!tree.window.parent);
+    expect_wait(waitable, waiting_thread, SYNCHRONIZATION_SIGNALED);
+    OK(synchronization_thread_destroy(waiting_thread));
+    server_object_release(waitable);
+    OK(runtime_notify_process_exited(context, &guest));
+}
+
+static void test_clipboard_and_hooks(RuntimeContext *context)
+{
+    GuestProcess owner = { 301 }, other = { 302 }, relaunched = { 301 };
+    bind_guest(context, &owner);
+    bind_guest(context, &other);
+    WindowingHandle owner_window = create_window_on_bus(context, &owner);
+    WindowingHandle other_window = create_window_on_bus(context, &other);
+    const char text[] = "clipboard payload";
+    char copy[sizeof(text)];
+    size_t size;
+    CHECK(windowing_set_clipboard(context, &owner, FIRST_THREAD, TEXT_FORMAT, text, sizeof(text)) ==
+          RUNTIME_STATUS_PERMISSION_DENIED);
+    OK(windowing_open_clipboard(context, &owner, FIRST_THREAD, owner_window));
+    CHECK(windowing_open_clipboard(context, &owner, SECOND_THREAD, owner_window) == RUNTIME_STATUS_BUSY);
+    OK(windowing_empty_clipboard(context, &owner, FIRST_THREAD));
+    OK(windowing_set_clipboard(context, &owner, FIRST_THREAD, TEXT_FORMAT, text, sizeof(text)));
+    CHECK(windowing_get_clipboard(context, &owner, FIRST_THREAD, TEXT_FORMAT, NULL, 0, &size) ==
+          RUNTIME_STATUS_LIMIT_REACHED);
+    CHECK(size == sizeof(text));
+    OK(windowing_get_clipboard(context, &owner, FIRST_THREAD, TEXT_FORMAT, copy, sizeof(copy), &size));
+    CHECK(memcmp(text, copy, size) == 0);
+
+    OK(windowing_open_clipboard(context, &other, FIRST_THREAD, other_window));
+    CHECK(windowing_get_clipboard(context, &other, FIRST_THREAD, TEXT_FORMAT, copy, sizeof(copy), &size) ==
+          RUNTIME_STATUS_NOT_FOUND);
+    OK(windowing_empty_clipboard(context, &other, FIRST_THREAD));
+    OK(windowing_set_clipboard(context, &other, FIRST_THREAD, TEXT_FORMAT, text, sizeof(text)));
+    OK(windowing_close_clipboard(context, &other, FIRST_THREAD));
+
+    WindowingHook hook = { .thread_id = FIRST_THREAD, .type = TEST_HOOK, .callback = 501 };
+    WindowingHandle first, second, current;
+    OK(windowing_install_hook(context, &owner, &hook, &first));
+    hook.thread_id = SECOND_THREAD;
+    hook.target_thread_id = FIRST_THREAD;
+    hook.callback = 502;
+    OK(windowing_install_hook(context, &owner, &hook, &second));
+    OK(windowing_next_hook(context, &owner, FIRST_THREAD, TEST_HOOK, 0, &current, &hook));
+    CHECK(current == second && hook.callback == 502);
+    OK(windowing_next_hook(context, &owner, FIRST_THREAD, TEST_HOOK, second, &current, &hook));
+    CHECK(current == first && hook.callback == 501);
+    CHECK(windowing_next_hook(context, &other, FIRST_THREAD, TEST_HOOK, 0, &current, &hook) ==
+          RUNTIME_STATUS_NOT_FOUND);
+
+    OK(windowing_destroy_window(context, &owner, owner_window));
+    OK(windowing_clipboard_owner(context, &owner, &current));
+    CHECK(!current);
+    OK(windowing_open_clipboard(context, &owner, FIRST_THREAD, 0));
+    OK(windowing_get_clipboard(context, &owner, FIRST_THREAD, TEXT_FORMAT, copy, sizeof(copy), &size));
+    CHECK(memcmp(text, copy, size) == 0);
+    OK(runtime_notify_process_exited(context, &owner));
+    OK(windowing_clipboard_owner(context, &other, &current));
+    CHECK(current == other_window);
+
+    bind_guest(context, &relaunched);
+    OK(windowing_open_clipboard(context, &relaunched, FIRST_THREAD, 0));
+    CHECK(windowing_get_clipboard(context, &relaunched, FIRST_THREAD, TEXT_FORMAT, copy, sizeof(copy), &size) ==
+          RUNTIME_STATUS_NOT_FOUND);
+    CHECK(windowing_next_hook(context, &relaunched, FIRST_THREAD, TEST_HOOK, 0, &current, &hook) ==
+          RUNTIME_STATUS_NOT_FOUND);
+    OK(runtime_notify_process_exited(context, &relaunched));
+    OK(runtime_notify_process_exited(context, &other));
+}
+
+static void test_surface_selection(RuntimeContext *context)
+{
+    GuestProcess first = { 401 }, second = { 402 };
+    bind_guest(context, &first);
+    bind_guest(context, &second);
+    WindowingHandle first_window = create_window_on_bus(context, &first);
+    WindowingHandle second_window = create_window_on_bus(context, &second);
+    WindowingSurface surface;
+    CHECK(windowing_active_surface(context, &surface) == RUNTIME_STATUS_NOT_FOUND);
+    uint64_t gdi, opengl, vulkan;
+    OK(windowing_publish_surface(context, &first, first_window, WINDOWING_SURFACE_GDI, 1, &gdi));
+    OK(windowing_publish_surface(context, &second, second_window, WINDOWING_SURFACE_OPENGL, 2, &opengl));
+    OK(windowing_publish_surface(context, &second, second_window, WINDOWING_SURFACE_VULKAN, 3, &vulkan));
+    CHECK(gdi < opengl && opengl < vulkan);
+    OK(windowing_active_surface(context, &surface));
+    CHECK(surface.window == second_window && surface.kind == WINDOWING_SURFACE_VULKAN && surface.token == 3);
+    CHECK(windowing_withdraw_surface(context, &first, &surface) == RUNTIME_STATUS_NOT_FOUND);
+    OK(windowing_withdraw_surface(context, &second, &surface));
+    OK(windowing_active_surface(context, &surface));
+    CHECK(surface.kind == WINDOWING_SURFACE_OPENGL);
+    OK(windowing_position_window(context, &second, second_window, full_bounds, false));
+    OK(windowing_active_surface(context, &surface));
+    CHECK(surface.window == first_window && surface.kind == WINDOWING_SURFACE_GDI);
+    OK(windowing_position_window(context, &second, second_window, full_bounds, true));
+    OK(windowing_publish_surface(context, &first, first_window, WINDOWING_SURFACE_GDI, 1, &vulkan));
+    CHECK(windowing_withdraw_surface(context, &first, &surface) == RUNTIME_STATUS_NOT_FOUND);
+    OK(windowing_active_surface(context, &surface));
+    CHECK(surface.window == first_window && surface.publication == vulkan);
+    OK(runtime_notify_process_exited(context, &first));
+    OK(windowing_active_surface(context, &surface));
+    CHECK(surface.window == second_window && surface.kind == WINDOWING_SURFACE_OPENGL);
+    OK(runtime_notify_process_exited(context, &second));
+    CHECK(windowing_active_surface(context, &surface) == RUNTIME_STATUS_NOT_FOUND);
+}
+
+typedef struct InputObserverState {
+    RuntimeContext *context;
+    WindowingGamepad gamepad;
+    WindowingOskState osk;
+    unsigned int gamepad_updates, osk_updates;
+} InputObserverState;
+
+static void observe_gamepad(void *argument, const WindowingGamepad *pad)
+{
+    InputObserverState *observer = argument;
+    WindowingGamepad current;
+    OK(windowing_get_gamepad(observer->context, 0, &current));
+    CHECK(current.packet == pad->packet);
+    observer->gamepad = *pad;
+    ++observer->gamepad_updates;
+}
+
+static void observe_osk(void *argument, const WindowingOskState *osk)
+{
+    InputObserverState *observer = argument;
+    observer->osk = *osk;
+    ++observer->osk_updates;
+}
+
+static void test_input(RuntimeContext *context)
+{
+    InputObserverState observer = { .context = context };
+    WindowingInputObserver input_observer = { observe_gamepad, observe_osk, &observer };
+    OK(windowing_observe_input(context, &input_observer));
+    WindowingSwitchPad pad = { .buttons = WINDOWING_SWITCH_B | WINDOWING_SWITCH_Y | WINDOWING_SWITCH_UP |
+        WINDOWING_SWITCH_ZL | WINDOWING_SWITCH_MINUS | WINDOWING_SWITCH_STICK_RIGHT,
+        .left_x = INT16_MIN, .right_y = 1234, .connected = true };
+    OK(windowing_submit_pad(context, &pad));
+    WindowingGamepad state;
+    OK(windowing_get_gamepad(context, 0, &state));
+    CHECK(state.connected && state.buttons == (WINDOWING_XINPUT_A | WINDOWING_XINPUT_X | WINDOWING_XINPUT_UP));
+    CHECK(state.left_trigger == UINT8_MAX && state.right_trigger == 0 && state.left_x == INT16_MIN &&
+          state.right_y == 1234);
+    CHECK(observer.gamepad_updates == 1 && observer.gamepad.buttons == state.buttons);
+    uint32_t packet = state.packet;
+    OK(windowing_get_gamepad(context, 1, &state));
+    CHECK(!state.connected);
+    OK(windowing_submit_pad(context, &pad));
+    CHECK(observer.gamepad_updates == 1);
+    OK(windowing_set_osk(context, true));
+    CHECK(observer.osk_updates == 1 && observer.osk.visible && observer.osk.generation == 1);
+    CHECK(observer.gamepad_updates == 2 && observer.gamepad.connected && !observer.gamepad.buttons &&
+          !observer.gamepad.left_trigger && !observer.gamepad.left_x && observer.gamepad.packet != packet);
+    WindowingSwitchPad raw_pad;
+    OK(windowing_get_switch_pad(context, &raw_pad));
+    CHECK(raw_pad.connected && raw_pad.buttons == pad.buttons && raw_pad.left_x == pad.left_x);
+    OK(windowing_set_osk(context, false));
+    CHECK(observer.gamepad.buttons & WINDOWING_XINPUT_A);
+    OK(windowing_set_keyboard_mouse_mode(context, true));
+    CHECK(!observer.gamepad.connected);
+    OK(windowing_observe_input(context, NULL));
+
+    GuestProcess guest = { 501 };
+    bind_guest(context, &guest);
+    WindowingHandle target = create_window_on_bus(context, &guest);
+    OK(windowing_submit_key(context, &guest, target, &(WindowingKeyInput){ 'B', 48, true, false }));
+    WindowingInputState input;
+    OK(windowing_get_input(context, &guest, FIRST_THREAD, &input));
+    CHECK(input.keys_down[1] & (UINT64_C(1) << ('B' - 64)));
+    OK(windowing_submit_mouse(context, &guest, target, &(WindowingMouseInput){ 8, 9, -120, 0, WINDOWING_MOUSE_LEFT }));
+    OK(windowing_get_input(context, &guest, FIRST_THREAD, &input));
+    CHECK(input.mouse_x == 8 && input.mouse_y == 9 && input.mouse_buttons == WINDOWING_MOUSE_LEFT);
+    CHECK(take_message(context, &guest, FIRST_THREAD).code == WINDOWING_WM_KEYDOWN);
+    CHECK(take_message(context, &guest, FIRST_THREAD).code == WINDOWING_WM_MOUSEMOVE);
+    CHECK(take_message(context, &guest, FIRST_THREAD).code == WINDOWING_WM_LEFT_DOWN);
+    CHECK(take_message(context, &guest, FIRST_THREAD).code == WINDOWING_WM_MOUSEWHEEL);
+    OK(runtime_notify_process_exited(context, &guest));
+}
+
+int main(void)
+{
+    RuntimeContext *context = start_runtime();
+    test_guest_isolation(context);
+    test_queue_and_paint(context);
+    test_clipboard_and_hooks(context);
+    test_surface_selection(context);
+    test_input(context);
+    OK(runtime_destroy(context));
+    return EXIT_SUCCESS;
+}
