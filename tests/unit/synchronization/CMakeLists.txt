@@ -1,0 +1,6 @@
+find_package(Threads REQUIRED)
+add_executable(test_synchronization test_synchronization.c)
+target_compile_definitions(test_synchronization PRIVATE _POSIX_C_SOURCE=200809L)
+target_link_libraries(test_synchronization PRIVATE carafe_core carafe_module_synchronization Threads::Threads)
+add_test(NAME synchronization COMMAND test_synchronization)
+set_tests_properties(synchronization PROPERTIES TIMEOUT 20)
