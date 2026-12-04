@@ -1,0 +1,8 @@
+if(TARGET carafe_extension_orchestrator)
+    add_executable(test_orchestrator test_orchestrator.c)
+    target_link_libraries(test_orchestrator PRIVATE carafe_extension_orchestrator carafe_core)
+    if(CMAKE_EXECUTABLE_FORMAT STREQUAL "ELF")
+        target_compile_definitions(test_orchestrator PRIVATE CARAFE_TEST_ELF_DISCOVERY)
+    endif()
+    add_test(NAME carafe_orchestrator COMMAND test_orchestrator)
+endif()

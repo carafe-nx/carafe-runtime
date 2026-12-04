@@ -1,0 +1,59 @@
+#ifndef CARAFE_ORCHESTRATOR_STATE_H
+#define CARAFE_ORCHESTRATOR_STATE_H
+
+#include <stddef.h>
+
+#include "orchestrator.h"
+
+enum {
+    ORCHESTRATOR_PROGRAM_PRIORITY = 59,
+    ORCHESTRATOR_LOCK_WAIT_PRIORITY = 58,
+    ORCHESTRATOR_SYSTEM_PRIORITY = 63
+};
+
+typedef struct OrchestratorTrackedThread {
+    OrchestratorThreadRegistration registration;
+    uint32_t current_core_mask;
+    uint32_t desired_core_mask;
+    uint32_t current_priority;
+    uint32_t load_permille;
+    uint32_t peak_permille;
+    uint32_t lock_wait_depth;
+    bool stalled;
+} OrchestratorTrackedThread;
+
+typedef struct OrchestratorPolicyState {
+    OrchestratorMode mode;
+    uint32_t busy_periods;
+    uint32_t change_periods;
+    uint32_t light_periods;
+} OrchestratorPolicyState;
+
+struct Orchestrator {
+    OrchestratorPlatformOps platform;
+    void *platform_data;
+    uint32_t available_core_mask;
+    size_t thread_count;
+    OrchestratorPolicyState policy;
+    OrchestratorTrackedThread threads[ORCHESTRATOR_MAX_THREADS];
+};
+
+typedef struct OrchestratorPlan {
+    OrchestratorPolicyState policy;
+    OrchestratorRebalanceResult result;
+    uint32_t desired_core_masks[ORCHESTRATOR_MAX_THREADS];
+    uint32_t peaks_permille[ORCHESTRATOR_MAX_THREADS];
+} OrchestratorPlan;
+
+OrchestratorTrackedThread *orchestrator_find_thread(Orchestrator *orchestrator, OrchestratorThreadId thread_id);
+bool orchestrator_prefers_system_core(OrchestratorThreadRole role);
+uint32_t orchestrator_home_mask(const OrchestratorTrackedThread *thread);
+uint32_t orchestrator_first_core(uint32_t mask);
+void orchestrator_plan(const Orchestrator *orchestrator, const OrchestratorCoreSample *sample,
+                       OrchestratorPlan *plan);
+RuntimeStatus orchestrator_apply_priority(Orchestrator *orchestrator, OrchestratorTrackedThread *thread,
+                                          uint32_t priority);
+uint32_t orchestrator_target_priority(const OrchestratorTrackedThread *thread, uint32_t mask);
+RuntimeStatus orchestrator_default_platform(OrchestratorPlatformOps *out_ops, uint32_t *out_core_mask);
+
+#endif
