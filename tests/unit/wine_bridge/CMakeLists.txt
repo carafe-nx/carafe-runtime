@@ -1,0 +1,6 @@
+add_executable(test_wine_bridge test_wine_bridge.c)
+carafe_link_modules(test_wine_bridge)
+target_link_libraries(test_wine_bridge PRIVATE carafe_wine_bridge)
+target_compile_definitions(test_wine_bridge PRIVATE _POSIX_C_SOURCE=200809L)
+add_test(NAME wine_bridge COMMAND test_wine_bridge)
+set_tests_properties(wine_bridge PROPERTIES TIMEOUT 20)

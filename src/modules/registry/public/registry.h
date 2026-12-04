@@ -151,9 +151,9 @@ typedef enum RegistryOpcode {
     REGISTRY_OPCODE_QUERY_VALUE = 92,
     REGISTRY_OPCODE_ENUM_VALUE = 93,
     REGISTRY_OPCODE_DELETE_VALUE = 94,
-    REGISTRY_OPCODE_FLUSH_KEY = 512,
-    REGISTRY_OPCODE_LOAD_KEY = 513,
-    REGISTRY_OPCODE_UNLOAD_KEY = 514
+    REGISTRY_OPCODE_FLUSH_KEY = 544,
+    REGISTRY_OPCODE_LOAD_KEY = 545,
+    REGISTRY_OPCODE_UNLOAD_KEY = 546
 } RegistryOpcode;
 
 /* In-process ServerBus request. key is a parent for create/open/load and the target otherwise.

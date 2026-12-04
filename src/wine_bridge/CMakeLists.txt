@@ -1,0 +1,34 @@
+add_library(carafe_wine_bridge OBJECT
+    internal/bridge_lifecycle.c
+    internal/device_adapters.c
+    internal/direct_bridge.c
+    internal/server_transport.c
+    internal/static_unix_libs.c
+)
+
+target_include_directories(carafe_wine_bridge PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/public")
+target_link_libraries(carafe_wine_bridge PUBLIC
+    carafe_core
+    carafe_runtime_sdk
+    carafe_module_async_io
+    carafe_module_audio
+    carafe_module_file_system
+    carafe_module_graphics
+    carafe_module_logging
+    carafe_module_memory
+    carafe_module_named_pipes
+    carafe_module_networking
+    carafe_module_processes
+    carafe_module_registry
+    carafe_module_synchronization
+    carafe_module_translation
+    carafe_module_windowing
+)
+
+foreach(extension IN ITEMS config overlay orchestrator)
+    string(TOUPPER "${extension}" extension_option)
+    if(CARAFE_ENABLE_${extension_option})
+        target_link_libraries(carafe_wine_bridge PUBLIC carafe_extension_${extension})
+        target_compile_definitions(carafe_wine_bridge PUBLIC CARAFE_ENABLE_${extension_option}=1)
+    endif()
+endforeach()
