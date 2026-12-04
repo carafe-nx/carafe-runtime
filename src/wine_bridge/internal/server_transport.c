@@ -1,27 +1,8 @@
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "synchronization.h"
 #include "wine_bridge_internal.h"
-
-typedef struct PendingDescriptor {
-    struct PendingDescriptor *next;
-    uint64_t cookie;
-    int descriptor;
-} PendingDescriptor;
-
-struct WineBridgeConnection {
-    RuntimeContext *runtime;
-    GuestProcess *process;
-    ServerObject *process_reference;
-    uint32_t thread_id;
-    PendingDescriptor *descriptors;
-    PendingDescriptor first_descriptor;
-    bool first_descriptor_queued;
-    WineBridgeResolveHandleFd resolve_fd;
-    void *resolver_context;
-};
 
 _Static_assert(sizeof(WineBridgeRequestHeader) == 12, "Wine protocol-963 request header size");
 _Static_assert(sizeof(WineBridgeReplyHeader) == 8, "Wine protocol-963 reply header size");
@@ -48,6 +29,26 @@ WineBridgeNtStatus wine_bridge_runtime_to_ntstatus(RuntimeStatus status)
     }
 }
 
+static RuntimeStatus validate_client_thread(RuntimeContext *runtime, GuestProcess *process, uint32_t thread_id)
+{
+    if (!thread_id)
+        return RUNTIME_STATUS_OK;
+    uint32_t owner = processes_guest_process_id(process);
+    ServerHandle handle;
+    RuntimeStatus status = processes_guest_thread_open(runtime, owner, thread_id, GUEST_THREAD_QUERY_LIMITED_ACCESS,
+                                                       &handle);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    GuestThreadRecord thread;
+    status = processes_guest_thread_query(runtime, owner, handle, &thread);
+    RuntimeStatus closed = processes_handle_close(runtime, owner, handle);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    if (closed != RUNTIME_STATUS_OK)
+        return closed;
+    return thread.client_id.process_id == owner && !thread.exited ? RUNTIME_STATUS_OK : RUNTIME_STATUS_NOT_FOUND;
+}
+
 RuntimeStatus wine_bridge_connect(RuntimeContext *runtime, uint32_t caller_id, ServerHandle handle,
                                    uint32_t thread_id, WineBridgeConnection **out_connection)
 {
@@ -57,38 +58,40 @@ RuntimeStatus wine_bridge_connect(RuntimeContext *runtime, uint32_t caller_id, S
     WineBridgeConnection *connection = calloc(1, sizeof(*connection));
     if (!connection)
         return RUNTIME_STATUS_OUT_OF_MEMORY;
+    atomic_init(&connection->exited, false);
     RuntimeStatus status = processes_guest_process_reference(runtime, caller_id, handle, &connection->process,
                                                              &connection->process_reference);
     if (status != RUNTIME_STATUS_OK) {
         free(connection);
         return status;
     }
+    status = validate_client_thread(runtime, connection->process, thread_id);
+    if (status != RUNTIME_STATUS_OK) {
+        server_object_release(connection->process_reference);
+        free(connection);
+        return status;
+    }
     connection->runtime = runtime;
     connection->thread_id = thread_id;
+    wine_bridge_fd_connect(connection);
+    GuestProcessRecord process;
+    status = processes_guest_process_query(runtime, caller_id, handle, &process);
+    if (status != RUNTIME_STATUS_OK || process.phase >= GUEST_PROCESS_EXITING) {
+        RuntimeStatus cleanup = wine_bridge_disconnect(connection);
+        if (cleanup != RUNTIME_STATUS_OK)
+            return cleanup;
+        return status == RUNTIME_STATUS_OK ? RUNTIME_STATUS_NOT_FOUND : status;
+    }
+    connection->root_guest = !process.parent_process_id;
     *out_connection = connection;
     return RUNTIME_STATUS_OK;
-}
-
-static void release_descriptor_slot(WineBridgeConnection *connection, PendingDescriptor *descriptor)
-{
-    if (descriptor == &connection->first_descriptor)
-        connection->first_descriptor_queued = false;
-    else
-        free(descriptor);
 }
 
 RuntimeStatus wine_bridge_disconnect(WineBridgeConnection *connection)
 {
     if (!connection)
         return RUNTIME_STATUS_OK;
-    RuntimeStatus status = RUNTIME_STATUS_OK;
-    while (connection->descriptors) {
-        PendingDescriptor *descriptor = connection->descriptors;
-        connection->descriptors = descriptor->next;
-        if (close(descriptor->descriptor) != 0)
-            status = RUNTIME_STATUS_IO_ERROR;
-        release_descriptor_slot(connection, descriptor);
-    }
+    RuntimeStatus status = wine_bridge_fd_disconnect(connection);
     server_object_release(connection->process_reference);
     free(connection);
     return status;
@@ -109,56 +112,6 @@ uint32_t wine_bridge_connection_thread(const WineBridgeConnection *connection)
     return connection ? connection->thread_id : 0;
 }
 
-RuntimeStatus wine_bridge_set_fd_resolver(WineBridgeConnection *connection, WineBridgeResolveHandleFd resolve,
-                                           void *context)
-{
-    if (!connection)
-        return RUNTIME_STATUS_INVALID_ARGUMENT;
-    connection->resolve_fd = resolve;
-    connection->resolver_context = context;
-    return RUNTIME_STATUS_OK;
-}
-
-static PendingDescriptor **descriptor_slot(WineBridgeConnection *connection, uint64_t cookie)
-{
-    PendingDescriptor **slot = &connection->descriptors;
-    while (*slot && (*slot)->cookie != cookie)
-        slot = &(*slot)->next;
-    return slot;
-}
-
-RuntimeStatus wine_bridge_queue_fd(WineBridgeConnection *connection, uint64_t cookie, int descriptor)
-{
-    if (!connection || descriptor < 0)
-        return RUNTIME_STATUS_INVALID_ARGUMENT;
-    PendingDescriptor **slot = descriptor_slot(connection, cookie);
-    if (*slot)
-        return RUNTIME_STATUS_ALREADY_EXISTS;
-    PendingDescriptor *pending = connection->first_descriptor_queued ? malloc(sizeof(*pending)) :
-                                                                      &connection->first_descriptor;
-    if (!pending)
-        return RUNTIME_STATUS_OUT_OF_MEMORY;
-    *pending = (PendingDescriptor){.cookie = cookie, .descriptor = descriptor};
-    if (pending == &connection->first_descriptor)
-        connection->first_descriptor_queued = true;
-    *slot = pending;
-    return RUNTIME_STATUS_OK;
-}
-
-RuntimeStatus wine_bridge_take_fd(WineBridgeConnection *connection, uint64_t cookie, int *out_descriptor)
-{
-    if (!connection || !out_descriptor)
-        return RUNTIME_STATUS_INVALID_ARGUMENT;
-    PendingDescriptor **slot = descriptor_slot(connection, cookie);
-    PendingDescriptor *pending = *slot;
-    if (!pending)
-        return RUNTIME_STATUS_NOT_FOUND;
-    *slot = pending->next;
-    *out_descriptor = pending->descriptor;
-    release_descriptor_slot(connection, pending);
-    return RUNTIME_STATUS_OK;
-}
-
 static bool valid_call(WineBridgeConnection *connection, const ServerRequest *request, ServerReply *reply)
 {
     if (reply)
@@ -172,6 +125,8 @@ WineBridgeNtStatus wine_bridge_server_call(WineBridgeConnection *connection,
 {
     if (!valid_call(connection, request, reply))
         return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    if (atomic_load_explicit(&connection->exited, memory_order_acquire))
+        return WINE_BRIDGE_STATUS_INVALID_HANDLE;
     ServerBus *bus = runtime_server_bus(connection->runtime);
     ServerHandler handler;
     RuntimeStatus status = server_bus_lookup_handler(bus, request->opcode, &handler);
@@ -216,33 +171,12 @@ static const DirectSizes direct_sizes[] = {
     [WINE_BRIDGE_REQUEST_GET_HANDLE_FD] = {sizeof(WineBridgeHandleFdRequest), sizeof(WineBridgeHandleFdReply)}
 };
 
-static RuntimeStatus direct_handle_fd(WineBridgeConnection *connection, const WineBridgeHandleFdRequest *request,
-                                       WineBridgeHandleFdReply *reply)
-{
-    if (!connection->resolve_fd)
-        return RUNTIME_STATUS_BUSY;
-    if (!request->handle)
-        return RUNTIME_STATUS_INVALID_ARGUMENT;
-    if (*descriptor_slot(connection, request->handle))
-        return RUNTIME_STATUS_ALREADY_EXISTS;
-    int descriptor = -1;
-    RuntimeStatus status = connection->resolve_fd(connection->resolver_context, connection->process,
-                                                 request, reply, &descriptor);
-    if (status != RUNTIME_STATUS_OK)
-        return status;
-    if (descriptor < 0)
-        return RUNTIME_STATUS_INTERNAL_ERROR;
-    status = wine_bridge_queue_fd(connection, request->handle, descriptor);
-    if (status != RUNTIME_STATUS_OK && close(descriptor) != 0)
-        return RUNTIME_STATUS_IO_ERROR;
-    return status;
-}
-
 static RuntimeStatus call_direct(WineBridgeConnection *connection, uint32_t opcode,
                                  const DirectRequest *request, DirectReply *reply)
 {
     if (opcode == WINE_BRIDGE_REQUEST_GET_HANDLE_FD)
-        return direct_handle_fd(connection, &request->handle_fd, &reply->handle_fd);
+        return wine_bridge_resolve_descriptor(connection, request->handle_fd.handle,
+                                              &request->handle_fd, &reply->handle_fd);
     const SynchronizationDirectOps *operations = synchronization_get_direct_ops(connection->runtime);
     if (!operations)
         return RUNTIME_STATUS_BUSY;
@@ -271,6 +205,8 @@ WineBridgeNtStatus wine_bridge_sync_call(WineBridgeConnection *connection,
 {
     if (!valid_call(connection, request, reply))
         return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    if (atomic_load_explicit(&connection->exited, memory_order_acquire))
+        return WINE_BRIDGE_STATUS_INVALID_HANDLE;
     uint32_t opcode = request->opcode;
     if (opcode >= sizeof(direct_sizes) / sizeof(direct_sizes[0]) || !direct_sizes[opcode].request)
         return wine_bridge_server_call(connection, request, reply);
@@ -311,11 +247,17 @@ RuntimeStatus wine_bridge_protocol_call(WineBridgeConnection *connection, const 
     if (!out_header)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     *out_header = (WineBridgeReplyHeader){.status = WINE_BRIDGE_STATUS_INVALID_PARAMETER};
-    if (!connection || !codec || !codec->dispatch || !header || !reply || (fixed.size && !fixed.data) ||
+    if (!codec)
+        codec = &wine_bridge_protocol_963;
+    if (!connection || !codec->dispatch || !header || !reply || (fixed.size && !fixed.data) ||
         (reply->fixed_capacity && !reply->fixed) || header->reply_size > reply->capacity ||
         (header->reply_size && !reply->data) ||
         !valid_segments(segments, segment_count, header->request_size))
         return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (atomic_load_explicit(&connection->exited, memory_order_acquire)) {
+        out_header->status = WINE_BRIDGE_STATUS_INVALID_HANDLE;
+        return RUNTIME_STATUS_OK;
+    }
     WineBridgeProtocolReply output = *reply;
     output.capacity = header->reply_size;
     output.size = 0;

@@ -8,10 +8,6 @@
 #include "windowing.h"
 #include "wine_bridge_internal.h"
 
-#if CARAFE_ENABLE_CONFIG
-#include "config.h"
-#endif
-
 typedef struct WineBridgeState {
     RuntimeContext *runtime;
     size_t device_count;
@@ -32,11 +28,6 @@ typedef struct WineBridgeState {
 
 static WineBridgeState bridge;
 static pthread_mutex_t bridge_lock = PTHREAD_MUTEX_INITIALIZER;
-
-#if defined(__ELF__)
-extern RuntimeStatus wine_bridge_run_frontend(RuntimeContext *runtime, int argc, char **argv)
-    __attribute__((weak));
-#endif
 
 static void lock_bridge(void)
 {
@@ -233,6 +224,8 @@ RuntimeStatus wine_bridge_unmount_overlay(RuntimeContext *runtime)
 
 static void disconnect_modules(RuntimeContext *runtime)
 {
+    report_cleanup(runtime, wine_bridge_fd_shutdown(runtime), "close runtime descriptors");
+    wine_bridge_protocol_shutdown(runtime);
 #if CARAFE_ENABLE_OVERLAY
     if (bridge.overlay)
         report_cleanup(runtime, wine_bridge_unmount_overlay(runtime), "unmount overlay");
@@ -291,36 +284,6 @@ RuntimeStatus wine_bridge_wire_modules(RuntimeContext *runtime)
     return status;
 }
 
-#if CARAFE_ENABLE_CONFIG
-static RuntimeStatus apply_config(RuntimeContext *runtime)
-{
-    CarafeConfig *config = malloc(sizeof(*config));
-    if (!config)
-        return RUNTIME_STATUS_OUT_OF_MEMORY;
-    RuntimeStatus status = config_load(NULL, config);
-    if (status == RUNTIME_STATUS_OK)
-        status = windowing_set_keyboard_mouse_mode(runtime, config->input.mode == CARAFE_CONFIG_INPUT_KEYBOARD_MOUSE);
-    free(config);
-    return status;
-}
-#endif
-
-RuntimeStatus wine_bridge_start(RuntimeContext *runtime, int argc, char **argv)
-{
-    if (argc < 0 || (argc && !argv))
-        return RUNTIME_STATUS_INVALID_ARGUMENT;
-    RuntimeStatus status = wine_bridge_wire_modules(runtime);
-#if CARAFE_ENABLE_CONFIG
-    if (status == RUNTIME_STATUS_OK)
-        status = apply_config(runtime);
-#endif
-#if defined(__ELF__)
-    if (status == RUNTIME_STATUS_OK && wine_bridge_run_frontend)
-        status = wine_bridge_run_frontend(runtime, argc, argv);
-#endif
-    return status;
-}
-
 RuntimeStatus wine_bridge_bind_process(RuntimeContext *runtime, GuestProcess *process,
                                        const AsyncDeliveryOps *delivery, void *delivery_context)
 {
@@ -334,6 +297,8 @@ RuntimeStatus wine_bridge_bind_process(RuntimeContext *runtime, GuestProcess *pr
         status = networking_bind_process(runtime, process, process_id);
     if (status == RUNTIME_STATUS_OK)
         status = windowing_bind_process(runtime, process, process_id);
+    if (status == RUNTIME_STATUS_OK)
+        status = wine_bridge_protocol_bind_delivery(runtime, process, delivery, delivery_context);
     return status;
 }
 
@@ -364,8 +329,10 @@ static int register_bridge_handlers(ServerBus *bus, HotPath *hot_path)
     return server_bus_register_handler(bus, NAMED_PIPE_OPCODE_IOCTL, dispatch_ioctl);
 }
 
-static void release_process_surface(RuntimeContext *runtime, GuestProcess *process)
+static void release_process_bridge_state(RuntimeContext *runtime, GuestProcess *process)
 {
+    report_cleanup(runtime, wine_bridge_fd_process_exit(process), "close process descriptors");
+    wine_bridge_protocol_process_exit(process);
     lock_bridge();
     RuntimeStatus status = bridge.surface_owner == process ? withdraw_surface(&bridge) : RUNTIME_STATUS_OK;
     unlock_bridge();
@@ -392,7 +359,7 @@ const RuntimeModule carafe_wine_bridge_module = {
     .dependencies = dependencies,
     .initialize = initialize_bridge,
     .register_handlers = register_bridge_handlers,
-    .on_process_exited = release_process_surface,
+    .on_process_exited = release_process_bridge_state,
     .shutdown = disconnect_modules
 };
 

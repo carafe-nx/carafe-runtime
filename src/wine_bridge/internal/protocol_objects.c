@@ -1,0 +1,768 @@
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "named_pipes.h"
+#include "protocol_internal.h"
+#include "registry.h"
+#include "synchronization.h"
+
+enum {
+    WIRE_APC_RESULT_SIZE = 40,
+    WIRE_SELECT_NONE = 0,
+    WIRE_SELECT_WAIT,
+    WIRE_SELECT_WAIT_ALL,
+    WIRE_SELECT_SIGNAL_AND_WAIT,
+    WIRE_SELECT_KEYED_WAIT,
+    WIRE_SELECT_KEYED_RELEASE,
+    WIRE_SELECT_ALERTABLE = 1,
+    WIRE_SELECT_INTERRUPTIBLE = 2,
+    WIRE_THREAD_CREATE_SUSPENDED = 1,
+    WIRE_MODIFY_STATE = 2,
+    WIRE_QUERY_STATE = 1,
+    WIRE_KEY_QUERY_VALUE = 1,
+    WIRE_KEY_SET_VALUE = 2,
+    WIRE_KEY_CREATE_SUB_KEY = 4,
+    WIRE_DELETE_ACCESS = 0x10000,
+    WIRE_ABANDONED_WAIT = 0x80,
+    WIRE_TICKS_PER_SECOND = 10000000,
+    WIRE_NANOSECONDS_PER_TICK = 100,
+    WIRE_NANOSECONDS_PER_MILLISECOND = 1000000
+};
+
+#define WIRE_STATUS_ALERTED UINT32_C(0x00000101)
+#define WIRE_STATUS_THREAD_TERMINATING UINT32_C(0xc000004b)
+#define WIRE_STATUS_OBJECT_NAME_NOT_FOUND UINT32_C(0xc0000034)
+
+static WineBridgeNtStatus publish_process_handle(WireFrame *frame, WireHandleKind kind, ServerHandle native, uint32_t id,
+                                               uint32_t *out_handle)
+{
+    RuntimeStatus status = wire_publish(frame, (WireHandle){.kind = kind, .native = native, .identity = id},
+                                        false, out_handle);
+    if (status != RUNTIME_STATUS_OK) {
+        RuntimeStatus cleanup = processes_handle_close(frame->connection->runtime, wire_pid(frame), native);
+        if (cleanup != RUNTIME_STATUS_OK)
+            return wire_status(cleanup);
+    }
+    return wire_status(status);
+}
+
+static WineBridgeNtStatus close_wire_handle(WireFrame *frame, uint32_t cookie)
+{
+    WireHandle handle;
+    RuntimeStatus status = wire_lookup(frame, cookie, WIRE_HANDLE_ANY, &handle);
+    if (status != RUNTIME_STATUS_OK || handle.kind == WIRE_HANDLE_WINDOW)
+        return WINE_BRIDGE_STATUS_INVALID_HANDLE;
+    status = wire_remove(frame, cookie, handle.kind, &handle);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    switch (handle.kind) {
+    case WIRE_HANDLE_PROCESS:
+    case WIRE_HANDLE_THREAD:
+    case WIRE_HANDLE_WAITABLE:
+        return wire_status(processes_handle_close(frame->connection->runtime, wire_pid(frame), handle.native));
+    case WIRE_HANDLE_FILE:
+    case WIRE_HANDLE_AFD:
+    case WIRE_HANDLE_NSI: {
+        const FileSystemRequest input = {.handle = handle.native};
+        FileSystemReply reply;
+        return file_system_execute(frame->connection->runtime, frame->connection->process,
+                                   FILE_SYSTEM_OP_CLOSE, &input, &reply);
+    }
+    case WIRE_HANDLE_PIPE:
+        return wire_status(named_pipes_close(frame->connection->runtime, frame->connection->process, handle.native));
+    case WIRE_HANDLE_PORT:
+        return wire_status(async_io_close_port(frame->connection->runtime, frame->connection->process, handle.native));
+    default:
+        return WINE_BRIDGE_STATUS_SUCCESS;
+    }
+}
+
+static WineBridgeNtStatus open_process_object(WireFrame *frame, bool thread)
+{
+    GuestOpenRequest request = thread ?
+        (GuestOpenRequest){.id = frame->input.open_thread.tid, .access = frame->input.open_thread.access} :
+        (GuestOpenRequest){.id = frame->input.open_process.pid, .access = frame->input.open_process.access};
+    ServerHandle native;
+    WineBridgeNtStatus status = wire_call(frame, false, thread ? PROCESSES_OPEN_THREAD : PROCESSES_OPEN_PROCESS,
+                                         &request, sizeof(request), &native, sizeof(native), NULL);
+    if (status != WINE_BRIDGE_STATUS_SUCCESS)
+        return status;
+    uint32_t attributes = thread ? frame->input.open_thread.attributes : frame->input.open_process.attributes;
+    if (attributes & WIRE_OBJ_INHERIT) {
+        RuntimeStatus native_status = processes_handle_set_inheritable(frame->connection->runtime, wire_pid(frame),
+                                                                      native, true);
+        if (native_status != RUNTIME_STATUS_OK) {
+            RuntimeStatus cleanup = processes_handle_close(frame->connection->runtime, wire_pid(frame), native);
+            return wire_status(cleanup == RUNTIME_STATUS_OK ? native_status : cleanup);
+        }
+    }
+    return publish_process_handle(frame, thread ? WIRE_HANDLE_THREAD : WIRE_HANDLE_PROCESS, native, request.id,
+                                  thread ? &frame->output.open_thread.handle : &frame->output.open_process.handle);
+}
+
+static WineBridgeNtStatus new_thread(WireFrame *frame)
+{
+    const WireNewThreadRequest *input = &frame->input.new_thread;
+    WireAttributes attributes;
+    RuntimeStatus status = wire_attributes(frame->data, &attributes);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    if (attributes.name.size || attributes.remaining.size || attributes.value.rootdir ||
+        input->flags & ~WIRE_THREAD_CREATE_SUSPENDED || input->is_system || input->request_fd >= 0)
+        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
+    WireHandle process = {.native = GUEST_CURRENT_PROCESS_HANDLE};
+    if (input->process)
+        status = wire_lookup(frame, input->process, WIRE_HANDLE_PROCESS, &process);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    GuestThreadCreateRequest request = {
+        .process = process.native,
+        .info = {.access = input->access, .suspended = (input->flags & WIRE_THREAD_CREATE_SUSPENDED) != 0}
+    };
+    GuestObjectHandle thread;
+    WineBridgeNtStatus result = wire_call(frame, false, PROCESSES_CREATE_THREAD, &request, sizeof(request),
+                                         &thread, sizeof(thread), NULL);
+    if (result != WINE_BRIDGE_STATUS_SUCCESS)
+        return result;
+    result = publish_process_handle(frame, WIRE_HANDLE_THREAD, thread.handle, thread.id, &frame->output.new_thread.handle);
+    if (result == WINE_BRIDGE_STATUS_SUCCESS) {
+        frame->output.new_thread.tid = thread.id;
+    } else {
+        RuntimeStatus cleanup = processes_guest_thread_exit(frame->connection->runtime, thread.id, result);
+        if (cleanup != RUNTIME_STATUS_OK)
+            return wire_status(cleanup);
+    }
+    return result;
+}
+
+static WineBridgeNtStatus process_operation(WireFrame *frame, bool terminate)
+{
+    uint32_t cookie = terminate ? frame->input.terminate_process.handle : frame->input.get_process_info.handle;
+    WireHandle handle;
+    RuntimeStatus status = wire_lookup(frame, cookie, WIRE_HANDLE_PROCESS, &handle);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    if (terminate) {
+        frame->output.terminate_process.self = cookie == WIRE_CURRENT_PROCESS || handle.identity == wire_pid(frame);
+        const GuestTerminateRequest request = {
+            .handle = handle.native, .exit_code = (uint32_t)frame->input.terminate_process.exit_code,
+            .calling_thread_id = frame->connection->thread_id
+        };
+        return wire_call(frame, false, PROCESSES_TERMINATE_PROCESS, &request, sizeof(request), NULL, 0, NULL);
+    }
+    GuestProcessRecord result;
+    WineBridgeNtStatus answer = wire_call(frame, false, PROCESSES_QUERY_PROCESS, &handle.native, sizeof(handle.native),
+                                         &result, sizeof(result), NULL);
+    if (answer == WINE_BRIDGE_STATUS_SUCCESS) {
+        WireGetProcessInfoReply *output = &frame->output.get_process_info;
+        output->pid = result.process_id;
+        output->ppid = result.parent_process_id;
+        output->peb = result.environment.native_peb;
+        output->machine = result.image_machine;
+        output->exit_code = (int32_t)result.exit_code;
+    }
+    return answer;
+}
+
+static WineBridgeNtStatus thread_operation(WireFrame *frame, uint32_t opcode, uint32_t cookie)
+{
+    WireHandle handle;
+    RuntimeStatus status = wire_lookup(frame, cookie, WIRE_HANDLE_THREAD, &handle);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    GuestThreadHandleRequest request = {.handle = handle.native, .calling_thread_id = frame->connection->thread_id};
+    if (opcode == WIRE_TERMINATE_THREAD) {
+        const GuestTerminateRequest termination = {
+            .handle = handle.native, .calling_thread_id = request.calling_thread_id,
+            .exit_code = (uint32_t)frame->input.terminate_thread.exit_code
+        };
+        frame->output.terminate_thread.self = cookie == WIRE_CURRENT_THREAD || handle.identity == request.calling_thread_id;
+        return wire_call(frame, false, PROCESSES_TERMINATE_THREAD, &termination, sizeof(termination), NULL, 0, NULL);
+    }
+    if (opcode == WIRE_GET_THREAD_INFO) {
+        GuestThreadRecord result;
+        WineBridgeNtStatus answer = wire_call(frame, false, PROCESSES_QUERY_THREAD, &request, sizeof(request),
+                                             &result, sizeof(result), NULL);
+        if (answer == WINE_BRIDGE_STATUS_SUCCESS) {
+            WireGetThreadInfoReply *output = &frame->output.get_thread_info;
+            output->pid = result.client_id.process_id;
+            output->tid = result.client_id.thread_id;
+            output->teb = result.environment.native_teb;
+            output->entry_point = result.entry_point;
+            output->exit_code = (int32_t)result.exit_code;
+            output->suspend_count = (int32_t)result.suspend_count;
+        }
+        return answer;
+    }
+    uint32_t previous;
+    WineBridgeNtStatus answer = wire_call(frame, false, opcode, &request, sizeof(request),
+                                         &previous, sizeof(previous), NULL);
+    if (answer == WINE_BRIDGE_STATUS_SUCCESS) {
+        if (opcode == WIRE_SUSPEND_THREAD)
+            frame->output.suspend_thread.count = (int32_t)previous;
+        else
+            frame->output.resume_thread.count = (int32_t)previous;
+    }
+    return answer;
+}
+
+static RuntimeStatus current_sync_thread(WireFrame *frame, SynchronizationThread **out_thread)
+{
+    return processes_guest_thread_synchronization(frame->connection->runtime, frame->connection->thread_id, out_thread);
+}
+
+static uint32_t synchronization_access(uint32_t access)
+{
+    if (access & (WIRE_GENERIC_READ | WIRE_GENERIC_ALL))
+        access |= WIRE_SYNCHRONIZE | WIRE_QUERY_STATE;
+    if (access & (WIRE_GENERIC_WRITE | WIRE_GENERIC_ALL))
+        access |= WIRE_SYNCHRONIZE | WIRE_MODIFY_STATE;
+    return access;
+}
+
+static WineBridgeNtStatus publish_waitable(WireFrame *frame, ServerObject *object, uint32_t access, uint32_t flags,
+                                          uint32_t *out_handle)
+{
+    ServerHandle native;
+    RuntimeStatus status = processes_handle_allocate(frame->connection->runtime, wire_pid(frame), object,
+                                                     synchronization_access(access), (flags & WIRE_OBJ_INHERIT) != 0,
+                                                     &native);
+    server_object_release(object);
+    return status == RUNTIME_STATUS_OK ? publish_process_handle(frame, WIRE_HANDLE_WAITABLE, native, 0, out_handle) :
+                                        wire_status(status);
+}
+
+static WineBridgeNtStatus create_waitable(WireFrame *frame, uint32_t opcode, uint32_t access,
+                                         SynchronizationCreateRequest request, uint32_t *out_handle)
+{
+    WireAttributes attributes;
+    RuntimeStatus status = wire_attributes(frame->data, &attributes);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    if (attributes.remaining.size)
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    if (attributes.value.rootdir)
+        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
+    char *name;
+    status = wire_utf8(attributes.name, &name);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    request.name = name;
+    SynchronizationCreateReply reply;
+    WineBridgeNtStatus result = wire_call(frame, false, opcode, &request, sizeof(request), &reply, sizeof(reply), NULL);
+    free(name);
+    if (result != WINE_BRIDGE_STATUS_SUCCESS)
+        return result;
+    if (!reply.created && !(attributes.value.attributes & WIRE_OBJ_OPENIF)) {
+        server_object_release(reply.object);
+        return WINE_BRIDGE_STATUS_NAME_COLLISION;
+    }
+    result = publish_waitable(frame, reply.object, access, attributes.value.attributes, out_handle);
+    return result == WINE_BRIDGE_STATUS_SUCCESS && !reply.created ? WIRE_STATUS_OBJECT_NAME_EXISTS : result;
+}
+
+static WineBridgeNtStatus open_waitable(WireFrame *frame, uint32_t opcode, uint32_t access, uint32_t attributes,
+                                       uint32_t root, uint32_t *out_handle)
+{
+    if (root)
+        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
+    char *name;
+    RuntimeStatus status = wire_utf8(frame->data, &name);
+    if (status != RUNTIME_STATUS_OK || !name)
+        return status == RUNTIME_STATUS_OK ? WINE_BRIDGE_STATUS_INVALID_PARAMETER : wire_status(status);
+    SynchronizationOpenRequest request = {.name = name};
+    ServerObject *object;
+    WineBridgeNtStatus result = wire_call(frame, false, opcode, &request, sizeof(request), &object, sizeof(object), NULL);
+    free(name);
+    if (result != WINE_BRIDGE_STATUS_SUCCESS)
+        return result == WINE_BRIDGE_STATUS_INVALID_HANDLE ? WIRE_STATUS_OBJECT_NAME_NOT_FOUND : result;
+    return publish_waitable(frame, object, access, attributes, out_handle);
+}
+
+static RuntimeStatus reference_waitable(WireFrame *frame, uint32_t cookie, uint32_t access, ServerObject **out_object)
+{
+    WireHandle handle;
+    RuntimeStatus status = wire_lookup(frame, cookie, WIRE_HANDLE_ANY, &handle);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    if (handle.kind != WIRE_HANDLE_WAITABLE && handle.kind != WIRE_HANDLE_PROCESS && handle.kind != WIRE_HANDLE_THREAD)
+        return RUNTIME_STATUS_NOT_SUPPORTED;
+    status = processes_handle_lookup(frame->connection->runtime, wire_pid(frame), handle.native, access, out_object);
+    if (status == RUNTIME_STATUS_OK && !synchronization_wait_queue(*out_object)) {
+        server_object_release(*out_object);
+        *out_object = NULL;
+        return RUNTIME_STATUS_NOT_FOUND;
+    }
+    return status;
+}
+
+static WineBridgeNtStatus run_event(WireFrame *frame, ServerObject *object)
+{
+    if (frame->header->opcode == WIRE_EVENT_OP) {
+        int32_t operation = frame->input.event_op.op;
+        if (operation < SYNCHRONIZATION_PULSE_EVENT || operation > SYNCHRONIZATION_RESET_EVENT)
+            return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+        SynchronizationEventRequest request = {.object = object, .operation = (SynchronizationEventOperation)operation};
+        bool previous = false;
+        WineBridgeNtStatus answer = wire_call(frame, true, SYNCHRONIZATION_EVENT_OP, &request, sizeof(request),
+                                              &previous, sizeof(previous), NULL);
+        frame->output.event_op.state = previous;
+        return answer;
+    }
+    SynchronizationObjectRequest request = {.object = object};
+    SynchronizationEventState state = {0};
+    WineBridgeNtStatus answer = wire_call(frame, true, SYNCHRONIZATION_QUERY_EVENT, &request, sizeof(request),
+                                          &state, sizeof(state), NULL);
+    frame->output.query_event.manual_reset = state.manual_reset;
+    frame->output.query_event.state = state.signaled;
+    return answer;
+}
+
+static WineBridgeNtStatus run_mutex(WireFrame *frame, ServerObject *object)
+{
+    SynchronizationMutexRequest request = {.object = object};
+    RuntimeStatus status = current_sync_thread(frame, &request.thread);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    if (frame->header->opcode == WIRE_RELEASE_MUTEX)
+        return wire_call(frame, true, SYNCHRONIZATION_RELEASE_MUTEX, &request, sizeof(request),
+                         &frame->output.release_mutex.prev_count, sizeof(uint32_t), NULL);
+    SynchronizationMutexState state = {0};
+    WineBridgeNtStatus answer = wire_call(frame, true, SYNCHRONIZATION_QUERY_MUTEX, &request, sizeof(request),
+                                          &state, sizeof(state), NULL);
+    frame->output.query_mutex.count = state.recursion;
+    frame->output.query_mutex.owned = state.owned_by_thread;
+    frame->output.query_mutex.abandoned = state.abandoned;
+    return answer;
+}
+
+static WineBridgeNtStatus run_semaphore(WireFrame *frame, ServerObject *object)
+{
+    if (frame->header->opcode == WIRE_RELEASE_SEMAPHORE) {
+        SynchronizationSemaphoreRequest request = {.object = object, .count = frame->input.release_semaphore.count};
+        return wire_call(frame, true, SYNCHRONIZATION_RELEASE_SEMAPHORE, &request, sizeof(request),
+                         &frame->output.release_semaphore.prev_count, sizeof(uint32_t), NULL);
+    }
+    SynchronizationObjectRequest request = {.object = object};
+    SynchronizationSemaphoreState state = {0};
+    WineBridgeNtStatus answer = wire_call(frame, true, SYNCHRONIZATION_QUERY_SEMAPHORE, &request, sizeof(request),
+                                          &state, sizeof(state), NULL);
+    frame->output.query_semaphore.current = state.count;
+    frame->output.query_semaphore.max = state.maximum;
+    return answer;
+}
+
+static WineBridgeNtStatus run_timer(WireFrame *frame, ServerObject *object)
+{
+    SynchronizationObjectRequest request = {.object = object};
+    bool previous = false;
+    switch (frame->header->opcode) {
+    case WIRE_SET_TIMER: {
+        const WireSetTimerRequest *input = &frame->input.set_timer;
+        if (input->callback || input->arg)
+            return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
+        if (input->period < 0)
+            return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+        SynchronizationTimerRequest timer = {
+            .object = object, .period_nanoseconds = (uint64_t)input->period * WIRE_NANOSECONDS_PER_MILLISECOND
+        };
+        RuntimeStatus status = wire_timeout(input->expire, false, &timer.delay_nanoseconds);
+        if (status != RUNTIME_STATUS_OK)
+            return wire_status(status);
+        WineBridgeNtStatus answer = wire_call(frame, false, SYNCHRONIZATION_SET_TIMER, &timer, sizeof(timer),
+                                              &previous, sizeof(previous), NULL);
+        frame->output.set_timer.signaled = previous;
+        return answer;
+    }
+    case WIRE_CANCEL_TIMER: {
+        WineBridgeNtStatus answer = wire_call(frame, false, SYNCHRONIZATION_CANCEL_TIMER, &request, sizeof(request),
+                                              &previous, sizeof(previous), NULL);
+        frame->output.cancel_timer.signaled = previous;
+        return answer;
+    }
+    default: {
+        SynchronizationTimerState state;
+        WineBridgeNtStatus answer = wire_call(frame, false, SYNCHRONIZATION_QUERY_TIMER, &request, sizeof(request),
+                                              &state, sizeof(state), NULL);
+        if (answer != WINE_BRIDGE_STATUS_SUCCESS)
+            return answer;
+        frame->output.get_timer_info.signaled = state.signaled;
+        if (state.armed) {
+            struct timespec time;
+            if (clock_gettime(CLOCK_MONOTONIC, &time))
+                return WINE_BRIDGE_STATUS_IO_DEVICE_ERROR;
+            int64_t now = (int64_t)time.tv_sec * WIRE_TICKS_PER_SECOND + time.tv_nsec / WIRE_NANOSECONDS_PER_TICK;
+            int64_t remaining = (int64_t)(state.remaining_nanoseconds / WIRE_NANOSECONDS_PER_TICK);
+            frame->output.get_timer_info.when = remaining <= INT64_MAX - now ? -(now + remaining) : -INT64_MAX;
+        }
+        return answer;
+    }
+    }
+}
+
+static WineBridgeNtStatus operate_waitable(WireFrame *frame, uint32_t handle, uint32_t access,
+                                          WineBridgeNtStatus (*run)(WireFrame *, ServerObject *))
+{
+    ServerObject *object;
+    RuntimeStatus status = reference_waitable(frame, handle, access, &object);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    WineBridgeNtStatus answer = run(frame, object);
+    server_object_release(object);
+    return answer;
+}
+
+static RuntimeStatus select_handles(WireFrame *frame, SynchronizationSelectRequest *request, ServerObject **objects,
+                                    const uint8_t *operation, size_t size)
+{
+    if (!size)
+        return RUNTIME_STATUS_OK;
+    uint32_t opcode;
+    if (size < sizeof(opcode))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    memcpy(&opcode, operation, sizeof(opcode));
+    operation += sizeof(opcode);
+    size -= sizeof(opcode);
+    uint32_t handles[SYNCHRONIZATION_MAX_WAIT_OBJECTS];
+    switch (opcode) {
+    case WIRE_SELECT_NONE:
+        return size ? RUNTIME_STATUS_INVALID_ARGUMENT : RUNTIME_STATUS_OK;
+    case WIRE_SELECT_WAIT:
+    case WIRE_SELECT_WAIT_ALL: {
+        if (!size || size % sizeof(*handles) || size > sizeof(handles))
+            return RUNTIME_STATUS_INVALID_ARGUMENT;
+        memcpy(handles, operation, size);
+        request->wait_all = opcode == WIRE_SELECT_WAIT_ALL;
+        for (size_t index = 0; index < size / sizeof(*handles); ++index) {
+            RuntimeStatus status = reference_waitable(frame, handles[index], WIRE_SYNCHRONIZE, &objects[index]);
+            if (status != RUNTIME_STATUS_OK)
+                return status;
+            ++request->count;
+        }
+        return RUNTIME_STATUS_OK;
+    }
+    case WIRE_SELECT_SIGNAL_AND_WAIT: {
+        if (size != 2 * sizeof(*handles))
+            return RUNTIME_STATUS_INVALID_ARGUMENT;
+        memcpy(handles, operation, size);
+        RuntimeStatus status = reference_waitable(frame, handles[0], WIRE_SYNCHRONIZE, &objects[0]);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+        request->count = 1;
+        return reference_waitable(frame, handles[1], WIRE_MODIFY_STATE, &request->signal);
+    }
+    case WIRE_SELECT_KEYED_WAIT:
+    case WIRE_SELECT_KEYED_RELEASE: {
+        uint64_t key;
+        if (size != sizeof(*handles) + sizeof(key))
+            return RUNTIME_STATUS_INVALID_ARGUMENT;
+        memcpy(handles, operation, sizeof(*handles));
+        memcpy(&key, operation + sizeof(*handles), sizeof(key));
+        if (key > UINTPTR_MAX)
+            return RUNTIME_STATUS_INVALID_ARGUMENT;
+        request->key = (uintptr_t)key;
+        request->release_key = opcode == WIRE_SELECT_KEYED_RELEASE;
+        return reference_waitable(frame, handles[0], WIRE_SYNCHRONIZE, &request->keyed_event);
+    }
+    default:
+        return RUNTIME_STATUS_NOT_SUPPORTED;
+    }
+}
+
+static WineBridgeNtStatus select_result(WireFrame *frame, SynchronizationWaitResult result)
+{
+    switch (result.reason) {
+    case SYNCHRONIZATION_SIGNALED:
+        frame->output.select.signaled = (int32_t)result.index;
+        return WINE_BRIDGE_STATUS_SUCCESS;
+    case SYNCHRONIZATION_ABANDONED:
+        frame->output.select.signaled = WIRE_ABANDONED_WAIT + (int32_t)result.index;
+        return WINE_BRIDGE_STATUS_SUCCESS;
+    case SYNCHRONIZATION_TIMED_OUT:
+        frame->output.select.signaled = WIRE_STATUS_TIMEOUT;
+        return WINE_BRIDGE_STATUS_SUCCESS;
+    case SYNCHRONIZATION_ALERTED:
+        frame->output.select.signaled = WIRE_STATUS_ALERTED;
+        return WINE_BRIDGE_STATUS_SUCCESS;
+    case SYNCHRONIZATION_THREAD_EXITED:
+        return WIRE_STATUS_THREAD_TERMINATING;
+    default:
+        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
+    }
+}
+
+static WineBridgeNtStatus select_wait(WireFrame *frame)
+{
+    const WireSelectRequest *input = &frame->input.select;
+    if (frame->data.size < WIRE_APC_RESULT_SIZE || input->size > frame->data.size - WIRE_APC_RESULT_SIZE)
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    if (input->prev_apc || input->flags & ~(WIRE_SELECT_ALERTABLE | WIRE_SELECT_INTERRUPTIBLE) ||
+        input->size != frame->data.size - WIRE_APC_RESULT_SIZE)
+        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
+    ServerObject *objects[SYNCHRONIZATION_MAX_WAIT_OBJECTS];
+    SynchronizationSelectRequest request = {.objects = objects, .alertable = (input->flags & WIRE_SELECT_ALERTABLE) != 0};
+    RuntimeStatus status = current_sync_thread(frame, &request.thread);
+    if (status == RUNTIME_STATUS_OK)
+        status = wire_timeout(input->timeout, true, &request.timeout_nanoseconds);
+    if (status == RUNTIME_STATUS_OK)
+        status = select_handles(frame, &request, objects,
+                                (const uint8_t *)frame->data.data + WIRE_APC_RESULT_SIZE, input->size);
+    WineBridgeNtStatus answer = wire_status(status);
+    SynchronizationWaitResult result;
+    if (status == RUNTIME_STATUS_OK)
+        answer = wire_call(frame, true, SYNCHRONIZATION_SELECT, &request, sizeof(request), &result, sizeof(result), NULL);
+    for (size_t index = 0; index < request.count; ++index)
+        server_object_release(objects[index]);
+    server_object_release(request.signal);
+    server_object_release(request.keyed_event);
+    return answer == WINE_BRIDGE_STATUS_SUCCESS ? select_result(frame, result) : answer;
+}
+
+static bool registry_access(uint32_t access, uint32_t required)
+{
+    if (access & (WIRE_GENERIC_READ | WIRE_GENERIC_ALL))
+        access |= WIRE_KEY_QUERY_VALUE;
+    if (access & (WIRE_GENERIC_WRITE | WIRE_GENERIC_ALL))
+        access |= WIRE_KEY_SET_VALUE | WIRE_KEY_CREATE_SUB_KEY;
+    if (access & WIRE_GENERIC_ALL)
+        access |= WIRE_DELETE_ACCESS;
+    return (access & required) == required;
+}
+
+static WineBridgeNtStatus get_registry_value(WireFrame *frame, const RegistryServerRequest *request)
+{
+    size_t capacity = frame->reply->capacity;
+    if (capacity > SIZE_MAX - sizeof(RegistryServerReply))
+        return WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL;
+    RegistryServerReply local;
+    RegistryServerReply *output = capacity ? malloc(sizeof(*output) + capacity) : &local;
+    if (!output)
+        return WINE_BRIDGE_STATUS_NO_MEMORY;
+    size_t written;
+    WineBridgeNtStatus status = wire_call(frame, false, REGISTRY_OPCODE_QUERY_VALUE, request, sizeof(*request),
+                                         output, sizeof(*output) + capacity, &written);
+    if (status == WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL && written == sizeof(*output) && capacity &&
+        output->value_size > capacity && output->value_size <= UINT32_MAX &&
+        output->value_size <= SIZE_MAX - sizeof(*output)) {
+        size_t required = output->value_size;
+        RegistryServerReply *expanded = realloc(output, sizeof(*output) + required);
+        if (!expanded) {
+            free(output);
+            return WINE_BRIDGE_STATUS_NO_MEMORY;
+        }
+        output = expanded;
+        status = wire_call(frame, false, REGISTRY_OPCODE_QUERY_VALUE, request, sizeof(*request),
+                           output, sizeof(*output) + required, &written);
+    }
+    if (written >= sizeof(*output) && output->value_size <= UINT32_MAX) {
+        frame->output.get_key_value.type = (int32_t)output->value_type;
+        frame->output.get_key_value.total = (uint32_t)output->value_size;
+        if (status == WINE_BRIDGE_STATUS_SUCCESS && written - sizeof(*output) == output->value_size) {
+            size_t copied = output->value_size < capacity ? output->value_size : capacity;
+            if (copied)
+                memcpy(frame->reply->data, output + 1, copied);
+            frame->reply->size = copied;
+        } else if (status == WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL && !capacity) {
+            status = WINE_BRIDGE_STATUS_SUCCESS;
+        }
+    }
+    if (capacity)
+        free(output);
+    if (status == WINE_BRIDGE_STATUS_INVALID_HANDLE) {
+        frame->output.get_key_value.type = -1;
+        return WIRE_STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    return status;
+}
+
+static WineBridgeNtStatus registry_operation(WireFrame *frame, uint32_t cookie, uint32_t required,
+                                            WineBridgeBytes name, RegistryServerRequest request)
+{
+    uint32_t opcode = frame->header->opcode;
+    if (cookie) {
+        WireHandle key;
+        RuntimeStatus status = wire_lookup(frame, cookie, WIRE_HANDLE_KEY, &key);
+        if (status != RUNTIME_STATUS_OK)
+            return wire_status(status);
+        if (!registry_access(key.access, required))
+            return WINE_BRIDGE_STATUS_ACCESS_DENIED;
+        request.key = key.native;
+    } else if (opcode != WIRE_CREATE_KEY && opcode != WIRE_OPEN_KEY) {
+        return WINE_BRIDGE_STATUS_INVALID_HANDLE;
+    }
+
+    uint16_t *characters;
+    RuntimeStatus status = wire_utf16(name, &characters, &request.name.units);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    request.name.data = characters;
+    request.name.encoding = REGISTRY_UTF16;
+    RegistryServerReply reply;
+    WineBridgeNtStatus answer;
+    if (opcode == WIRE_CREATE_KEY || opcode == WIRE_OPEN_KEY) {
+        answer = wire_call(frame, false, opcode, &request, sizeof(request), &reply, sizeof(reply), NULL);
+        if (answer == WINE_BRIDGE_STATUS_SUCCESS) {
+            WireHandle handle = {
+                .kind = WIRE_HANDLE_KEY, .native = reply.key.key,
+                .access = opcode == WIRE_CREATE_KEY ? frame->input.create_key.access : frame->input.open_key.access
+            };
+            answer = wire_status(wire_publish(frame, handle, false, opcode == WIRE_CREATE_KEY ?
+                                              &frame->output.create_key.hkey : &frame->output.open_key.hkey));
+            if (answer == WINE_BRIDGE_STATUS_SUCCESS && opcode == WIRE_CREATE_KEY && !reply.key.created)
+                answer = WIRE_STATUS_OBJECT_NAME_EXISTS;
+        } else if (answer == WINE_BRIDGE_STATUS_INVALID_HANDLE) {
+            answer = WIRE_STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+    } else if (opcode == WIRE_GET_KEY_VALUE) {
+        answer = get_registry_value(frame, &request);
+    } else {
+        answer = wire_call(frame, false, opcode, &request, sizeof(request), NULL, 0, NULL);
+    }
+    free(characters);
+    return answer;
+}
+
+static WineBridgeNtStatus registry_request(WireFrame *frame)
+{
+    switch (frame->header->opcode) {
+    case WIRE_CREATE_KEY: {
+        WireAttributes attributes;
+        RuntimeStatus status = wire_attributes(frame->data, &attributes);
+        if (status != RUNTIME_STATUS_OK)
+            return wire_status(status);
+        if (attributes.remaining.size % sizeof(uint16_t))
+            return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+        if (attributes.remaining.size)
+            return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
+        RegistryServerRequest request = {.options = frame->input.create_key.options};
+        return registry_operation(frame, attributes.value.rootdir, WIRE_KEY_CREATE_SUB_KEY, attributes.name, request);
+    }
+    case WIRE_OPEN_KEY:
+        return registry_operation(frame, frame->input.open_key.parent, 0, frame->data, (RegistryServerRequest){0});
+    case WIRE_DELETE_KEY:
+        return frame->data.size ? WINE_BRIDGE_STATUS_INVALID_PARAMETER :
+            registry_operation(frame, frame->input.delete_key.hkey, WIRE_DELETE_ACCESS, frame->data,
+                               (RegistryServerRequest){0});
+    case WIRE_SET_KEY_VALUE: {
+        size_t length = frame->input.set_key_value.namelen;
+        if (length > frame->data.size)
+            return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+        const uint8_t *data = frame->data.data;
+        RegistryServerRequest request = {
+            .type = (uint32_t)frame->input.set_key_value.type, .data = length < frame->data.size ? data + length : NULL,
+            .data_size = frame->data.size - length
+        };
+        return registry_operation(frame, frame->input.set_key_value.hkey, WIRE_KEY_SET_VALUE,
+                                  (WineBridgeBytes){data, length}, request);
+    }
+    case WIRE_GET_KEY_VALUE:
+        return registry_operation(frame, frame->input.get_key_value.hkey, WIRE_KEY_QUERY_VALUE,
+                                  frame->data, (RegistryServerRequest){0});
+    default:
+        return registry_operation(frame, frame->input.delete_key_value.hkey, WIRE_KEY_SET_VALUE,
+                                  frame->data, (RegistryServerRequest){0});
+    }
+}
+
+WineBridgeNtStatus wine_wire_objects(WireFrame *frame)
+{
+    uint32_t opcode = frame->header->opcode;
+    switch (opcode) {
+    case WIRE_NEW_THREAD:
+        return new_thread(frame);
+    case WIRE_SELECT:
+        return select_wait(frame);
+    case WIRE_CREATE_EVENT: {
+        const WireCreateEventRequest *input = &frame->input.create_event;
+        SynchronizationCreateRequest request = {.initial.event = {input->manual_reset != 0, input->initial_state != 0}};
+        return create_waitable(frame, opcode, input->access, request, &frame->output.create_event.handle);
+    }
+    case WIRE_CREATE_KEYED_EVENT:
+        return create_waitable(frame, opcode, frame->input.create_keyed_event.access, (SynchronizationCreateRequest){0},
+                               &frame->output.create_keyed_event.handle);
+    case WIRE_CREATE_MUTEX: {
+        SynchronizationCreateRequest request = {0};
+        if (frame->input.create_mutex.owned) {
+            RuntimeStatus status = current_sync_thread(frame, &request.initial.mutex.initial_owner);
+            if (status != RUNTIME_STATUS_OK)
+                return wire_status(status);
+        }
+        return create_waitable(frame, opcode, frame->input.create_mutex.access, request, &frame->output.create_mutex.handle);
+    }
+    case WIRE_CREATE_SEMAPHORE: {
+        const WireCreateSemaphoreRequest *input = &frame->input.create_semaphore;
+        SynchronizationCreateRequest request = {.initial.semaphore = {input->initial, input->max}};
+        return create_waitable(frame, opcode, input->access, request, &frame->output.create_semaphore.handle);
+    }
+    case WIRE_CREATE_TIMER: {
+        const WireCreateTimerRequest *input = &frame->input.create_timer;
+        SynchronizationCreateRequest request = {.initial.timer = {input->manual != 0}};
+        return create_waitable(frame, opcode, input->access, request, &frame->output.create_timer.handle);
+    }
+    case WIRE_OPEN_EVENT:
+        return open_waitable(frame, opcode, frame->input.open_event.access, frame->input.open_event.attributes,
+                             frame->input.open_event.rootdir, &frame->output.open_event.handle);
+    case WIRE_OPEN_KEYED_EVENT:
+        return open_waitable(frame, opcode, frame->input.open_keyed_event.access, frame->input.open_keyed_event.attributes,
+                             frame->input.open_keyed_event.rootdir, &frame->output.open_keyed_event.handle);
+    case WIRE_OPEN_MUTEX:
+        return open_waitable(frame, opcode, frame->input.open_mutex.access, frame->input.open_mutex.attributes,
+                             frame->input.open_mutex.rootdir, &frame->output.open_mutex.handle);
+    case WIRE_OPEN_SEMAPHORE:
+        return open_waitable(frame, opcode, frame->input.open_semaphore.access, frame->input.open_semaphore.attributes,
+                             frame->input.open_semaphore.rootdir, &frame->output.open_semaphore.handle);
+    case WIRE_OPEN_TIMER:
+        return open_waitable(frame, opcode, frame->input.open_timer.access, frame->input.open_timer.attributes,
+                             frame->input.open_timer.rootdir, &frame->output.open_timer.handle);
+    case WIRE_CREATE_KEY:
+    case WIRE_OPEN_KEY:
+    case WIRE_DELETE_KEY:
+    case WIRE_SET_KEY_VALUE:
+    case WIRE_GET_KEY_VALUE:
+    case WIRE_DELETE_KEY_VALUE:
+        return registry_request(frame);
+    default:
+        break;
+    }
+    if (frame->data.size)
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    switch (opcode) {
+    case WIRE_CLOSE_HANDLE:
+        return close_wire_handle(frame, frame->input.close_handle.handle);
+    case WIRE_OPEN_PROCESS:
+    case WIRE_OPEN_THREAD:
+        return open_process_object(frame, opcode == WIRE_OPEN_THREAD);
+    case WIRE_GET_PROCESS_INFO:
+    case WIRE_TERMINATE_PROCESS:
+        return process_operation(frame, opcode == WIRE_TERMINATE_PROCESS);
+    case WIRE_GET_THREAD_INFO:
+        return thread_operation(frame, opcode, frame->input.get_thread_info.handle);
+    case WIRE_TERMINATE_THREAD:
+        return thread_operation(frame, opcode, frame->input.terminate_thread.handle);
+    case WIRE_SUSPEND_THREAD:
+        return thread_operation(frame, opcode, frame->input.suspend_thread.handle);
+    case WIRE_RESUME_THREAD:
+        return thread_operation(frame, opcode, frame->input.resume_thread.handle);
+    case WIRE_EVENT_OP:
+        return operate_waitable(frame, frame->input.event_op.handle, WIRE_MODIFY_STATE, run_event);
+    case WIRE_QUERY_EVENT:
+        return operate_waitable(frame, frame->input.query_event.handle, WIRE_QUERY_STATE, run_event);
+    case WIRE_RELEASE_MUTEX:
+        return operate_waitable(frame, frame->input.release_mutex.handle, 0, run_mutex);
+    case WIRE_QUERY_MUTEX:
+        return operate_waitable(frame, frame->input.query_mutex.handle, WIRE_QUERY_STATE, run_mutex);
+    case WIRE_RELEASE_SEMAPHORE:
+        return operate_waitable(frame, frame->input.release_semaphore.handle, WIRE_MODIFY_STATE, run_semaphore);
+    case WIRE_QUERY_SEMAPHORE:
+        return operate_waitable(frame, frame->input.query_semaphore.handle, WIRE_QUERY_STATE, run_semaphore);
+    case WIRE_SET_TIMER:
+        return operate_waitable(frame, frame->input.set_timer.handle, WIRE_MODIFY_STATE, run_timer);
+    case WIRE_CANCEL_TIMER:
+        return operate_waitable(frame, frame->input.cancel_timer.handle, WIRE_MODIFY_STATE, run_timer);
+    case WIRE_GET_TIMER_INFO:
+        return operate_waitable(frame, frame->input.get_timer_info.handle, WIRE_QUERY_STATE, run_timer);
+    default:
+        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
+    }
+}

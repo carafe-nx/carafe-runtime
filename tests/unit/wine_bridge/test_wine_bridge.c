@@ -10,6 +10,7 @@
 #include "file_system.h"
 #include "logging.h"
 #include "named_pipes.h"
+#include "registry.h"
 #include "synchronization.h"
 #include "windowing.h"
 #include "wine_bridge.h"
@@ -253,7 +254,24 @@ static void wake_pipe_apc(void *context, const AsyncOperation *operation)
     CHECK(sem_post(context) == 0);
 }
 
-static const AsyncDeliveryOps delivery = {.write_iosb = deliver_iosb, .wake_system_apc = wake_pipe_apc};
+static void reset_pipe_event(void *context, const AsyncOperation *operation)
+{
+    (void)context;
+    (void)operation;
+}
+
+static const AsyncDeliveryOps delivery = {
+    .write_iosb = deliver_iosb, .wake_system_apc = wake_pipe_apc,
+    .reset_event = reset_pipe_event, .signal_event = wake_pipe_apc
+};
+
+static void wait_for_async_notification(sem_t *ready)
+{
+    struct timespec deadline;
+    CHECK(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
+    ++deadline.tv_sec;
+    CHECK(sem_timedwait(ready, &deadline) == 0);
+}
 
 static WineBridgeNtStatus create_pipe_from_segments(WineBridgeConnection *connection,
                                                     const WineBridgeRequestHeader *header, WineBridgeBytes fixed,
@@ -330,10 +348,7 @@ static void test_overlapped_pipe(RuntimeContext *runtime, TestGuest *server, sem
                                        .size = sizeof(message), .offset = FILE_SYSTEM_USE_FILE_POSITION}};
     FileSystemReply file_reply = execute_file(client.connection, FILE_SYSTEM_OP_WRITE, &write);
     CHECK(file_reply.io.status == FILE_SYSTEM_SUCCESS && file_reply.io.information == sizeof(message));
-    struct timespec deadline;
-    CHECK(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
-    ++deadline.tv_sec;
-    CHECK(sem_timedwait(ready, &deadline) == 0);
+    wait_for_async_notification(ready);
     AsyncOperation operation;
     AsyncResult read_result;
     OK(async_queue_take_ready(async_io_runtime_queue(runtime), server->object.id, server->thread.id,
@@ -786,6 +801,644 @@ static void test_orchestrator(RuntimeContext *runtime, const TestGuest *guest)
 }
 #endif
 
+enum {
+    PROTOCOL_OPEN_PROCESS = 27,
+    PROTOCOL_OPEN_THREAD = 28,
+    PROTOCOL_PROCESS_INFO = 9,
+    PROTOCOL_THREAD_INFO = 14,
+    PROTOCOL_CLOSE = 21,
+    PROTOCOL_SELECT = 29,
+    PROTOCOL_CREATE_EVENT = 30,
+    PROTOCOL_EVENT_OP = 31,
+    PROTOCOL_QUERY_EVENT = 32,
+    PROTOCOL_OPEN_EVENT = 33,
+    PROTOCOL_CREATE_MUTEX = 36,
+    PROTOCOL_RELEASE_MUTEX = 37,
+    PROTOCOL_QUERY_MUTEX = 39,
+    PROTOCOL_CREATE_SEMAPHORE = 40,
+    PROTOCOL_RELEASE_SEMAPHORE = 41,
+    PROTOCOL_QUERY_SEMAPHORE = 42,
+    PROTOCOL_CREATE_FILE = 44,
+    PROTOCOL_OPEN_FILE = 45,
+    PROTOCOL_GET_FD = 48,
+    PROTOCOL_CREATE_KEY = 86,
+    PROTOCOL_SET_VALUE = 91,
+    PROTOCOL_QUERY_VALUE = 92,
+    PROTOCOL_CREATE_TIMER = 100,
+    PROTOCOL_SET_TIMER = 102,
+    PROTOCOL_CANCEL_TIMER = 103,
+    PROTOCOL_GET_TIMER = 104,
+    PROTOCOL_SEND_MESSAGE = 119,
+    PROTOCOL_GET_MESSAGE = 122,
+    PROTOCOL_REGISTER_ASYNC = 132,
+    PROTOCOL_READ = 136,
+    PROTOCOL_WRITE = 137,
+    PROTOCOL_IOCTL = 138,
+    PROTOCOL_CREATE_PIPE = 140,
+    PROTOCOL_CREATE_WINDOW = 142,
+    PROTOCOL_DESTROY_WINDOW = 143,
+    PROTOCOL_WINDOW_TREE = 155,
+    PROTOCOL_CREATE_STATION = 171,
+    PROTOCOL_SET_STATION = 176,
+    PROTOCOL_CREATE_DESKTOP = 178,
+    PROTOCOL_SET_DESKTOP = 184,
+    PROTOCOL_OPEN_CLIPBOARD = 208,
+    PROTOCOL_CLOSE_CLIPBOARD = 209,
+    PROTOCOL_EMPTY_CLIPBOARD = 210,
+    PROTOCOL_SET_CLIPBOARD = 211,
+    PROTOCOL_GET_CLIPBOARD = 212,
+    PROTOCOL_CREATE_PORT = 264,
+    PROTOCOL_REMOVE_PACKET = 267,
+    PROTOCOL_ASSOCIATE_PORT = 270,
+    PROTOCOL_DIRECTORY = 308,
+    PROTOCOL_UNSUPPORTED = 309,
+    PROTOCOL_REPLY_CANARY = 0x12345678,
+    PROTOCOL_MAX_EVENT_ACCESS = 0x1f0003
+};
+
+#define NT_NOT_IMPLEMENTED UINT32_C(0xc0000002)
+#define NT_INFO_LENGTH_MISMATCH UINT32_C(0xc0000004)
+#define NT_INVALID_HANDLE UINT32_C(0xc0000008)
+#define NT_INVALID_PARAMETER UINT32_C(0xc000000d)
+#define NT_BUFFER_TOO_SMALL UINT32_C(0xc0000023)
+
+static WineBridgeReplyHeader raw_request(WineBridgeConnection *connection, uint32_t opcode, WineBridgeBytes fixed,
+                                         const WineBridgeBytes *segments, size_t count, WineBridgeProtocolReply reply)
+{
+    WineBridgeRequestHeader header = {.opcode = opcode, .reply_size = (uint32_t)reply.capacity};
+    for (size_t index = 0; index < count; ++index)
+        header.request_size += (uint32_t)segments[index].size;
+    WineBridgeReplyHeader result;
+    OK(wine_bridge_protocol_call(connection, NULL, &header, fixed, segments, count, &reply, &result));
+    return result;
+}
+
+static void expect_raw(WineBridgeConnection *connection, uint32_t opcode,
+                       const uint32_t *fixed, size_t words, const WineBridgeBytes *segments, size_t count,
+                       uint32_t *output, size_t output_words, void *data, size_t capacity,
+                       WineBridgeNtStatus expected, size_t expected_data)
+{
+    WineBridgeProtocolReply output_buffers = {.fixed = output, .fixed_capacity = output_words * sizeof(uint32_t),
+                                             .data = data, .capacity = capacity};
+    WineBridgeReplyHeader result = raw_request(connection, opcode, (WineBridgeBytes){fixed, words * sizeof(uint32_t)},
+                                               segments, count, output_buffers);
+    if (result.status != expected || result.reply_size != expected_data)
+        fprintf(stderr, "wire opcode %u returned %#x, %u bytes (expected %#x, %zu bytes)\n",
+                opcode, result.status, result.reply_size, expected, expected_data);
+    CHECK(result.status == expected && result.reply_size == expected_data);
+}
+
+#define RAW(connection, opcode, input, output) \
+    expect_raw(connection, opcode, input, sizeof(input) / sizeof(uint32_t), NULL, 0, \
+               output, sizeof(output) / sizeof(uint32_t), NULL, 0, NT_SUCCESS, 0)
+
+static void raw_close(WineBridgeConnection *connection, uint32_t handle)
+{
+    expect_raw(connection, PROTOCOL_CLOSE, &handle, 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+}
+
+static WineBridgeBytes make_attributes(void *buffer, size_t capacity, uint32_t root, uint32_t flags,
+                                       const char *name)
+{
+    size_t units = strlen(name);
+    uint32_t fixed[] = {root, flags, 0, (uint32_t)(units * sizeof(uint16_t))};
+    size_t size = (sizeof(fixed) + fixed[3] + 3u) & ~(size_t)3u;
+    CHECK(size <= capacity);
+    memset(buffer, 0, size);
+    memcpy(buffer, fixed, sizeof(fixed));
+    for (size_t index = 0; index < units; ++index) {
+        uint16_t code = (uint8_t)name[index];
+        memcpy((uint8_t *)buffer + sizeof(fixed) + index * sizeof(code), &code, sizeof(code));
+    }
+    return (WineBridgeBytes){buffer, size};
+}
+
+static WineBridgeBytes path_data(const char *text, uint16_t *buffer, size_t capacity)
+{
+    size_t length = strlen(text);
+    CHECK(length <= capacity);
+    for (size_t index = 0; index < length; ++index)
+        buffer[index] = (uint8_t)text[index];
+    return (WineBridgeBytes){buffer, length * sizeof(*buffer)};
+}
+
+static void test_wire_sync(const TestGuest *guest)
+{
+    WineBridgeConnection *connection = guest->connection;
+    uint8_t attributes[64];
+    WineBridgeBytes name = make_attributes(attributes, sizeof(attributes), 0, 0, "wire-event");
+    WineBridgeBytes scattered[] = {{attributes, 13}, {attributes + 13, name.size - 13}};
+    const uint32_t create_event[] = {PROTOCOL_MAX_EVENT_ACCESS, 1, 0};
+    uint32_t event[] = {0, 0, PROTOCOL_REPLY_CANARY};
+    expect_raw(connection, PROTOCOL_CREATE_EVENT, create_event, 3, scattered, 2,
+               event, 3, NULL, 0, NT_SUCCESS, 0);
+    CHECK(event[0] && event[1] == 0 && event[2] == PROTOCOL_REPLY_CANARY);
+
+    const uint32_t open_event[] = {PROTOCOL_MAX_EVENT_ACCESS, 0, 0};
+    WineBridgeBytes event_name = {attributes + 16, 20};
+    uint32_t alias[2];
+    expect_raw(connection, PROTOCOL_OPEN_EVENT, open_event, 3, &event_name, 1,
+               alias, 2, NULL, 0, NT_SUCCESS, 0);
+    CHECK(alias[0] && alias[0] != event[0]);
+
+    const uint32_t event_op[] = {event[0], SYNCHRONIZATION_SET_EVENT, 0};
+    uint32_t previous[2];
+    RAW(connection, PROTOCOL_EVENT_OP, event_op, previous);
+    CHECK(!previous[0]);
+    const uint32_t query[] = {alias[0]};
+    uint32_t event_state[2];
+    RAW(connection, PROTOCOL_QUERY_EVENT, query, event_state);
+    CHECK(event_state[0] == 1 && event_state[1] == 1);
+
+    const uint32_t wait[] = {2, 0, 0, 0, 0, 8, 0};
+    uint32_t apc_result[10] = {0};
+    const uint32_t wait_data[] = {1, event[0]};
+    WineBridgeBytes wait_segments[] = {{apc_result, sizeof(apc_result)}, {wait_data, sizeof(wait_data)}};
+    uint32_t wait_result[2];
+    expect_raw(connection, PROTOCOL_SELECT, wait, 7, wait_segments, 2, wait_result, 2, NULL, 0, NT_SUCCESS, 0);
+    CHECK(wait_result[0] == 0 && wait_result[1] == 0);
+
+    const uint32_t mutex_create[] = {PROTOCOL_MAX_EVENT_ACCESS, 1, 0};
+    uint32_t mutex[2];
+    RAW(connection, PROTOCOL_CREATE_MUTEX, mutex_create, mutex);
+    const uint32_t mutex_query[] = {mutex[0]};
+    uint32_t mutex_state[4];
+    RAW(connection, PROTOCOL_QUERY_MUTEX, mutex_query, mutex_state);
+    CHECK(mutex_state[0] == 1 && mutex_state[1] == 1 && mutex_state[2] == 0);
+    RAW(connection, PROTOCOL_RELEASE_MUTEX, mutex_query, previous);
+    CHECK(previous[0] == 1);
+
+    const uint32_t semaphore_create[] = {PROTOCOL_MAX_EVENT_ACCESS, 1, 4};
+    uint32_t semaphore[2];
+    RAW(connection, PROTOCOL_CREATE_SEMAPHORE, semaphore_create, semaphore);
+    const uint32_t semaphore_release[] = {semaphore[0], 2, 0};
+    RAW(connection, PROTOCOL_RELEASE_SEMAPHORE, semaphore_release, previous);
+    CHECK(previous[0] == 1);
+    const uint32_t semaphore_query[] = {semaphore[0]};
+    uint32_t semaphore_state[2];
+    RAW(connection, PROTOCOL_QUERY_SEMAPHORE, semaphore_query, semaphore_state);
+    CHECK(semaphore_state[0] == 3 && semaphore_state[1] == 4);
+
+    const uint32_t timer_create[] = {PROTOCOL_MAX_EVENT_ACCESS, 1, 0};
+    uint32_t timer[2];
+    RAW(connection, PROTOCOL_CREATE_TIMER, timer_create, timer);
+    const uint32_t timer_set[] = {timer[0], (uint32_t)-600000000, UINT32_MAX, 0, 0, 0, 0, 0, 0};
+    RAW(connection, PROTOCOL_SET_TIMER, timer_set, previous);
+    CHECK(previous[0] == 0);
+    const uint32_t timer_query[] = {timer[0]};
+    uint32_t timer_state[4];
+    RAW(connection, PROTOCOL_GET_TIMER, timer_query, timer_state);
+    CHECK(timer_state[1] & UINT32_C(0x80000000));
+    RAW(connection, PROTOCOL_CANCEL_TIMER, timer_query, previous);
+
+    raw_close(connection, timer[0]);
+    raw_close(connection, semaphore[0]);
+    raw_close(connection, mutex[0]);
+    raw_close(connection, alias[0]);
+    raw_close(connection, event[0]);
+
+    expect_raw(connection, PROTOCOL_CREATE_EVENT, create_event, 2, NULL, 0, event, 2,
+               NULL, 0, NT_INVALID_PARAMETER, 0);
+    expect_raw(connection, PROTOCOL_CREATE_EVENT, create_event, 3, NULL, 0, event, 1,
+               NULL, 0, NT_BUFFER_TOO_SMALL, 0);
+    expect_raw(connection, PROTOCOL_CREATE_EVENT, create_event, 3, scattered, 1, event, 2,
+               NULL, 0, NT_INVALID_PARAMETER, 0);
+    const uint32_t truncated[] = {0, 0, UINT32_MAX, UINT32_MAX};
+    const WineBridgeBytes truncated_attributes = {truncated, sizeof(truncated)};
+    expect_raw(connection, PROTOCOL_CREATE_EVENT, create_event, 3, &truncated_attributes, 1, event, 2,
+               NULL, 0, NT_INVALID_PARAMETER, 0);
+    expect_raw(connection, PROTOCOL_QUERY_EVENT, query, 1, NULL, 0, event_state, 2, NULL, 0, NT_INVALID_HANDLE, 0);
+    expect_raw(connection, PROTOCOL_UNSUPPORTED, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NT_NOT_IMPLEMENTED, 0);
+    WineBridgeRequestHeader header = {.opcode = PROTOCOL_EVENT_OP, .request_size = 1};
+    WineBridgeProtocolReply buffers = {.fixed = previous, .fixed_capacity = sizeof(previous)};
+    WineBridgeReplyHeader result;
+    CHECK(wine_bridge_protocol_call(connection, NULL, &header, (WineBridgeBytes){event_op, sizeof(event_op)},
+                                   NULL, 0, &buffers, &result) == RUNTIME_STATUS_INVALID_ARGUMENT);
+}
+
+static void test_wire_processes(RuntimeContext *runtime, const TestGuest *guest)
+{
+    WineBridgeConnection *connection = guest->connection;
+    const uint32_t open_process[] = {guest->object.id, GUEST_PROCESS_QUERY_LIMITED_ACCESS, 0};
+    uint32_t process[2];
+    RAW(connection, PROTOCOL_OPEN_PROCESS, open_process, process);
+    const uint32_t process_query[] = {process[0]};
+    uint32_t process_info[14];
+    RAW(connection, PROTOCOL_PROCESS_INFO, process_query, process_info);
+    CHECK(process_info[0] == guest->object.id);
+    CHECK((process_info[13] >> 16) == GUEST_MACHINE_ARM64);
+
+    const uint32_t open_thread[] = {guest->thread.id, GUEST_THREAD_QUERY_LIMITED_ACCESS, 0};
+    uint32_t thread[2];
+    RAW(connection, PROTOCOL_OPEN_THREAD, open_thread, thread);
+    const uint32_t thread_query[] = {thread[0], GUEST_THREAD_QUERY_LIMITED_ACCESS, 0};
+    uint32_t thread_info[14];
+    RAW(connection, PROTOCOL_THREAD_INFO, thread_query, thread_info);
+    CHECK(thread_info[0] == guest->object.id && thread_info[1] == guest->thread.id);
+
+    WineBridgeConnection *other;
+    OK(wine_bridge_connect(runtime, guest->object.id, GUEST_CURRENT_PROCESS_HANDLE, 0, &other));
+    RAW(other, PROTOCOL_PROCESS_INFO, process_query, process_info);
+    CHECK(process_info[0] == guest->object.id);
+    raw_close(other, process[0]);
+    OK(wine_bridge_disconnect(other));
+
+    TestGuest child = create_guest(runtime, guest->object.id, GUEST_MACHINE_X64, NULL, NULL);
+    expect_raw(child.connection, PROTOCOL_THREAD_INFO, thread_query, 3, NULL, 0, thread_info, 14,
+               NULL, 0, NT_INVALID_HANDLE, 0);
+    CHECK(wine_bridge_connect(runtime, guest->object.id, child.object.handle, guest->thread.id, &other) ==
+          RUNTIME_STATUS_NOT_FOUND);
+    exit_child(runtime, guest, &child);
+    OK(processes_handle_close(runtime, guest->object.id, child.object.handle));
+    raw_close(connection, thread[0]);
+}
+
+static RuntimeStatus resolve_wire_fd(void *context, GuestProcess *process,
+                                     const WineBridgeHandleFdRequest *request, WineBridgeHandleFdReply *reply,
+                                     int *out_descriptor)
+{
+    DescriptorFixture *fixture = context;
+    CHECK(process == fixture->process && request->handle && request->access == FILE_SYSTEM_READ_DATA);
+    if (fixture->defer)
+        return RUNTIME_STATUS_BUSY;
+    int descriptor = dup(fixture->original);
+    CHECK(descriptor >= 0);
+    fixture->transferred = descriptor;
+    *reply = (WineBridgeHandleFdReply){
+        .type = WINE_BRIDGE_FD_FILE, .cacheable = true, .access = FILE_SYSTEM_READ_DATA,
+        .options = FILE_SYSTEM_OPEN_NON_DIRECTORY
+    };
+    *out_descriptor = descriptor;
+    return RUNTIME_STATUS_OK;
+}
+
+static void wire_async_fields(uint32_t *fields, uint32_t handle, AsyncResult *iosb, uint64_t context)
+{
+    fields[0] = handle;
+    fields[1] = 0;
+    uint64_t iosb_address = (uintptr_t)iosb;
+    memcpy(fields + 2, &iosb_address, sizeof(iosb_address));
+    memcpy(fields + 8, &context, sizeof(context));
+}
+
+static uint32_t raw_open_file(WineBridgeConnection *connection, const char *path, uint32_t access, uint32_t options)
+{
+    uint16_t encoded[FILE_SYSTEM_NAME_CAPACITY * 2];
+    WineBridgeBytes name = path_data(path, encoded, sizeof(encoded) / sizeof(*encoded));
+    const uint32_t open[] = {access, 0, 0, FILE_SYSTEM_SHARE_READ | FILE_SYSTEM_SHARE_WRITE, options, 0, 0};
+    uint32_t output[2];
+    expect_raw(connection, PROTOCOL_OPEN_FILE, open, 7, &name, 1, output, 2, NULL, 0, NT_SUCCESS, 0);
+    CHECK(output[0] && output[1] == 0);
+    return output[0];
+}
+
+static void test_wire_file_and_fd(RuntimeContext *runtime, const TestGuest *guest)
+{
+    WineBridgeConnection *connection = guest->connection;
+    char directory[] = "/tmp/carafe-wire-XXXXXX";
+    CHECK(mkdtemp(directory));
+    char host_path[128];
+    CHECK(snprintf(host_path, sizeof(host_path), "%s/asset.dat", directory) > 0);
+    int descriptor = open(host_path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(descriptor >= 0);
+    const char payload[] = "wire file";
+    CHECK(write(descriptor, payload, sizeof(payload)) == (ssize_t)sizeof(payload));
+
+    const uint32_t create[] = {FILE_SYSTEM_READ_DATA, FILE_SYSTEM_SHARE_READ, FILE_SYSTEM_OPEN_EXISTING,
+                               FILE_SYSTEM_OPEN_NON_DIRECTORY, 0};
+    const uint32_t empty_attributes[4] = {0};
+    const WineBridgeBytes create_data[] = {{empty_attributes, sizeof(empty_attributes)}, {host_path, strlen(host_path)}};
+    uint32_t file[2];
+    expect_raw(connection, PROTOCOL_CREATE_FILE, create, 5, create_data, 2, file, 2, NULL, 0, NT_SUCCESS, 0);
+    CHECK(file[0]);
+
+    uint32_t read[13] = {0};
+    AsyncResult iosb = {0};
+    wire_async_fields(read + 1, file[0], &iosb, 0);
+    char received[sizeof(payload)] = {0};
+    uint32_t read_result[2];
+    expect_raw(connection, PROTOCOL_READ, read, 13, NULL, 0, read_result, 2, received, sizeof(received),
+               NT_SUCCESS, sizeof(payload));
+    CHECK(iosb.status == NT_SUCCESS && iosb.information == sizeof(payload) && !memcmp(received, payload, sizeof(payload)));
+
+    DescriptorFixture fallback = {.process = guest->process, .original = descriptor};
+    DescriptorFixture fast = fallback;
+    OK(wine_bridge_set_fd_resolver(connection, resolve_wire_fd, &fast));
+    WineBridgeConnection *other;
+    OK(wine_bridge_connect(runtime, guest->object.id, GUEST_CURRENT_PROCESS_HANDLE, 0, &other));
+    const uint32_t request_fd[] = {file[0]};
+    uint32_t fd_metadata[4];
+    RAW(connection, PROTOCOL_GET_FD, request_fd, fd_metadata);
+    CHECK(fd_metadata[0] == WINE_BRIDGE_FD_FILE && fd_metadata[1] == 1 &&
+          fd_metadata[2] == FILE_SYSTEM_READ_DATA && fd_metadata[3] == FILE_SYSTEM_OPEN_NON_DIRECTORY);
+    uint32_t cookie;
+    int transferred;
+    CHECK(horizon_server_receive_fd(other, &cookie, &transferred) == RUNTIME_STATUS_NOT_FOUND);
+    OK(horizon_server_receive_fd(connection, &cookie, &transferred));
+    CHECK(cookie == file[0] && transferred == fast.transferred);
+    CHECK(close(transferred) == 0);
+
+    fast.defer = true;
+    OK(wine_bridge_set_queued_fd_resolver(connection, resolve_wire_fd, &fallback));
+    RAW(connection, PROTOCOL_GET_FD, request_fd, fd_metadata);
+    OK(horizon_server_receive_fd(connection, &cookie, &transferred));
+    CHECK(cookie == file[0] && transferred == fallback.transferred);
+    CHECK(close(transferred) == 0);
+    OK(wine_bridge_set_fd_resolver(connection, NULL, NULL));
+    OK(wine_bridge_set_queued_fd_resolver(connection, NULL, NULL));
+
+    OK(horizon_server_send_fd(connection, descriptor));
+    OK(horizon_server_send_fd(connection, descriptor));
+    CHECK(horizon_server_take_client_fd(other, &transferred) == RUNTIME_STATUS_NOT_FOUND);
+    OK(horizon_server_take_client_fd(connection, &transferred));
+    CHECK(transferred != descriptor && close(transferred) == 0);
+    OK(horizon_server_take_client_fd(connection, &transferred));
+    CHECK(transferred != descriptor && close(transferred) == 0);
+    OK(horizon_server_queue_fd(other, descriptor, 11));
+    OK(horizon_server_queue_fd(other, descriptor, 12));
+    OK(horizon_server_receive_fd(other, &cookie, &transferred));
+    CHECK(cookie == 11 && close(transferred) == 0);
+    OK(horizon_server_receive_fd(other, &cookie, &transferred));
+    CHECK(cookie == 12 && close(transferred) == 0);
+    OK(wine_bridge_disconnect(other));
+    raw_close(connection, file[0]);
+
+    char nt_path[FILE_SYSTEM_PATH_CAPACITY];
+    CHECK(file_system_host_to_nt(runtime, directory, nt_path, sizeof(nt_path)) == FILE_SYSTEM_SUCCESS);
+    uint32_t folder = raw_open_file(connection, nt_path, FILE_SYSTEM_READ_DATA, FILE_SYSTEM_OPEN_DIRECTORY);
+    const uint16_t mask[] = {'a', '*'};
+    const WineBridgeBytes mask_data = {mask, sizeof(mask)};
+    const uint32_t directory_request[] = {folder, 1, 0};
+    uint32_t directory_reply[2];
+    uint8_t entry[64] = {0};
+    expect_raw(connection, PROTOCOL_DIRECTORY, directory_request, 3, &mask_data, 1, directory_reply, 2,
+               entry, 1, NT_INFO_LENGTH_MISMATCH, 0);
+    CHECK(directory_reply[0] == 18);
+    const uint32_t directory_resume[] = {folder, 0, 0};
+    expect_raw(connection, PROTOCOL_DIRECTORY, directory_resume, 3, &mask_data, 1, directory_reply, 2,
+               entry, sizeof(entry), NT_SUCCESS, 24);
+    const uint16_t filename[] = {'a', 's', 's', 'e', 't', '.', 'd', 'a', 't'};
+    uint32_t name_size;
+    memcpy(&name_size, entry, sizeof(name_size));
+    CHECK(name_size == sizeof(filename) && !memcmp(entry + sizeof(name_size), filename, sizeof(filename)));
+    raw_close(connection, folder);
+    CHECK(close(descriptor) == 0 && unlink(host_path) == 0 && rmdir(directory) == 0);
+}
+
+static void test_wire_pipe(RuntimeContext *runtime, const TestGuest *server, sem_t *ready)
+{
+    WineBridgeConnection *connection = server->connection;
+    const char name[] = "\\Device\\NamedPipe\\protocol963";
+    uint8_t attributes[128];
+    WineBridgeBytes pipe_name = make_attributes(attributes, sizeof(attributes), 0, 0, name);
+    const uint32_t create[] = {FILE_SYSTEM_READ_DATA, 0, FILE_SYSTEM_SHARE_WRITE, FILE_SYSTEM_OPEN_OR_CREATE,
+                               1, 0, 0, 0, 0, 0, 0};
+    uint32_t pipe[2];
+    expect_raw(connection, PROTOCOL_CREATE_PIPE, create, 11, &pipe_name, 1, pipe, 2, NULL, 0, NT_SUCCESS, 0);
+    CHECK(pipe[0] && pipe[1] == 1);
+    const uint32_t create_port[] = {3, 0, 0};
+    uint32_t port[2];
+    RAW(connection, PROTOCOL_CREATE_PORT, create_port, port);
+    const uint32_t associate[] = {pipe[0], 0x12345678, 0x87654321, port[0], 0};
+    expect_raw(connection, PROTOCOL_ASSOCIATE_PORT, associate, 5, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+
+    uint32_t listen[11] = {NAMED_PIPE_FSCTL_LISTEN};
+    AsyncResult iosb = {.status = ASYNC_STATUS_PENDING};
+    wire_async_fields(listen + 1, pipe[0], &iosb, 0x1020);
+    const uint32_t create_event[] = {PROTOCOL_MAX_EVENT_ACCESS, 1, 0};
+    uint32_t event[2];
+    RAW(connection, PROTOCOL_CREATE_EVENT, create_event, event);
+    listen[2] = event[0];
+    uint32_t output[2];
+    expect_raw(connection, PROTOCOL_IOCTL, listen, 11, NULL, 0, output, 2, NULL, 0, ASYNC_STATUS_PENDING, 0);
+    CHECK(iosb.status == ASYNC_STATUS_PENDING);
+    TestGuest client = create_guest(runtime, server->object.id, GUEST_MACHINE_X64, NULL, NULL);
+    uint32_t endpoint = raw_open_file(client.connection, name, FILE_SYSTEM_WRITE_DATA, 0);
+    wait_for_async_notification(ready);
+    const uint32_t dequeue[] = {port[0], 0, 0};
+    uint32_t packet[8];
+    RAW(connection, PROTOCOL_REMOVE_PACKET, dequeue, packet);
+    CHECK(packet[0] == associate[1] && packet[1] == associate[2] && packet[2] == 0x1020 &&
+          packet[6] == NT_SUCCESS && iosb.status == NT_SUCCESS);
+
+    const char payload[] = "wire pipe";
+    uint32_t operation[13] = {1};
+    wire_async_fields(operation + 1, pipe[0], &iosb, 0x3040);
+    operation[11] = sizeof(payload);
+    expect_raw(connection, PROTOCOL_REGISTER_ASYNC, operation, 13, NULL, 0, NULL, 0,
+               NULL, 0, ASYNC_STATUS_PENDING, 0);
+    uint32_t write[13] = {0};
+    wire_async_fields(write + 1, endpoint, NULL, 0);
+    uint32_t write_reply[4];
+    WineBridgeBytes data = {payload, sizeof(payload)};
+    expect_raw(client.connection, PROTOCOL_WRITE, write, 13, &data, 1, write_reply, 4,
+               NULL, 0, NT_SUCCESS, 0);
+    CHECK(write_reply[2] == sizeof(payload));
+
+    uint32_t peek[11] = {NAMED_PIPE_FSCTL_PEEK};
+    wire_async_fields(peek + 1, pipe[0], NULL, 0);
+    uint8_t peek_data[16 + sizeof(payload)] = {0};
+    expect_raw(connection, PROTOCOL_IOCTL, peek, 11, NULL, 0, output, 2, peek_data, sizeof(peek_data),
+               NT_SUCCESS, sizeof(peek_data));
+    uint32_t peek_state[4];
+    memcpy(peek_state, peek_data, sizeof(peek_state));
+    CHECK(peek_state[0] == NAMED_PIPE_CONNECTED && peek_state[1] == sizeof(payload) &&
+          !memcmp(peek_data + sizeof(peek_state), payload, sizeof(payload)));
+
+    wait_for_async_notification(ready);
+    AsyncOperation ready_operation;
+    AsyncResult ready_result;
+    OK(async_queue_take_ready(async_io_runtime_queue(runtime), server->object.id, server->thread.id,
+                              &ready_operation, &ready_result));
+    CHECK(ready_result.status == ASYNC_STATUS_ALERTED);
+    char received[sizeof(payload)];
+    size_t bytes = 0;
+    OK(named_pipes_retry(runtime, server->process, &ready_operation, received, sizeof(received), &bytes, &ready_result));
+    CHECK(bytes == sizeof(payload) && !memcmp(received, payload, sizeof(payload)));
+    RAW(connection, PROTOCOL_REMOVE_PACKET, dequeue, packet);
+    CHECK(packet[2] == 0x3040 && packet[4] == sizeof(payload) && packet[6] == NT_SUCCESS &&
+          iosb.information == sizeof(payload));
+    raw_close(client.connection, endpoint);
+    exit_child(runtime, server, &client);
+    OK(processes_handle_close(runtime, server->object.id, client.object.handle));
+    raw_close(connection, pipe[0]);
+    raw_close(connection, port[0]);
+    raw_close(connection, event[0]);
+}
+
+static void test_wire_registry(RuntimeContext *runtime, const TestGuest *guest)
+{
+    RegistryStore *store;
+    OK(registry_store_create(NULL, &store));
+    OK(registry_bind_guest(runtime, guest->process, store));
+    registry_store_release(store);
+
+    WineBridgeConnection *connection = guest->connection;
+    uint8_t attributes[128];
+    WineBridgeBytes key_name = make_attributes(attributes, sizeof(attributes), 0, 0, "\\Registry\\Machine\\Wire");
+    const uint32_t create[] = {3, REGISTRY_KEY_VOLATILE, 0};
+    uint32_t key[2];
+    expect_raw(connection, PROTOCOL_CREATE_KEY, create, 3, &key_name, 1, key, 2, NULL, 0, NT_SUCCESS, 0);
+    const uint16_t name[] = {'D', 'a', 't', 'a'};
+    const uint32_t value = UINT32_C(0x87654321);
+    WineBridgeBytes set_data[] = {{name, sizeof(name)}, {&value, sizeof(value)}};
+    const uint32_t set[] = {key[0], REGISTRY_REG_DWORD, sizeof(name)};
+    expect_raw(connection, PROTOCOL_SET_VALUE, set, 3, set_data, 2, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    const uint32_t query[] = {key[0]};
+    uint32_t reply[2];
+    uint32_t result;
+    expect_raw(connection, PROTOCOL_QUERY_VALUE, query, 1, set_data, 1, reply, 2, &result, sizeof(result),
+               NT_SUCCESS, sizeof(result));
+    CHECK(reply[0] == REGISTRY_REG_DWORD && reply[1] == sizeof(value) && result == value);
+    uint8_t partial;
+    expect_raw(connection, PROTOCOL_QUERY_VALUE, query, 1, set_data, 1, reply, 2, &partial, 1, NT_SUCCESS, 1);
+    CHECK(reply[1] == sizeof(value) && partial == (value & 0xff));
+    raw_close(connection, key[0]);
+}
+
+static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
+{
+    TestGuest guest = create_guest(runtime, parent->object.id, GUEST_MACHINE_ARM64, NULL, NULL);
+    WineBridgeConnection *connection = guest.connection;
+    uint8_t attributes[128];
+    WineBridgeBytes name = make_attributes(attributes, sizeof(attributes), 0, 0, "WireStation");
+    const uint32_t create_scope[] = {1, 0, 0};
+    uint32_t station[2];
+    expect_raw(connection, PROTOCOL_CREATE_STATION, create_scope, 3, &name, 1, station, 2, NULL, 0, NT_SUCCESS, 0);
+    expect_raw(connection, PROTOCOL_SET_STATION, station, 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    name = make_attributes(attributes, sizeof(attributes), station[0], 0, "WireDesktop");
+    uint32_t desktop[2];
+    expect_raw(connection, PROTOCOL_CREATE_DESKTOP, create_scope, 3, &name, 1, desktop, 2, NULL, 0, NT_SUCCESS, 0);
+    uint32_t desktop_result[4];
+    expect_raw(connection, PROTOCOL_SET_DESKTOP, desktop, 1, NULL, 0, desktop_result, 4, NULL, 0, NT_SUCCESS, 0);
+
+    uint32_t create_window[13] = {0};
+    uint32_t window[6];
+    RAW(connection, PROTOCOL_CREATE_WINDOW, create_window, window);
+    create_window[0] = window[0];
+    uint32_t child[6];
+    RAW(connection, PROTOCOL_CREATE_WINDOW, create_window, child);
+    uint32_t tree[8];
+    expect_raw(connection, PROTOCOL_WINDOW_TREE, child, 1, NULL, 0, tree, 8, NULL, 0, NT_SUCCESS, 0);
+    CHECK(tree[0] == window[0]);
+
+    const uint32_t message[] = {guest.thread.id, 6, 0, child[0], 0x401, 0xabcdef, 1, 123, 2, 0, 0};
+    expect_raw(connection, PROTOCOL_SEND_MESSAGE, message, 11, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    const uint32_t get[] = {1, child[0], 0x400, 0x500, 0, 0, 0, 0, 0};
+    uint32_t received[12];
+    RAW(connection, PROTOCOL_GET_MESSAGE, get, received);
+    CHECK(received[0] == child[0] && received[1] == message[4] && received[2] == message[5] &&
+          received[3] == message[6] && received[4] == message[7] && received[5] == message[8] && received[6] == 6);
+
+    uint32_t clipboard[2];
+    expect_raw(connection, PROTOCOL_OPEN_CLIPBOARD, window, 1, NULL, 0, clipboard, 2, NULL, 0, NT_SUCCESS, 0);
+    const uint32_t empty[] = {0};
+    expect_raw(connection, PROTOCOL_EMPTY_CLIPBOARD, empty, 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    const char value[] = "clipboard wire";
+    WineBridgeBytes data = {value, sizeof(value)};
+    const uint32_t set[] = {1, 0, 0};
+    expect_raw(connection, PROTOCOL_SET_CLIPBOARD, set, 3, &data, 1, clipboard, 2, NULL, 0, NT_SUCCESS, 0);
+    const uint32_t query[] = {1, 0, 0, 0, 0};
+    uint32_t result[4];
+    char text[sizeof(value)];
+    expect_raw(connection, PROTOCOL_GET_CLIPBOARD, query, 5, NULL, 0, result, 4, text, sizeof(text),
+               NT_SUCCESS, sizeof(text));
+    CHECK(result[1] == window[0] && result[3] == sizeof(text) && !memcmp(text, value, sizeof(text)));
+    RAW(connection, PROTOCOL_CLOSE_CLIPBOARD, empty, clipboard);
+    expect_raw(connection, PROTOCOL_DESTROY_WINDOW, child, 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    expect_raw(connection, PROTOCOL_DESTROY_WINDOW, window, 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+
+    int descriptor = open("/dev/null", O_RDONLY);
+    CHECK(descriptor >= 0);
+    OK(wine_bridge_queue_fd(connection, 11, descriptor));
+    OK(horizon_guest_process_begin_exit(runtime, guest.object.id, 0, TEST_EXIT_CODE));
+    OK(processes_guest_thread_exit(runtime, guest.thread.id, TEST_EXIT_CODE));
+    CHECK(fcntl(descriptor, F_GETFD) == -1 && errno == EBADF);
+    CHECK(wine_bridge_take_fd(connection, 11, &descriptor) == RUNTIME_STATUS_NOT_FOUND);
+    OK(wine_bridge_disconnect(connection));
+    OK(processes_handle_close(runtime, parent->object.id, guest.object.handle));
+}
+
+typedef struct FrontendFixture {
+    RuntimeContext *runtime;
+    unsigned int phase;
+    bool configured;
+    bool fail_initialize;
+} FrontendFixture;
+
+static RuntimeStatus initialize_frontend(void *context, const WineFrontendLaunch *launch)
+{
+    FrontendFixture *fixture = context;
+    CHECK(fixture->phase == 0 && launch->runtime == fixture->runtime);
+    CHECK(async_io_runtime_queue(launch->runtime) && launch->argc == 2);
+    if (fixture->configured) {
+#if CARAFE_ENABLE_CONFIG
+        const CarafeConfig *config = launch->config;
+        CHECK(config && !strcmp(launch->argv[0], "game.exe") && !strcmp(launch->argv[1], "-guest"));
+        CHECK(!strcmp(config->working_directory, "C:/game") && config->audio.volume_percent == 73);
+        CHECK(config->graphics.renderer == CARAFE_CONFIG_RENDERER_DXVK && config->graphics.width == 1600);
+        CHECK(config->environment_count == 1 && !strcmp(config->environment[0].name, "WINEDEBUG") &&
+              !strcmp(config->environment[0].value, "-all"));
+        CHECK(!strcmp(config->input.profile, "custom") && config->input.controller_binding_count == 1);
+#endif
+    } else {
+        CHECK(!strcmp(launch->argv[0], "wine") && !strcmp(launch->argv[1], "-original"));
+    }
+    fixture->phase = 1;
+    return fixture->fail_initialize ? RUNTIME_STATUS_IO_ERROR : RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus run_frontend(void *context, const WineFrontendLaunch *launch)
+{
+    FrontendFixture *fixture = context;
+    CHECK(fixture->phase == 1 && launch->runtime == fixture->runtime);
+    fixture->phase = 2;
+    return RUNTIME_STATUS_IO_ERROR;
+}
+
+static void shutdown_frontend(void *context, const WineFrontendLaunch *launch)
+{
+    FrontendFixture *fixture = context;
+    CHECK(fixture->phase == 2 && launch->runtime == fixture->runtime);
+    CHECK(async_io_runtime_queue(launch->runtime));
+    fixture->phase = 3;
+}
+
+static void test_frontend(RuntimeContext *runtime)
+{
+    FrontendFixture fixture = {.runtime = runtime};
+    const WineFrontendOps operations = {
+        .initialize = initialize_frontend, .run = run_frontend, .shutdown = shutdown_frontend, .context = &fixture
+    };
+    char *arguments[] = {"wine", "-original", NULL};
+    CHECK(wine_bridge_run_frontend(runtime, 2, arguments, &operations) == RUNTIME_STATUS_IO_ERROR);
+    CHECK(fixture.phase == 3);
+    fixture.phase = 0;
+    fixture.fail_initialize = true;
+    CHECK(wine_bridge_run_frontend(runtime, 2, arguments, &operations) == RUNTIME_STATUS_IO_ERROR);
+    CHECK(fixture.phase == 1);
+
+#if CARAFE_ENABLE_CONFIG
+    char directory[] = "/tmp/carafe-wire-frontend-XXXXXX";
+    CHECK(mkdtemp(directory));
+    int previous = open(".", O_RDONLY);
+    CHECK(previous >= 0 && chdir(directory) == 0);
+    FILE *file = fopen(CARAFE_CONFIG_FILENAME, "w");
+    CHECK(file && fputs("{\"executable_path\":\"game.exe\",\"arguments\":[\"-guest\"],"
+                        "\"working_directory\":\"C:/game\",\"audio\":{\"volume_percent\":73},"
+                        "\"graphics\":{\"renderer\":\"dxvk\",\"width\":1600},"
+                        "\"environment\":{\"WINEDEBUG\":\"-all\"},\"input\":{\"profile\":\"custom\","
+                        "\"controller_mapping\":{\"A\":[65]}}}", file) >= 0);
+    CHECK(fclose(file) == 0);
+    fixture = (FrontendFixture){.runtime = runtime, .configured = true};
+    CHECK(wine_bridge_run_frontend(runtime, 2, arguments, &operations) == RUNTIME_STATUS_IO_ERROR);
+    CHECK(fixture.phase == 3);
+    CHECK(unlink(CARAFE_CONFIG_FILENAME) == 0 && fchdir(previous) == 0 && close(previous) == 0 && rmdir(directory) == 0);
+#endif
+}
+
+#undef RAW
+
 int main(void)
 {
     RuntimeContext *runtime;
@@ -817,6 +1470,13 @@ int main(void)
     test_overlapped_pipe(runtime, &root, &ready);
     test_file_backing(runtime, &root);
     test_device_routes(runtime, &root);
+    test_wire_sync(&root);
+    test_wire_processes(runtime, &root);
+    test_wire_file_and_fd(runtime, &root);
+    test_wire_pipe(runtime, &root, &ready);
+    test_wire_registry(runtime, &root);
+    test_wire_user(runtime, &root);
+    test_frontend(runtime);
     test_repeat_guest_exit(runtime, &root, &fixture);
     MemoryNativeHeapStats stats;
     OK(memory_native_heap_stats(runtime, &stats));

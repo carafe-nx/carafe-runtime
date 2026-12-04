@@ -2,9 +2,16 @@ add_library(carafe_wine_bridge OBJECT
     internal/bridge_lifecycle.c
     internal/device_adapters.c
     internal/direct_bridge.c
+    internal/fd_transport.c
+    internal/frontend_entry.c
+    internal/protocol_codecs.c
+    internal/protocol_io.c
+    internal/protocol_objects.c
+    internal/protocol_user.c
     internal/server_transport.c
     internal/static_unix_libs.c
 )
+target_compile_definitions(carafe_wine_bridge PRIVATE _POSIX_C_SOURCE=200809L)
 
 target_include_directories(carafe_wine_bridge PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/public")
 target_link_libraries(carafe_wine_bridge PUBLIC

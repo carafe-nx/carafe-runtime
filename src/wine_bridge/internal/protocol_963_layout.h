@@ -1,0 +1,1519 @@
+#ifndef CARAFE_WINE_PROTOCOL_963_LAYOUT_H
+#define CARAFE_WINE_PROTOCOL_963_LAYOUT_H
+
+#include "wine_bridge.h"
+
+enum {
+    WIRE_NEW_THREAD = 2,
+    WIRE_TERMINATE_PROCESS = 7,
+    WIRE_TERMINATE_THREAD = 8,
+    WIRE_GET_PROCESS_INFO = 9,
+    WIRE_GET_THREAD_INFO = 14,
+    WIRE_SUSPEND_THREAD = 17,
+    WIRE_RESUME_THREAD = 18,
+    WIRE_CLOSE_HANDLE = 21,
+    WIRE_OPEN_PROCESS = 27,
+    WIRE_OPEN_THREAD = 28,
+    WIRE_SELECT = 29,
+    WIRE_CREATE_EVENT = 30,
+    WIRE_EVENT_OP = 31,
+    WIRE_QUERY_EVENT = 32,
+    WIRE_OPEN_EVENT = 33,
+    WIRE_CREATE_KEYED_EVENT = 34,
+    WIRE_OPEN_KEYED_EVENT = 35,
+    WIRE_CREATE_MUTEX = 36,
+    WIRE_RELEASE_MUTEX = 37,
+    WIRE_OPEN_MUTEX = 38,
+    WIRE_QUERY_MUTEX = 39,
+    WIRE_CREATE_SEMAPHORE = 40,
+    WIRE_RELEASE_SEMAPHORE = 41,
+    WIRE_QUERY_SEMAPHORE = 42,
+    WIRE_OPEN_SEMAPHORE = 43,
+    WIRE_CREATE_FILE = 44,
+    WIRE_OPEN_FILE_OBJECT = 45,
+    WIRE_GET_HANDLE_FD = 48,
+    WIRE_RECV_SOCKET = 55,
+    WIRE_SEND_SOCKET = 56,
+    WIRE_SOCKET_GET_EVENTS = 57,
+    WIRE_CREATE_KEY = 86,
+    WIRE_OPEN_KEY = 87,
+    WIRE_DELETE_KEY = 88,
+    WIRE_SET_KEY_VALUE = 91,
+    WIRE_GET_KEY_VALUE = 92,
+    WIRE_DELETE_KEY_VALUE = 94,
+    WIRE_CREATE_TIMER = 100,
+    WIRE_OPEN_TIMER = 101,
+    WIRE_SET_TIMER = 102,
+    WIRE_CANCEL_TIMER = 103,
+    WIRE_GET_TIMER_INFO = 104,
+    WIRE_GET_MSG_QUEUE_HANDLE = 113,
+    WIRE_SET_QUEUE_MASK = 116,
+    WIRE_GET_QUEUE_STATUS = 117,
+    WIRE_SEND_MESSAGE = 119,
+    WIRE_POST_QUIT_MESSAGE = 120,
+    WIRE_GET_MESSAGE = 122,
+    WIRE_REGISTER_ASYNC = 132,
+    WIRE_CANCEL_ASYNC = 133,
+    WIRE_READ = 136,
+    WIRE_WRITE = 137,
+    WIRE_IOCTL = 138,
+    WIRE_CREATE_NAMED_PIPE = 140,
+    WIRE_SET_NAMED_PIPE_INFO = 141,
+    WIRE_CREATE_WINDOW = 142,
+    WIRE_DESTROY_WINDOW = 143,
+    WIRE_GET_WINDOW_TREE = 155,
+    WIRE_SET_WINDOW_POS = 156,
+    WIRE_CREATE_WINSTATION = 171,
+    WIRE_OPEN_WINSTATION = 172,
+    WIRE_CLOSE_WINSTATION = 173,
+    WIRE_GET_PROCESS_WINSTATION = 175,
+    WIRE_SET_PROCESS_WINSTATION = 176,
+    WIRE_CREATE_DESKTOP = 178,
+    WIRE_OPEN_DESKTOP = 179,
+    WIRE_CLOSE_DESKTOP = 182,
+    WIRE_GET_THREAD_DESKTOP = 183,
+    WIRE_SET_THREAD_DESKTOP = 184,
+    WIRE_OPEN_CLIPBOARD = 208,
+    WIRE_CLOSE_CLIPBOARD = 209,
+    WIRE_EMPTY_CLIPBOARD = 210,
+    WIRE_SET_CLIPBOARD_DATA = 211,
+    WIRE_GET_CLIPBOARD_DATA = 212,
+    WIRE_CREATE_COMPLETION = 264,
+    WIRE_ADD_COMPLETION = 266,
+    WIRE_REMOVE_COMPLETION = 267,
+    WIRE_QUERY_COMPLETION = 269,
+    WIRE_SET_COMPLETION_INFO = 270,
+    WIRE_ADD_FD_COMPLETION = 271,
+    WIRE_SET_FD_COMPLETION_MODE = 272,
+    WIRE_QUERY_DIRECTORY_FILE = 308
+};
+
+typedef struct WireRatio {
+    uint16_t num;
+    uint16_t den;
+} WireRatio;
+
+typedef struct WireRectangle {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+} WireRectangle;
+
+typedef struct WireAsyncData {
+    uint32_t handle;
+    uint32_t event;
+    uint64_t iosb;
+    uint64_t user;
+    uint64_t apc;
+    uint64_t apc_context;
+} WireAsyncData;
+
+typedef struct WireObjectAttributes {
+    uint32_t rootdir;
+    uint32_t attributes;
+    uint32_t sd_len;
+    uint32_t name_len;
+} WireObjectAttributes;
+
+typedef struct WireObjLocator {
+    uint64_t id;
+    uint64_t offset;
+} WireObjLocator;
+
+typedef struct WireNewThreadRequest {
+    WineBridgeRequestHeader header;
+    uint32_t process;
+    uint32_t access;
+    uint32_t flags;
+    int32_t request_fd;
+    int32_t is_system;
+} WireNewThreadRequest;
+_Static_assert(sizeof(WireNewThreadRequest) == 32, "new_thread_request wire size");
+
+typedef struct WireNewThreadReply {
+    WineBridgeReplyHeader header;
+    uint32_t tid;
+    uint32_t handle;
+} WireNewThreadReply;
+_Static_assert(sizeof(WireNewThreadReply) == 16, "new_thread_reply wire size");
+
+typedef struct WireTerminateProcessRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    int32_t exit_code;
+    char pad_20[4];
+} WireTerminateProcessRequest;
+_Static_assert(sizeof(WireTerminateProcessRequest) == 24, "terminate_process_request wire size");
+
+typedef struct WireTerminateProcessReply {
+    WineBridgeReplyHeader header;
+    int32_t self;
+    char pad_12[4];
+} WireTerminateProcessReply;
+_Static_assert(sizeof(WireTerminateProcessReply) == 16, "terminate_process_reply wire size");
+
+typedef struct WireTerminateThreadRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    int32_t exit_code;
+    char pad_20[4];
+} WireTerminateThreadRequest;
+_Static_assert(sizeof(WireTerminateThreadRequest) == 24, "terminate_thread_request wire size");
+
+typedef struct WireTerminateThreadReply {
+    WineBridgeReplyHeader header;
+    int32_t self;
+    char pad_12[4];
+} WireTerminateThreadReply;
+_Static_assert(sizeof(WireTerminateThreadReply) == 16, "terminate_thread_reply wire size");
+
+typedef struct WireGetProcessInfoRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+} WireGetProcessInfoRequest;
+_Static_assert(sizeof(WireGetProcessInfoRequest) == 16, "get_process_info_request wire size");
+
+typedef struct WireGetProcessInfoReply {
+    WineBridgeReplyHeader header;
+    uint32_t pid;
+    uint32_t ppid;
+    uint64_t affinity;
+    uint64_t peb;
+    int64_t start_time;
+    int64_t end_time;
+    uint32_t session_id;
+    int32_t exit_code;
+    uint16_t priority;
+    uint16_t base_priority;
+    uint16_t disable_boost;
+    uint16_t machine;
+} WireGetProcessInfoReply;
+_Static_assert(sizeof(WireGetProcessInfoReply) == 64, "get_process_info_reply wire size");
+
+typedef struct WireGetThreadInfoRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint32_t access;
+    char pad_20[4];
+} WireGetThreadInfoRequest;
+_Static_assert(sizeof(WireGetThreadInfoRequest) == 24, "get_thread_info_request wire size");
+
+typedef struct WireGetThreadInfoReply {
+    WineBridgeReplyHeader header;
+    uint32_t pid;
+    uint32_t tid;
+    uint64_t teb;
+    uint64_t entry_point;
+    uint64_t affinity;
+    int32_t exit_code;
+    int32_t priority;
+    int32_t base_priority;
+    int32_t suspend_count;
+    uint32_t flags;
+    uint32_t desc_len;
+} WireGetThreadInfoReply;
+_Static_assert(sizeof(WireGetThreadInfoReply) == 64, "get_thread_info_reply wire size");
+
+typedef struct WireSuspendThreadRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+} WireSuspendThreadRequest;
+_Static_assert(sizeof(WireSuspendThreadRequest) == 16, "suspend_thread_request wire size");
+
+typedef struct WireSuspendThreadReply {
+    WineBridgeReplyHeader header;
+    int32_t count;
+    char pad_12[4];
+} WireSuspendThreadReply;
+_Static_assert(sizeof(WireSuspendThreadReply) == 16, "suspend_thread_reply wire size");
+
+typedef struct WireResumeThreadRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+} WireResumeThreadRequest;
+_Static_assert(sizeof(WireResumeThreadRequest) == 16, "resume_thread_request wire size");
+
+typedef struct WireResumeThreadReply {
+    WineBridgeReplyHeader header;
+    int32_t count;
+    char pad_12[4];
+} WireResumeThreadReply;
+_Static_assert(sizeof(WireResumeThreadReply) == 16, "resume_thread_reply wire size");
+
+typedef struct WireCloseHandleRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+} WireCloseHandleRequest;
+_Static_assert(sizeof(WireCloseHandleRequest) == 16, "close_handle_request wire size");
+
+typedef struct WireCloseHandleReply {
+    WineBridgeReplyHeader header;
+} WireCloseHandleReply;
+
+typedef struct WireOpenProcessRequest {
+    WineBridgeRequestHeader header;
+    uint32_t pid;
+    uint32_t access;
+    uint32_t attributes;
+} WireOpenProcessRequest;
+_Static_assert(sizeof(WireOpenProcessRequest) == 24, "open_process_request wire size");
+
+typedef struct WireOpenProcessReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    char pad_12[4];
+} WireOpenProcessReply;
+_Static_assert(sizeof(WireOpenProcessReply) == 16, "open_process_reply wire size");
+
+typedef struct WireOpenThreadRequest {
+    WineBridgeRequestHeader header;
+    uint32_t tid;
+    uint32_t access;
+    uint32_t attributes;
+} WireOpenThreadRequest;
+_Static_assert(sizeof(WireOpenThreadRequest) == 24, "open_thread_request wire size");
+
+typedef struct WireOpenThreadReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    char pad_12[4];
+} WireOpenThreadReply;
+_Static_assert(sizeof(WireOpenThreadReply) == 16, "open_thread_reply wire size");
+
+typedef struct WireSelectRequest {
+    WineBridgeRequestHeader header;
+    int32_t flags;
+    uint64_t cookie;
+    int64_t timeout;
+    uint32_t size;
+    uint32_t prev_apc;
+} WireSelectRequest;
+_Static_assert(sizeof(WireSelectRequest) == 40, "select_request wire size");
+
+typedef struct WireSelectReply {
+    WineBridgeReplyHeader header;
+    uint32_t apc_handle;
+    int32_t signaled;
+} WireSelectReply;
+_Static_assert(sizeof(WireSelectReply) == 16, "select_reply wire size");
+
+typedef struct WireCreateEventRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+    int32_t manual_reset;
+    int32_t initial_state;
+} WireCreateEventRequest;
+_Static_assert(sizeof(WireCreateEventRequest) == 24, "create_event_request wire size");
+
+typedef struct WireCreateEventReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    char pad_12[4];
+} WireCreateEventReply;
+_Static_assert(sizeof(WireCreateEventReply) == 16, "create_event_reply wire size");
+
+typedef struct WireEventOpRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    int32_t op;
+    char pad_20[4];
+} WireEventOpRequest;
+_Static_assert(sizeof(WireEventOpRequest) == 24, "event_op_request wire size");
+
+typedef struct WireEventOpReply {
+    WineBridgeReplyHeader header;
+    int32_t state;
+    char pad_12[4];
+} WireEventOpReply;
+_Static_assert(sizeof(WireEventOpReply) == 16, "event_op_reply wire size");
+
+typedef struct WireQueryEventRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+} WireQueryEventRequest;
+_Static_assert(sizeof(WireQueryEventRequest) == 16, "query_event_request wire size");
+
+typedef struct WireQueryEventReply {
+    WineBridgeReplyHeader header;
+    int32_t manual_reset;
+    int32_t state;
+} WireQueryEventReply;
+_Static_assert(sizeof(WireQueryEventReply) == 16, "query_event_reply wire size");
+
+typedef struct WireOpenEventRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+    uint32_t attributes;
+    uint32_t rootdir;
+} WireOpenEventRequest;
+_Static_assert(sizeof(WireOpenEventRequest) == 24, "open_event_request wire size");
+
+typedef struct WireOpenEventReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    char pad_12[4];
+} WireOpenEventReply;
+_Static_assert(sizeof(WireOpenEventReply) == 16, "open_event_reply wire size");
+
+typedef struct WireCreateKeyedEventRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+} WireCreateKeyedEventRequest;
+_Static_assert(sizeof(WireCreateKeyedEventRequest) == 16, "create_keyed_event_request wire size");
+
+typedef struct WireCreateKeyedEventReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    char pad_12[4];
+} WireCreateKeyedEventReply;
+_Static_assert(sizeof(WireCreateKeyedEventReply) == 16, "create_keyed_event_reply wire size");
+
+typedef struct WireOpenKeyedEventRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+    uint32_t attributes;
+    uint32_t rootdir;
+} WireOpenKeyedEventRequest;
+_Static_assert(sizeof(WireOpenKeyedEventRequest) == 24, "open_keyed_event_request wire size");
+
+typedef struct WireOpenKeyedEventReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    char pad_12[4];
+} WireOpenKeyedEventReply;
+_Static_assert(sizeof(WireOpenKeyedEventReply) == 16, "open_keyed_event_reply wire size");
+
+typedef struct WireCreateMutexRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+    int32_t owned;
+    char pad_20[4];
+} WireCreateMutexRequest;
+_Static_assert(sizeof(WireCreateMutexRequest) == 24, "create_mutex_request wire size");
+
+typedef struct WireCreateMutexReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    char pad_12[4];
+} WireCreateMutexReply;
+_Static_assert(sizeof(WireCreateMutexReply) == 16, "create_mutex_reply wire size");
+
+typedef struct WireReleaseMutexRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+} WireReleaseMutexRequest;
+_Static_assert(sizeof(WireReleaseMutexRequest) == 16, "release_mutex_request wire size");
+
+typedef struct WireReleaseMutexReply {
+    WineBridgeReplyHeader header;
+    uint32_t prev_count;
+    char pad_12[4];
+} WireReleaseMutexReply;
+_Static_assert(sizeof(WireReleaseMutexReply) == 16, "release_mutex_reply wire size");
+
+typedef struct WireOpenMutexRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+    uint32_t attributes;
+    uint32_t rootdir;
+} WireOpenMutexRequest;
+_Static_assert(sizeof(WireOpenMutexRequest) == 24, "open_mutex_request wire size");
+
+typedef struct WireOpenMutexReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    char pad_12[4];
+} WireOpenMutexReply;
+_Static_assert(sizeof(WireOpenMutexReply) == 16, "open_mutex_reply wire size");
+
+typedef struct WireQueryMutexRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+} WireQueryMutexRequest;
+_Static_assert(sizeof(WireQueryMutexRequest) == 16, "query_mutex_request wire size");
+
+typedef struct WireQueryMutexReply {
+    WineBridgeReplyHeader header;
+    uint32_t count;
+    int32_t owned;
+    int32_t abandoned;
+    char pad_20[4];
+} WireQueryMutexReply;
+_Static_assert(sizeof(WireQueryMutexReply) == 24, "query_mutex_reply wire size");
+
+typedef struct WireCreateSemaphoreRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+    uint32_t initial;
+    uint32_t max;
+} WireCreateSemaphoreRequest;
+_Static_assert(sizeof(WireCreateSemaphoreRequest) == 24, "create_semaphore_request wire size");
+
+typedef struct WireCreateSemaphoreReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    char pad_12[4];
+} WireCreateSemaphoreReply;
+_Static_assert(sizeof(WireCreateSemaphoreReply) == 16, "create_semaphore_reply wire size");
+
+typedef struct WireReleaseSemaphoreRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint32_t count;
+    char pad_20[4];
+} WireReleaseSemaphoreRequest;
+_Static_assert(sizeof(WireReleaseSemaphoreRequest) == 24, "release_semaphore_request wire size");
+
+typedef struct WireReleaseSemaphoreReply {
+    WineBridgeReplyHeader header;
+    uint32_t prev_count;
+    char pad_12[4];
+} WireReleaseSemaphoreReply;
+_Static_assert(sizeof(WireReleaseSemaphoreReply) == 16, "release_semaphore_reply wire size");
+
+typedef struct WireQuerySemaphoreRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+} WireQuerySemaphoreRequest;
+_Static_assert(sizeof(WireQuerySemaphoreRequest) == 16, "query_semaphore_request wire size");
+
+typedef struct WireQuerySemaphoreReply {
+    WineBridgeReplyHeader header;
+    uint32_t current;
+    uint32_t max;
+} WireQuerySemaphoreReply;
+_Static_assert(sizeof(WireQuerySemaphoreReply) == 16, "query_semaphore_reply wire size");
+
+typedef struct WireOpenSemaphoreRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+    uint32_t attributes;
+    uint32_t rootdir;
+} WireOpenSemaphoreRequest;
+_Static_assert(sizeof(WireOpenSemaphoreRequest) == 24, "open_semaphore_request wire size");
+
+typedef struct WireOpenSemaphoreReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    char pad_12[4];
+} WireOpenSemaphoreReply;
+_Static_assert(sizeof(WireOpenSemaphoreReply) == 16, "open_semaphore_reply wire size");
+
+typedef struct WireCreateFileRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+    uint32_t sharing;
+    int32_t create;
+    uint32_t options;
+    uint32_t attrs;
+} WireCreateFileRequest;
+_Static_assert(sizeof(WireCreateFileRequest) == 32, "create_file_request wire size");
+
+typedef struct WireCreateFileReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    char pad_12[4];
+} WireCreateFileReply;
+_Static_assert(sizeof(WireCreateFileReply) == 16, "create_file_reply wire size");
+
+typedef struct WireOpenFileObjectRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+    uint32_t attributes;
+    uint32_t rootdir;
+    uint32_t sharing;
+    uint32_t options;
+    uint64_t async_user;
+} WireOpenFileObjectRequest;
+_Static_assert(sizeof(WireOpenFileObjectRequest) == 40, "open_file_object_request wire size");
+
+typedef struct WireOpenFileObjectReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    uint32_t wait;
+} WireOpenFileObjectReply;
+_Static_assert(sizeof(WireOpenFileObjectReply) == 16, "open_file_object_reply wire size");
+
+typedef struct WireGetHandleFdRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+} WireGetHandleFdRequest;
+_Static_assert(sizeof(WireGetHandleFdRequest) == 16, "get_handle_fd_request wire size");
+
+typedef struct WireGetHandleFdReply {
+    WineBridgeReplyHeader header;
+    int32_t type;
+    int32_t cacheable;
+    uint32_t access;
+    uint32_t options;
+} WireGetHandleFdReply;
+_Static_assert(sizeof(WireGetHandleFdReply) == 24, "get_handle_fd_reply wire size");
+
+typedef struct WireRecvSocketRequest {
+    WineBridgeRequestHeader header;
+    int32_t oob;
+    WireAsyncData async;
+    int32_t force_async;
+    char pad_60[4];
+} WireRecvSocketRequest;
+_Static_assert(sizeof(WireRecvSocketRequest) == 64, "recv_socket_request wire size");
+
+typedef struct WireRecvSocketReply {
+    WineBridgeReplyHeader header;
+    uint32_t wait;
+    uint32_t options;
+    int32_t nonblocking;
+    char pad_20[4];
+} WireRecvSocketReply;
+_Static_assert(sizeof(WireRecvSocketReply) == 24, "recv_socket_reply wire size");
+
+typedef struct WireSendSocketRequest {
+    WineBridgeRequestHeader header;
+    uint32_t flags;
+    WireAsyncData async;
+} WireSendSocketRequest;
+_Static_assert(sizeof(WireSendSocketRequest) == 56, "send_socket_request wire size");
+
+typedef struct WireSendSocketReply {
+    WineBridgeReplyHeader header;
+    uint32_t wait;
+    uint32_t options;
+    int32_t nonblocking;
+    char pad_20[4];
+} WireSendSocketReply;
+_Static_assert(sizeof(WireSendSocketReply) == 24, "send_socket_reply wire size");
+
+typedef struct WireSocketGetEventsRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint32_t event;
+    char pad_20[4];
+} WireSocketGetEventsRequest;
+_Static_assert(sizeof(WireSocketGetEventsRequest) == 24, "socket_get_events_request wire size");
+
+typedef struct WireSocketGetEventsReply {
+    WineBridgeReplyHeader header;
+    uint32_t flags;
+    char pad_12[4];
+} WireSocketGetEventsReply;
+_Static_assert(sizeof(WireSocketGetEventsReply) == 16, "socket_get_events_reply wire size");
+
+typedef struct WireCreateKeyRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+    uint32_t options;
+    char pad_20[4];
+} WireCreateKeyRequest;
+_Static_assert(sizeof(WireCreateKeyRequest) == 24, "create_key_request wire size");
+
+typedef struct WireCreateKeyReply {
+    WineBridgeReplyHeader header;
+    uint32_t hkey;
+    char pad_12[4];
+} WireCreateKeyReply;
+_Static_assert(sizeof(WireCreateKeyReply) == 16, "create_key_reply wire size");
+
+typedef struct WireOpenKeyRequest {
+    WineBridgeRequestHeader header;
+    uint32_t parent;
+    uint32_t access;
+    uint32_t attributes;
+} WireOpenKeyRequest;
+_Static_assert(sizeof(WireOpenKeyRequest) == 24, "open_key_request wire size");
+
+typedef struct WireOpenKeyReply {
+    WineBridgeReplyHeader header;
+    uint32_t hkey;
+    char pad_12[4];
+} WireOpenKeyReply;
+_Static_assert(sizeof(WireOpenKeyReply) == 16, "open_key_reply wire size");
+
+typedef struct WireDeleteKeyRequest {
+    WineBridgeRequestHeader header;
+    uint32_t hkey;
+} WireDeleteKeyRequest;
+_Static_assert(sizeof(WireDeleteKeyRequest) == 16, "delete_key_request wire size");
+
+typedef struct WireDeleteKeyReply {
+    WineBridgeReplyHeader header;
+} WireDeleteKeyReply;
+
+typedef struct WireSetKeyValueRequest {
+    WineBridgeRequestHeader header;
+    uint32_t hkey;
+    int32_t type;
+    uint32_t namelen;
+} WireSetKeyValueRequest;
+_Static_assert(sizeof(WireSetKeyValueRequest) == 24, "set_key_value_request wire size");
+
+typedef struct WireSetKeyValueReply {
+    WineBridgeReplyHeader header;
+} WireSetKeyValueReply;
+
+typedef struct WireGetKeyValueRequest {
+    WineBridgeRequestHeader header;
+    uint32_t hkey;
+} WireGetKeyValueRequest;
+_Static_assert(sizeof(WireGetKeyValueRequest) == 16, "get_key_value_request wire size");
+
+typedef struct WireGetKeyValueReply {
+    WineBridgeReplyHeader header;
+    int32_t type;
+    uint32_t total;
+} WireGetKeyValueReply;
+_Static_assert(sizeof(WireGetKeyValueReply) == 16, "get_key_value_reply wire size");
+
+typedef struct WireDeleteKeyValueRequest {
+    WineBridgeRequestHeader header;
+    uint32_t hkey;
+} WireDeleteKeyValueRequest;
+_Static_assert(sizeof(WireDeleteKeyValueRequest) == 16, "delete_key_value_request wire size");
+
+typedef struct WireDeleteKeyValueReply {
+    WineBridgeReplyHeader header;
+} WireDeleteKeyValueReply;
+
+typedef struct WireCreateTimerRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+    int32_t manual;
+    char pad_20[4];
+} WireCreateTimerRequest;
+_Static_assert(sizeof(WireCreateTimerRequest) == 24, "create_timer_request wire size");
+
+typedef struct WireCreateTimerReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    char pad_12[4];
+} WireCreateTimerReply;
+_Static_assert(sizeof(WireCreateTimerReply) == 16, "create_timer_reply wire size");
+
+typedef struct WireOpenTimerRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+    uint32_t attributes;
+    uint32_t rootdir;
+} WireOpenTimerRequest;
+_Static_assert(sizeof(WireOpenTimerRequest) == 24, "open_timer_request wire size");
+
+typedef struct WireOpenTimerReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    char pad_12[4];
+} WireOpenTimerReply;
+_Static_assert(sizeof(WireOpenTimerReply) == 16, "open_timer_reply wire size");
+
+typedef struct WireSetTimerRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    int64_t expire;
+    uint64_t callback;
+    uint64_t arg;
+    int32_t period;
+    char pad_44[4];
+} WireSetTimerRequest;
+_Static_assert(sizeof(WireSetTimerRequest) == 48, "set_timer_request wire size");
+
+typedef struct WireSetTimerReply {
+    WineBridgeReplyHeader header;
+    int32_t signaled;
+    char pad_12[4];
+} WireSetTimerReply;
+_Static_assert(sizeof(WireSetTimerReply) == 16, "set_timer_reply wire size");
+
+typedef struct WireCancelTimerRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+} WireCancelTimerRequest;
+_Static_assert(sizeof(WireCancelTimerRequest) == 16, "cancel_timer_request wire size");
+
+typedef struct WireCancelTimerReply {
+    WineBridgeReplyHeader header;
+    int32_t signaled;
+    char pad_12[4];
+} WireCancelTimerReply;
+_Static_assert(sizeof(WireCancelTimerReply) == 16, "cancel_timer_reply wire size");
+
+typedef struct WireGetTimerInfoRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+} WireGetTimerInfoRequest;
+_Static_assert(sizeof(WireGetTimerInfoRequest) == 16, "get_timer_info_request wire size");
+
+typedef struct WireGetTimerInfoReply {
+    WineBridgeReplyHeader header;
+    int64_t when;
+    int32_t signaled;
+    char pad_20[4];
+} WireGetTimerInfoReply;
+_Static_assert(sizeof(WireGetTimerInfoReply) == 24, "get_timer_info_reply wire size");
+
+typedef struct WireGetMsgQueueHandleRequest {
+    WineBridgeRequestHeader header;
+    char pad_12[4];
+} WireGetMsgQueueHandleRequest;
+_Static_assert(sizeof(WireGetMsgQueueHandleRequest) == 16, "get_msg_queue_handle_request wire size");
+
+typedef struct WireGetMsgQueueHandleReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    uint32_t idle_event;
+} WireGetMsgQueueHandleReply;
+_Static_assert(sizeof(WireGetMsgQueueHandleReply) == 16, "get_msg_queue_handle_reply wire size");
+
+typedef struct WireSetQueueMaskRequest {
+    WineBridgeRequestHeader header;
+    uint32_t wake_mask;
+    uint32_t changed_mask;
+    int32_t poll_events;
+} WireSetQueueMaskRequest;
+_Static_assert(sizeof(WireSetQueueMaskRequest) == 24, "set_queue_mask_request wire size");
+
+typedef struct WireSetQueueMaskReply {
+    WineBridgeReplyHeader header;
+    uint32_t wake_bits;
+    uint32_t changed_bits;
+} WireSetQueueMaskReply;
+_Static_assert(sizeof(WireSetQueueMaskReply) == 16, "set_queue_mask_reply wire size");
+
+typedef struct WireGetQueueStatusRequest {
+    WineBridgeRequestHeader header;
+    uint32_t clear_bits;
+} WireGetQueueStatusRequest;
+_Static_assert(sizeof(WireGetQueueStatusRequest) == 16, "get_queue_status_request wire size");
+
+typedef struct WireGetQueueStatusReply {
+    WineBridgeReplyHeader header;
+    uint32_t wake_bits;
+    uint32_t changed_bits;
+} WireGetQueueStatusReply;
+_Static_assert(sizeof(WireGetQueueStatusReply) == 16, "get_queue_status_reply wire size");
+
+typedef struct WireSendMessageRequest {
+    WineBridgeRequestHeader header;
+    uint32_t id;
+    int32_t type;
+    int32_t flags;
+    uint32_t win;
+    uint32_t msg;
+    uint64_t wparam;
+    uint64_t lparam;
+    int64_t timeout;
+} WireSendMessageRequest;
+_Static_assert(sizeof(WireSendMessageRequest) == 56, "send_message_request wire size");
+
+typedef struct WireSendMessageReply {
+    WineBridgeReplyHeader header;
+} WireSendMessageReply;
+
+typedef struct WirePostQuitMessageRequest {
+    WineBridgeRequestHeader header;
+    int32_t exit_code;
+} WirePostQuitMessageRequest;
+_Static_assert(sizeof(WirePostQuitMessageRequest) == 16, "post_quit_message_request wire size");
+
+typedef struct WirePostQuitMessageReply {
+    WineBridgeReplyHeader header;
+} WirePostQuitMessageReply;
+
+typedef struct WireGetMessageRequest {
+    WineBridgeRequestHeader header;
+    uint32_t flags;
+    uint32_t get_win;
+    uint32_t get_first;
+    uint32_t get_last;
+    uint32_t hw_id;
+    uint32_t wake_mask;
+    uint32_t changed_mask;
+    uint32_t internal;
+    char pad_44[4];
+} WireGetMessageRequest;
+_Static_assert(sizeof(WireGetMessageRequest) == 48, "get_message_request wire size");
+
+typedef struct WireGetMessageReply {
+    WineBridgeReplyHeader header;
+    uint32_t win;
+    uint32_t msg;
+    uint64_t wparam;
+    uint64_t lparam;
+    int32_t type;
+    int32_t x;
+    int32_t y;
+    uint32_t time;
+    uint32_t total;
+    char pad_52[4];
+} WireGetMessageReply;
+_Static_assert(sizeof(WireGetMessageReply) == 56, "get_message_reply wire size");
+
+typedef struct WireRegisterAsyncRequest {
+    WineBridgeRequestHeader header;
+    int32_t type;
+    WireAsyncData async;
+    int32_t count;
+    char pad_60[4];
+} WireRegisterAsyncRequest;
+_Static_assert(sizeof(WireRegisterAsyncRequest) == 64, "register_async_request wire size");
+
+typedef struct WireRegisterAsyncReply {
+    WineBridgeReplyHeader header;
+} WireRegisterAsyncReply;
+
+typedef struct WireCancelAsyncRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint64_t iosb;
+    int32_t only_thread;
+    char pad_28[4];
+} WireCancelAsyncRequest;
+_Static_assert(sizeof(WireCancelAsyncRequest) == 32, "cancel_async_request wire size");
+
+typedef struct WireCancelAsyncReply {
+    WineBridgeReplyHeader header;
+    uint32_t cancel_handle;
+    char pad_12[4];
+} WireCancelAsyncReply;
+_Static_assert(sizeof(WireCancelAsyncReply) == 16, "cancel_async_reply wire size");
+
+typedef struct WireReadRequest {
+    WineBridgeRequestHeader header;
+    char pad_12[4];
+    WireAsyncData async;
+    uint64_t pos;
+} WireReadRequest;
+_Static_assert(sizeof(WireReadRequest) == 64, "read_request wire size");
+
+typedef struct WireReadReply {
+    WineBridgeReplyHeader header;
+    uint32_t wait;
+    uint32_t options;
+} WireReadReply;
+_Static_assert(sizeof(WireReadReply) == 16, "read_reply wire size");
+
+typedef struct WireWriteRequest {
+    WineBridgeRequestHeader header;
+    char pad_12[4];
+    WireAsyncData async;
+    uint64_t pos;
+} WireWriteRequest;
+_Static_assert(sizeof(WireWriteRequest) == 64, "write_request wire size");
+
+typedef struct WireWriteReply {
+    WineBridgeReplyHeader header;
+    uint32_t wait;
+    uint32_t options;
+    uint32_t size;
+    char pad_20[4];
+} WireWriteReply;
+_Static_assert(sizeof(WireWriteReply) == 24, "write_reply wire size");
+
+typedef struct WireIoctlRequest {
+    WineBridgeRequestHeader header;
+    uint32_t code;
+    WireAsyncData async;
+} WireIoctlRequest;
+_Static_assert(sizeof(WireIoctlRequest) == 56, "ioctl_request wire size");
+
+typedef struct WireIoctlReply {
+    WineBridgeReplyHeader header;
+    uint32_t wait;
+    uint32_t options;
+} WireIoctlReply;
+_Static_assert(sizeof(WireIoctlReply) == 16, "ioctl_reply wire size");
+
+typedef struct WireCreateNamedPipeRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+    uint32_t options;
+    uint32_t sharing;
+    uint32_t disposition;
+    uint32_t maxinstances;
+    uint32_t outsize;
+    uint32_t insize;
+    int64_t timeout;
+    uint32_t flags;
+    char pad_52[4];
+} WireCreateNamedPipeRequest;
+_Static_assert(sizeof(WireCreateNamedPipeRequest) == 56, "create_named_pipe_request wire size");
+
+typedef struct WireCreateNamedPipeReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    int32_t created;
+} WireCreateNamedPipeReply;
+_Static_assert(sizeof(WireCreateNamedPipeReply) == 16, "create_named_pipe_reply wire size");
+
+typedef struct WireSetNamedPipeInfoRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint32_t flags;
+    char pad_20[4];
+} WireSetNamedPipeInfoRequest;
+_Static_assert(sizeof(WireSetNamedPipeInfoRequest) == 24, "set_named_pipe_info_request wire size");
+
+typedef struct WireSetNamedPipeInfoReply {
+    WineBridgeReplyHeader header;
+} WireSetNamedPipeInfoReply;
+
+typedef struct WireCreateWindowRequest {
+    WineBridgeRequestHeader header;
+    uint32_t parent;
+    uint32_t owner;
+    uint32_t atom;
+    uint64_t class_instance;
+    uint64_t instance;
+    uint32_t dpi_context;
+    uint32_t style;
+    uint32_t ex_style;
+    uint32_t ansi;
+    WireRatio dpi;
+    WireRatio raw_dpi;
+} WireCreateWindowRequest;
+_Static_assert(sizeof(WireCreateWindowRequest) == 64, "create_window_request wire size");
+
+typedef struct WireCreateWindowReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    uint32_t parent;
+    uint32_t owner;
+    char pad_20[4];
+    uint64_t class_ptr;
+} WireCreateWindowReply;
+_Static_assert(sizeof(WireCreateWindowReply) == 32, "create_window_reply wire size");
+
+typedef struct WireDestroyWindowRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+} WireDestroyWindowRequest;
+_Static_assert(sizeof(WireDestroyWindowRequest) == 16, "destroy_window_request wire size");
+
+typedef struct WireDestroyWindowReply {
+    WineBridgeReplyHeader header;
+} WireDestroyWindowReply;
+
+typedef struct WireGetWindowTreeRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+} WireGetWindowTreeRequest;
+_Static_assert(sizeof(WireGetWindowTreeRequest) == 16, "get_window_tree_request wire size");
+
+typedef struct WireGetWindowTreeReply {
+    WineBridgeReplyHeader header;
+    uint32_t parent;
+    uint32_t owner;
+    uint32_t next_sibling;
+    uint32_t prev_sibling;
+    uint32_t first_sibling;
+    uint32_t last_sibling;
+    uint32_t first_child;
+    uint32_t last_child;
+} WireGetWindowTreeReply;
+_Static_assert(sizeof(WireGetWindowTreeReply) == 40, "get_window_tree_reply wire size");
+
+typedef struct WireSetWindowPosRequest {
+    WineBridgeRequestHeader header;
+    uint16_t swp_flags;
+    uint16_t paint_flags;
+    uint32_t handle;
+    uint32_t previous;
+    WireRectangle window;
+    WireRectangle client;
+} WireSetWindowPosRequest;
+_Static_assert(sizeof(WireSetWindowPosRequest) == 56, "set_window_pos_request wire size");
+
+typedef struct WireSetWindowPosReply {
+    WineBridgeReplyHeader header;
+    uint32_t new_style;
+    uint32_t new_ex_style;
+    uint32_t surface_win;
+    char pad_20[4];
+} WireSetWindowPosReply;
+_Static_assert(sizeof(WireSetWindowPosReply) == 24, "set_window_pos_reply wire size");
+
+typedef struct WireCreateWinstationRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+    uint32_t flags;
+    char pad_20[4];
+} WireCreateWinstationRequest;
+_Static_assert(sizeof(WireCreateWinstationRequest) == 24, "create_winstation_request wire size");
+
+typedef struct WireCreateWinstationReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    char pad_12[4];
+} WireCreateWinstationReply;
+_Static_assert(sizeof(WireCreateWinstationReply) == 16, "create_winstation_reply wire size");
+
+typedef struct WireOpenWinstationRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+    uint32_t attributes;
+    uint32_t rootdir;
+} WireOpenWinstationRequest;
+_Static_assert(sizeof(WireOpenWinstationRequest) == 24, "open_winstation_request wire size");
+
+typedef struct WireOpenWinstationReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    char pad_12[4];
+} WireOpenWinstationReply;
+_Static_assert(sizeof(WireOpenWinstationReply) == 16, "open_winstation_reply wire size");
+
+typedef struct WireCloseWinstationRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+} WireCloseWinstationRequest;
+_Static_assert(sizeof(WireCloseWinstationRequest) == 16, "close_winstation_request wire size");
+
+typedef struct WireCloseWinstationReply {
+    WineBridgeReplyHeader header;
+} WireCloseWinstationReply;
+
+typedef struct WireGetProcessWinstationRequest {
+    WineBridgeRequestHeader header;
+    char pad_12[4];
+} WireGetProcessWinstationRequest;
+_Static_assert(sizeof(WireGetProcessWinstationRequest) == 16, "get_process_winstation_request wire size");
+
+typedef struct WireGetProcessWinstationReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    char pad_12[4];
+} WireGetProcessWinstationReply;
+_Static_assert(sizeof(WireGetProcessWinstationReply) == 16, "get_process_winstation_reply wire size");
+
+typedef struct WireSetProcessWinstationRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+} WireSetProcessWinstationRequest;
+_Static_assert(sizeof(WireSetProcessWinstationRequest) == 16, "set_process_winstation_request wire size");
+
+typedef struct WireSetProcessWinstationReply {
+    WineBridgeReplyHeader header;
+} WireSetProcessWinstationReply;
+
+typedef struct WireCreateDesktopRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+    uint32_t flags;
+    char pad_20[4];
+} WireCreateDesktopRequest;
+_Static_assert(sizeof(WireCreateDesktopRequest) == 24, "create_desktop_request wire size");
+
+typedef struct WireCreateDesktopReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    char pad_12[4];
+} WireCreateDesktopReply;
+_Static_assert(sizeof(WireCreateDesktopReply) == 16, "create_desktop_reply wire size");
+
+typedef struct WireOpenDesktopRequest {
+    WineBridgeRequestHeader header;
+    uint32_t winsta;
+    uint32_t flags;
+    uint32_t access;
+    uint32_t attributes;
+    char pad_28[4];
+} WireOpenDesktopRequest;
+_Static_assert(sizeof(WireOpenDesktopRequest) == 32, "open_desktop_request wire size");
+
+typedef struct WireOpenDesktopReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    char pad_12[4];
+} WireOpenDesktopReply;
+_Static_assert(sizeof(WireOpenDesktopReply) == 16, "open_desktop_reply wire size");
+
+typedef struct WireCloseDesktopRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+} WireCloseDesktopRequest;
+_Static_assert(sizeof(WireCloseDesktopRequest) == 16, "close_desktop_request wire size");
+
+typedef struct WireCloseDesktopReply {
+    WineBridgeReplyHeader header;
+} WireCloseDesktopReply;
+
+typedef struct WireGetThreadDesktopRequest {
+    WineBridgeRequestHeader header;
+    uint32_t tid;
+} WireGetThreadDesktopRequest;
+_Static_assert(sizeof(WireGetThreadDesktopRequest) == 16, "get_thread_desktop_request wire size");
+
+typedef struct WireGetThreadDesktopReply {
+    WineBridgeReplyHeader header;
+    WireObjLocator locator;
+    uint32_t handle;
+    char pad_28[4];
+} WireGetThreadDesktopReply;
+_Static_assert(sizeof(WireGetThreadDesktopReply) == 32, "get_thread_desktop_reply wire size");
+
+typedef struct WireSetThreadDesktopRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+} WireSetThreadDesktopRequest;
+_Static_assert(sizeof(WireSetThreadDesktopRequest) == 16, "set_thread_desktop_request wire size");
+
+typedef struct WireSetThreadDesktopReply {
+    WineBridgeReplyHeader header;
+    WireObjLocator locator;
+} WireSetThreadDesktopReply;
+_Static_assert(sizeof(WireSetThreadDesktopReply) == 24, "set_thread_desktop_reply wire size");
+
+typedef struct WireOpenClipboardRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+} WireOpenClipboardRequest;
+_Static_assert(sizeof(WireOpenClipboardRequest) == 16, "open_clipboard_request wire size");
+
+typedef struct WireOpenClipboardReply {
+    WineBridgeReplyHeader header;
+    uint32_t owner;
+    char pad_12[4];
+} WireOpenClipboardReply;
+_Static_assert(sizeof(WireOpenClipboardReply) == 16, "open_clipboard_reply wire size");
+
+typedef struct WireCloseClipboardRequest {
+    WineBridgeRequestHeader header;
+    char pad_12[4];
+} WireCloseClipboardRequest;
+_Static_assert(sizeof(WireCloseClipboardRequest) == 16, "close_clipboard_request wire size");
+
+typedef struct WireCloseClipboardReply {
+    WineBridgeReplyHeader header;
+    uint32_t viewer;
+    uint32_t owner;
+} WireCloseClipboardReply;
+_Static_assert(sizeof(WireCloseClipboardReply) == 16, "close_clipboard_reply wire size");
+
+typedef struct WireEmptyClipboardRequest {
+    WineBridgeRequestHeader header;
+    char pad_12[4];
+} WireEmptyClipboardRequest;
+_Static_assert(sizeof(WireEmptyClipboardRequest) == 16, "empty_clipboard_request wire size");
+
+typedef struct WireEmptyClipboardReply {
+    WineBridgeReplyHeader header;
+} WireEmptyClipboardReply;
+
+typedef struct WireSetClipboardDataRequest {
+    WineBridgeRequestHeader header;
+    uint32_t format;
+    uint32_t lcid;
+    char pad_20[4];
+} WireSetClipboardDataRequest;
+_Static_assert(sizeof(WireSetClipboardDataRequest) == 24, "set_clipboard_data_request wire size");
+
+typedef struct WireSetClipboardDataReply {
+    WineBridgeReplyHeader header;
+    uint32_t seqno;
+    char pad_12[4];
+} WireSetClipboardDataReply;
+_Static_assert(sizeof(WireSetClipboardDataReply) == 16, "set_clipboard_data_reply wire size");
+
+typedef struct WireGetClipboardDataRequest {
+    WineBridgeRequestHeader header;
+    uint32_t format;
+    int32_t render;
+    int32_t cached;
+    uint32_t seqno;
+    char pad_28[4];
+} WireGetClipboardDataRequest;
+_Static_assert(sizeof(WireGetClipboardDataRequest) == 32, "get_clipboard_data_request wire size");
+
+typedef struct WireGetClipboardDataReply {
+    WineBridgeReplyHeader header;
+    uint32_t from;
+    uint32_t owner;
+    uint32_t seqno;
+    uint32_t total;
+} WireGetClipboardDataReply;
+_Static_assert(sizeof(WireGetClipboardDataReply) == 24, "get_clipboard_data_reply wire size");
+
+typedef struct WireCreateCompletionRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+    uint32_t concurrent;
+    char pad_20[4];
+} WireCreateCompletionRequest;
+_Static_assert(sizeof(WireCreateCompletionRequest) == 24, "create_completion_request wire size");
+
+typedef struct WireCreateCompletionReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    char pad_12[4];
+} WireCreateCompletionReply;
+_Static_assert(sizeof(WireCreateCompletionReply) == 16, "create_completion_reply wire size");
+
+typedef struct WireAddCompletionRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint64_t ckey;
+    uint64_t cvalue;
+    uint64_t information;
+    uint32_t reserve_handle;
+    uint32_t status;
+} WireAddCompletionRequest;
+_Static_assert(sizeof(WireAddCompletionRequest) == 48, "add_completion_request wire size");
+
+typedef struct WireAddCompletionReply {
+    WineBridgeReplyHeader header;
+} WireAddCompletionReply;
+
+typedef struct WireRemoveCompletionRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    int32_t alertable;
+    char pad_20[4];
+} WireRemoveCompletionRequest;
+_Static_assert(sizeof(WireRemoveCompletionRequest) == 24, "remove_completion_request wire size");
+
+typedef struct WireRemoveCompletionReply {
+    WineBridgeReplyHeader header;
+    uint64_t ckey;
+    uint64_t cvalue;
+    uint64_t information;
+    uint32_t status;
+    uint32_t wait_handle;
+} WireRemoveCompletionReply;
+_Static_assert(sizeof(WireRemoveCompletionReply) == 40, "remove_completion_reply wire size");
+
+typedef struct WireQueryCompletionRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+} WireQueryCompletionRequest;
+_Static_assert(sizeof(WireQueryCompletionRequest) == 16, "query_completion_request wire size");
+
+typedef struct WireQueryCompletionReply {
+    WineBridgeReplyHeader header;
+    uint32_t depth;
+    char pad_12[4];
+} WireQueryCompletionReply;
+_Static_assert(sizeof(WireQueryCompletionReply) == 16, "query_completion_reply wire size");
+
+typedef struct WireSetCompletionInfoRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint64_t ckey;
+    uint32_t chandle;
+    char pad_28[4];
+} WireSetCompletionInfoRequest;
+_Static_assert(sizeof(WireSetCompletionInfoRequest) == 32, "set_completion_info_request wire size");
+
+typedef struct WireSetCompletionInfoReply {
+    WineBridgeReplyHeader header;
+} WireSetCompletionInfoReply;
+
+typedef struct WireAddFdCompletionRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint64_t cvalue;
+    uint64_t information;
+    uint32_t status;
+    int32_t async;
+} WireAddFdCompletionRequest;
+_Static_assert(sizeof(WireAddFdCompletionRequest) == 40, "add_fd_completion_request wire size");
+
+typedef struct WireAddFdCompletionReply {
+    WineBridgeReplyHeader header;
+} WireAddFdCompletionReply;
+
+typedef struct WireSetFdCompletionModeRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint32_t flags;
+    char pad_20[4];
+} WireSetFdCompletionModeRequest;
+_Static_assert(sizeof(WireSetFdCompletionModeRequest) == 24, "set_fd_completion_mode_request wire size");
+
+typedef struct WireSetFdCompletionModeReply {
+    WineBridgeReplyHeader header;
+} WireSetFdCompletionModeReply;
+
+typedef struct WireQueryDirectoryFileRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint32_t restart_scan;
+    char pad_20[4];
+} WireQueryDirectoryFileRequest;
+_Static_assert(sizeof(WireQueryDirectoryFileRequest) == 24, "query_directory_file_request wire size");
+
+typedef struct WireQueryDirectoryFileReply {
+    WineBridgeReplyHeader header;
+    uint32_t total_len;
+    char pad_12[4];
+} WireQueryDirectoryFileReply;
+_Static_assert(sizeof(WireQueryDirectoryFileReply) == 16, "query_directory_file_reply wire size");
+
+typedef union WireFixedRequest {
+    WireNewThreadRequest new_thread;
+    WireTerminateProcessRequest terminate_process;
+    WireTerminateThreadRequest terminate_thread;
+    WireGetProcessInfoRequest get_process_info;
+    WireGetThreadInfoRequest get_thread_info;
+    WireSuspendThreadRequest suspend_thread;
+    WireResumeThreadRequest resume_thread;
+    WireCloseHandleRequest close_handle;
+    WireOpenProcessRequest open_process;
+    WireOpenThreadRequest open_thread;
+    WireSelectRequest select;
+    WireCreateEventRequest create_event;
+    WireEventOpRequest event_op;
+    WireQueryEventRequest query_event;
+    WireOpenEventRequest open_event;
+    WireCreateKeyedEventRequest create_keyed_event;
+    WireOpenKeyedEventRequest open_keyed_event;
+    WireCreateMutexRequest create_mutex;
+    WireReleaseMutexRequest release_mutex;
+    WireOpenMutexRequest open_mutex;
+    WireQueryMutexRequest query_mutex;
+    WireCreateSemaphoreRequest create_semaphore;
+    WireReleaseSemaphoreRequest release_semaphore;
+    WireQuerySemaphoreRequest query_semaphore;
+    WireOpenSemaphoreRequest open_semaphore;
+    WireCreateKeyRequest create_key;
+    WireOpenKeyRequest open_key;
+    WireDeleteKeyRequest delete_key;
+    WireSetKeyValueRequest set_key_value;
+    WireGetKeyValueRequest get_key_value;
+    WireDeleteKeyValueRequest delete_key_value;
+    WireCreateTimerRequest create_timer;
+    WireOpenTimerRequest open_timer;
+    WireSetTimerRequest set_timer;
+    WireCancelTimerRequest cancel_timer;
+    WireGetTimerInfoRequest get_timer_info;
+    WireCreateFileRequest create_file;
+    WireOpenFileObjectRequest open_file_object;
+    WireGetHandleFdRequest get_handle_fd;
+    WireRecvSocketRequest recv_socket;
+    WireSendSocketRequest send_socket;
+    WireSocketGetEventsRequest socket_get_events;
+    WireRegisterAsyncRequest register_async;
+    WireCancelAsyncRequest cancel_async;
+    WireReadRequest read;
+    WireWriteRequest write;
+    WireIoctlRequest ioctl;
+    WireCreateNamedPipeRequest create_named_pipe;
+    WireSetNamedPipeInfoRequest set_named_pipe_info;
+    WireCreateCompletionRequest create_completion;
+    WireAddCompletionRequest add_completion;
+    WireRemoveCompletionRequest remove_completion;
+    WireQueryCompletionRequest query_completion;
+    WireSetCompletionInfoRequest set_completion_info;
+    WireAddFdCompletionRequest add_fd_completion;
+    WireSetFdCompletionModeRequest set_fd_completion_mode;
+    WireQueryDirectoryFileRequest query_directory_file;
+    WireGetMsgQueueHandleRequest get_msg_queue_handle;
+    WireSetQueueMaskRequest set_queue_mask;
+    WireGetQueueStatusRequest get_queue_status;
+    WireSendMessageRequest send_message;
+    WireGetMessageRequest get_message;
+    WirePostQuitMessageRequest post_quit_message;
+    WireCreateWindowRequest create_window;
+    WireDestroyWindowRequest destroy_window;
+    WireGetWindowTreeRequest get_window_tree;
+    WireSetWindowPosRequest set_window_pos;
+    WireCreateWinstationRequest create_winstation;
+    WireOpenWinstationRequest open_winstation;
+    WireCloseWinstationRequest close_winstation;
+    WireGetProcessWinstationRequest get_process_winstation;
+    WireSetProcessWinstationRequest set_process_winstation;
+    WireCreateDesktopRequest create_desktop;
+    WireOpenDesktopRequest open_desktop;
+    WireCloseDesktopRequest close_desktop;
+    WireGetThreadDesktopRequest get_thread_desktop;
+    WireSetThreadDesktopRequest set_thread_desktop;
+    WireOpenClipboardRequest open_clipboard;
+    WireCloseClipboardRequest close_clipboard;
+    WireEmptyClipboardRequest empty_clipboard;
+    WireSetClipboardDataRequest set_clipboard_data;
+    WireGetClipboardDataRequest get_clipboard_data;
+} WireFixedRequest;
+
+typedef union WireFixedReply {
+    WireNewThreadReply new_thread;
+    WireTerminateProcessReply terminate_process;
+    WireTerminateThreadReply terminate_thread;
+    WireGetProcessInfoReply get_process_info;
+    WireGetThreadInfoReply get_thread_info;
+    WireSuspendThreadReply suspend_thread;
+    WireResumeThreadReply resume_thread;
+    WireCloseHandleReply close_handle;
+    WireOpenProcessReply open_process;
+    WireOpenThreadReply open_thread;
+    WireSelectReply select;
+    WireCreateEventReply create_event;
+    WireEventOpReply event_op;
+    WireQueryEventReply query_event;
+    WireOpenEventReply open_event;
+    WireCreateKeyedEventReply create_keyed_event;
+    WireOpenKeyedEventReply open_keyed_event;
+    WireCreateMutexReply create_mutex;
+    WireReleaseMutexReply release_mutex;
+    WireOpenMutexReply open_mutex;
+    WireQueryMutexReply query_mutex;
+    WireCreateSemaphoreReply create_semaphore;
+    WireReleaseSemaphoreReply release_semaphore;
+    WireQuerySemaphoreReply query_semaphore;
+    WireOpenSemaphoreReply open_semaphore;
+    WireCreateKeyReply create_key;
+    WireOpenKeyReply open_key;
+    WireDeleteKeyReply delete_key;
+    WireSetKeyValueReply set_key_value;
+    WireGetKeyValueReply get_key_value;
+    WireDeleteKeyValueReply delete_key_value;
+    WireCreateTimerReply create_timer;
+    WireOpenTimerReply open_timer;
+    WireSetTimerReply set_timer;
+    WireCancelTimerReply cancel_timer;
+    WireGetTimerInfoReply get_timer_info;
+    WireCreateFileReply create_file;
+    WireOpenFileObjectReply open_file_object;
+    WireGetHandleFdReply get_handle_fd;
+    WireRecvSocketReply recv_socket;
+    WireSendSocketReply send_socket;
+    WireSocketGetEventsReply socket_get_events;
+    WireRegisterAsyncReply register_async;
+    WireCancelAsyncReply cancel_async;
+    WireReadReply read;
+    WireWriteReply write;
+    WireIoctlReply ioctl;
+    WireCreateNamedPipeReply create_named_pipe;
+    WireSetNamedPipeInfoReply set_named_pipe_info;
+    WireCreateCompletionReply create_completion;
+    WireAddCompletionReply add_completion;
+    WireRemoveCompletionReply remove_completion;
+    WireQueryCompletionReply query_completion;
+    WireSetCompletionInfoReply set_completion_info;
+    WireAddFdCompletionReply add_fd_completion;
+    WireSetFdCompletionModeReply set_fd_completion_mode;
+    WireQueryDirectoryFileReply query_directory_file;
+    WireGetMsgQueueHandleReply get_msg_queue_handle;
+    WireSetQueueMaskReply set_queue_mask;
+    WireGetQueueStatusReply get_queue_status;
+    WireSendMessageReply send_message;
+    WireGetMessageReply get_message;
+    WirePostQuitMessageReply post_quit_message;
+    WireCreateWindowReply create_window;
+    WireDestroyWindowReply destroy_window;
+    WireGetWindowTreeReply get_window_tree;
+    WireSetWindowPosReply set_window_pos;
+    WireCreateWinstationReply create_winstation;
+    WireOpenWinstationReply open_winstation;
+    WireCloseWinstationReply close_winstation;
+    WireGetProcessWinstationReply get_process_winstation;
+    WireSetProcessWinstationReply set_process_winstation;
+    WireCreateDesktopReply create_desktop;
+    WireOpenDesktopReply open_desktop;
+    WireCloseDesktopReply close_desktop;
+    WireGetThreadDesktopReply get_thread_desktop;
+    WireSetThreadDesktopReply set_thread_desktop;
+    WireOpenClipboardReply open_clipboard;
+    WireCloseClipboardReply close_clipboard;
+    WireEmptyClipboardReply empty_clipboard;
+    WireSetClipboardDataReply set_clipboard_data;
+    WireGetClipboardDataReply get_clipboard_data;
+} WireFixedReply;
+
+#endif
