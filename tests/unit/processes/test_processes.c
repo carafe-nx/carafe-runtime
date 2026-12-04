@@ -159,6 +159,8 @@ static SynchronizationWaitReason wait_now(const Fixture *fixture, ServerObject *
 
 static void test_active_teb(const Fixture *fixture)
 {
+    CHECK(processes_guest_memory_pid(fixture->root_identity) == 0);
+    CHECK(processes_guest_memory_pid(NULL) == 0);
     GuestClientId active = {.process_id = fixture->root.id + 4, .thread_id = fixture->root_thread.id};
     CHECK(processes_current_process_id(&active, fixture->root.id) == active.process_id);
     CHECK(processes_current_process_id(NULL, fixture->root.id) == fixture->root.id);
@@ -256,11 +258,31 @@ static void test_inheritance_and_rollback(const Fixture *fixture)
     GuestMemoryContext *memory;
     OK(memory_context_get(fixture->runtime, identity, &memory));
     CHECK(memory_context_id(memory) == record.memory_context_id);
+    CHECK(processes_guest_memory_pid(identity) == child.id);
+    MemoryAllocationRequest allocation = {
+        .size = 2 * MEMORY_PAGE_SIZE,
+        .protection = MEMORY_PROTECTION_NONE
+    };
+    MemoryView view;
+    OK(memory_allocate(memory, &allocation, &view));
+    uint64_t committed_page = view.address + MEMORY_PAGE_SIZE;
+    CHECK(memory_commit_subrange(fixture->runtime, 0, committed_page, MEMORY_PAGE_SIZE,
+                                 MEMORY_PROTECTION_READ) == RUNTIME_STATUS_NOT_FOUND);
+    OK(memory_commit_subrange(fixture->runtime, child.id, committed_page, MEMORY_PAGE_SIZE,
+                              MEMORY_PROTECTION_READ | MEMORY_PROTECTION_WRITE));
+    volatile int *value = (volatile int *)(uintptr_t)committed_page;
+    *value = 42;
+    OK(memory_protect_subrange(fixture->runtime, child.id, committed_page, MEMORY_PAGE_SIZE,
+                               MEMORY_PROTECTION_READ, NULL));
+    CHECK(*value == 42);
+    OK(memory_release_subrange(fixture->runtime, child.id, view.address, MEMORY_PAGE_SIZE));
     CHECK(wait_now(fixture, process_reference) == SYNCHRONIZATION_TIMED_OUT);
     const uint32_t failure_code = UINT32_C(0xc0000001);
     OK(processes_guest_process_destroy_failed(fixture->runtime, child.id, failure_code));
     CHECK(wait_now(fixture, process_reference) == SYNCHRONIZATION_SIGNALED);
     CHECK(memory_context_get(fixture->runtime, identity, &memory) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(memory_release_subrange(fixture->runtime, child.id, committed_page, MEMORY_PAGE_SIZE) ==
+          RUNTIME_STATUS_NOT_FOUND);
     record = query_process(fixture, child.handle);
     CHECK(record.phase == GUEST_PROCESS_EXITED && record.exit_code == failure_code && record.memory_context_id == 0);
     bool exiting;

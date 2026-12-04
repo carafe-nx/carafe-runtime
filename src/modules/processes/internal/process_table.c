@@ -160,6 +160,11 @@ uint32_t processes_guest_process_id(const GuestProcess *process)
     return process ? process->record.process_id : 0;
 }
 
+uint32_t processes_guest_memory_pid(const GuestProcess *process)
+{
+    return process && process->record.parent_process_id ? process->record.process_id : 0;
+}
+
 GuestProcess *processes_find_process_locked(const ProcessesDomain *domain, uint32_t process_id)
 {
     for (GuestProcess *process = domain->processes; process; process = process->next) {
@@ -337,7 +342,8 @@ static RuntimeStatus prepare_process_locked(ProcessesDomain *domain, uint32_t pa
     }
     GuestMemoryContext *memory = NULL;
     if (parent) {
-        status = memory_context_create(domain->runtime, process, process->record.wow64_address_limit, &memory);
+        status = memory_context_create_for_pid(domain->runtime, process, process->record.process_id,
+                                               process->record.wow64_address_limit, &memory);
     }
     if (status == RUNTIME_STATUS_OK) {
         process->record.memory_context_id = memory ? memory_context_id(memory) : 0;

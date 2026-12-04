@@ -140,6 +140,9 @@ uint32_t processes_current_process_id(const GuestClientId *active_teb, uint32_t 
 /* Returns the immutable PID of a borrowed core process identity, or zero for NULL. */
 uint32_t processes_guest_process_id(const GuestProcess *process);
 
+/* Returns the PID that selects the guest's memory context, or zero for the root or NULL. */
+uint32_t processes_guest_memory_pid(const GuestProcess *process);
+
 /* A zero parent_id selects the root, registering it if none exists. Children
  * own a memory context and the returned handle belongs to the root or parent.
  * The root and shared WoW64 engine use memory context zero.
