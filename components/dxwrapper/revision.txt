@@ -1,0 +1,2 @@
+url=https://github.com/elishacloud/dxwrapper.git
+revision=d77702d55f1725eeae15a6466091db4b998d89b4
