@@ -1,0 +1,56 @@
+# Development & Building
+
+## Build environment
+
+All Switch runtime artifacts build inside Linux Docker containers (`docker/`).
+- Keep build trees (`build/`) in a **named Linux Docker volume** rather than a Windows NTFS
+  bind-mount to avoid 5-15x I/O slowdown on Windows hosts.
+- Use content-hash stamp files for `components/` (`fex`, `dxvk`, `dxwrapper`, `wine_pe`) so
+  unchanged upstream components are not reconfigured or rebuilt on incremental runs.
+
+## Build flags
+
+Optional Carafe extensions are disabled by default for minimal standalone builds and enabled
+explicitly for Carafe releases:
+
+| CMake option | Default | Purpose |
+|---|---|---|
+| `CARAFE_ENABLE_LOADER` | `OFF` | Build `loader/` (`exefs/main`, `main.npdm`) |
+| `CARAFE_ENABLE_CONFIG` | `OFF` | Enable `carafe.json` runtime configuration |
+| `CARAFE_ENABLE_OVERLAY` | `OFF` | Enable `romfs`/`sdmc`/saves filesystem overlay |
+| `CARAFE_ENABLE_ORCHESTRATOR` | `OFF` | Enable 4-core Cortex-A57 thread placement |
+| `CARAFE_ENABLE_DXWRAPPER` | `OFF` | Bundle `dxwrapper` for DirectDraw / D3D1-7 |
+| `CARAFE_ENABLE_MONO` | `OFF` | Stage Wine Mono for `.NET` games |
+| `CARAFE_EXTERNAL_MODULES_DIR` | `""` | Directory of external modules to auto-link |
+| `CARAFE_EXTRA_PATCHES_DIR` | `""` | Extra component patches applied after built-in ones |
+
+## Output artifacts
+
+The build preserves full compatibility with `carafe` and `carafe-lab`:
+
+- `out/layout/` — ready-to-pack NSP runtime tree:
+  - `exefs/` (`main`, `main.npdm`)
+  - `romfs/` (`wine-nx-runtime.nro`, system DLLs, DXVK, dxwrapper, fonts, loading assets)
+  - `control/`, `logo/` (default Switch icon and logo)
+  - `mono/` (optional Wine Mono archive)
+- `out/symbols/` — `wine-nx-runtime.elf` with debug symbols (never packed into NSP; used on PC
+  and in `Carafe Lab` to symbolize crash addresses).
+- `out/carafe-runtime.bin` — packed runtime archive consumed by the desktop `carafe` app.
+
+## Testing strategy
+
+1. **Host unit tests (`tests/unit/`):** compile core and individual C modules natively on Linux
+   (fast feedback in seconds; no emulator required).
+2. **Boundary check:** verify no module includes another module's `internal/` headers and no
+   added `.c` lines contain inline comments.
+3. **Runtime tests in `Carafe Lab`:** run Win32 integration tests (`overlapped_pipe_test`,
+   `guest_process_windows_test`) and `Carafe Probe` (x86 & x64) against the built `layout/`
+   before merging changes.
+
+## Migration discipline (from `autorun`)
+
+When moving code out of `autorun` into `carafe-runtime`:
+1. Move behavior **1-to-1 first** into the target module and verify zero regressions in
+   `Carafe Lab` and `Carafe Probe`.
+2. Optimize or rewrite a module's internals only in a separate, focused step after its
+   boundaries and tests are in place.

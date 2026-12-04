@@ -1,0 +1,15 @@
+build/
+out/
+.cache/
+.vscode/
+.idea/
+*.o
+*.a
+*.so
+*.elf
+*.nro
+*.nsp
+*.bin
+*.stamp
+.DS_Store
+Thumbs.db
