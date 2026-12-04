@@ -1,0 +1,5 @@
+add_executable(test_translation test_translation.c)
+target_link_libraries(test_translation PRIVATE
+    carafe_core carafe_module_translation carafe_module_memory carafe_module_logging
+)
+add_test(NAME carafe_translation COMMAND test_translation)
