@@ -1,0 +1,752 @@
+#include <string.h>
+
+#include "registry_internal.h"
+
+static const uint16_t root_prefix[] = {'\\', 'R', 'e', 'g', 'i', 's', 't', 'r', 'y'};
+static const uint16_t link_value_name[] = {'S', 'y', 'm', 'b', 'o', 'l', 'i', 'c', 'L', 'i', 'n', 'k', 'V', 'a', 'l', 'u', 'e'};
+
+static RegistryWide node_name(const RegistryNode *node)
+{
+    return (RegistryWide){node->name, node->name_size};
+}
+
+static RegistryWide value_name(const RegistryValue *value)
+{
+    return (RegistryWide){value->name, value->name_size};
+}
+
+static void skip_separators(RegistryWide *path)
+{
+    while (path->size && *path->data == '\\') {
+        ++path->data;
+        --path->size;
+    }
+}
+
+static RegistryWide take_component(RegistryWide *path)
+{
+    RegistryWide component = {path->data, 0};
+    while (component.size < path->size && path->data[component.size] != '\\') {
+        ++component.size;
+    }
+    path->data += component.size;
+    path->size -= component.size;
+    skip_separators(path);
+    return component;
+}
+
+static size_t child_position(const RegistryNode *parent, RegistryWide name)
+{
+    size_t first = 0;
+    size_t end = parent->child_count;
+    while (first < end) {
+        size_t middle = first + (end - first) / 2;
+        if (registry_compare_names(node_name(parent->children[middle]), name) < 0) {
+            first = middle + 1;
+        } else {
+            end = middle;
+        }
+    }
+    return first;
+}
+
+static RegistryNode *find_child(const RegistryNode *parent, RegistryWide name)
+{
+    size_t position = child_position(parent, name);
+    RegistryNode *node = position < parent->child_count ? parent->children[position] : NULL;
+    return node && registry_compare_names(node_name(node), name) == 0 ? node : NULL;
+}
+
+static size_t value_position(const RegistryNode *node, RegistryWide name)
+{
+    size_t first = 0;
+    size_t end = node->value_count;
+    while (first < end) {
+        size_t middle = first + (end - first) / 2;
+        if (registry_compare_names(value_name(node->values[middle]), name) < 0) {
+            first = middle + 1;
+        } else {
+            end = middle;
+        }
+    }
+    return first;
+}
+
+static RegistryValue *find_value(const RegistryNode *node, RegistryWide name)
+{
+    size_t position = value_position(node, name);
+    RegistryValue *value = position < node->value_count ? node->values[position] : NULL;
+    return value && registry_compare_names(value_name(value), name) == 0 ? value : NULL;
+}
+
+static RuntimeStatus reserve_entry(void *entries, size_t count, size_t *capacity, size_t width, void **grown)
+{
+    if (count < *capacity) {
+        *grown = entries;
+        return RUNTIME_STATUS_OK;
+    }
+    size_t limit = SIZE_MAX / width;
+    if (*capacity == limit) {
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    }
+    size_t next = *capacity ? *capacity : 1;
+    if (next > limit - *capacity) {
+        next = limit - *capacity;
+    }
+    next += *capacity;
+    *grown = realloc(entries, next * width);
+    if (!*grown) {
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    }
+    *capacity = next;
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus grow_slots(RegistryStore *store)
+{
+    if (store->slot_count < store->slot_capacity) {
+        return RUNTIME_STATUS_OK;
+    }
+    size_t max_capacity = SIZE_MAX / sizeof(*store->slots);
+    if (max_capacity > UINT32_MAX) {
+        max_capacity = UINT32_MAX;
+    }
+    if (store->slot_capacity == max_capacity) {
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    }
+    enum { INITIAL_SLOT_CAPACITY = 64 };
+    size_t capacity = store->slot_capacity ? store->slot_capacity : INITIAL_SLOT_CAPACITY;
+    size_t additional = max_capacity - store->slot_capacity;
+    capacity = store->slot_capacity + (capacity < additional ? capacity : additional);
+    RegistrySlot *slots = realloc(store->slots, capacity * sizeof(*slots));
+    if (!slots) {
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    }
+    store->slots = slots;
+    store->slot_capacity = capacity;
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus register_node(RegistryStore *store, RegistryNode *node)
+{
+    if (store->generation == UINT32_MAX) {
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    }
+    uint32_t slot = store->free_slot;
+    if (slot) {
+        store->free_slot = store->slots[slot - 1].next_free;
+    } else {
+        RuntimeStatus status = grow_slots(store);
+        if (status != RUNTIME_STATUS_OK) {
+            return status;
+        }
+        slot = ++store->slot_count;
+    }
+    store->slots[slot - 1].node = node;
+    node->id = ((uint64_t)++store->generation << 32) | slot;
+    return RUNTIME_STATUS_OK;
+}
+
+RegistryNode *registry_get_node(RegistryStore *store, RegistryKey key)
+{
+    uint32_t slot = (uint32_t)key;
+    if (!slot || slot > store->slot_count) {
+        return NULL;
+    }
+    RegistryNode *node = store->slots[slot - 1].node;
+    return node && node->id == key ? node : NULL;
+}
+
+RuntimeStatus registry_allocate_node(RegistryStore *store, RegistryNode *parent, RegistryWide name,
+                                     uint32_t flags, RegistryNode **out_node)
+{
+    if (name.size > REGISTRY_MAX_KEY_UNITS || (parent && parent->depth >= REGISTRY_MAX_DEPTH)) {
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    }
+    RegistryNode *node = calloc(1, sizeof(*node) + name.size * sizeof(*node->name));
+    if (!node) {
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    }
+    RuntimeStatus status = register_node(store, node);
+    if (status != RUNTIME_STATUS_OK) {
+        free(node);
+        return status;
+    }
+    node->parent = parent;
+    node->depth = parent ? parent->depth + 1 : 0;
+    node->flags = flags;
+    node->name_size = name.size;
+    if (name.size) {
+        memcpy(node->name, name.data, name.size * sizeof(*node->name));
+    }
+    *out_node = node;
+    return RUNTIME_STATUS_OK;
+}
+
+static void free_value(RegistryValue *value)
+{
+    free(value->data);
+    free(value);
+}
+
+void registry_free_node(RegistryStore *store, RegistryNode *node)
+{
+    for (size_t index = 0; index < node->child_count; ++index) {
+        registry_free_node(store, node->children[index]);
+    }
+    for (size_t index = 0; index < node->value_count; ++index) {
+        free_value(node->values[index]);
+    }
+    free(node->children);
+    free(node->values);
+    uint32_t slot = (uint32_t)node->id;
+    store->slots[slot - 1] = (RegistrySlot){.next_free = store->free_slot};
+    store->free_slot = slot;
+    free(node->class_name);
+    free(node->hive_name);
+    free(node);
+}
+
+RuntimeStatus registry_insert_node(RegistryNode *node)
+{
+    RegistryNode *parent = node->parent;
+    size_t position = child_position(parent, node_name(node));
+    void *grown;
+    RuntimeStatus status = reserve_entry(parent->children, parent->child_count, &parent->child_capacity,
+                                         sizeof(*parent->children), &grown);
+    if (status != RUNTIME_STATUS_OK) {
+        return status;
+    }
+    parent->children = grown;
+    memmove(parent->children + position + 1, parent->children + position,
+            (parent->child_count - position) * sizeof(*parent->children));
+    parent->children[position] = node;
+    ++parent->child_count;
+    return RUNTIME_STATUS_OK;
+}
+
+void registry_remove_node(RegistryStore *store, RegistryNode *node)
+{
+    RegistryNode *parent = node->parent;
+    size_t position = child_position(parent, node_name(node));
+    --parent->child_count;
+    memmove(parent->children + position, parent->children + position + 1,
+            (parent->child_count - position) * sizeof(*parent->children));
+    registry_free_node(store, node);
+}
+
+static RuntimeStatus create_child(RegistryStore *store, RegistryNode *parent, RegistryWide name, uint32_t flags,
+                                   RegistryNode **child)
+{
+    RuntimeStatus status = registry_allocate_node(store, parent, name, flags, child);
+    if (status == RUNTIME_STATUS_OK) {
+        status = registry_insert_node(*child);
+        if (status != RUNTIME_STATUS_OK) {
+            registry_free_node(store, *child);
+        }
+    }
+    return status;
+}
+
+RuntimeStatus registry_make_path(RegistryStore *store, RegistryNode *parent, RegistryWide path,
+                                 uint32_t leaf_flags, RegistryNode **out_node)
+{
+    RegistryNode *first_created = NULL;
+    RegistryNode *node = parent;
+    skip_separators(&path);
+    while (path.size) {
+        if (node->flags & REGISTRY_KEY_CREATE_LINK) {
+            return RUNTIME_STATUS_INVALID_ARGUMENT;
+        }
+        RegistryWide component = take_component(&path);
+        RegistryNode *child = find_child(node, component);
+        if (!child) {
+            uint32_t flags = node->flags & REGISTRY_KEY_VOLATILE;
+            if (!path.size) {
+                flags |= leaf_flags;
+            }
+            RuntimeStatus status = create_child(store, node, component, flags, &child);
+            if (status != RUNTIME_STATUS_OK) {
+                if (first_created) {
+                    registry_remove_node(store, first_created);
+                }
+                return status;
+            }
+            if (!first_created) {
+                first_created = child;
+            }
+        }
+        node = child;
+    }
+    *out_node = node;
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus registry_put_value(RegistryNode *node, RegistryWide name, uint32_t type, const void *data, size_t size)
+{
+    if (name.size > REGISTRY_MAX_VALUE_NAME_UNITS || size > REGISTRY_MAX_HIVE_BYTES) {
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    }
+    size_t position = value_position(node, name);
+    RegistryValue *value = position < node->value_count ? node->values[position] : NULL;
+    unsigned char *copy = size ? malloc(size) : NULL;
+    if (size && !copy) {
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    }
+    if (size) {
+        memcpy(copy, data, size);
+    }
+    if (!value || registry_compare_names(value_name(value), name) != 0) {
+        void *grown;
+        RuntimeStatus status = reserve_entry(node->values, node->value_count, &node->value_capacity,
+                                             sizeof(*node->values), &grown);
+        if (status != RUNTIME_STATUS_OK) {
+            free(copy);
+            return status;
+        }
+        node->values = grown;
+        value = calloc(1, sizeof(*value) + name.size * sizeof(*value->name));
+        if (!value) {
+            free(copy);
+            return RUNTIME_STATUS_OUT_OF_MEMORY;
+        }
+        value->name_size = name.size;
+        if (name.size) {
+            memcpy(value->name, name.data, name.size * sizeof(*value->name));
+        }
+        memmove(node->values + position + 1, node->values + position,
+                (node->value_count - position) * sizeof(*node->values));
+        node->values[position] = value;
+        ++node->value_count;
+    }
+    free(value->data);
+    value->data = copy;
+    value->data_size = size;
+    value->type = type;
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus registry_remove_value(RegistryNode *node, RegistryWide name)
+{
+    size_t position = value_position(node, name);
+    RegistryValue *value = position < node->value_count ? node->values[position] : NULL;
+    if (!value || registry_compare_names(value_name(value), name) != 0) {
+        return RUNTIME_STATUS_NOT_FOUND;
+    }
+    --node->value_count;
+    memmove(node->values + position, node->values + position + 1,
+            (node->value_count - position) * sizeof(*node->values));
+    free_value(value);
+    return RUNTIME_STATUS_OK;
+}
+
+RegistryNode *registry_backing_hive(RegistryNode *node)
+{
+    while (node && !node->hive_name) {
+        node = node->parent;
+    }
+    return node;
+}
+
+void registry_mark_changed(RegistryNode *node)
+{
+    if (node->flags & REGISTRY_KEY_VOLATILE) {
+        return;
+    }
+    RegistryNode *hive = registry_backing_hive(node);
+    if (hive) {
+        ++hive->revision;
+    }
+}
+
+static bool take_absolute_prefix(RegistryWide *path)
+{
+    const size_t prefix_size = sizeof(root_prefix) / sizeof(*root_prefix);
+    if (path->size < prefix_size ||
+        registry_compare_names((RegistryWide){path->data, prefix_size},
+                               (RegistryWide){root_prefix, prefix_size}) != 0 ||
+        (path->size > prefix_size && path->data[prefix_size] != '\\')) {
+        return false;
+    }
+    path->data += prefix_size;
+    path->size -= prefix_size;
+    return true;
+}
+
+static RuntimeStatus read_link_target(const void *data, size_t size, RegistryWide *target, uint16_t **allocation)
+{
+    if (size % sizeof(uint16_t) || size / sizeof(uint16_t) > REGISTRY_MAX_PATH_UNITS || !size) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    uint16_t *wide = malloc(size);
+    if (!wide) {
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    }
+    const unsigned char *bytes = data;
+    size_t length = size / sizeof(*wide);
+    for (size_t index = 0; index < length; ++index) {
+        wide[index] = (uint16_t)(bytes[2 * index] | ((uint16_t)bytes[2 * index + 1] << 8));
+    }
+    if (!wide[length - 1]) {
+        --length;
+    }
+    *target = (RegistryWide){wide, length};
+    if (!registry_wide_valid(*target) || !take_absolute_prefix(target)) {
+        free(wide);
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    *allocation = wide;
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus locate_path(RegistryStore *store, RegistryNode *node, RegistryWide path, uint32_t options,
+                                 unsigned *link_count, RegistryPathLocation *location);
+
+static RuntimeStatus follow_link(RegistryStore *store, RegistryNode *node, unsigned *link_count,
+                                 RegistryNode **destination)
+{
+    if (*link_count == REGISTRY_MAX_LINKS) {
+        return RUNTIME_STATUS_CYCLE_DETECTED;
+    }
+    ++*link_count;
+    RegistryWide name = {link_value_name, sizeof(link_value_name) / sizeof(*link_value_name)};
+    RegistryValue *value = find_value(node, name);
+    if (!value || value->type != REGISTRY_REG_LINK) {
+        return RUNTIME_STATUS_NOT_FOUND;
+    }
+    RegistryWide target;
+    uint16_t *allocation;
+    RuntimeStatus status = read_link_target(value->data, value->data_size, &target, &allocation);
+    if (status != RUNTIME_STATUS_OK) {
+        return status;
+    }
+    RegistryPathLocation location;
+    status = locate_path(store, store->root, target, 0, link_count, &location);
+    free(allocation);
+    if (status == RUNTIME_STATUS_OK) {
+        if (location.missing.size) {
+            return RUNTIME_STATUS_NOT_FOUND;
+        }
+        *destination = location.node;
+    }
+    return status;
+}
+
+static RuntimeStatus locate_path(RegistryStore *store, RegistryNode *node, RegistryWide path, uint32_t options,
+                                 unsigned *link_count, RegistryPathLocation *location)
+{
+    skip_separators(&path);
+    for (;;) {
+        if ((node->flags & REGISTRY_KEY_CREATE_LINK) && (path.size || !(options & REGISTRY_KEY_OPEN_LINK))) {
+            RuntimeStatus status = follow_link(store, node, link_count, &node);
+            if (status != RUNTIME_STATUS_OK) {
+                return status;
+            }
+        }
+        if (!path.size) {
+            *location = (RegistryPathLocation){.node = node};
+            return RUNTIME_STATUS_OK;
+        }
+        RegistryWide remaining_path = path;
+        RegistryWide component = take_component(&path);
+        if (component.size > REGISTRY_MAX_KEY_UNITS) {
+            return RUNTIME_STATUS_LIMIT_REACHED;
+        }
+        RegistryNode *child = find_child(node, component);
+        if (!child) {
+            *location = (RegistryPathLocation){node, component, remaining_path, path.size != 0};
+            return RUNTIME_STATUS_OK;
+        }
+        node = child;
+    }
+}
+
+RuntimeStatus registry_locate_path(RegistryStore *store, RegistryKey parent, RegistryWide path, uint32_t options,
+                                   RegistryPathLocation *location)
+{
+    RegistryNode *node = store->root;
+    if (parent == REGISTRY_ABSOLUTE_PATH) {
+        if (!take_absolute_prefix(&path)) {
+            return RUNTIME_STATUS_INVALID_ARGUMENT;
+        }
+    } else {
+        if (path.size && *path.data == '\\') {
+            return RUNTIME_STATUS_INVALID_ARGUMENT;
+        }
+        node = registry_get_node(store, parent);
+        if (!node) {
+            return RUNTIME_STATUS_NOT_FOUND;
+        }
+    }
+    unsigned link_count = 0;
+    return locate_path(store, node, path, options, &link_count, location);
+}
+
+static RuntimeStatus resolve_key(RegistryStore *store, RegistryKey parent, RegistryName name, uint32_t options,
+                                 bool create, bool device, RegistryKeyInfo *info)
+{
+    if (!store || !info) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    RegistryWide path;
+    uint16_t *allocation;
+    RuntimeStatus status = registry_decode_name(name, REGISTRY_MAX_PATH_UNITS, &path, &allocation);
+    if (status != RUNTIME_STATUS_OK) {
+        return status;
+    }
+    registry_mutex_lock(&store->tree_mutex);
+    uint32_t lookup_options = options;
+    if (options & REGISTRY_KEY_CREATE_LINK || device) {
+        lookup_options |= REGISTRY_KEY_OPEN_LINK;
+    }
+    RegistryPathLocation location;
+    status = registry_locate_path(store, parent, path, lookup_options, &location);
+    if (status == RUNTIME_STATUS_OK && !location.missing.size) {
+        if ((options & REGISTRY_KEY_CREATE_LINK) || (device && !(location.node->flags & REGISTRY_KEY_VOLATILE))) {
+            status = RUNTIME_STATUS_ALREADY_EXISTS;
+        } else {
+            *info = (RegistryKeyInfo){location.node->id, location.node->flags, false};
+        }
+    } else if (status == RUNTIME_STATUS_OK) {
+        if (!create || (!device && location.missing_ancestors)) {
+            status = RUNTIME_STATUS_NOT_FOUND;
+        } else if ((location.node->flags & REGISTRY_KEY_VOLATILE) && !(options & REGISTRY_KEY_VOLATILE)) {
+            status = RUNTIME_STATUS_INVALID_ARGUMENT;
+        } else {
+            RegistryNode *node;
+            RegistryWide suffix = device ? location.remaining_path : location.missing;
+            status = registry_make_path(store, location.node, suffix, options & ~REGISTRY_KEY_OPEN_LINK, &node);
+            if (status == RUNTIME_STATUS_OK) {
+                if (!(node->flags & REGISTRY_KEY_VOLATILE) || location.missing_ancestors) {
+                    registry_mark_changed(location.node);
+                }
+                *info = (RegistryKeyInfo){node->id, node->flags, true};
+            }
+        }
+    }
+    registry_mutex_unlock(&store->tree_mutex);
+    free(allocation);
+    return status;
+}
+
+RuntimeStatus registry_create_key(RegistryStore *store, RegistryKey parent, RegistryName path,
+                                  uint32_t options, RegistryKeyInfo *info)
+{
+    if (options & ~(REGISTRY_KEY_VOLATILE | REGISTRY_KEY_CREATE_LINK | REGISTRY_KEY_OPEN_LINK)) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    return resolve_key(store, parent, path, options, true, false, info);
+}
+
+RuntimeStatus registry_open_key(RegistryStore *store, RegistryKey parent, RegistryName path,
+                                uint32_t options, RegistryKeyInfo *info)
+{
+    if (options & ~REGISTRY_KEY_OPEN_LINK) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    return resolve_key(store, parent, path, options, false, false, info);
+}
+
+RuntimeStatus registry_create_device_key(RegistryStore *store, RegistryKey parent, RegistryName path,
+                                         RegistryKeyInfo *info)
+{
+    return resolve_key(store, parent, path, REGISTRY_KEY_VOLATILE, true, true, info);
+}
+
+RuntimeStatus registry_delete_key(RegistryStore *store, RegistryKey key)
+{
+    if (!store) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    registry_mutex_lock(&store->tree_mutex);
+    RegistryNode *node = registry_get_node(store, key);
+    RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
+    if (node) {
+        if (node->child_count || node->protected_key || node->hive_name) {
+            status = RUNTIME_STATUS_BUSY;
+        } else {
+            registry_mark_changed(node);
+            registry_remove_node(store, node);
+            status = RUNTIME_STATUS_OK;
+        }
+    }
+    registry_mutex_unlock(&store->tree_mutex);
+    return status;
+}
+
+RuntimeStatus registry_enum_key(RegistryStore *store, RegistryKey key, size_t index,
+                                RegistryNameBuffer *name, RegistryKeyInfo *info)
+{
+    if (!store || !name || !info) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    registry_mutex_lock(&store->tree_mutex);
+    RegistryNode *node = registry_get_node(store, key);
+    RegistryNode *child = node && index < node->child_count ? node->children[index] : NULL;
+    RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
+    if (child) {
+        *info = (RegistryKeyInfo){child->id, child->flags, false};
+        status = registry_copy_name(node_name(child), name);
+    }
+    registry_mutex_unlock(&store->tree_mutex);
+    return status;
+}
+
+static RuntimeStatus copy_value(const RegistryValue *source, RegistryValueBuffer *destination)
+{
+    destination->type = source->type;
+    destination->size = source->data_size;
+    if (destination->capacity < source->data_size) {
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    }
+    if (source->data_size) {
+        memcpy(destination->data, source->data, source->data_size);
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+static RegistryValue *indexed_value(RegistryNode *node, size_t index)
+{
+    return node && index < node->value_count ? node->values[index] : NULL;
+}
+
+RuntimeStatus registry_enum_value(RegistryStore *store, RegistryKey key, size_t index,
+                                  RegistryNameBuffer *name, RegistryValueBuffer *value)
+{
+    if (!store || !name || !value || (value->capacity && !value->data)) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    registry_mutex_lock(&store->tree_mutex);
+    RegistryValue *entry = indexed_value(registry_get_node(store, key), index);
+    RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
+    if (entry) {
+        status = registry_copy_name(value_name(entry), name);
+        if (status == RUNTIME_STATUS_OK || status == RUNTIME_STATUS_LIMIT_REACHED) {
+            RuntimeStatus value_status = copy_value(entry, value);
+            if (status == RUNTIME_STATUS_OK) {
+                status = value_status;
+            }
+        }
+    }
+    registry_mutex_unlock(&store->tree_mutex);
+    return status;
+}
+
+static RuntimeStatus pack_entry(const RegistryValue *entry, RegistryEncoding encoding,
+                                RegistryServerReply *output, unsigned char *payload, size_t capacity)
+{
+    size_t width = encoding == REGISTRY_UTF16 ? sizeof(uint16_t) : 1;
+    RegistryNameBuffer name = {payload, capacity / width, 0, encoding};
+    RuntimeStatus status = registry_copy_name(value_name(entry), &name);
+    output->name_size = name.size * width;
+    output->value_size = entry->data_size;
+    output->value_type = entry->type;
+    if (status != RUNTIME_STATUS_OK) {
+        return status;
+    }
+    RegistryValueBuffer value = {payload + output->name_size, capacity - output->name_size, 0, 0};
+    return copy_value(entry, &value);
+}
+
+RuntimeStatus registry_pack_value(RegistryStore *store, const RegistryServerRequest *input,
+                                  RegistryServerReply *output, unsigned char *payload, size_t capacity)
+{
+    registry_mutex_lock(&store->tree_mutex);
+    RegistryValue *entry = indexed_value(registry_get_node(store, input->key), input->index);
+    RuntimeStatus status = entry ? pack_entry(entry, (RegistryEncoding)input->options, output, payload, capacity)
+                                 : RUNTIME_STATUS_NOT_FOUND;
+    registry_mutex_unlock(&store->tree_mutex);
+    return status;
+}
+
+static RuntimeStatus set_node_value(RegistryNode *node, RegistryWide name, uint32_t type, const void *data, size_t size)
+{
+    if (node->flags & REGISTRY_KEY_CREATE_LINK) {
+        RegistryWide target_name = {link_value_name, sizeof(link_value_name) / sizeof(*link_value_name)};
+        if (type != REGISTRY_REG_LINK || registry_compare_names(name, target_name) != 0) {
+            return RUNTIME_STATUS_INVALID_ARGUMENT;
+        }
+        RegistryWide target;
+        uint16_t *allocation;
+        RuntimeStatus status = read_link_target(data, size, &target, &allocation);
+        if (status != RUNTIME_STATUS_OK) {
+            return status;
+        }
+        free(allocation);
+    }
+    RuntimeStatus status = registry_put_value(node, name, type, data, size);
+    if (status == RUNTIME_STATUS_OK) {
+        registry_mark_changed(node);
+    }
+    return status;
+}
+
+typedef enum RegistryValueOperation {
+    REGISTRY_VALUE_SET,
+    REGISTRY_VALUE_QUERY,
+    REGISTRY_VALUE_DELETE
+} RegistryValueOperation;
+
+static RuntimeStatus access_value(RegistryStore *store, RegistryKey key, RegistryName name,
+                                  RegistryValueOperation operation, RegistryValueBuffer *value, const void *source)
+{
+    if (!store) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    RegistryWide wide;
+    uint16_t *allocation;
+    RuntimeStatus status = registry_decode_name(name, REGISTRY_MAX_VALUE_NAME_UNITS, &wide, &allocation);
+    if (status != RUNTIME_STATUS_OK) {
+        return status;
+    }
+    registry_mutex_lock(&store->tree_mutex);
+    RegistryNode *node = registry_get_node(store, key);
+    status = RUNTIME_STATUS_NOT_FOUND;
+    if (node) {
+        switch (operation) {
+        case REGISTRY_VALUE_SET:
+            status = set_node_value(node, wide, value->type, source, value->size);
+            break;
+        case REGISTRY_VALUE_QUERY: {
+            RegistryValue *entry = find_value(node, wide);
+            if (entry) {
+                status = copy_value(entry, value);
+            }
+            break;
+        }
+        case REGISTRY_VALUE_DELETE:
+            status = registry_remove_value(node, wide);
+            if (status == RUNTIME_STATUS_OK) {
+                registry_mark_changed(node);
+            }
+            break;
+        }
+    }
+    registry_mutex_unlock(&store->tree_mutex);
+    free(allocation);
+    return status;
+}
+
+RuntimeStatus registry_set_value(RegistryStore *store, RegistryKey key, RegistryName name,
+                                 uint32_t type, const void *data, size_t size)
+{
+    if (size && !data) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    RegistryValueBuffer value = {.size = size, .type = type};
+    return access_value(store, key, name, REGISTRY_VALUE_SET, &value, data);
+}
+
+RuntimeStatus registry_query_value(RegistryStore *store, RegistryKey key, RegistryName name,
+                                   RegistryValueBuffer *value)
+{
+    if (!value || (value->capacity && !value->data)) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    return access_value(store, key, name, REGISTRY_VALUE_QUERY, value, NULL);
+}
+
+RuntimeStatus registry_delete_value(RegistryStore *store, RegistryKey key, RegistryName name)
+{
+    return access_value(store, key, name, REGISTRY_VALUE_DELETE, NULL, NULL);
+}
