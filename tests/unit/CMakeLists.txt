@@ -1,0 +1,6 @@
+file(GLOB test_directories LIST_DIRECTORIES true CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*")
+foreach(test_directory IN LISTS test_directories)
+    if(EXISTS "${test_directory}/CMakeLists.txt")
+        add_subdirectory("${test_directory}")
+    endif()
+endforeach()
