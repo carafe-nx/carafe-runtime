@@ -1,0 +1,25 @@
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -462,6 +462,10 @@
+     dll_dir = WINE_NX_RUNTIME_ROOT "/lib/wine";
+     bin_dir = BINDIR;
+     data_dir = WINE_NX_RUNTIME_ROOT "/share/wine";
++#ifdef CARAFE_WINE_RUNTIME
++    if (!access( "romfs:/switch/wine/share/wine", R_OK ))
++        data_dir = "romfs:/switch/wine/share/wine";
++#endif
+     wineloader = build_path( ntdll_dir, "wine" );
+ #else
+     Dl_info info;
+@@ -1249,6 +1253,11 @@
+ #ifdef __SWITCH__
+     const char *system_dir = search_machine == IMAGE_FILE_MACHINE_I386 ?
+                             WINE_NX_RUNTIME_SYSWOW64 : WINE_NX_RUNTIME_SYSTEM32;
++#ifdef CARAFE_WINE_RUNTIME
++    const char *bundled_system_dir = search_machine == IMAGE_FILE_MACHINE_I386 ?
++        "romfs:/switch/wine/drive_c/windows/syswow64" : "romfs:/switch/wine/drive_c/windows/system32";
++    if (access( system_dir, R_OK ) && !access( bundled_system_dir, R_OK )) system_dir = bundled_system_dir;
++#endif
+ #endif
+     OBJECT_ATTRIBUTES attr;
+     NTSTATUS status = STATUS_DLL_NOT_FOUND;

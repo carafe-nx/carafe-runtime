@@ -8,7 +8,6 @@
 #include <string.h>
 #include <sys/iosupport.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include <windef.h>
@@ -353,35 +352,4 @@ ssize_t pwrite(int descriptor, const void *buffer, size_t size, off_t offset)
 mode_t umask(mode_t mask)
 {
     return (mode_t)atomic_exchange_explicit(&creation_mask, mask & WINE_MODE_PERMISSION_BITS, memory_order_relaxed);
-}
-
-int execv(const char *path, char *const arguments[])
-{
-    (void)path;
-    (void)arguments;
-    errno = ENOSYS;
-    return -1;
-}
-
-int execvp(const char *file, char *const arguments[])
-{
-    (void)file;
-    (void)arguments;
-    errno = ENOSYS;
-    return -1;
-}
-
-pid_t setsid(void)
-{
-    errno = ENOSYS;
-    return -1;
-}
-
-pid_t waitpid(pid_t process, int *status, int options)
-{
-    (void)process;
-    (void)status;
-    (void)options;
-    errno = ECHILD;
-    return -1;
 }

@@ -226,14 +226,20 @@ static WineBridgeNtStatus create_file(WireFrame *frame)
             return status == RUNTIME_STATUS_OK ? WINE_BRIDGE_STATUS_INVALID_PARAMETER : wire_status(status);
     }
     char nt_path[FILE_SYSTEM_PATH_CAPACITY];
-    if (path[0] == '/' && attributes.remaining.size) {
+    bool host_path = path[0] == '/';
+#ifdef __SWITCH__
+    const char *device_separator = strchr(path, ':');
+    host_path |= device_separator && device_separator > path + 1 && device_separator[1] == '/' &&
+                 !memchr(path, '/', device_separator - path);
+#endif
+    if (host_path && attributes.remaining.size) {
         FileSystemStatus converted = file_system_host_to_nt(frame->connection->runtime, path, nt_path, sizeof(nt_path));
         if (converted != FILE_SYSTEM_SUCCESS) {
             free(path);
             return converted;
         }
     }
-    const char *resolved = path[0] == '/' && attributes.remaining.size ? nt_path : path;
+    const char *resolved = host_path && attributes.remaining.size ? nt_path : path;
     WineBridgeNtStatus answer = open_wire_path(frame, resolved, input->access, input->sharing, input->options,
                                               (FileSystemDisposition)input->create, handle);
     free(path);

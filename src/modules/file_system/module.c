@@ -146,7 +146,7 @@ void file_system_stop(RuntimeContext *runtime)
 RuntimeStatus file_system_start(RuntimeContext *runtime)
 {
 #ifdef __SWITCH__
-    static const char default_c[] = "sdmc:/switch/wine/drive_c";
+    static const char default_c[] = FILE_SYSTEM_SWITCH_DRIVE_C;
     static const char default_z[] = "sdmc:/";
 #else
     static const char default_c[] = "/drive_c";

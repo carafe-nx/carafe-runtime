@@ -1,0 +1,84 @@
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -371,6 +371,7 @@
+ /***********************************************************************
+  *           set_stdio_fd
+  */
++#ifndef CARAFE_WINE_RUNTIME
+ static void set_stdio_fd( int stdin_fd, int stdout_fd )
+ {
+     int fd = -1;
+@@ -463,6 +464,7 @@
+     if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
+     return status;
+ }
++#endif
+ 
+ 
+ /***********************************************************************
+@@ -470,6 +472,11 @@
+  */
+ NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
+ {
++#ifdef CARAFE_WINE_RUNTIME
++    (void)argv;
++    (void)wait;
++    return STATUS_NOT_SUPPORTED;
++#else
+     pid_t pid, wret;
+     int fd[2], status, err;
+ 
+@@ -515,6 +522,7 @@
+ 
+     close( fd[0] );
+     return err;
++#endif
+ }
+ 
+ 
+@@ -561,6 +569,7 @@
+  *
+  * Fork and exec a new Unix binary, checking for errors.
+  */
++#ifndef CARAFE_WINE_RUNTIME
+ static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, int unixdir,
+                                const RTL_USER_PROCESS_PARAMETERS *params )
+ {
+@@ -654,6 +663,8 @@
+     if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
+     return status;
+ }
++
++#endif
+ 
+ static NTSTATUS alloc_handle_list( const PS_ATTRIBUTE *handles_attr, obj_handle_t **handles, data_size_t *handles_len )
+ {
+@@ -762,6 +773,7 @@
+     InitializeObjectAttributes( &attr, &path, OBJ_CASE_INSENSITIVE, 0, 0 );
+     if ((status = get_pe_file_info( &attr, &nt_name, &unix_name, &file_handle, &pe_info )))
+     {
++#ifndef CARAFE_WINE_RUNTIME
+         if (status == STATUS_INVALID_IMAGE_NOT_MZ && !fork_and_exec( &attr, unix_name, unixdir, params ))
+         {
+             *process_handle_ptr = *thread_handle_ptr = 0;
+@@ -770,6 +782,7 @@
+             free( nt_name.Buffer );
+             return STATUS_SUCCESS;
+         }
++#endif
+         goto done;
+     }
+     if (!machine)
+@@ -885,7 +898,12 @@
+ 
+     /* create the child process */
+ 
++#ifdef CARAFE_WINE_RUNTIME
++    status = STATUS_NOT_SUPPORTED;
++    goto done;
++#else
+     if ((status = spawn_process( params, socketfd[0], unixdir, winedebug, &pe_info ))) goto done;
++#endif
+ 
+     close( socketfd[0] );
+     socketfd[0] = -1;

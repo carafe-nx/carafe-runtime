@@ -146,6 +146,11 @@ static const WireLayout wire_layouts[] = {
 static pthread_mutex_t handle_lock = PTHREAD_MUTEX_INITIALIZER;
 static WireProcess *wire_processes;
 
+size_t wine_bridge_protocol_request_size(uint32_t opcode)
+{
+    return opcode < sizeof(wire_layouts) / sizeof(*wire_layouts) ? wire_layouts[opcode].request_size : 0;
+}
+
 static void lock_handles(void)
 {
     if (pthread_mutex_lock(&handle_lock) != 0)

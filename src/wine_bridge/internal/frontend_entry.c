@@ -7,7 +7,11 @@
 #include "config.h"
 #endif
 
-#if defined(__ELF__)
+#if CARAFE_SWITCH_WINE_FRONTEND
+#include <switch/result.h>
+#include <switch/runtime/devices/romfs_dev.h>
+#include <unistd.h>
+#elif defined(__ELF__)
 extern const WineFrontendOps *wine_bridge_linked_frontend(void) __attribute__((weak));
 #endif
 
@@ -31,7 +35,13 @@ static RuntimeStatus launch_configured(const WineFrontendOps *operations, WineFr
     CarafeConfig *config = malloc(sizeof(*config));
     if (!config)
         return RUNTIME_STATUS_OUT_OF_MEMORY;
-    RuntimeStatus status = config_load(NULL, config);
+    const char *path = NULL;
+#if CARAFE_SWITCH_WINE_FRONTEND
+    static const char packaged_config[] = "romfs:/carafe/carafe.json";
+    if (access(packaged_config, F_OK) == 0)
+        path = packaged_config;
+#endif
+    RuntimeStatus status = config_load(path, config);
     if (status == RUNTIME_STATUS_OK)
         status = windowing_set_keyboard_mouse_mode(launch.runtime,
                                                     config->input.mode == CARAFE_CONFIG_INPUT_KEYBOARD_MOUSE);
@@ -79,10 +89,22 @@ RuntimeStatus wine_bridge_run_frontend(RuntimeContext *runtime, int argc, char *
 
 RuntimeStatus wine_bridge_start(RuntimeContext *runtime, int argc, char **argv)
 {
+#if CARAFE_SWITCH_WINE_FRONTEND
+    if (argc > 0 && !argv)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    bool mounted = R_SUCCEEDED(romfsMountFromCurrentProcess("romfs"));
+    RuntimeStatus status = wine_bridge_run_frontend(runtime, argc > 0 ? argc - 1 : argc,
+                                                   argc > 0 ? argv + 1 : argv,
+                                                   wine_bridge_linked_frontend());
+    if (mounted && romfsUnmount("romfs") != 0 && status == RUNTIME_STATUS_OK)
+        return RUNTIME_STATUS_IO_ERROR;
+    return status;
+#else
     const WineFrontendOps *operations = NULL;
 #if defined(__ELF__)
     if (wine_bridge_linked_frontend)
         operations = wine_bridge_linked_frontend();
 #endif
     return wine_bridge_run_frontend(runtime, argc, argv, operations);
+#endif
 }

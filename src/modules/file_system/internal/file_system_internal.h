@@ -7,6 +7,11 @@
 
 #include "file_system.h"
 
+#ifdef __SWITCH__
+#define FILE_SYSTEM_SWITCH_DRIVE_C "sdmc:/switch/wine/drive_c"
+#define FILE_SYSTEM_SWITCH_ROMFS_DRIVE_C "romfs:/switch/wine/drive_c"
+#endif
+
 enum {
     FILE_SYSTEM_STAT_SLOTS = 64,
     FILE_SYSTEM_READ_SLOTS = 8,

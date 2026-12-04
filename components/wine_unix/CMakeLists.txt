@@ -41,7 +41,7 @@ set_source_files_properties("${pe_loader}" PROPERTIES
     COMPILE_OPTIONS "-UWINE_UNIX_LIB;-fshort-wchar;-include;${wine_horizon}/source/ntdll_loader_compat.h"
 )
 add_wine_unix_archive(carafe_wine_ntdll_unix ${ntdll_sources} "${wine_horizon}/source/ntdll_pe_compat.c")
-target_compile_definitions(carafe_wine_ntdll_unix PRIVATE WINE_NX_FEX WINE_NX_MESA_SWITCH)
+target_compile_definitions(carafe_wine_ntdll_unix PRIVATE CARAFE_WINE_RUNTIME WINE_NX_FEX WINE_NX_MESA_SWITCH)
 
 set(win32u_sources
     bitblt.c bitmap.c brush.c class.c clipboard.c clipping.c cursoricon.c d3dkmt_switch.c

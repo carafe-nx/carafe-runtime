@@ -38,8 +38,14 @@ for input in modules patches; do
 done
 
 cd "$source_tree"
+dxwrapper_cache() {
+    local key
+    key=$(printf '%s\n' "$workspace" "$1" | sha256sum)
+    printf '/build/dxwrapper/%s\n' "${key%% *}"
+}
+
 if [[ $phase == dxwrapper ]]; then
-    bash components/dxwrapper/build.sh "$component_cache/dxwrapper"
+    bash components/dxwrapper/build.sh "$(dxwrapper_cache "$image")"
     exit
 fi
 [[ $phase == runtime ]]
@@ -94,7 +100,8 @@ if [[ ${CARAFE_ENABLE_LOADER:-OFF} == ON ]]; then
     layout_arguments+=(--loader "$cmake_build/loader-layout/exefs")
 fi
 if [[ ${CARAFE_ENABLE_DXWRAPPER:-OFF} == ON ]]; then
-    layout_arguments+=(--dxwrapper "$state/cache/$dxwrapper_image/components/dxwrapper/stage")
+    [[ -n $dxwrapper_image ]]
+    layout_arguments+=(--dxwrapper "$(dxwrapper_cache "$dxwrapper_image")/stage")
 fi
 if [[ ${CARAFE_ENABLE_MONO:-OFF} == ON ]]; then
     layout_arguments+=(--mono "$component_cache/mono/stage")

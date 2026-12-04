@@ -14,6 +14,11 @@ add_library(carafe_wine_bridge OBJECT
 if(CARAFE_SWITCH AND CARAFE_ENABLE_WINE_UNIX)
     file(GLOB switch_abi_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/internal/switch_abi/*.c")
     target_sources(carafe_wine_bridge PRIVATE ${switch_abi_sources})
+    target_compile_definitions(carafe_wine_bridge PRIVATE CARAFE_SWITCH_WINE_FRONTEND=1)
+    target_include_directories(carafe_wine_bridge SYSTEM PRIVATE "${CARAFE_WINE_UNIX_DIR}/source/dlls/ntdll")
+    set_source_files_properties(internal/switch_abi/frontend_abi.c PROPERTIES
+        COMPILE_DEFINITIONS "__WINESRC__;WINE_UNIX_LIB;_WIN64;_NTSYSTEM_;_ACRTIMP=;WINBASEAPI="
+    )
 endif()
 target_compile_definitions(carafe_wine_bridge PRIVATE _POSIX_C_SOURCE=200809L)
 

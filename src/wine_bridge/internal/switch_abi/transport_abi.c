@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/iosupport.h>
+#include <time.h>
 #include <unistd.h>
 
 #define __WINESRC__
@@ -13,13 +14,18 @@
 #include <winbase.h>
 #include <wingdi.h>
 #include <winuser.h>
-#include <wine/server_protocol.h>
+#include <winternl.h>
+#include <wine/server.h>
 
 #include "logging.h"
 #include "named_pipes.h"
 #include "../wine_bridge_internal.h"
 
 enum { WINE_TRANSPORT_PIPE_CAPACITY = NAMED_PIPE_DEFAULT_CAPACITY, WINE_TRACE_CAPACITY = 1023 };
+
+enum { WINE_ROOT_SESSION_ID = 1, WINE_TICKS_PER_SECOND = 10000000, WINE_NANOSECONDS_PER_TICK = 100 };
+
+static const int64_t wine_epoch_seconds = INT64_C(11644473600);
 
 typedef struct WineTransportPipe {
     pthread_mutex_t lock;
@@ -45,6 +51,7 @@ _Static_assert(WINE_BRIDGE_PROTOCOL_VERSION == SERVER_PROTOCOL_VERSION, "Wine se
 _Static_assert(sizeof(WineBridgeRequestHeader) == sizeof(struct request_header), "Wine request header");
 _Static_assert(sizeof(WineBridgeReplyHeader) == sizeof(struct reply_header), "Wine reply header");
 _Static_assert(sizeof(union generic_reply) == sizeof(struct request_max_size), "Wine fixed transport reply");
+_Static_assert(__SERVER_MAX_DATA <= WINE_BRIDGE_MAX_REQUEST_SEGMENTS, "Wine request segment limit");
 _Static_assert(sizeof(ssize_t) == sizeof(ptrdiff_t), "Switch ssize_t limit");
 
 int horizon_fast_sync_enabled = 1;
@@ -249,6 +256,87 @@ int horizon_server_connect(void)
     if (descriptor < 0)
         errno = ENOSYS;
     return descriptor;
+}
+
+void horizon_trace(const char *format, ...);
+
+static WineBridgeNtStatus initialize_first_thread(WineBridgeConnection *connection,
+                                                  const struct __server_request_info *call,
+                                                  union generic_reply *out)
+{
+    GuestProcessRecord process;
+    uint32_t process_id = processes_guest_process_id(connection->process);
+    RuntimeStatus status = processes_guest_process_query(connection->runtime, process_id,
+                                                         GUEST_CURRENT_PROCESS_HANDLE, &process);
+    if (status != RUNTIME_STATUS_OK)
+        return wine_bridge_runtime_to_ntstatus(status);
+    if (!connection->root_guest || !connection->thread_id || process.phase != GUEST_PROCESS_CREATED)
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    const uint16_t machines[] = {GUEST_MACHINE_ARM64, process.image_machine};
+    size_t size = process.image_machine == GUEST_MACHINE_ARM64 ? sizeof(machines[0]) : sizeof(machines);
+    if (!call->reply_data || call->u.req.request_header.reply_size < size)
+        return WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL;
+    struct timespec now;
+    if (clock_gettime(CLOCK_REALTIME, &now) != 0)
+        return WINE_BRIDGE_STATUS_IO_DEVICE_ERROR;
+    memcpy(call->reply_data, machines, size);
+    out->init_first_thread_reply = (struct init_first_thread_reply){
+        .__header.reply_size = (data_size_t)size,
+        .pid = process_id,
+        .tid = connection->thread_id,
+        .session_id = WINE_ROOT_SESSION_ID,
+        .server_start = (now.tv_sec + wine_epoch_seconds) * WINE_TICKS_PER_SECOND +
+                        now.tv_nsec / WINE_NANOSECONDS_PER_TICK
+    };
+    return WINE_BRIDGE_STATUS_SUCCESS;
+}
+
+static WineBridgeNtStatus dispatch_server_call(WineBridgeConnection *connection, const struct __server_request_info *call,
+                                              union generic_reply *out)
+{
+    WineBridgeRequestHeader header;
+    memcpy(&header, &call->u.req, sizeof(header));
+    if (header.opcode == REQ_init_first_thread)
+        return initialize_first_thread(connection, call, out);
+    if (header.opcode == REQ_init_process_done) {
+        const struct init_process_done_request *startup = &call->u.req.init_process_done_request;
+        if (!startup->teb || !startup->peb)
+            return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+        return wine_bridge_runtime_to_ntstatus(processes_guest_process_arm(connection->runtime,
+                                                        processes_guest_process_id(connection->process)));
+    }
+    size_t request_size = wine_bridge_protocol_request_size(header.opcode);
+    if (!request_size)
+        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
+    if (call->data_count > __SERVER_MAX_DATA)
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    WineBridgeBytes segments[__SERVER_MAX_DATA];
+    for (unsigned int index = 0; index < call->data_count; ++index)
+        segments[index] = (WineBridgeBytes){call->data[index].ptr, call->data[index].size};
+    WineBridgeBytes fixed = {(const unsigned char *)&call->u.req + sizeof(header), request_size - sizeof(header)};
+    WineBridgeReplyHeader result;
+    WineBridgeProtocolReply reply = {
+        .fixed = (unsigned char *)out + sizeof(result), .fixed_capacity = sizeof(*out) - sizeof(result),
+        .data = call->reply_data, .capacity = header.reply_size
+    };
+    RuntimeStatus status = wine_bridge_protocol_call(connection, NULL, &header, fixed, segments,
+                                                   call->data_count, &reply, &result);
+    if (status != RUNTIME_STATUS_OK)
+        return wine_bridge_runtime_to_ntstatus(status);
+    out->reply_header.reply_size = result.reply_size;
+    return result.status;
+}
+
+unsigned int carafe_wine_server_call(struct __server_request_info *call)
+{
+    union generic_reply reply = {0};
+    WineBridgeConnection *connection = wine_bridge_current_connection();
+    reply.reply_header.error = connection ? dispatch_server_call(connection, call, &reply) :
+                                          WINE_BRIDGE_STATUS_INVALID_HANDLE;
+    if (reply.reply_header.error == WINE_BRIDGE_STATUS_NOT_IMPLEMENTED)
+        horizon_trace("[FAIL] wine_bridge: unsupported server request %d", call->u.req.request_header.req);
+    call->u.reply = reply;
+    return reply.reply_header.error;
 }
 
 #define WINE_SYNC_LAYOUT(name) \

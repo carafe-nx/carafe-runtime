@@ -21,6 +21,7 @@ explicitly for Carafe releases:
 | `CARAFE_ENABLE_ORCHESTRATOR` | `OFF` | Enable 4-core Cortex-A57 thread placement |
 | `CARAFE_ENABLE_DXWRAPPER` | `OFF` | Bundle `dxwrapper` for DirectDraw / D3D1-7 |
 | `CARAFE_ENABLE_MONO` | `OFF` | Stage Wine Mono for `.NET` games |
+| `CARAFE_ENABLE_WINE_UNIX` | `OFF` | Link the pinned Switch Wine Unix frontend and enable PE startup |
 | `CARAFE_EXTERNAL_MODULES_DIR` | `""` | Directory of external modules to auto-link |
 | `CARAFE_EXTRA_PATCHES_DIR` | `""` | Extra component patches applied after built-in ones |
 
@@ -36,6 +37,11 @@ The build preserves full compatibility with `carafe` and `carafe-lab`:
 - `out/symbols/` — `wine-nx-runtime.elf` with debug symbols (never packed into NSP; used on PC
   and in `Carafe Lab` to symbolize crash addresses).
 - `out/carafe-runtime.bin` — packed runtime archive consumed by the desktop `carafe` app.
+
+With Wine Unix enabled, the Switch runtime takes the executable and arguments from the loader
+or `romfs:/carafe/carafe.json`. A standalone launch can also use `carafe.json` in its working
+directory. The startup path writes its runtime log to `sdmc:/switch/wine/logs/autorun_runtime.log`.
+The Switch CMake build writes `wine-nx-runtime.map` alongside its ELF in the build volume.
 
 ## Testing strategy
 

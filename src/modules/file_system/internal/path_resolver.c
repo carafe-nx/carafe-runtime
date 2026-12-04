@@ -159,6 +159,25 @@ static FileSystemStatus resolve_components(FileSystemState *state, const char *r
     return FILE_SYSTEM_SUCCESS;
 }
 
+#ifdef __SWITCH__
+static FileSystemStatus resolve_switch_drive_c(FileSystemState *state, const char *path, char *relative,
+                                               char *output, size_t capacity)
+{
+    FileSystemStatus status = resolve_components(state, state->drive_c, relative, output, capacity);
+    if (status == FILE_SYSTEM_SUCCESS) {
+        struct stat info;
+        if (file_system_cached_stat(state, output, &info) == 0)
+            return FILE_SYSTEM_SUCCESS;
+        status = file_system_status_from_errno(errno);
+    }
+    if (status != FILE_SYSTEM_PATH_NOT_FOUND && status != FILE_SYSTEM_NAME_NOT_FOUND)
+        return status;
+    status = normalize_relative(path, relative, FILE_SYSTEM_PATH_CAPACITY);
+    return status == FILE_SYSTEM_SUCCESS ?
+        resolve_components(state, FILE_SYSTEM_SWITCH_ROMFS_DRIVE_C, relative, output, capacity) : status;
+}
+#endif
+
 FileSystemStatus file_system_resolve_path(FileSystemState *state, GuestProcess *process, const char *path,
                                           bool modifying, char *out_path, size_t capacity)
 {
@@ -188,6 +207,10 @@ FileSystemStatus file_system_resolve_path(FileSystemState *state, GuestProcess *
             return status;
         }
     }
+#ifdef __SWITCH__
+    if (drive == 'C' && !modifying && !strcmp(state->drive_c, FILE_SYSTEM_SWITCH_DRIVE_C))
+        return resolve_switch_drive_c(state, path + 2, relative, out_path, capacity);
+#endif
     return resolve_components(state, drive == 'C' ? state->drive_c : state->drive_z, relative, out_path, capacity);
 }
 
@@ -218,6 +241,10 @@ static FileSystemStatus reverse_path(FileSystemState *state, const char *path, c
     const char *relative_c;
     const char *relative_z;
     bool on_c = root_suffix(path, state->drive_c, &relative_c);
+#ifdef __SWITCH__
+    if (!on_c && !strcmp(state->drive_c, FILE_SYSTEM_SWITCH_DRIVE_C))
+        on_c = root_suffix(path, FILE_SYSTEM_SWITCH_ROMFS_DRIVE_C, &relative_c);
+#endif
     bool on_z = root_suffix(path, state->drive_z, &relative_z);
     if (!on_c && !on_z)
         return FILE_SYSTEM_PATH_NOT_FOUND;
