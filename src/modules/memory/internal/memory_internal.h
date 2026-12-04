@@ -8,6 +8,7 @@
 
 typedef struct RuntimeMemoryState RuntimeMemoryState;
 typedef struct MemoryAllocationRegion MemoryAllocationRegion;
+typedef struct MemoryCodeBacking MemoryCodeBacking;
 
 enum { MEMORY_KERNEL_RANGE_COUNT = 3 };
 
@@ -31,6 +32,7 @@ struct GuestMemoryContext {
     HandleTable *handles;
     uint64_t id;
     uint64_t wow64_address_limit;
+    uint32_t guest_pid;
     bool exiting;
 };
 
@@ -39,11 +41,12 @@ struct MemoryAllocationRegion {
     MemoryAllocationRegion *next;
     GuestMemoryContext *owner;
     MemoryView view;
+    uint64_t allocation_id;
     MemoryProtection protection;
     SectionObject *section;
     void *alias;
     void *reservation;
-    void *source;
+    MemoryCodeBacking *code_backing;
     bool section_view;
     bool alias_mapped;
     bool backing_charged;
@@ -67,6 +70,7 @@ struct RuntimeMemoryState {
     GuestMemoryContext root;
     GuestMemoryContext *children;
     uint64_t next_context_id;
+    uint64_t next_allocation_id;
     uint64_t native_minimum_address;
     MemoryAddressRange address_range;
     MemoryAddressRange excluded_ranges[MEMORY_KERNEL_RANGE_COUNT];
@@ -93,6 +97,12 @@ RuntimeStatus memory_claim_region(GuestMemoryContext *context, const MemoryPlace
                                   uint64_t minimum_address, size_t size, MemoryAllocationRegion **out_region);
 RuntimeStatus memory_drop_region(MemoryAllocationRegion *region);
 MemoryAllocationRegion *memory_find_region(GuestMemoryContext *context, uint64_t address);
+MemoryAllocationRegion *memory_find_containing_region(GuestMemoryContext *context, uint64_t address);
+uint64_t memory_region_end(const MemoryAllocationRegion *region);
+RuntimeStatus memory_split_region(MemoryAllocationRegion *region, uint64_t address,
+                                  MemoryAllocationRegion **out_right);
+bool memory_same_allocation(const MemoryAllocationRegion *left, const MemoryAllocationRegion *right);
+void memory_coalesce_regions(MemoryAllocationRegion *before, uint64_t end);
 RuntimeStatus memory_section_release_locked(SectionObject *section);
 RuntimeStatus memory_section_detach(MemoryAllocationRegion *region);
 
@@ -105,6 +115,11 @@ void memory_low_window_close(RuntimeMemoryState *state);
 RuntimeStatus memory_platform_reserve(MemoryAllocationRegion *region, bool top_down, uint64_t *out_resume);
 RuntimeStatus memory_platform_release(MemoryAllocationRegion *region);
 RuntimeStatus memory_platform_protect(MemoryAllocationRegion *region, MemoryProtection protection);
+RuntimeStatus memory_platform_prepare_protection(MemoryAllocationRegion *region, uint64_t start, uint64_t end,
+                                                 MemoryProtection protection);
+RuntimeStatus memory_platform_advise(MemoryAllocationRegion *region, uint32_t advice);
+RuntimeStatus memory_platform_split(MemoryAllocationRegion *left, MemoryAllocationRegion *right);
+bool memory_platform_merge(MemoryAllocationRegion *left, MemoryAllocationRegion *right);
 RuntimeStatus memory_platform_backing_create(SectionObject *section);
 RuntimeStatus memory_platform_backing_destroy(SectionObject *section);
 RuntimeStatus memory_platform_alias_map(MemoryAllocationRegion *region, size_t offset, MemoryProtection protection);

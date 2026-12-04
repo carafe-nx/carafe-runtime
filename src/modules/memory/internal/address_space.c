@@ -43,6 +43,7 @@ RuntimeStatus memory_start(RuntimeContext *runtime)
     state->root.state = state;
     state->root.handles = server_bus_global_handles(runtime_server_bus(runtime));
     state->next_context_id = 1;
+    state->next_allocation_id = 1;
     state->regions.next = &state->regions;
     state->regions.previous = &state->regions;
 
@@ -64,6 +65,17 @@ static GuestMemoryContext **find_child(RuntimeMemoryState *state, const GuestPro
     while (*child && (*child)->process != process)
         child = &(*child)->next;
     return child;
+}
+
+static GuestMemoryContext *find_guest_pid(RuntimeMemoryState *state, uint32_t guest_pid)
+{
+    if (!guest_pid)
+        return &state->root;
+    for (GuestMemoryContext *child = state->children; child; child = child->next) {
+        if (child->guest_pid == guest_pid)
+            return child;
+    }
+    return NULL;
 }
 
 static RuntimeStatus clear_regions(GuestMemoryContext *context)
@@ -97,10 +109,10 @@ RuntimeStatus memory_context_get(RuntimeContext *runtime, GuestProcess *process,
     return *out_context ? RUNTIME_STATUS_OK : RUNTIME_STATUS_NOT_FOUND;
 }
 
-static RuntimeStatus create_child(RuntimeMemoryState *state, GuestProcess *process, uint64_t wow64_address_limit,
-                                   GuestMemoryContext **out_context)
+static RuntimeStatus create_child(RuntimeMemoryState *state, GuestProcess *process, uint32_t guest_pid,
+                                   uint64_t wow64_address_limit, GuestMemoryContext **out_context)
 {
-    if (*find_child(state, process))
+    if (*find_child(state, process) || (guest_pid && find_guest_pid(state, guest_pid)))
         return RUNTIME_STATUS_ALREADY_EXISTS;
     if (!state->next_context_id)
         return RUNTIME_STATUS_LIMIT_REACHED;
@@ -114,6 +126,7 @@ static RuntimeStatus create_child(RuntimeMemoryState *state, GuestProcess *proce
     }
     child->state = state;
     child->process = process;
+    child->guest_pid = guest_pid;
     child->wow64_address_limit = wow64_address_limit;
     child->id = state->next_context_id++;
     child->next = state->children;
@@ -122,7 +135,7 @@ static RuntimeStatus create_child(RuntimeMemoryState *state, GuestProcess *proce
     return RUNTIME_STATUS_OK;
 }
 
-RuntimeStatus memory_context_create(RuntimeContext *runtime, GuestProcess *process,
+static RuntimeStatus create_context(RuntimeContext *runtime, GuestProcess *process, uint32_t guest_pid,
                                     uint64_t wow64_address_limit, GuestMemoryContext **out_context)
 {
     if (!runtime || !process || !out_context || wow64_address_limit > MEMORY_WIDE_BASE)
@@ -130,10 +143,24 @@ RuntimeStatus memory_context_create(RuntimeContext *runtime, GuestProcess *proce
     *out_context = NULL;
     memory_lock();
     RuntimeMemoryState *state = memory_find_state_locked(runtime);
-    RuntimeStatus status = state ? create_child(state, process, wow64_address_limit, out_context)
+    RuntimeStatus status = state ? create_child(state, process, guest_pid, wow64_address_limit, out_context)
                                  : RUNTIME_STATUS_NOT_FOUND;
     memory_unlock();
     return status;
+}
+
+RuntimeStatus memory_context_create(RuntimeContext *runtime, GuestProcess *process,
+                                    uint64_t wow64_address_limit, GuestMemoryContext **out_context)
+{
+    return create_context(runtime, process, 0, wow64_address_limit, out_context);
+}
+
+RuntimeStatus memory_context_create_for_pid(RuntimeContext *runtime, GuestProcess *process, uint32_t guest_pid,
+                                            uint64_t wow64_address_limit, GuestMemoryContext **out_context)
+{
+    if (!guest_pid)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    return create_context(runtime, process, guest_pid, wow64_address_limit, out_context);
 }
 
 static void destroy_child(GuestMemoryContext *child)
@@ -224,10 +251,14 @@ static RuntimeStatus allocate_view(GuestMemoryContext *context, const MemoryAllo
     size_t size;
     if (!memory_round_size(request->size, &size) || !memory_valid_protection(request->protection))
         return RUNTIME_STATUS_INVALID_ARGUMENT;
+    RuntimeMemoryState *state = context->state;
+    if (!state->next_allocation_id)
+        return RUNTIME_STATUS_LIMIT_REACHED;
     MemoryAllocationRegion *region;
     RuntimeStatus status = memory_claim_region(context, &request->placement, minimum_address, size, &region);
     if (status != RUNTIME_STATUS_OK)
         return status;
+    region->allocation_id = state->next_allocation_id++;
     status = memory_platform_protect(region, request->protection);
     if (status != RUNTIME_STATUS_OK) {
         memory_report_cleanup(memory_drop_region(region));
@@ -249,21 +280,137 @@ RuntimeStatus memory_allocate(GuestMemoryContext *context, const MemoryAllocatio
     return status;
 }
 
-static MemoryAllocationRegion *find_allocation(GuestMemoryContext *context, MemoryView view)
+typedef enum MemoryRangeAction {
+    MEMORY_RANGE_PROTECT,
+    MEMORY_RANGE_RELEASE,
+    MEMORY_RANGE_ADVISE
+} MemoryRangeAction;
+
+typedef struct MemoryRangeRequest {
+    uint64_t start;
+    uint64_t end;
+    MemoryRangeAction action;
+    MemoryProtection protection;
+    uint32_t advice;
+    MemoryProtection *previous_protection;
+    bool whole_view;
+} MemoryRangeRequest;
+
+static bool valid_subrange(uint64_t address, uint64_t size)
 {
-    MemoryAllocationRegion *region = memory_find_region(context, view.address);
-    if (!region || region->section_view || region->view.size != view.size || context->exiting)
+    return address && size && !(address % MEMORY_PAGE_SIZE) && !(size % MEMORY_PAGE_SIZE) &&
+        size <= SIZE_MAX && size <= UINT64_MAX - address;
+}
+
+static MemoryAllocationRegion *find_range(GuestMemoryContext *context, const MemoryRangeRequest *request)
+{
+    if (!context || context->exiting || request->end <= request->start)
         return NULL;
-    return region;
+    MemoryAllocationRegion *first = memory_find_containing_region(context, request->start);
+    if (!first || !first->allocation_id)
+        return NULL;
+    MemoryAllocationRegion *last = first;
+    while (memory_region_end(last) < request->end) {
+        if (!memory_same_allocation(last, last->next))
+            return NULL;
+        last = last->next;
+    }
+    if (request->whole_view &&
+        (request->start != first->view.address || request->end != memory_region_end(last) ||
+         memory_same_allocation(first->previous, first) || memory_same_allocation(last, last->next)))
+        return NULL;
+    return first;
+}
+
+static RuntimeStatus prepare_protection(MemoryAllocationRegion *first, const MemoryRangeRequest *request)
+{
+    for (MemoryAllocationRegion *region = first; region->owner && region->view.address < request->end;) {
+        MemoryAllocationRegion *next = region->next;
+        uint64_t start = region->view.address > request->start ? region->view.address : request->start;
+        uint64_t end = memory_region_end(region) < request->end ? memory_region_end(region) : request->end;
+        RuntimeStatus status = memory_platform_prepare_protection(region, start, end, request->protection);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+        region = next;
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus isolate_range(MemoryAllocationRegion *first, const MemoryRangeRequest *request,
+                                   MemoryAllocationRegion **out_start)
+{
+    while (memory_region_end(first) <= request->start)
+        first = first->next;
+    RuntimeStatus status = memory_split_region(first, request->start, out_start);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    MemoryAllocationRegion *last = *out_start;
+    while (memory_region_end(last) < request->end)
+        last = last->next;
+    if (request->end == memory_region_end(last))
+        return RUNTIME_STATUS_OK;
+    MemoryAllocationRegion *right;
+    return memory_split_region(last, request->end, &right);
+}
+
+static RuntimeStatus apply_range_action(MemoryAllocationRegion *region, const MemoryRangeRequest *request)
+{
+    switch (request->action) {
+    case MEMORY_RANGE_PROTECT:
+        return memory_platform_protect(region, request->protection);
+    case MEMORY_RANGE_RELEASE:
+        return memory_drop_region(region);
+    case MEMORY_RANGE_ADVISE:
+        return memory_platform_advise(region, request->advice);
+    }
+    return RUNTIME_STATUS_INVALID_ARGUMENT;
+}
+
+static RuntimeStatus apply_range(GuestMemoryContext *context, const MemoryRangeRequest *request)
+{
+    MemoryAllocationRegion *first = find_range(context, request);
+    if (!first)
+        return RUNTIME_STATUS_NOT_FOUND;
+    bool complete_region = request->start == first->view.address && request->end == memory_region_end(first);
+    MemoryProtection old_protection = first->protection;
+    if (complete_region && (request->whole_view || request->action == MEMORY_RANGE_ADVISE))
+        return apply_range_action(first, request);
+    if (request->action == MEMORY_RANGE_PROTECT && request->end <= memory_region_end(first) &&
+        old_protection == request->protection) {
+        if (request->previous_protection)
+            *request->previous_protection = old_protection;
+        return RUNTIME_STATUS_OK;
+    }
+
+    MemoryAllocationRegion *before = first->previous;
+    RuntimeStatus status = request->action == MEMORY_RANGE_PROTECT
+        ? prepare_protection(first, request) : RUNTIME_STATUS_OK;
+    MemoryAllocationRegion *start;
+    if (status == RUNTIME_STATUS_OK)
+        status = isolate_range(first, request, &start);
+    if (status == RUNTIME_STATUS_OK) {
+        for (MemoryAllocationRegion *region = start; region->owner && region->view.address < request->end;) {
+            MemoryAllocationRegion *next = region->next;
+            status = apply_range_action(region, request);
+            if (status != RUNTIME_STATUS_OK)
+                break;
+            region = next;
+        }
+    }
+    memory_coalesce_regions(before, request->end);
+    if (status == RUNTIME_STATUS_OK && request->previous_protection)
+        *request->previous_protection = old_protection;
+    return status;
 }
 
 RuntimeStatus memory_protect(GuestMemoryContext *context, MemoryView view, MemoryProtection protection)
 {
     if (!context || !memory_valid_protection(protection))
         return RUNTIME_STATUS_INVALID_ARGUMENT;
+    const MemoryRangeRequest request = {.start = view.address, .end = view.address + view.size,
+                                        .action = MEMORY_RANGE_PROTECT, .protection = protection, .whole_view = true};
     memory_lock();
-    MemoryAllocationRegion *region = find_allocation(context, view);
-    RuntimeStatus status = region ? memory_platform_protect(region, protection) : RUNTIME_STATUS_NOT_FOUND;
+    RuntimeStatus status = apply_range(context, &request);
     memory_unlock();
     return status;
 }
@@ -272,11 +419,58 @@ RuntimeStatus memory_release(GuestMemoryContext *context, MemoryView view)
 {
     if (!context)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
+    const MemoryRangeRequest request = {.start = view.address, .end = view.address + view.size,
+                                        .action = MEMORY_RANGE_RELEASE, .whole_view = true};
     memory_lock();
-    MemoryAllocationRegion *region = find_allocation(context, view);
-    RuntimeStatus status = region ? memory_drop_region(region) : RUNTIME_STATUS_NOT_FOUND;
+    RuntimeStatus status = apply_range(context, &request);
     memory_unlock();
     return status;
+}
+
+static RuntimeStatus apply_guest_range(RuntimeContext *runtime, uint32_t guest_pid, const MemoryRangeRequest *request)
+{
+    if (!runtime || !valid_subrange(request->start, request->end - request->start))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    memory_lock();
+    RuntimeMemoryState *state = memory_find_state_locked(runtime);
+    GuestMemoryContext *guest = state ? find_guest_pid(state, guest_pid) : NULL;
+    RuntimeStatus status = apply_range(guest, request);
+    memory_unlock();
+    return status;
+}
+
+RuntimeStatus memory_commit_subrange(RuntimeContext *context, uint32_t guest_pid, uint64_t address, uint64_t size,
+                                     MemoryProtection protection)
+{
+    if (protection == MEMORY_PROTECTION_NONE)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    return memory_protect_subrange(context, guest_pid, address, size, protection, NULL);
+}
+
+RuntimeStatus memory_protect_subrange(RuntimeContext *context, uint32_t guest_pid, uint64_t address, uint64_t size,
+                                      MemoryProtection protection, MemoryProtection *previous_protection)
+{
+    if (!memory_valid_protection(protection))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    const MemoryRangeRequest request = {.start = address, .end = address + size, .action = MEMORY_RANGE_PROTECT,
+                                        .protection = protection, .previous_protection = previous_protection};
+    return apply_guest_range(context, guest_pid, &request);
+}
+
+RuntimeStatus memory_release_subrange(RuntimeContext *context, uint32_t guest_pid, uint64_t address, uint64_t size)
+{
+    const MemoryRangeRequest request = {.start = address, .end = address + size, .action = MEMORY_RANGE_RELEASE};
+    return apply_guest_range(context, guest_pid, &request);
+}
+
+RuntimeStatus memory_advise_subrange(RuntimeContext *context, uint32_t guest_pid, uint64_t address, uint64_t size,
+                                     uint32_t advice)
+{
+    if (advice != MEMORY_ADVICE_DONTNEED && advice != MEMORY_ADVICE_WILLNEED && advice != MEMORY_ADVICE_NOHUGEPAGE)
+        return RUNTIME_STATUS_NOT_SUPPORTED;
+    const MemoryRangeRequest request = {.start = address, .end = address + size,
+                                        .action = MEMORY_RANGE_ADVISE, .advice = advice};
+    return apply_guest_range(context, guest_pid, &request);
 }
 
 RuntimeStatus memory_allocate_engine_view(GuestMemoryContext *context, const MemoryPlacement *placement,
@@ -325,9 +519,9 @@ RuntimeStatus memory_release_native(RuntimeContext *runtime, void *address, size
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     memory_lock();
     RuntimeMemoryState *state = memory_find_state_locked(runtime);
-    MemoryView view = {(uintptr_t)address, rounded_size};
-    MemoryAllocationRegion *region = state ? find_allocation(&state->root, view) : NULL;
-    RuntimeStatus status = region ? memory_drop_region(region) : RUNTIME_STATUS_NOT_FOUND;
+    const MemoryRangeRequest request = {.start = (uintptr_t)address, .end = (uintptr_t)address + rounded_size,
+                                        .action = MEMORY_RANGE_RELEASE, .whole_view = true};
+    RuntimeStatus status = apply_range(state ? &state->root : NULL, &request);
     memory_unlock();
     return status;
 }

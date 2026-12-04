@@ -26,6 +26,12 @@ enum {
     MEMORY_ENGINE_WIDE = 1u << 1
 };
 
+enum {
+    MEMORY_ADVICE_WILLNEED = 3,
+    MEMORY_ADVICE_DONTNEED = 4,
+    MEMORY_ADVICE_NOHUGEPAGE = 15
+};
+
 typedef struct MemoryPlacement {
     uint64_t address;
     uint64_t address_limit;
@@ -71,6 +77,10 @@ RuntimeStatus memory_context_get(RuntimeContext *runtime, GuestProcess *process,
                                  GuestMemoryContext **out_context);
 RuntimeStatus memory_context_create(RuntimeContext *runtime, GuestProcess *process,
                                     uint64_t wow64_address_limit, GuestMemoryContext **out_context);
+/* Creates a child context and registers its unique nonzero guest PID.
+ * Subrange operations require this form for child contexts. */
+RuntimeStatus memory_context_create_for_pid(RuntimeContext *runtime, GuestProcess *process, uint32_t guest_pid,
+                                            uint64_t wow64_address_limit, GuestMemoryContext **out_context);
 RuntimeStatus memory_context_destroy(RuntimeContext *runtime, GuestProcess *process);
 uint64_t memory_context_id(const GuestMemoryContext *context);
 
@@ -84,10 +94,33 @@ HandleTable *memory_context_handles(GuestMemoryContext *context);
 RuntimeStatus memory_allocate(GuestMemoryContext *context, const MemoryAllocationRequest *request,
                               MemoryView *out_view);
 
-/* Protects or releases a complete allocation owned by the supplied context.
- * NONE reserves inaccessible pages. READ|EXECUTE publishes executable code. */
+/* Protects or releases a complete anonymous allocation or one survivor of a
+ * partial release. Mixed page protections do not change its view bounds. */
 RuntimeStatus memory_protect(GuestMemoryContext *context, MemoryView view, MemoryProtection protection);
 RuntimeStatus memory_release(GuestMemoryContext *context, MemoryView view);
+
+/* All subranges require nonzero page-aligned address and size within one live
+ * anonymous allocation or survivor. PID 0 selects the root context. Invalid
+ * arguments return INVALID_ARGUMENT, unowned ranges return NOT_FOUND.
+ * On platform failure, earlier runs of pages may already have changed. */
+
+/* Makes pages accessible with the requested non-NONE protection. Does not
+ * discard data from pages that already have backing. */
+RuntimeStatus memory_commit_subrange(RuntimeContext *context, uint32_t guest_pid, uint64_t address, uint64_t size,
+                                     MemoryProtection protection);
+
+/* Changes permissions, committing backing if needed. NONE keeps existing data
+ * inaccessible. On success, optionally returns the first page's old protection. */
+RuntimeStatus memory_protect_subrange(RuntimeContext *context, uint32_t guest_pid, uint64_t address, uint64_t size,
+                                      MemoryProtection protection, MemoryProtection *previous_protection);
+
+/* Unmaps only the requested pages. Surviving pages retain their data and protection. */
+RuntimeStatus memory_release_subrange(RuntimeContext *context, uint32_t guest_pid, uint64_t address, uint64_t size);
+
+/* DONTNEED discards data without changing permissions. WILLNEED and NOHUGEPAGE
+ * are advisory hints. Unknown advice returns NOT_SUPPORTED. */
+RuntimeStatus memory_advise_subrange(RuntimeContext *context, uint32_t guest_pid, uint64_t address, uint64_t size,
+                                     uint32_t advice);
 
 /* Places engine views top-down. Unhinted WIDE starts at 4 GiB. COMMIT makes the
  * view writable. Pass context 0 for shared WoW64 storage. */

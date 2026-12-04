@@ -6,11 +6,19 @@
 #include "memory_internal.h"
 
 enum {
+    MEMORY_CODE_COMMIT_GRANULARITY = 0x10000,
     MEMORY_SVC_SET_PROCESS_PERMISSION = 0x73,
     MEMORY_SVC_MAP_PROCESS = 0x74,
     MEMORY_SVC_UNMAP_PROCESS = 0x75,
     MEMORY_SVC_MAP_PROCESS_CODE = 0x77,
     MEMORY_SVC_UNMAP_PROCESS_CODE = 0x78
+};
+
+struct MemoryCodeBacking {
+    void *source;
+    uint64_t address;
+    size_t size;
+    size_t references;
 };
 
 static RuntimeStatus kernel_status(Result result)
@@ -144,15 +152,29 @@ static void release_source(RuntimeMemoryState *state, void *source, size_t size)
     memory_heap_uncharge(state, size);
 }
 
+static void *region_source(const MemoryAllocationRegion *region)
+{
+    return (char *)region->code_backing->source + (region->view.address - region->code_backing->address);
+}
+
+static void release_code_backing(MemoryAllocationRegion *region)
+{
+    MemoryCodeBacking *backing = region->code_backing;
+    if (backing && !--backing->references) {
+        release_source(region->owner->state, backing->source, backing->size);
+        free(backing);
+    }
+    region->code_backing = NULL;
+}
+
 RuntimeStatus memory_platform_release(MemoryAllocationRegion *region)
 {
     if (region->source_mapped) {
-        RuntimeStatus status = unmap_code(region->view.address, region->source, region->view.size);
+        RuntimeStatus status = unmap_code(region->view.address, region_source(region), region->view.size);
         if (status != RUNTIME_STATUS_OK)
             return status;
     }
-    if (region->source)
-        release_source(region->owner->state, region->source, region->view.size);
+    release_code_backing(region);
     release_reservation(region->reservation);
     return RUNTIME_STATUS_OK;
 }
@@ -172,22 +194,55 @@ static void *allocate_source(RuntimeMemoryState *state, size_t size, uint64_t ad
     return source;
 }
 
+static RuntimeStatus create_code_backing(MemoryAllocationRegion *region)
+{
+    MemoryCodeBacking *backing = malloc(sizeof(*backing));
+    if (!backing)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    void *source = allocate_source(region->owner->state, region->view.size, region->view.address);
+    if (!source) {
+        free(backing);
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    }
+    *backing = (MemoryCodeBacking){.source = source, .address = region->view.address,
+                                   .size = region->view.size, .references = 1};
+    region->code_backing = backing;
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus map_region_code(MemoryAllocationRegion *region, MemoryProtection protection)
+{
+    return map_code(region->view.address, region_source(region), region->view.size, protection,
+                    &region->source_mapped);
+}
+
+static RuntimeStatus create_code_mapping(MemoryAllocationRegion *region, MemoryProtection protection)
+{
+    RuntimeStatus status = create_code_backing(region);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    status = map_region_code(region, protection);
+    if (status != RUNTIME_STATUS_OK && !region->source_mapped)
+        release_code_backing(region);
+    return status;
+}
+
 static RuntimeStatus update_code_mapping(MemoryAllocationRegion *region, MemoryProtection protection)
 {
     uint64_t address = region->view.address;
     size_t size = region->view.size;
     if (!region->source_mapped)
-        return map_code(address, region->source, size, protection, &region->source_mapped);
+        return map_region_code(region, protection);
     if (!(region->protection & MEMORY_PROTECTION_WRITE) || (protection & MEMORY_PROTECTION_WRITE))
         return set_code_protection(address, size, protection);
 
-    RuntimeStatus status = unmap_code(address, region->source, size);
+    RuntimeStatus status = unmap_code(address, region_source(region), size);
     if (status != RUNTIME_STATUS_OK)
         return status;
     region->source_mapped = false;
-    status = map_code(address, region->source, size, protection, &region->source_mapped);
+    status = map_region_code(region, protection);
     if (status != RUNTIME_STATUS_OK && !region->source_mapped) {
-        RuntimeStatus restored = map_code(address, region->source, size, region->protection, &region->source_mapped);
+        RuntimeStatus restored = map_region_code(region, region->protection);
         if (restored != RUNTIME_STATUS_OK)
             region->protection = MEMORY_PROTECTION_NONE;
         memory_report_cleanup(restored);
@@ -201,15 +256,107 @@ RuntimeStatus memory_platform_protect(MemoryAllocationRegion *region, MemoryProt
         return RUNTIME_STATUS_OK;
     if (!code_memory_available())
         return RUNTIME_STATUS_NOT_SUPPORTED;
-    if (!region->source) {
-        region->source = allocate_source(region->owner->state, region->view.size, region->view.address);
-        if (!region->source)
-            return RUNTIME_STATUS_OUT_OF_MEMORY;
-    }
-    RuntimeStatus status = update_code_mapping(region, protection);
+    RuntimeStatus status = region->code_backing ? update_code_mapping(region, protection)
+                                                : create_code_mapping(region, protection);
     if (status == RUNTIME_STATUS_OK)
         region->protection = protection;
     return status;
+}
+
+RuntimeStatus memory_platform_prepare_protection(MemoryAllocationRegion *region, uint64_t start, uint64_t end,
+                                                 MemoryProtection protection)
+{
+    if (region->code_backing || protection == MEMORY_PROTECTION_NONE ||
+        (start == region->view.address && end == memory_region_end(region)))
+        return RUNTIME_STATUS_OK;
+    if (!code_memory_available())
+        return RUNTIME_STATUS_NOT_SUPPORTED;
+
+    const uint64_t chunk_mask = MEMORY_CODE_COMMIT_GRANULARITY - 1;
+    uint64_t chunk_start = start & ~chunk_mask;
+    if (chunk_start < region->view.address)
+        chunk_start = region->view.address;
+    uint64_t chunk_end = memory_region_end(region);
+    if (end <= UINT64_MAX - chunk_mask) {
+        uint64_t aligned_end = (end + chunk_mask) & ~chunk_mask;
+        if (aligned_end < chunk_end)
+            chunk_end = aligned_end;
+    }
+    if (chunk_start == start && chunk_end == end)
+        return RUNTIME_STATUS_OK;
+
+    RuntimeStatus status = memory_split_region(region, chunk_start, &region);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    if (chunk_end < memory_region_end(region)) {
+        MemoryAllocationRegion *right;
+        status = memory_split_region(region, chunk_end, &right);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+    }
+    return create_code_mapping(region, MEMORY_PROTECTION_NONE);
+}
+
+RuntimeStatus memory_platform_advise(MemoryAllocationRegion *region, uint32_t advice)
+{
+    if (advice != MEMORY_ADVICE_DONTNEED || !region->source_mapped)
+        return RUNTIME_STATUS_OK;
+    if (region->protection & MEMORY_PROTECTION_WRITE) {
+        memset((void *)(uintptr_t)region->view.address, 0, region->view.size);
+        return RUNTIME_STATUS_OK;
+    }
+    void *source = region_source(region);
+    size_t size = region->view.size;
+    RuntimeStatus status = unmap_code(region->view.address, source, size);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    region->source_mapped = false;
+    memset(source, 0, size);
+    status = map_region_code(region, region->protection);
+    if (status != RUNTIME_STATUS_OK && !region->source_mapped)
+        region->protection = MEMORY_PROTECTION_NONE;
+    return status;
+}
+
+RuntimeStatus memory_platform_split(MemoryAllocationRegion *left, MemoryAllocationRegion *right)
+{
+    virtmemLock();
+    VirtmemReservation *left_reservation = virtmemAddReservation(
+        (void *)(uintptr_t)left->view.address, right->view.address - left->view.address);
+    VirtmemReservation *right_reservation = left_reservation
+        ? virtmemAddReservation((void *)(uintptr_t)right->view.address, right->view.size) : NULL;
+    if (!right_reservation) {
+        if (left_reservation)
+            virtmemRemoveReservation(left_reservation);
+        virtmemUnlock();
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    }
+    virtmemRemoveReservation(left->reservation);
+    virtmemUnlock();
+    left->reservation = left_reservation;
+    right->reservation = right_reservation;
+    if (right->code_backing)
+        ++right->code_backing->references;
+    return RUNTIME_STATUS_OK;
+}
+
+bool memory_platform_merge(MemoryAllocationRegion *left, MemoryAllocationRegion *right)
+{
+    if (left->code_backing != right->code_backing || left->source_mapped != right->source_mapped)
+        return false;
+    virtmemLock();
+    VirtmemReservation *reservation = virtmemAddReservation(
+        (void *)(uintptr_t)left->view.address, left->view.size + right->view.size);
+    if (reservation) {
+        virtmemRemoveReservation(left->reservation);
+        virtmemRemoveReservation(right->reservation);
+    }
+    virtmemUnlock();
+    if (!reservation)
+        return false;
+    left->reservation = reservation;
+    release_code_backing(right);
+    return true;
 }
 
 static void *reserve_anchor(size_t size, void **out_reservation)

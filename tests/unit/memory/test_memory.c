@@ -23,7 +23,8 @@ enum {
     READ_WRITE = MEMORY_PROTECTION_READ | MEMORY_PROTECTION_WRITE,
     READ_EXECUTE = MEMORY_PROTECTION_READ | MEMORY_PROTECTION_EXECUTE,
     NON_DEFAULT_WOW64_LIMIT = 0x30000000,
-    TEST_FILE_HANDLE = 41
+    TEST_FILE_HANDLE = 41,
+    SUBRANGE_GUEST_PID = 0x104
 };
 
 struct GuestProcess {
@@ -157,6 +158,189 @@ static void test_free_ranges(GuestMemoryContext *root)
     CHECK(munmap(external, occupied.size) == 0);
 }
 
+static void check_page_permissions(uint64_t address, const char *expected)
+{
+    FILE *maps = fopen("/proc/self/maps", "r");
+    CHECK(maps);
+    char *line = NULL;
+    size_t capacity = 0;
+    bool found = false;
+    while (getline(&line, &capacity, maps) >= 0) {
+        unsigned long long start;
+        unsigned long long end;
+        char permissions[5];
+        CHECK(sscanf(line, "%llx-%llx %4s", &start, &end, permissions) == 3);
+        if (start > address)
+            break;
+        if (address < end) {
+            CHECK(expected && strncmp(permissions, expected, 3) == 0);
+            found = true;
+            break;
+        }
+    }
+    CHECK(found == (expected != NULL));
+    free(line);
+    CHECK(fclose(maps) == 0);
+}
+
+static void check_backing_bytes(RuntimeContext *runtime, size_t expected)
+{
+    MemoryNativeHeapStats stats;
+    CHECK(memory_native_heap_stats(runtime, &stats) == RUNTIME_STATUS_OK);
+    CHECK(stats.backing_bytes == expected && stats.peak_backing_bytes >= expected);
+}
+
+static void test_subrange_protect(RuntimeContext *runtime, GuestMemoryContext *root)
+{
+    const size_t page = MEMORY_PAGE_SIZE;
+    MemoryView allocation = allocate_view(root, 0, 5 * page, 0, READ_WRITE);
+    uint64_t base = allocation.address;
+    unsigned char *data = view_address(allocation);
+    memset(data, 0x3e, allocation.size);
+    const struct {
+        size_t page_index;
+        MemoryProtection protection;
+        const char *permissions;
+    } changes[] = {
+        {0, MEMORY_PROTECTION_READ, "r--"},
+        {2, MEMORY_PROTECTION_NONE, "---"},
+        {4, READ_EXECUTE, "r-x"}
+    };
+    for (size_t index = 0; index < sizeof(changes) / sizeof(*changes); ++index) {
+        uint64_t address = base + changes[index].page_index * page;
+        MemoryProtection previous;
+        CHECK(memory_protect_subrange(runtime, 0, address, page, changes[index].protection, &previous) ==
+              RUNTIME_STATUS_OK);
+        CHECK(previous == READ_WRITE);
+        check_page_permissions(address, changes[index].permissions);
+    }
+    check_page_permissions(base + page, "rw-");
+    check_page_permissions(base + 3 * page, "rw-");
+    CHECK(memory_release(root, (MemoryView){base, page}) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(memory_protect(root, (MemoryView){base, page}, READ_WRITE) == RUNTIME_STATUS_NOT_FOUND);
+
+    MemoryProtection previous;
+    CHECK(memory_protect_subrange(runtime, 0, base + 2 * page, 3 * page, MEMORY_PROTECTION_READ, &previous) ==
+          RUNTIME_STATUS_OK);
+    CHECK(previous == MEMORY_PROTECTION_NONE);
+    check_page_permissions(base + page, "rw-");
+    for (size_t index = 2; index < 5; ++index)
+        check_page_permissions(base + index * page, "r--");
+    CHECK(memory_protect(root, allocation, READ_WRITE) == RUNTIME_STATUS_OK);
+    for (size_t index = 0; index < 5; ++index) {
+        check_page_permissions(base + index * page, "rw-");
+        CHECK(data[index * page] == 0x3e);
+    }
+    CHECK(memory_release(root, allocation) == RUNTIME_STATUS_OK);
+    check_backing_bytes(runtime, 0);
+}
+
+static void test_subrange_commit_and_discard(RuntimeContext *runtime, GuestMemoryContext *root)
+{
+    const size_t page = MEMORY_PAGE_SIZE;
+    GuestProcess process = {6};
+    GuestProcess other_process = {7};
+    GuestMemoryContext *child;
+    GuestMemoryContext *duplicate;
+    CHECK(memory_context_create_for_pid(runtime, &process, SUBRANGE_GUEST_PID, 0, &child) == RUNTIME_STATUS_OK);
+    CHECK(memory_context_create_for_pid(runtime, &other_process, SUBRANGE_GUEST_PID, 0, &duplicate) ==
+          RUNTIME_STATUS_ALREADY_EXISTS);
+    MemoryView stack = allocate_view(child, 0, 5 * page, 0, MEMORY_PROTECTION_NONE);
+    uint64_t base = stack.address;
+    unsigned char *data = view_address(stack);
+    check_backing_bytes(runtime, 0);
+    CHECK(memory_commit_subrange(runtime, 0, base + page, 3 * page, READ_WRITE) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(memory_commit_subrange(runtime, SUBRANGE_GUEST_PID, base + page, 3 * page, READ_WRITE) == RUNTIME_STATUS_OK);
+    check_backing_bytes(runtime, 3 * page);
+    check_page_permissions(base, "---");
+    check_page_permissions(base + 4 * page, "---");
+    for (size_t index = 1; index < 4; ++index) {
+        check_page_permissions(base + index * page, "rw-");
+        CHECK(data[index * page] == 0);
+    }
+    memset(data + page, 0x7d, 3 * page);
+    CHECK(memory_commit_subrange(runtime, SUBRANGE_GUEST_PID, base + page, 2 * page, READ_WRITE) == RUNTIME_STATUS_OK);
+    CHECK(data[page] == 0x7d);
+    CHECK(memory_advise_subrange(runtime, SUBRANGE_GUEST_PID, base + 2 * page, page, MEMORY_ADVICE_DONTNEED) ==
+          RUNTIME_STATUS_OK);
+    check_page_permissions(base + 2 * page, "rw-");
+    CHECK(data[page] == 0x7d && data[2 * page] == 0 && data[3 * page] == 0x7d);
+    CHECK(memory_protect_subrange(runtime, SUBRANGE_GUEST_PID, base + 3 * page, page, MEMORY_PROTECTION_READ,
+                                  NULL) == RUNTIME_STATUS_OK);
+    CHECK(memory_advise_subrange(runtime, SUBRANGE_GUEST_PID, base + 3 * page, page, MEMORY_ADVICE_DONTNEED) ==
+          RUNTIME_STATUS_OK);
+    CHECK(data[3 * page] == 0);
+    check_page_permissions(base + 3 * page, "r--");
+    check_backing_bytes(runtime, 3 * page);
+    CHECK(memory_protect(root, stack, READ_WRITE) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(memory_context_destroy(runtime, &process) == RUNTIME_STATUS_OK);
+    CHECK(memory_release_subrange(runtime, SUBRANGE_GUEST_PID, base, stack.size) == RUNTIME_STATUS_NOT_FOUND);
+    check_page_permissions(base, NULL);
+    check_page_permissions(base + 2 * page, NULL);
+    check_backing_bytes(runtime, 0);
+}
+
+static void test_subrange_release(RuntimeContext *runtime, GuestMemoryContext *root)
+{
+    const size_t page = MEMORY_PAGE_SIZE;
+    MemoryView allocation = allocate_view(root, 0, 7 * page, 0, READ_WRITE);
+    uint64_t base = allocation.address;
+    unsigned char *data = view_address(allocation);
+    memset(data, 0xb6, allocation.size);
+    CHECK(memory_protect_subrange(runtime, 0, base + 2 * page, 3 * page, MEMORY_PROTECTION_READ, NULL) ==
+          RUNTIME_STATUS_OK);
+
+    CHECK(memory_release_subrange(runtime, 0, base, page) == RUNTIME_STATUS_OK);
+    CHECK(memory_release_subrange(runtime, 0, base + 6 * page, page) == RUNTIME_STATUS_OK);
+    CHECK(memory_release_subrange(runtime, 0, base + 3 * page, page) == RUNTIME_STATUS_OK);
+    check_backing_bytes(runtime, 4 * page);
+    check_page_permissions(base, NULL);
+    check_page_permissions(base + 3 * page, NULL);
+    check_page_permissions(base + 6 * page, NULL);
+    check_page_permissions(base + page, "rw-");
+    check_page_permissions(base + 2 * page, "r--");
+    check_page_permissions(base + 4 * page, "r--");
+    check_page_permissions(base + 5 * page, "rw-");
+    CHECK(data[page] == 0xb6 && data[2 * page] == 0xb6 && data[4 * page] == 0xb6 && data[5 * page] == 0xb6);
+
+    CHECK(memory_release(root, allocation) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(memory_release_subrange(runtime, 0, base + page, 5 * page) == RUNTIME_STATUS_NOT_FOUND);
+    MemoryView reused = allocate_view(root, base + 3 * page, page, 0, READ_WRITE);
+    CHECK(*(unsigned char *)view_address(reused) == 0);
+    CHECK(memory_release_subrange(runtime, 0, base + page, 5 * page) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(memory_release(root, (MemoryView){base + page, 2 * page}) == RUNTIME_STATUS_OK);
+    CHECK(memory_release(root, (MemoryView){base + 4 * page, 2 * page}) == RUNTIME_STATUS_OK);
+    CHECK(memory_release(root, reused) == RUNTIME_STATUS_OK);
+    check_backing_bytes(runtime, 0);
+    MemoryView recovered = allocate_view(root, base, allocation.size, 0, MEMORY_PROTECTION_NONE);
+    CHECK(memory_release(root, recovered) == RUNTIME_STATUS_OK);
+}
+
+static void test_invalid_subranges(RuntimeContext *runtime, GuestMemoryContext *root)
+{
+    const size_t page = MEMORY_PAGE_SIZE;
+    MemoryView allocation = allocate_view(root, 0, 2 * page, 0, MEMORY_PROTECTION_NONE);
+    uint64_t base = allocation.address;
+    MemoryProtection previous = READ_EXECUTE;
+    CHECK(memory_commit_subrange(runtime, 0, 0, page, READ_WRITE) == RUNTIME_STATUS_INVALID_ARGUMENT);
+    CHECK(memory_commit_subrange(runtime, 0, base, 0, READ_WRITE) == RUNTIME_STATUS_INVALID_ARGUMENT);
+    CHECK(memory_commit_subrange(runtime, 0, base, page, MEMORY_PROTECTION_NONE) == RUNTIME_STATUS_INVALID_ARGUMENT);
+    CHECK(memory_protect_subrange(runtime, 0, base + 1, page, READ_WRITE, &previous) ==
+          RUNTIME_STATUS_INVALID_ARGUMENT);
+    CHECK(memory_protect_subrange(runtime, 0, base, page, READ_WRITE | MEMORY_PROTECTION_EXECUTE, &previous) ==
+          RUNTIME_STATUS_INVALID_ARGUMENT);
+    CHECK(memory_protect_subrange(runtime, 0, base + page, 2 * page, READ_WRITE, &previous) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(previous == READ_EXECUTE);
+    CHECK(memory_release_subrange(runtime, 0, base, page - 1) == RUNTIME_STATUS_INVALID_ARGUMENT);
+    CHECK(memory_release_subrange(runtime, 0, UINT64_MAX - page + 1, page) == RUNTIME_STATUS_INVALID_ARGUMENT);
+    CHECK(memory_advise_subrange(runtime, 0, base + allocation.size, page, MEMORY_ADVICE_DONTNEED) ==
+          RUNTIME_STATUS_NOT_FOUND);
+    CHECK(memory_advise_subrange(runtime, 0, base, page, UINT32_MAX) == RUNTIME_STATUS_NOT_SUPPORTED);
+    check_page_permissions(base, "---");
+    check_page_permissions(base + page, "---");
+    CHECK(memory_release(root, allocation) == RUNTIME_STATUS_OK);
+}
+
 static void test_anonymous_aliases(RuntimeContext *runtime, GuestMemoryContext *root)
 {
     GuestProcess process = {3};
@@ -181,6 +365,7 @@ static void test_anonymous_aliases(RuntimeContext *runtime, GuestMemoryContext *
     CHECK(alias[0] == 0x3c);
     CHECK(memory_section_unmap(root, reader.address) == RUNTIME_STATUS_NOT_FOUND);
     CHECK(memory_release(root, writer) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(memory_release_subrange(runtime, 0, writer.address, MEMORY_PAGE_SIZE) == RUNTIME_STATUS_NOT_FOUND);
     CHECK(memory_section_unmap(root, writer.address) == RUNTIME_STATUS_OK);
     CHECK(alias[0] == 0x3c);
     MemoryNativeHeapStats stats;
@@ -422,6 +607,10 @@ int main(void)
     FileBackingFixture file = {0};
     test_contexts(runtime, root);
     test_free_ranges(root);
+    test_subrange_protect(runtime, root);
+    test_subrange_commit_and_discard(runtime, root);
+    test_subrange_release(runtime, root);
+    test_invalid_subranges(runtime, root);
     test_anonymous_aliases(runtime, root);
     test_file_aliases(runtime, root, &file);
     test_address_limits(runtime, root);

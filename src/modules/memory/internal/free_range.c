@@ -18,7 +18,7 @@ bool memory_valid_protection(MemoryProtection protection)
         protection == (MEMORY_PROTECTION_READ | MEMORY_PROTECTION_EXECUTE);
 }
 
-static uint64_t region_end(const MemoryAllocationRegion *region)
+uint64_t memory_region_end(const MemoryAllocationRegion *region)
 {
     return region->view.address + region->view.size;
 }
@@ -71,8 +71,8 @@ static RuntimeStatus reserve_range(MemoryAllocationRegion *region, MemoryAddress
     for (;;) {
         MemoryAllocationRegion *previous = next->previous;
         MemoryAddressRange gap = bounds;
-        if (previous != sentinel && region_end(previous) > gap.start)
-            gap.start = region_end(previous);
+        if (previous != sentinel && memory_region_end(previous) > gap.start)
+            gap.start = memory_region_end(previous);
         if (next != sentinel && next->view.address < gap.end)
             gap.end = next->view.address;
         RuntimeStatus status = reserve_in_gap(region, gap, alignment, address, top_down);
@@ -162,14 +162,68 @@ RuntimeStatus memory_drop_region(MemoryAllocationRegion *region)
     return RUNTIME_STATUS_OK;
 }
 
-MemoryAllocationRegion *memory_find_region(GuestMemoryContext *context, uint64_t address)
+MemoryAllocationRegion *memory_find_containing_region(GuestMemoryContext *context, uint64_t address)
 {
     MemoryAllocationRegion *sentinel = &context->state->regions;
     for (MemoryAllocationRegion *region = sentinel->next; region != sentinel; region = region->next) {
-        if (region->view.address == address)
-            return region->owner == context ? region : NULL;
         if (region->view.address > address)
             break;
+        if (address < memory_region_end(region))
+            return region->owner == context ? region : NULL;
     }
     return NULL;
+}
+
+MemoryAllocationRegion *memory_find_region(GuestMemoryContext *context, uint64_t address)
+{
+    MemoryAllocationRegion *region = memory_find_containing_region(context, address);
+    return region && region->view.address == address ? region : NULL;
+}
+
+RuntimeStatus memory_split_region(MemoryAllocationRegion *region, uint64_t address,
+                                  MemoryAllocationRegion **out_right)
+{
+    if (address == region->view.address) {
+        *out_right = region;
+        return RUNTIME_STATUS_OK;
+    }
+
+    MemoryAllocationRegion *right = malloc(sizeof(*right));
+    if (!right)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    *right = *region;
+    right->view = (MemoryView){address, memory_region_end(region) - address};
+    RuntimeStatus status = memory_platform_split(region, right);
+    if (status != RUNTIME_STATUS_OK) {
+        free(right);
+        return status;
+    }
+
+    region->view.size = address - region->view.address;
+    insert_before(region->next, right);
+    *out_right = right;
+    return RUNTIME_STATUS_OK;
+}
+
+bool memory_same_allocation(const MemoryAllocationRegion *left, const MemoryAllocationRegion *right)
+{
+    return left->allocation_id && left->allocation_id == right->allocation_id &&
+        memory_region_end(left) == right->view.address;
+}
+
+void memory_coalesce_regions(MemoryAllocationRegion *before, uint64_t end)
+{
+    MemoryAllocationRegion *region = before;
+    while (region->next->owner && region->next->view.address <= end) {
+        MemoryAllocationRegion *next = region->next;
+        if (!memory_same_allocation(region, next) || region->protection != next->protection ||
+            !memory_platform_merge(region, next)) {
+            region = next;
+            continue;
+        }
+        region->view.size += next->view.size;
+        region->next = next->next;
+        next->next->previous = region;
+        free(next);
+    }
 }

@@ -156,6 +156,39 @@ RuntimeStatus memory_platform_protect(MemoryAllocationRegion *region, MemoryProt
     return RUNTIME_STATUS_OK;
 }
 
+RuntimeStatus memory_platform_prepare_protection(MemoryAllocationRegion *region, uint64_t start, uint64_t end,
+                                                 MemoryProtection protection)
+{
+    (void)region;
+    (void)start;
+    (void)end;
+    (void)protection;
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus memory_platform_advise(MemoryAllocationRegion *region, uint32_t advice)
+{
+    int native_advice = MADV_DONTNEED;
+    if (advice == MEMORY_ADVICE_WILLNEED)
+        native_advice = MADV_WILLNEED;
+    else if (advice == MEMORY_ADVICE_NOHUGEPAGE)
+        native_advice = MADV_NOHUGEPAGE;
+    return madvise(view_address(region), region->view.size, native_advice)
+        ? system_status(errno) : RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus memory_platform_split(MemoryAllocationRegion *left, MemoryAllocationRegion *right)
+{
+    (void)left;
+    (void)right;
+    return RUNTIME_STATUS_OK;
+}
+
+bool memory_platform_merge(MemoryAllocationRegion *left, MemoryAllocationRegion *right)
+{
+    return left->backing_charged == right->backing_charged;
+}
+
 RuntimeStatus memory_platform_backing_create(SectionObject *section)
 {
     if (section->size > INT64_MAX || !memory_heap_can_charge(section->state, section->size))
