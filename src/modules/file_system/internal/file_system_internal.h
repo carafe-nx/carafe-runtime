@@ -1,0 +1,148 @@
+#ifndef CARAFE_FILE_SYSTEM_INTERNAL_H
+#define CARAFE_FILE_SYSTEM_INTERNAL_H
+
+#include <dirent.h>
+#include <pthread.h>
+#include <sys/stat.h>
+
+#include "file_system.h"
+
+enum {
+    FILE_SYSTEM_STAT_SLOTS = 64,
+    FILE_SYSTEM_READ_SLOTS = 8,
+    FILE_SYSTEM_READ_BLOCK = 128 * 1024,
+    FILE_SYSTEM_DIRECT_IO = 64 * 1024,
+    FILE_SYSTEM_WRITE_CAPACITY = 1024 * 1024
+};
+
+typedef struct FileSystemDeviceRoute {
+    struct FileSystemDeviceRoute *next;
+    char *prefix;
+    size_t length;
+    FileSystemDeviceOps operations;
+    void *context;
+} FileSystemDeviceRoute;
+
+typedef struct FileSystemRangeLock {
+    struct FileSystemRangeLock *next;
+    uint64_t start;
+    uint64_t end;
+    uint32_t key;
+    bool exclusive;
+} FileSystemRangeLock;
+
+typedef struct FileSystemOpenFile {
+    struct FileSystemOpenFile *next;
+    GuestProcess *process;
+    ServerHandle handle;
+    uint32_t access;
+    uint32_t share;
+    uint32_t options;
+    int descriptor;
+    char *path;
+    char *pending_delete;
+    FileSystemIdentity identity;
+    uint64_t position;
+    DIR *directory;
+    uint16_t *mask;
+    size_t mask_length;
+    unsigned directory_dots;
+    bool enumeration_started;
+    FileSystemRangeLock *locks;
+    FileSystemDeviceRoute *route;
+    void *device;
+} FileSystemOpenFile;
+
+typedef struct FileSystemReadBlock {
+    const FileSystemOpenFile *file;
+    uint64_t offset;
+    size_t size;
+    unsigned char *data;
+} FileSystemReadBlock;
+
+typedef struct FileSystemStatEntry {
+    char *path;
+    struct stat value;
+    int error;
+} FileSystemStatEntry;
+
+typedef struct FileSystemSectionBacking FileSystemSectionBacking;
+
+typedef struct FileSystemState {
+    struct FileSystemState *next;
+    RuntimeContext *runtime;
+    char *drive_c;
+    char *drive_z;
+    FileSystemOverlayProvider overlay;
+    void *overlay_context;
+    FileSystemDeviceRoute *routes;
+    FileSystemOpenFile *files;
+    ServerHandle next_handle;
+    FileSystemStatEntry stats[FILE_SYSTEM_STAT_SLOTS];
+    FileSystemReadBlock reads[FILE_SYSTEM_READ_SLOTS];
+    size_t read_victim;
+    const FileSystemOpenFile *write_file;
+    uint64_t write_offset;
+    size_t write_size;
+    unsigned char *write_data;
+    FileSystemSectionBacking *sections;
+} FileSystemState;
+
+RuntimeStatus file_system_start(RuntimeContext *runtime);
+void file_system_stop(RuntimeContext *runtime);
+void file_system_process_exited(RuntimeContext *runtime, GuestProcess *process);
+FileSystemState *file_system_lock_state(RuntimeContext *runtime);
+void file_system_unlock_state(void);
+RuntimeStatus file_system_register_handlers(ServerBus *bus);
+RuntimeStatus file_system_register_backing(RuntimeContext *runtime);
+bool file_system_has_section(const FileSystemState *state, const FileSystemOpenFile *file);
+
+FileSystemStatus file_system_status_from_errno(int error);
+RuntimeStatus file_system_status_to_runtime(FileSystemStatus status);
+FileSystemStatus file_system_resolve_path(FileSystemState *state, GuestProcess *process, const char *path,
+                                          bool modifying, char *out_path, size_t capacity);
+const char *file_system_nt_namespace(const char *path);
+bool file_system_path_absolute(const char *path);
+bool file_system_utf8_equal(const char *first, const char *second);
+bool file_system_utf8_prefix(const char *path, const char *prefix, const char **out_suffix);
+bool file_system_valid_utf8(const char *text);
+bool file_system_utf8_to_utf16(const char *text, uint16_t *out_text, size_t capacity, size_t *out_length);
+uint32_t file_system_uppercase(uint32_t character);
+uint32_t file_system_lowercase(uint32_t character);
+
+FileSystemDeviceRoute *file_system_route(FileSystemState *state, const char *path, const char **out_suffix);
+FileSystemStatus file_system_register_builtin_devices(RuntimeContext *runtime);
+void file_system_destroy_routes(FileSystemState *state);
+
+uint32_t file_system_map_access(uint32_t access);
+FileSystemOpenFile *file_system_find_open(FileSystemState *state, GuestProcess *process, ServerHandle handle);
+FileSystemIdentity file_system_identity(const struct stat *info);
+void file_system_make_info(const struct stat *info, FileSystemInfo *out_info);
+bool file_system_identity_equal(FileSystemIdentity first, FileSystemIdentity second);
+bool file_system_same_file(const FileSystemOpenFile *first, const FileSystemOpenFile *second);
+FileSystemStatus file_system_check_sharing(const FileSystemState *state, const FileSystemOpenFile *file);
+bool file_system_range_conflict(const FileSystemState *state, const FileSystemOpenFile *file,
+                                uint64_t offset, uint64_t size, uint32_t key, bool writing, bool locking);
+FileSystemStatus file_system_lock_range(FileSystemState *state, FileSystemOpenFile *file,
+                                        const FileSystemRequest *request);
+FileSystemStatus file_system_unlock_range(FileSystemOpenFile *file, const FileSystemRequest *request);
+void file_system_release_locks(FileSystemOpenFile *file);
+FileSystemStatus file_system_enumerate(FileSystemState *state, FileSystemOpenFile *file,
+                                       const FileSystemRequest *request, uint64_t *out_count);
+FileSystemStatus file_system_close_file(FileSystemState *state, FileSystemOpenFile **slot, bool force);
+FileSystemStatus file_system_dispatch(FileSystemState *state, GuestProcess *process, FileSystemOperation operation,
+                                      const FileSystemRequest *request, FileSystemReply *reply);
+
+int file_system_cached_stat(FileSystemState *state, const char *path, struct stat *out_info);
+void file_system_invalidate_stats(FileSystemState *state);
+void file_system_invalidate_reads(FileSystemState *state, const FileSystemOpenFile *file);
+void file_system_destroy_cache(FileSystemState *state);
+FileSystemStatus file_system_native_read(int descriptor, uint64_t offset, void *buffer, size_t size,
+                                          size_t *out_count);
+FileSystemStatus file_system_cache_read(FileSystemState *state, const FileSystemOpenFile *file,
+                                         uint64_t offset, void *buffer, size_t size, size_t *out_count);
+FileSystemStatus file_system_cache_write(FileSystemState *state, const FileSystemOpenFile *file,
+                                          uint64_t offset, const void *buffer, size_t size, size_t *out_count);
+FileSystemStatus file_system_drain_writes(FileSystemState *state);
+
+#endif

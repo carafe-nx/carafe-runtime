@@ -1,0 +1,6 @@
+add_executable(test_file_system test_file_system.c)
+target_compile_definitions(test_file_system PRIVATE _POSIX_C_SOURCE=200809L _FILE_OFFSET_BITS=64)
+target_link_libraries(test_file_system PRIVATE carafe_module_file_system carafe_module_async_io
+    carafe_module_logging carafe_module_memory carafe_core)
+add_test(NAME carafe_file_system COMMAND test_file_system)
+set_tests_properties(carafe_file_system PROPERTIES TIMEOUT 20)

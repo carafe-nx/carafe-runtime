@@ -1,0 +1,251 @@
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "file_system_internal.h"
+
+static bool separator(char character)
+{
+    return character == '/' || character == '\\';
+}
+
+const char *file_system_nt_namespace(const char *path)
+{
+    if (!strncmp(path, "\\??\\", 4) || !strncmp(path, "\\\\?\\", 4) || !strncmp(path, "\\\\.\\", 4))
+        return path + 4;
+    const char *suffix;
+    if (file_system_utf8_prefix(path, "\\DosDevices\\", &suffix) ||
+        file_system_utf8_prefix(path, "\\GLOBAL??\\", &suffix))
+        return suffix;
+    return path;
+}
+
+bool file_system_path_absolute(const char *path)
+{
+    if (!path || !*path)
+        return false;
+    if (path[0] == '/')
+        return true;
+#ifdef __SWITCH__
+    const char *colon = strchr(path, ':');
+    return colon && colon != path && colon[1] == '/' && !memchr(path, '/', (size_t)(colon - path));
+#else
+    return false;
+#endif
+}
+
+static FileSystemStatus normalize_relative(const char *path, char *output, size_t capacity)
+{
+    size_t used = 0;
+    while (*path) {
+        while (separator(*path))
+            ++path;
+        const char *start = path;
+        while (*path && !separator(*path)) {
+            unsigned char character = (unsigned char)*path;
+            if (character < 32 || strchr(":*?\"<>|", character))
+                return FILE_SYSTEM_NAME_INVALID;
+            ++path;
+        }
+        size_t length = (size_t)(path - start);
+        if (!length || (length == 1 && start[0] == '.'))
+            continue;
+        if (length == 2 && start[0] == '.' && start[1] == '.') {
+            if (!used)
+                return FILE_SYSTEM_NAME_INVALID;
+            while (used && output[used - 1] != '/')
+                --used;
+            if (used)
+                --used;
+            continue;
+        }
+        if (length + (used != 0) >= capacity - used)
+            return FILE_SYSTEM_NAME_TOO_LONG;
+        if (used)
+            output[used++] = '/';
+        memcpy(output + used, start, length);
+        used += length;
+    }
+    output[used] = '\0';
+    return FILE_SYSTEM_SUCCESS;
+}
+
+static FileSystemStatus append_component(char *path, size_t capacity, const char *name)
+{
+    size_t length = strlen(path);
+    size_t name_length = strlen(name);
+    bool add_slash = length && path[length - 1] != '/';
+    if (name_length + add_slash >= capacity - length)
+        return FILE_SYSTEM_NAME_TOO_LONG;
+    if (add_slash)
+        path[length++] = '/';
+    memcpy(path + length, name, name_length + 1);
+    return FILE_SYSTEM_SUCCESS;
+}
+
+static FileSystemStatus case_match_component(char *path, size_t capacity, const char *name, bool missing_allowed)
+{
+    size_t parent_length = strlen(path);
+    FileSystemStatus status = append_component(path, capacity, name);
+    if (status != FILE_SYSTEM_SUCCESS)
+        return status;
+    struct stat info;
+    if (stat(path, &info) == 0)
+        return FILE_SYSTEM_SUCCESS;
+    if (errno != ENOENT)
+        return file_system_status_from_errno(errno);
+    path[parent_length] = '\0';
+    DIR *directory = opendir(path);
+    if (!directory)
+        return errno == ENOENT ? FILE_SYSTEM_PATH_NOT_FOUND : file_system_status_from_errno(errno);
+    int scan_error = 0;
+    bool found = false;
+    char selected[FILE_SYSTEM_PATH_CAPACITY];
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(directory);
+        if (!entry) {
+            scan_error = errno;
+            break;
+        }
+        if (!file_system_utf8_equal(entry->d_name, name))
+            continue;
+        if (!found || strcmp(entry->d_name, selected) < 0) {
+            size_t selected_length = strlen(entry->d_name);
+            if (selected_length >= sizeof(selected)) {
+                scan_error = ENAMETOOLONG;
+                break;
+            }
+            memcpy(selected, entry->d_name, selected_length + 1);
+            found = true;
+        }
+    }
+    if (closedir(directory) && !scan_error)
+        scan_error = errno;
+    if (scan_error)
+        return file_system_status_from_errno(scan_error);
+    if (!found && !missing_allowed)
+        return FILE_SYSTEM_PATH_NOT_FOUND;
+    return append_component(path, capacity, found ? selected : name);
+}
+
+static FileSystemStatus resolve_components(FileSystemState *state, const char *root, char *relative,
+                                            char *output, size_t capacity)
+{
+    size_t root_length = strlen(root);
+    if (root_length >= capacity)
+        return FILE_SYSTEM_NAME_TOO_LONG;
+    memcpy(output, root, root_length + 1);
+    if (!*relative)
+        return FILE_SYSTEM_SUCCESS;
+    FileSystemStatus status = append_component(output, capacity, relative);
+    if (status != FILE_SYSTEM_SUCCESS)
+        return status;
+    struct stat info;
+    if (file_system_cached_stat(state, output, &info) == 0)
+        return FILE_SYSTEM_SUCCESS;
+    if (errno != ENOENT)
+        return file_system_status_from_errno(errno);
+    output[root_length] = '\0';
+    while (*relative) {
+        char *next = strchr(relative, '/');
+        if (next)
+            *next = '\0';
+        status = case_match_component(output, capacity, relative, next == NULL);
+        if (status != FILE_SYSTEM_SUCCESS || !next)
+            return status;
+        relative = next + 1;
+    }
+    return FILE_SYSTEM_SUCCESS;
+}
+
+FileSystemStatus file_system_resolve_path(FileSystemState *state, GuestProcess *process, const char *path,
+                                          bool modifying, char *out_path, size_t capacity)
+{
+    if (!path || !*path || !out_path || !capacity)
+        return FILE_SYSTEM_INVALID_PARAMETER;
+    path = file_system_nt_namespace(path);
+    if (!*path)
+        return FILE_SYSTEM_PATH_NOT_FOUND;
+    char drive = (char)file_system_uppercase((unsigned char)path[0]);
+    if ((drive != 'C' && drive != 'Z') || path[1] != ':' || (path[2] && !separator(path[2])))
+        return FILE_SYSTEM_PATH_NOT_FOUND;
+    if (!file_system_valid_utf8(path + 2))
+        return FILE_SYSTEM_NAME_INVALID;
+
+    char relative[FILE_SYSTEM_PATH_CAPACITY];
+    FileSystemStatus status = normalize_relative(path + 2, relative, sizeof(relative));
+    if (status != FILE_SYSTEM_SUCCESS)
+        return status;
+    if (state->overlay.resolve) {
+        memset(out_path, 0, capacity);
+        status = state->overlay.resolve(state->overlay_context, process, drive, relative, modifying,
+                                        out_path, capacity);
+        if (status != FILE_SYSTEM_NOT_SUPPORTED) {
+            if (status == FILE_SYSTEM_SUCCESS &&
+                (!memchr(out_path, '\0', capacity) || !file_system_path_absolute(out_path)))
+                return FILE_SYSTEM_NAME_INVALID;
+            return status;
+        }
+    }
+    return resolve_components(state, drive == 'C' ? state->drive_c : state->drive_z, relative, out_path, capacity);
+}
+
+FileSystemStatus file_system_nt_to_host(RuntimeContext *runtime, GuestProcess *process, const char *path,
+                                        bool modifying, char *out_path, size_t capacity)
+{
+    FileSystemState *state = file_system_lock_state(runtime);
+    if (!state)
+        return FILE_SYSTEM_INVALID_PARAMETER;
+    FileSystemStatus status = file_system_resolve_path(state, process, path, modifying, out_path, capacity);
+    file_system_unlock_state();
+    return status;
+}
+
+static bool root_suffix(const char *path, const char *root, const char **out_suffix)
+{
+    if (!file_system_utf8_prefix(path, root, out_suffix))
+        return false;
+    const char *suffix = *out_suffix;
+    if (*suffix && *suffix != '/' && root[strlen(root) - 1] != '/')
+        return false;
+    *out_suffix = suffix + (*suffix == '/');
+    return true;
+}
+
+static FileSystemStatus reverse_path(FileSystemState *state, const char *path, char *output, size_t capacity)
+{
+    const char *relative_c;
+    const char *relative_z;
+    bool on_c = root_suffix(path, state->drive_c, &relative_c);
+    bool on_z = root_suffix(path, state->drive_z, &relative_z);
+    if (!on_c && !on_z)
+        return FILE_SYSTEM_PATH_NOT_FOUND;
+    bool use_c = on_c && (!on_z || relative_c >= relative_z);
+    char prefix[] = "\\??\\C:\\";
+    prefix[4] = use_c ? 'C' : 'Z';
+    size_t length = sizeof(prefix) - 1;
+    if (length >= capacity)
+        return FILE_SYSTEM_NAME_TOO_LONG;
+    FileSystemStatus status = normalize_relative(use_c ? relative_c : relative_z, output + length, capacity - length);
+    if (status != FILE_SYSTEM_SUCCESS)
+        return status;
+    memcpy(output, prefix, length);
+    for (char *character = output + length; *character; ++character) {
+        if (*character == '/')
+            *character = '\\';
+    }
+    return FILE_SYSTEM_SUCCESS;
+}
+
+FileSystemStatus file_system_host_to_nt(RuntimeContext *runtime, const char *path, char *out_path, size_t capacity)
+{
+    if (!file_system_path_absolute(path) || !out_path || !capacity)
+        return FILE_SYSTEM_INVALID_PARAMETER;
+    FileSystemState *state = file_system_lock_state(runtime);
+    if (!state)
+        return FILE_SYSTEM_INVALID_PARAMETER;
+    FileSystemStatus status = reverse_path(state, path, out_path, capacity);
+    file_system_unlock_state();
+    return status;
+}

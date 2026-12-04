@@ -1,0 +1,257 @@
+#ifndef CARAFE_FILE_SYSTEM_H
+#define CARAFE_FILE_SYSTEM_H
+
+#include <stdbool.h>
+
+#include "server_bus.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum {
+    FILE_SYSTEM_PATH_CAPACITY = 4096,
+    FILE_SYSTEM_NAME_CAPACITY = 256,
+    FILE_SYSTEM_SHORT_NAME_CAPACITY = 13
+};
+
+typedef uint32_t FileSystemStatus;
+
+#define FILE_SYSTEM_SUCCESS UINT32_C(0)
+#define FILE_SYSTEM_PENDING UINT32_C(0x00000103)
+#define FILE_SYSTEM_NO_MORE_FILES UINT32_C(0x80000006)
+#define FILE_SYSTEM_UNSUCCESSFUL UINT32_C(0xc0000001)
+#define FILE_SYSTEM_INVALID_HANDLE UINT32_C(0xc0000008)
+#define FILE_SYSTEM_INVALID_PARAMETER UINT32_C(0xc000000d)
+#define FILE_SYSTEM_NO_SUCH_FILE UINT32_C(0xc000000f)
+#define FILE_SYSTEM_INVALID_DEVICE_REQUEST UINT32_C(0xc0000010)
+#define FILE_SYSTEM_END_OF_FILE UINT32_C(0xc0000011)
+#define FILE_SYSTEM_NO_MEMORY UINT32_C(0xc0000017)
+#define FILE_SYSTEM_ACCESS_DENIED UINT32_C(0xc0000022)
+#define FILE_SYSTEM_BUFFER_TOO_SMALL UINT32_C(0xc0000023)
+#define FILE_SYSTEM_NAME_INVALID UINT32_C(0xc0000033)
+#define FILE_SYSTEM_NAME_NOT_FOUND UINT32_C(0xc0000034)
+#define FILE_SYSTEM_NAME_COLLISION UINT32_C(0xc0000035)
+#define FILE_SYSTEM_PATH_NOT_FOUND UINT32_C(0xc000003a)
+#define FILE_SYSTEM_SHARING_VIOLATION UINT32_C(0xc0000043)
+#define FILE_SYSTEM_FILE_LOCK_CONFLICT UINT32_C(0xc0000054)
+#define FILE_SYSTEM_LOCK_NOT_GRANTED UINT32_C(0xc0000055)
+#define FILE_SYSTEM_DELETE_PENDING UINT32_C(0xc0000056)
+#define FILE_SYSTEM_RANGE_NOT_LOCKED UINT32_C(0xc000007e)
+#define FILE_SYSTEM_DISK_FULL UINT32_C(0xc000007f)
+#define FILE_SYSTEM_FILE_IS_A_DIRECTORY UINT32_C(0xc00000ba)
+#define FILE_SYSTEM_NOT_SUPPORTED UINT32_C(0xc00000bb)
+#define FILE_SYSTEM_NOT_SAME_DEVICE UINT32_C(0xc00000d4)
+#define FILE_SYSTEM_DIRECTORY_NOT_EMPTY UINT32_C(0xc0000101)
+#define FILE_SYSTEM_NOT_A_DIRECTORY UINT32_C(0xc0000103)
+#define FILE_SYSTEM_NAME_TOO_LONG UINT32_C(0xc0000106)
+#define FILE_SYSTEM_CANNOT_DELETE UINT32_C(0xc0000121)
+#define FILE_SYSTEM_IO_DEVICE_ERROR UINT32_C(0xc0000185)
+#define FILE_SYSTEM_USER_MAPPED_FILE UINT32_C(0xc0000243)
+
+enum {
+    FILE_SYSTEM_READ_DATA = 0x0001,
+    FILE_SYSTEM_WRITE_DATA = 0x0002,
+    FILE_SYSTEM_APPEND_DATA = 0x0004,
+    FILE_SYSTEM_EXECUTE = 0x0020,
+    FILE_SYSTEM_DELETE_ACCESS = 0x00010000,
+    FILE_SYSTEM_SHARE_READ = 1u,
+    FILE_SYSTEM_SHARE_WRITE = 2u,
+    FILE_SYSTEM_SHARE_DELETE = 4u,
+    FILE_SYSTEM_OPEN_DIRECTORY = 1u,
+    FILE_SYSTEM_OPEN_WRITE_THROUGH = 2u,
+    FILE_SYSTEM_OPEN_NON_DIRECTORY = 0x40u,
+    FILE_SYSTEM_OPEN_DELETE_ON_CLOSE = 0x1000u
+};
+
+typedef enum FileSystemDisposition {
+    FILE_SYSTEM_SUPERSEDE,
+    FILE_SYSTEM_OPEN_EXISTING,
+    FILE_SYSTEM_CREATE_NEW,
+    FILE_SYSTEM_OPEN_OR_CREATE,
+    FILE_SYSTEM_OVERWRITE_EXISTING,
+    FILE_SYSTEM_OVERWRITE_OR_CREATE
+} FileSystemDisposition;
+
+typedef enum FileSystemOpenAction {
+    FILE_SYSTEM_SUPERSEDED,
+    FILE_SYSTEM_OPENED,
+    FILE_SYSTEM_CREATED,
+    FILE_SYSTEM_OVERWRITTEN
+} FileSystemOpenAction;
+
+typedef enum FileSystemSeekOrigin {
+    FILE_SYSTEM_SEEK_START,
+    FILE_SYSTEM_SEEK_CURRENT,
+    FILE_SYSTEM_SEEK_END
+} FileSystemSeekOrigin;
+
+typedef struct FileSystemIdentity {
+    uint64_t volume;
+    uint64_t file;
+    bool valid;
+} FileSystemIdentity;
+
+typedef struct FileSystemInfo {
+    FileSystemIdentity identity;
+    uint64_t size;
+    int64_t modified_seconds;
+    bool directory;
+} FileSystemInfo;
+
+typedef struct FileSystemDirectoryEntry {
+    FileSystemInfo info;
+    uint16_t name_length;
+    uint16_t short_name_length;
+    uint16_t name[FILE_SYSTEM_NAME_CAPACITY];
+    uint16_t short_name[FILE_SYSTEM_SHORT_NAME_CAPACITY];
+} FileSystemDirectoryEntry;
+
+typedef struct FileSystemIoResult {
+    FileSystemStatus status;
+    uint64_t information;
+} FileSystemIoResult;
+
+typedef enum FileSystemOperation {
+    FILE_SYSTEM_OP_OPEN = 0xd80,
+    FILE_SYSTEM_OP_CLOSE,
+    FILE_SYSTEM_OP_READ,
+    FILE_SYSTEM_OP_WRITE,
+    FILE_SYSTEM_OP_SEEK,
+    FILE_SYSTEM_OP_TRUNCATE,
+    FILE_SYSTEM_OP_FLUSH,
+    FILE_SYSTEM_OP_QUERY,
+    FILE_SYSTEM_OP_QUERY_PATH,
+    FILE_SYSTEM_OP_RENAME,
+    FILE_SYSTEM_OP_SET_DELETE,
+    FILE_SYSTEM_OP_ENUMERATE,
+    FILE_SYSTEM_OP_LOCK,
+    FILE_SYSTEM_OP_UNLOCK,
+    FILE_SYSTEM_OP_COMPARE_IDENTITY,
+    FILE_SYSTEM_OP_CONTROL
+} FileSystemOperation;
+
+#define FILE_SYSTEM_COMPARE_FILE_IDENTITY UINT32_C(0x00092004)
+#define FILE_SYSTEM_USE_FILE_POSITION UINT64_MAX
+#define FILE_SYSTEM_WRITE_TO_END (UINT64_MAX - UINT64_C(1))
+
+typedef struct FileSystemOpenRequest {
+    const char *path;
+    uint32_t access;
+    uint32_t share;
+    uint32_t options;
+    FileSystemDisposition disposition;
+} FileSystemOpenRequest;
+
+typedef struct FileSystemRequest {
+    ServerHandle handle;
+    union {
+        FileSystemOpenRequest open;
+        struct { void *buffer; size_t size; uint64_t offset; uint32_t key; } read;
+        struct { const void *buffer; size_t size; uint64_t offset; uint32_t key; } write;
+        struct { int64_t offset; FileSystemSeekOrigin origin; } seek;
+        uint64_t truncate_size;
+        const char *query_path;
+        struct { const char *path; bool replace; } rename;
+        bool delete_pending;
+        struct {
+            const uint16_t *mask;
+            size_t mask_length;
+            FileSystemDirectoryEntry *entries;
+            size_t capacity;
+            bool restart;
+        } enumerate;
+        struct { uint64_t offset; uint64_t length; uint32_t key; bool exclusive; } range;
+        ServerHandle compare_handle;
+        struct {
+            uint32_t code;
+            const void *input;
+            size_t input_size;
+            void *output;
+            size_t output_size;
+        } control;
+    } arguments;
+    FileSystemIoResult *immediate_result;
+} FileSystemRequest;
+
+typedef struct FileSystemReply {
+    FileSystemIoResult io;
+    union {
+        ServerHandle handle;
+        uint64_t position;
+        FileSystemInfo info;
+        bool same_file;
+    } value;
+} FileSystemReply;
+
+/* Translates a canonical relative UTF-8 path on C or Z to an absolute backing path.
+ * NOT_SUPPORTED uses the default root. Other errors stop lookup. The callback
+ * runs under the file-system lock and must not call file_system or memory.
+ * Paths are borrowed.
+ */
+typedef struct FileSystemOverlayProvider {
+    FileSystemStatus (*resolve)(void *context, GuestProcess *process, char drive, const char *relative_path,
+                                 bool modifying, char *out_path, size_t capacity);
+} FileSystemOverlayProvider;
+
+/* Uses the longest case-insensitive device prefix ending at a component boundary.
+ * Open returns an owned provider object. Close releases it, including on process exit.
+ * Callbacks are serialized and must not wait for I/O or call file_system or memory.
+ * The runtime borrows context until unregistration or shutdown. For PENDING
+ * the provider owns later completion and must copy any needed request data.
+ */
+typedef struct FileSystemDeviceOps {
+    FileSystemStatus (*open)(void *context, GuestProcess *process, const char *suffix,
+                              const FileSystemOpenRequest *request, void **out_device, uint64_t *out_action);
+    FileSystemStatus (*dispatch)(void *context, void *device, FileSystemOperation operation,
+                                  const FileSystemRequest *request, FileSystemReply *reply);
+    void (*close)(void *context, void *device);
+} FileSystemDeviceOps;
+
+/* Registers file-backed sections with memory. Horizon permits a single
+ * read-only or executable view of a section snapshot. Linux supports shared views.
+ */
+extern const RuntimeModule carafe_module_file_system;
+
+/* Configure before opening files. Both roots must be absolute, existing directories.
+ * The module copies roots and callback tables. An overlay registration is optional and unique.
+ */
+FileSystemStatus file_system_set_roots(RuntimeContext *runtime, const char *drive_c, const char *drive_z);
+FileSystemStatus file_system_register_overlay(RuntimeContext *runtime, const FileSystemOverlayProvider *provider,
+                                              void *context);
+FileSystemStatus file_system_register_device(RuntimeContext *runtime, const char *prefix,
+                                             const FileSystemDeviceOps *operations, void *context);
+
+/* Detaches the matching provider before its context is destroyed. Detaching a
+ * device closes that prefix's open objects before return. Existing disk handles
+ * keep their resolved backing paths when the overlay is detached.
+ */
+FileSystemStatus file_system_unregister_overlay(RuntimeContext *runtime, void *context);
+FileSystemStatus file_system_unregister_device(RuntimeContext *runtime, const char *prefix);
+
+/* Translate NUL-terminated UTF-8 NT/DOS or host paths into a separate output buffer.
+ * NT lookup uses on-disk spelling when fallback case lookup is needed. Reverse translation
+ * selects the most specific configured root and emits a \??\ drive path.
+ */
+FileSystemStatus file_system_nt_to_host(RuntimeContext *runtime, GuestProcess *process, const char *path,
+                                        bool modifying, char *out_path, size_t capacity);
+FileSystemStatus file_system_host_to_nt(RuntimeContext *runtime, const char *path, char *out_path, size_t capacity);
+
+/* Both the direct API and the matching ServerBus opcode borrow native buffers for this call.
+ * NULL process selects the runtime namespace. Handles are scoped to their opening process.
+ * Offset sentinels select the handle cursor or EOF. Explicit offsets leave the cursor unchanged.
+ * Enumeration resumes at the next match. A supplied UTF-16 mask replaces the saved mask.
+ * Restart rewinds and uses all names when no mask is supplied.
+ * Information reports transferred bytes, enumeration entry count, or open disposition.
+ * The identity control takes a native ServerHandle and returns a uint32_t boolean.
+ * Terminal results are written to immediate_result before return. The bridge
+ * translates the result to the guest IOSB layout before any guest notifications.
+ */
+FileSystemStatus file_system_execute(RuntimeContext *runtime, GuestProcess *process, FileSystemOperation operation,
+                                     const FileSystemRequest *request, FileSystemReply *reply);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
