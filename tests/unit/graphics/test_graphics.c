@@ -1,0 +1,527 @@
+#include "graphics.h"
+#include "logging.h"
+#include "memory.h"
+#include "runtime.h"
+#include "synchronization.h"
+
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(condition) do { if (!(condition)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); exit(EXIT_FAILURE); } } while (0)
+#define CHECK_OK(operation) CHECK((operation) == RUNTIME_STATUS_OK)
+
+enum {
+    WINDOW_WIDTH = 1280,
+    WINDOW_HEIGHT = 720,
+    NATIVE_DEVICE = 11,
+    NATIVE_QUEUE = 12,
+    FIRST_NATIVE_SWAPCHAIN = 100,
+    EXPORTED_NVMAP = 32,
+    OBSERVER_HISTORY_CAPACITY = 16
+};
+
+struct GuestProcess {
+    unsigned int identity;
+};
+
+typedef struct FakeGraphics {
+    RuntimeContext *runtime;
+    GraphicsPublication publications[OBSERVER_HISTORY_CAPACITY];
+    size_t publication_count;
+    unsigned int acquisition_count;
+    unsigned int release_count;
+    unsigned int destruction_count;
+    unsigned int present_count;
+    unsigned int submit_count;
+    unsigned int export_count;
+    unsigned int memory_release_count;
+    unsigned int queue_count;
+    unsigned int cache_count;
+    unsigned int suspend_count;
+    unsigned int resume_count;
+    uint64_t next_native_swapchain;
+    RuntimeStatus create_status;
+    RuntimeStatus present_status;
+    pthread_mutex_t present_lock;
+    pthread_cond_t present_condition;
+    bool block_present;
+    bool entered_present;
+} FakeGraphics;
+
+typedef struct Fixture {
+    FakeGraphics backend;
+    GuestProcess first_process;
+    GuestProcess second_process;
+} Fixture;
+
+static RuntimeStatus get_window(void *context, void **out_native_window)
+{
+    *out_native_window = context;
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus acquire_window(void *context, void *native_window, const GraphicsWindowRequest *request)
+{
+    FakeGraphics *backend = context;
+    CHECK(native_window == context);
+    CHECK(request->width == WINDOW_WIDTH && request->height == WINDOW_HEIGHT);
+    CHECK(backend->suspend_count > backend->resume_count);
+    ++backend->acquisition_count;
+    return RUNTIME_STATUS_OK;
+}
+
+static void release_window(void *context, void *native_window, GraphicsSurfaceSource source)
+{
+    FakeGraphics *backend = context;
+    CHECK(native_window == context);
+    CHECK(source == GRAPHICS_SURFACE_OPENGL || source == GRAPHICS_SURFACE_VULKAN);
+    ++backend->release_count;
+}
+
+static RuntimeStatus create_swapchain(void *context, const GraphicsSwapchainRequest *request,
+                                       uint64_t *out_native_swapchain)
+{
+    FakeGraphics *backend = context;
+    CHECK(request->device == NATIVE_DEVICE && request->create_info);
+    if (backend->create_status == RUNTIME_STATUS_OK)
+        *out_native_swapchain = backend->next_native_swapchain++;
+    return backend->create_status;
+}
+
+static void destroy_swapchain(void *context, uintptr_t device, uint64_t native_swapchain, const void *allocator)
+{
+    FakeGraphics *backend = context;
+    CHECK(!allocator && device == NATIVE_DEVICE && native_swapchain >= FIRST_NATIVE_SWAPCHAIN);
+    ++backend->destruction_count;
+}
+
+static RuntimeStatus present(void *context, const GraphicsPresentRequest *request, uint64_t native_swapchain)
+{
+    FakeGraphics *backend = context;
+    if (request->source == GRAPHICS_SURFACE_VULKAN) {
+        CHECK(request->queue == NATIVE_QUEUE);
+        CHECK(*(const uint64_t *)request->native_info == native_swapchain);
+    } else {
+        CHECK(!native_swapchain && request->source == GRAPHICS_SURFACE_OPENGL);
+    }
+
+    CHECK(pthread_mutex_lock(&backend->present_lock) == 0);
+    backend->entered_present = true;
+    CHECK(pthread_cond_signal(&backend->present_condition) == 0);
+    while (backend->block_present)
+        CHECK(pthread_cond_wait(&backend->present_condition, &backend->present_lock) == 0);
+    CHECK(pthread_mutex_unlock(&backend->present_lock) == 0);
+
+    ++backend->present_count;
+    return backend->present_status;
+}
+
+static RuntimeStatus submit(void *context, const GraphicsSubmitRequest *request)
+{
+    FakeGraphics *backend = context;
+    CHECK(request->queue == NATIVE_QUEUE && request->submission_count == 1 && request->native_submissions);
+    ++backend->submit_count;
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus export_memory(void *context, uint64_t memory, uint32_t *out_nvmap_id, void **out_reference)
+{
+    FakeGraphics *backend = context;
+    CHECK(memory);
+    *out_reference = backend;
+    *out_nvmap_id = EXPORTED_NVMAP;
+    ++backend->export_count;
+    return RUNTIME_STATUS_OK;
+}
+
+static void release_memory(void *context, void *reference)
+{
+    FakeGraphics *backend = context;
+    CHECK(reference == context);
+    ++backend->memory_release_count;
+}
+
+static RuntimeStatus configure_shader_cache(void *context, const GraphicsShaderCache *cache)
+{
+    FakeGraphics *backend = context;
+    CHECK(strcmp(cache->mesa_directory, "sdmc:/cache/mesa") == 0 && cache->enabled);
+    ++backend->cache_count;
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus suspend_compositor(void *context)
+{
+    FakeGraphics *backend = context;
+    ++backend->suspend_count;
+    return RUNTIME_STATUS_OK;
+}
+
+static void resume_compositor(void *context)
+{
+    FakeGraphics *backend = context;
+    CHECK(backend->acquisition_count == backend->release_count);
+    ++backend->resume_count;
+}
+
+static void store_publication(void *context, const GraphicsPublication *publication)
+{
+    FakeGraphics *backend = context;
+    CHECK(backend->publication_count < OBSERVER_HISTORY_CAPACITY);
+    backend->publications[backend->publication_count++] = *publication;
+}
+
+static void mesa_queue_created(void *context, const GraphicsMesaQueue *queue)
+{
+    FakeGraphics *backend = context;
+    CHECK(queue->queue == backend && strcmp(queue->name, "shader") == 0);
+    CHECK(queue->worker_count == 2 && queue->maximum_jobs == 8);
+    ++backend->queue_count;
+}
+
+static const GraphicsBackendOps backend_operations = {
+    .get_window = get_window,
+    .acquire_window = acquire_window,
+    .release_window = release_window,
+    .create_swapchain = create_swapchain,
+    .destroy_swapchain = destroy_swapchain,
+    .present = present,
+    .submit = submit,
+    .export_memory = export_memory,
+    .release_memory = release_memory,
+    .configure_shader_cache = configure_shader_cache
+};
+
+static void initialize_fixture(Fixture *fixture)
+{
+    *fixture = (Fixture){0};
+    FakeGraphics *backend = &fixture->backend;
+    backend->next_native_swapchain = FIRST_NATIVE_SWAPCHAIN;
+    CHECK(pthread_mutex_init(&backend->present_lock, NULL) == 0);
+    CHECK(pthread_cond_init(&backend->present_condition, NULL) == 0);
+    CHECK_OK(runtime_create(&backend->runtime));
+    CHECK_OK(runtime_register_module(backend->runtime, &graphics_module));
+    CHECK_OK(runtime_register_module(backend->runtime, &logging_module));
+    CHECK_OK(runtime_register_module(backend->runtime, &synchronization_module));
+    CHECK_OK(runtime_register_module(backend->runtime, &carafe_module_memory));
+    CHECK_OK(runtime_initialize(backend->runtime));
+    CHECK_OK(graphics_set_backend(backend->runtime, &backend_operations, backend));
+    const GraphicsWindowSurfaceObserver observer = {
+        .suspend_compositor = suspend_compositor,
+        .resume_compositor = resume_compositor,
+        .published = store_publication,
+        .context = backend
+    };
+    CHECK_OK(graphics_set_window_surface_observer(backend->runtime, &observer));
+}
+
+static void finish_fixture(Fixture *fixture)
+{
+    FakeGraphics *backend = &fixture->backend;
+    CHECK_OK(runtime_destroy(backend->runtime));
+    CHECK(backend->acquisition_count == backend->release_count);
+    CHECK(backend->suspend_count == backend->resume_count);
+    CHECK(pthread_cond_destroy(&backend->present_condition) == 0);
+    CHECK(pthread_mutex_destroy(&backend->present_lock) == 0);
+}
+
+static GraphicsWindowRequest window_request(GuestProcess *process, uintptr_t id)
+{
+    return (GraphicsWindowRequest){.window = {process, id}, .width = WINDOW_WIDTH, .height = WINDOW_HEIGHT};
+}
+
+static GraphicsSwapchainResult make_swapchain(FakeGraphics *backend, GraphicsWindow window)
+{
+    const GraphicsSwapchainRequest request = {.window = window, .device = NATIVE_DEVICE, .create_info = backend};
+    GraphicsSwapchainResult result;
+    CHECK_OK(graphics_swapchain_create(backend->runtime, &request, &result));
+    CHECK(result.swapchain && result.native_swapchain);
+    return result;
+}
+
+static GraphicsPresentRequest present_request(GraphicsWindow window, const GraphicsSwapchainResult *swapchain)
+{
+    return (GraphicsPresentRequest){
+        .window = window,
+        .source = GRAPHICS_SURFACE_VULKAN,
+        .swapchain = swapchain->swapchain,
+        .queue = NATIVE_QUEUE,
+        .native_info = &swapchain->native_swapchain
+    };
+}
+
+static void check_active(FakeGraphics *backend, GraphicsWindow window, GraphicsSurfaceSource source)
+{
+    GraphicsPublication publication;
+    CHECK_OK(graphics_active_surface(backend->runtime, &publication));
+    CHECK(publication.source == source && !publication.primary_image);
+    CHECK(publication.window.process == window.process && publication.window.id == window.id);
+}
+
+static void test_reservation_and_swapchain_lifecycle(void)
+{
+    Fixture fixture;
+    initialize_fixture(&fixture);
+    FakeGraphics *backend = &fixture.backend;
+    RuntimeContext *runtime = backend->runtime;
+    const GraphicsWindowRequest first = window_request(&fixture.first_process, 1);
+    const GraphicsWindowRequest second = window_request(&fixture.second_process, 1);
+    void *native_window = NULL;
+
+    CHECK_OK(graphics_reserve_window(runtime, &first, &native_window));
+    CHECK(native_window == backend);
+    CHECK_OK(graphics_reserve_window(runtime, &first, &native_window));
+    CHECK(native_window == backend);
+    CHECK_OK(graphics_reserve_window(runtime, &second, &native_window));
+    CHECK(!backend->acquisition_count);
+    CHECK_OK(graphics_take_window(runtime, first.window));
+    CHECK_OK(graphics_take_window(runtime, first.window));
+    CHECK(graphics_take_window(runtime, second.window) == RUNTIME_STATUS_BUSY);
+    CHECK(graphics_gl_acquire_window(runtime, &first, &native_window) == RUNTIME_STATUS_BUSY);
+
+    GraphicsSwapchain first_chain;
+    const GraphicsSwapchainRequest adoption = {.window = first.window, .device = NATIVE_DEVICE};
+    uint64_t adopted_native = backend->next_native_swapchain++;
+    CHECK_OK(graphics_swapchain_made(runtime, &adoption, adopted_native, &first_chain));
+    GraphicsSwapchain duplicate;
+    CHECK(graphics_swapchain_made(runtime, &adoption, adopted_native, &duplicate) == RUNTIME_STATUS_ALREADY_EXISTS);
+    const GraphicsSwapchainResult second_chain = make_swapchain(backend, first.window);
+    CHECK_OK(graphics_release_window(runtime, first.window));
+    CHECK(graphics_release_window(runtime, first.window) == RUNTIME_STATUS_BUSY);
+    CHECK(graphics_swapchain_gone(runtime, second.window, first_chain) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK_OK(graphics_swapchain_gone(runtime, first.window, first_chain));
+    CHECK(backend->acquisition_count == 1 && !backend->release_count);
+    CHECK_OK(graphics_swapchain_destroy(runtime, first.window, second_chain.swapchain));
+    CHECK(backend->destruction_count == 2 && backend->release_count == 1);
+
+    const GraphicsSwapchainRequest failed_creation = {.window = second.window, .device = NATIVE_DEVICE,
+                                                      .create_info = backend};
+    GraphicsSwapchainResult unused;
+    backend->create_status = RUNTIME_STATUS_IO_ERROR;
+    CHECK(graphics_swapchain_create(runtime, &failed_creation, &unused) == RUNTIME_STATUS_IO_ERROR);
+    CHECK(backend->acquisition_count == 2 && backend->release_count == 2);
+    CHECK_OK(graphics_release_window(runtime, first.window));
+    CHECK_OK(graphics_release_window(runtime, second.window));
+    finish_fixture(&fixture);
+}
+
+static void test_surface_precedence_and_primary_publication(void)
+{
+    Fixture fixture;
+    initialize_fixture(&fixture);
+    FakeGraphics *backend = &fixture.backend;
+    RuntimeContext *runtime = backend->runtime;
+    const GraphicsWindowRequest direct = window_request(&fixture.first_process, 5);
+    const GraphicsWindowRequest desktop = window_request(&fixture.second_process, 9);
+    void *native_window;
+
+    CHECK_OK(graphics_publish_gdi(runtime, desktop.window));
+    CHECK_OK(graphics_reserve_window(runtime, &direct, &native_window));
+    check_active(backend, desktop.window, GRAPHICS_SURFACE_GDI);
+    CHECK_OK(graphics_gl_acquire_window(runtime, &direct, &native_window));
+    CHECK(graphics_take_window(runtime, direct.window) == RUNTIME_STATUS_BUSY);
+    const GraphicsPresentRequest gl_frame = {.window = direct.window, .source = GRAPHICS_SURFACE_OPENGL};
+    CHECK_OK(graphics_present(runtime, &gl_frame));
+    CHECK_OK(graphics_publish_gdi(runtime, direct.window));
+    check_active(backend, direct.window, GRAPHICS_SURFACE_OPENGL);
+    CHECK_OK(graphics_gl_release_window(runtime, direct.window));
+    check_active(backend, direct.window, GRAPHICS_SURFACE_GDI);
+
+    const GraphicsSwapchainResult swapchain = make_swapchain(backend, direct.window);
+    GraphicsPresentRequest frame = present_request(direct.window, &swapchain);
+    CHECK_OK(graphics_arm_window_picture(runtime, direct.window));
+    CHECK(backend->publication_count == 3);
+    backend->present_status = RUNTIME_STATUS_IO_ERROR;
+    CHECK(graphics_present(runtime, &frame) == RUNTIME_STATUS_IO_ERROR);
+    check_active(backend, direct.window, GRAPHICS_SURFACE_GDI);
+    backend->present_status = RUNTIME_STATUS_OK;
+    CHECK_OK(runtime_hot_path(runtime)->graphics.present(runtime, &frame));
+    CHECK(backend->publications[3].primary_image);
+    check_active(backend, direct.window, GRAPHICS_SURFACE_VULKAN);
+    CHECK_OK(graphics_present(runtime, &frame));
+    CHECK_OK(graphics_window_picture_presented(runtime, direct.window));
+    CHECK(backend->publication_count == 4);
+    CHECK_OK(graphics_arm_window_picture(runtime, direct.window));
+    CHECK_OK(graphics_window_picture_presented(runtime, direct.window));
+    CHECK(backend->publication_count == 5 && backend->publications[4].primary_image);
+
+    CHECK_OK(graphics_publish_gdi(runtime, desktop.window));
+    check_active(backend, direct.window, GRAPHICS_SURFACE_VULKAN);
+    CHECK_OK(graphics_publish_gdi(runtime, direct.window));
+    check_active(backend, direct.window, GRAPHICS_SURFACE_GDI);
+    CHECK(graphics_present(runtime, &frame) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(backend->destruction_count == 1);
+    CHECK_OK(graphics_swapchain_gone(runtime, direct.window, swapchain.swapchain));
+
+    const GraphicsSwapchainResult replacement = make_swapchain(backend, direct.window);
+    CHECK_OK(graphics_displace_screen(runtime, direct.window));
+    CHECK_OK(graphics_swapchain_gone(runtime, direct.window, replacement.swapchain));
+    CHECK_OK(graphics_release_window(runtime, direct.window));
+    CHECK(backend->destruction_count == 2);
+    finish_fixture(&fixture);
+}
+
+typedef struct PresentationThread {
+    RuntimeContext *runtime;
+    GraphicsPresentRequest request;
+    RuntimeStatus result;
+} PresentationThread;
+
+static void *run_present(void *argument)
+{
+    PresentationThread *thread = argument;
+    thread->result = graphics_present(thread->runtime, &thread->request);
+    return NULL;
+}
+
+static void test_in_flight_present_blocks_retirement(void)
+{
+    Fixture fixture;
+    initialize_fixture(&fixture);
+    FakeGraphics *backend = &fixture.backend;
+    RuntimeContext *runtime = backend->runtime;
+    const GraphicsWindowRequest request = window_request(&fixture.first_process, 1);
+    void *native_window;
+    CHECK_OK(graphics_reserve_window(runtime, &request, &native_window));
+    const GraphicsSwapchainResult swapchain = make_swapchain(backend, request.window);
+    PresentationThread thread = {.runtime = runtime, .request = present_request(request.window, &swapchain)};
+    pthread_t presenter;
+    backend->block_present = true;
+    CHECK(pthread_create(&presenter, NULL, run_present, &thread) == 0);
+    CHECK(pthread_mutex_lock(&backend->present_lock) == 0);
+    while (!backend->entered_present)
+        CHECK(pthread_cond_wait(&backend->present_condition, &backend->present_lock) == 0);
+    CHECK(pthread_mutex_unlock(&backend->present_lock) == 0);
+
+    CHECK(graphics_displace_screen(runtime, request.window) == RUNTIME_STATUS_BUSY);
+    CHECK(graphics_publish_gdi(runtime, request.window) == RUNTIME_STATUS_BUSY);
+    CHECK(graphics_swapchain_gone(runtime, request.window, swapchain.swapchain) == RUNTIME_STATUS_BUSY);
+    CHECK_OK(graphics_arm_window_picture(runtime, request.window));
+    CHECK(!backend->destruction_count);
+
+    CHECK(pthread_mutex_lock(&backend->present_lock) == 0);
+    backend->block_present = false;
+    CHECK(pthread_cond_signal(&backend->present_condition) == 0);
+    CHECK(pthread_mutex_unlock(&backend->present_lock) == 0);
+    CHECK(pthread_join(presenter, NULL) == 0);
+    CHECK(thread.result == RUNTIME_STATUS_OK);
+    CHECK(backend->publication_count == 1 && !backend->publications[0].primary_image);
+    CHECK_OK(graphics_present(runtime, &thread.request));
+    CHECK(backend->publication_count == 2 && backend->publications[1].primary_image);
+    CHECK_OK(graphics_displace_screen(runtime, request.window));
+    CHECK(backend->destruction_count == 1);
+    finish_fixture(&fixture);
+}
+
+static void test_shared_memory_and_guest_exit(void)
+{
+    Fixture fixture;
+    initialize_fixture(&fixture);
+    FakeGraphics *backend = &fixture.backend;
+    RuntimeContext *runtime = backend->runtime;
+    const GraphicsWindowRequest first = window_request(&fixture.first_process, 5);
+    const GraphicsWindowRequest second = window_request(&fixture.second_process, 5);
+    CHECK_OK(runtime_notify_process_created(runtime, first.window.process));
+    CHECK_OK(runtime_notify_process_created(runtime, second.window.process));
+    void *native_window;
+    CHECK_OK(graphics_reserve_window(runtime, &first, &native_window));
+    CHECK_OK(graphics_reserve_window(runtime, &second, &native_window));
+    CHECK_OK(graphics_publish_gdi(runtime, second.window));
+    const GraphicsSwapchainResult swapchain = make_swapchain(backend, first.window);
+    GraphicsPresentRequest frame = present_request(first.window, &swapchain);
+    CHECK_OK(graphics_present(runtime, &frame));
+
+    GraphicsSharedMemory shared, exclusive;
+    CHECK_OK(graphics_export_memory(runtime, first.window.process, 1, &shared));
+    CHECK_OK(graphics_export_memory(runtime, first.window.process, 2, &exclusive));
+    CHECK(shared.nvmap_id == EXPORTED_NVMAP && shared.handle != exclusive.handle);
+    CHECK_OK(graphics_retain_memory(runtime, first.window.process, shared.handle));
+    CHECK_OK(graphics_retain_memory(runtime, second.window.process, shared.handle));
+    CHECK_OK(graphics_release_memory(runtime, first.window.process, shared.handle));
+    CHECK(!backend->memory_release_count && backend->export_count == 2);
+    CHECK_OK(runtime_notify_process_exited(runtime, first.window.process));
+    CHECK(backend->destruction_count == 1 && backend->release_count == 1);
+    CHECK(backend->memory_release_count == 1);
+    check_active(backend, second.window, GRAPHICS_SURFACE_GDI);
+    CHECK(graphics_release_window(runtime, first.window) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(graphics_release_memory(runtime, first.window.process, shared.handle) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK_OK(graphics_release_memory(runtime, second.window.process, shared.handle));
+    CHECK(backend->memory_release_count == 2);
+    CHECK(graphics_retain_memory(runtime, second.window.process, shared.handle) == RUNTIME_STATUS_NOT_FOUND);
+
+    CHECK_OK(graphics_gl_acquire_window(runtime, &second, &native_window));
+    CHECK_OK(runtime_notify_process_exited(runtime, second.window.process));
+    CHECK(backend->release_count == 2);
+    check_active(backend, (GraphicsWindow){0}, GRAPHICS_SURFACE_NONE);
+    finish_fixture(&fixture);
+}
+
+typedef struct EmittedOptions {
+    size_t environment_count;
+    size_t config_count;
+    bool has_shader_path;
+    bool has_rate_limit;
+} EmittedOptions;
+
+static RuntimeStatus emit_option(void *context, GraphicsDxvkTarget target, const char *name, const char *value)
+{
+    EmittedOptions *options = context;
+    if (target == GRAPHICS_DXVK_ENVIRONMENT)
+        ++options->environment_count;
+    else
+        ++options->config_count;
+    if (strcmp(name, "DXVK_SHADER_CACHE_PATH") == 0)
+        options->has_shader_path = strcmp(value, "C:\\cache\\dxvk") == 0;
+    if (strcmp(name, "d3d9.maxFrameRate") == 0)
+        options->has_rate_limit = strcmp(value, "45") == 0;
+    return RUNTIME_STATUS_OK;
+}
+
+static void test_direct_submission_mesa_observer_and_config(void)
+{
+    Fixture fixture;
+    initialize_fixture(&fixture);
+    FakeGraphics *backend = &fixture.backend;
+    RuntimeContext *runtime = backend->runtime;
+    const GraphicsQueueObserver observer = {.queue_created = mesa_queue_created, .context = backend};
+    const GraphicsMesaQueue queue = {.queue = backend, .name = "shader", .maximum_jobs = 8, .worker_count = 2};
+    CHECK_OK(graphics_set_queue_observer(runtime, &observer));
+    CHECK_OK(graphics_mesa_queue_created(runtime, &queue));
+    CHECK_OK(graphics_set_queue_observer(runtime, NULL));
+    CHECK_OK(graphics_mesa_queue_created(runtime, &queue));
+    CHECK(backend->queue_count == 1);
+
+    const GraphicsHotPath *graphics = hot_path_get_graphics(runtime_hot_path(runtime));
+    CHECK(graphics && graphics->submit && graphics->present);
+    const GraphicsSubmitRequest submission = {.queue = NATIVE_QUEUE, .native_submissions = backend,
+                                              .submission_count = 1};
+    CHECK(graphics->submit(runtime, &submission, sizeof(submission) - 1) == RUNTIME_STATUS_INVALID_ARGUMENT);
+    CHECK_OK(graphics->submit(runtime, &submission, sizeof(submission)));
+    CHECK(backend->submit_count == 1);
+
+    const GraphicsDxvkOptions options = {
+        .shader_cache = {.mesa_directory = "sdmc:/cache/mesa", .dxvk_directory = "C:\\cache\\dxvk", .enabled = true},
+        .config_file = "C:\\cache\\dxvk.conf",
+        .hud = "fps",
+        .frame_rate_limit = 45,
+        .vsync = true
+    };
+    EmittedOptions emitted = {0};
+    CHECK_OK(graphics_configure_shader_cache(runtime, &options.shader_cache));
+    CHECK_OK(graphics_emit_system_dxvk_options(&options, emit_option, &emitted));
+    CHECK(emitted.environment_count == 4 && emitted.config_count == 6);
+    CHECK(emitted.has_shader_path && emitted.has_rate_limit && backend->cache_count == 1);
+    CHECK(strcmp(graphics_system_dxvk_manifest_key(), "system-dxvk") == 0);
+    finish_fixture(&fixture);
+}
+
+int main(void)
+{
+    test_reservation_and_swapchain_lifecycle();
+    test_surface_precedence_and_primary_publication();
+    test_in_flight_present_blocks_retirement();
+    test_shared_memory_and_guest_exit();
+    test_direct_submission_mesa_observer_and_config();
+    return EXIT_SUCCESS;
+}

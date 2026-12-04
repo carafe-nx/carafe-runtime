@@ -1,0 +1,73 @@
+#ifndef CARAFE_GRAPHICS_INTERNAL_H
+#define CARAFE_GRAPHICS_INTERNAL_H
+
+#include "graphics.h"
+
+typedef struct GraphicsWindowReservation {
+    struct GraphicsWindowReservation *next;
+    GraphicsWindowRequest request;
+    void *native_window;
+    size_t references;
+    bool primary_pending;
+} GraphicsWindowReservation;
+
+typedef struct GraphicsSwapchainRecord {
+    struct GraphicsSwapchainRecord *next;
+    GraphicsWindowReservation *reservation;
+    GraphicsSwapchain handle;
+    uintptr_t device;
+    uint64_t native_swapchain;
+    const void *allocator;
+} GraphicsSwapchainRecord;
+
+struct GraphicsMemoryRecord;
+
+typedef struct GraphicsEngine {
+    RuntimeContext *runtime;
+    GraphicsBackendOps backend;
+    void *backend_context;
+    GraphicsWindowSurfaceObserver surface_observer;
+    GraphicsQueueObserver queue_observer;
+    GraphicsWindowReservation *reservations;
+    GraphicsSwapchainRecord *swapchains;
+    struct GraphicsMemoryRecord *memory_exports;
+    GraphicsWindowRequest screen;
+    void *native_window;
+    GraphicsSurfaceSource screen_source;
+    GraphicsPublication active;
+    GraphicsWindow last_gdi;
+    bool presenting;
+    bool presenting_primary;
+    bool waiting_for_present;
+} GraphicsEngine;
+
+extern const GraphicsBackendOps graphics_platform_backend;
+
+GraphicsEngine *graphics_engine(RuntimeContext *runtime);
+RuntimeStatus graphics_lock(RuntimeContext *runtime, GraphicsEngine **out_engine);
+void graphics_unlock(void);
+void graphics_wake_idle_waiters(void);
+RuntimeStatus graphics_next_handle(uint64_t *out_handle);
+RuntimeStatus graphics_submit_hot(RuntimeContext *runtime, const void *commands, size_t command_size);
+RuntimeStatus graphics_present_hot(RuntimeContext *runtime, void *request);
+
+bool graphics_window_valid(GraphicsWindow window);
+bool graphics_windows_equal(GraphicsWindow first, GraphicsWindow second);
+GraphicsWindowReservation **graphics_reservation_link(GraphicsEngine *engine, GraphicsWindow window);
+RuntimeStatus graphics_claim_screen(GraphicsEngine *engine, const GraphicsWindowRequest *request,
+                                     void *native_window, GraphicsSurfaceSource source);
+void graphics_yield_screen(GraphicsEngine *engine);
+void graphics_publish(GraphicsEngine *engine, GraphicsWindow window, GraphicsSurfaceSource source,
+                      bool primary_image);
+void graphics_publish_fallback(GraphicsEngine *engine);
+void graphics_surface_cleanup(GraphicsEngine *engine, GuestProcess *process);
+
+bool graphics_window_has_swapchain(const GraphicsEngine *engine, const GraphicsWindowReservation *reservation);
+bool graphics_window_has_live_swapchain(const GraphicsEngine *engine, const GraphicsWindowReservation *reservation);
+RuntimeStatus graphics_retire_swapchains(GraphicsEngine *engine, GraphicsWindowReservation *reservation);
+void graphics_forget_swapchains(GraphicsEngine *engine, GraphicsWindowReservation *reservation);
+GraphicsSwapchainRecord **graphics_swapchain_link(GraphicsEngine *engine, GraphicsWindow window,
+                                                  GraphicsSwapchain swapchain);
+void graphics_memory_cleanup(GraphicsEngine *engine, GuestProcess *process);
+
+#endif
