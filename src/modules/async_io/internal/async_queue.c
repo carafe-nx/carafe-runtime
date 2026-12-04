@@ -26,7 +26,7 @@ static RuntimeStatus deliver_notifications(PendingAsyncOperation *pending, const
     }
 
     if (registration->apc) {
-        pending->delivery->queue_user_apc(context, operation, result);
+        pending->delivery.queue_user_apc(context, operation, result);
     } else if (registration->apc_context && pending->port &&
                async_should_post(*result, pending->was_pending, pending->completion_flags)) {
         IoCompletionPacket packet = {pending->completion_key, registration->apc_context, *result};
@@ -38,12 +38,34 @@ static RuntimeStatus deliver_notifications(PendingAsyncOperation *pending, const
 
     if (registration->event &&
         (pending->was_pending || !(pending->completion_flags & ASYNC_SKIP_USER_EVENT_ON_IMMEDIATE_SUCCESS))) {
-        pending->delivery->signal_event(context, operation);
+        pending->delivery.signal_event(context, operation);
     }
     return status;
 }
 
-RuntimeStatus async_finish_operation(AsyncQueue *queue, PendingAsyncOperation **link, AsyncResult result)
+static void track_delivery(AsyncQueue *queue, PendingAsyncOperation *pending)
+{
+    pending->delivery_link = &queue->delivering;
+    pending->delivery_next = queue->delivering;
+    if (pending->delivery_next) {
+        pending->delivery_next->delivery_link = &pending->delivery_next;
+    }
+    queue->delivering = pending;
+}
+
+static void untrack_delivery(AsyncQueue *queue, PendingAsyncOperation *pending)
+{
+    *pending->delivery_link = pending->delivery_next;
+    if (pending->delivery_next) {
+        pending->delivery_next->delivery_link = pending->delivery_link;
+    }
+    if (queue->cleanup_waiters && pthread_cond_broadcast(&queue->callbacks_done)) {
+        abort();
+    }
+}
+
+void async_finish_operation(AsyncQueue *queue, PendingAsyncOperation **link, AsyncResult result,
+                            bool aborted, AsyncCompletionList *completions)
 {
     PendingAsyncOperation *pending = *link;
     *link = pending->next;
@@ -51,40 +73,72 @@ RuntimeStatus async_finish_operation(AsyncQueue *queue, PendingAsyncOperation **
         queue->tail = link;
     }
 
+    pending->next = NULL;
+    pending->result = result;
+    pending->terminal = true;
+    pending->aborted = aborted;
+    track_delivery(queue, pending);
+    if (!pending->wake_count) {
+        *completions->tail = pending;
+        completions->tail = &pending->next;
+    }
+}
+
+static RuntimeStatus deliver_completion(AsyncQueue *queue, PendingAsyncOperation *pending)
+{
     const AsyncOperation *operation = &pending->operation;
     AsyncEndpoint *endpoint = pending->endpoint;
+    if (pending->aborted && endpoint->operations.cancel) {
+        endpoint->operations.cancel(endpoint->context, operation);
+    }
     if (operation->registration.iosb) {
-        pending->delivery->write_iosb(pending->delivery_context, operation, &result);
+        pending->delivery.write_iosb(pending->delivery_context, operation, &pending->result);
     }
     if (endpoint->operations.complete) {
-        endpoint->operations.complete(endpoint->context, operation, &result);
+        endpoint->operations.complete(endpoint->context, operation, &pending->result);
     }
 
-    RuntimeStatus status = deliver_notifications(pending, &result);
+    RuntimeStatus status = deliver_notifications(pending, &pending->result);
     io_completion_port_release(pending->port);
-    async_release_endpoint_operation(endpoint);
+    async_release_endpoint(endpoint);
+    if (pthread_mutex_lock(&queue->lock)) {
+        abort();
+    }
+    untrack_delivery(queue, pending);
+    pthread_mutex_unlock(&queue->lock);
     free(pending);
     return status;
 }
 
-static RuntimeStatus abort_operation(AsyncQueue *queue, PendingAsyncOperation **link, AsyncNtStatus status)
+RuntimeStatus async_deliver_completions(AsyncQueue *queue, AsyncCompletionList *completions)
 {
-    PendingAsyncOperation *pending = *link;
-    AsyncEndpoint *endpoint = pending->endpoint;
-    if (endpoint->operations.cancel) {
-        endpoint->operations.cancel(endpoint->context, &pending->operation);
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+    while (completions->head) {
+        PendingAsyncOperation *pending = completions->head;
+        completions->head = pending->next;
+        RuntimeStatus delivery = deliver_completion(queue, pending);
+        if (status == RUNTIME_STATUS_OK) {
+            status = delivery;
+        }
     }
-    return async_finish_operation(queue, link, (AsyncResult){.status = status});
+    return status;
 }
 
-static void record_abort(AsyncQueue *queue, PendingAsyncOperation **link, AsyncNtStatus result,
-                         RuntimeStatus *status, size_t *count)
+RuntimeStatus async_deliver_wake(AsyncQueue *queue, PendingAsyncOperation *pending)
 {
-    RuntimeStatus delivery = abort_operation(queue, link, result);
-    if (*status == RUNTIME_STATUS_OK) {
-        *status = delivery;
+    pending->delivery.wake_system_apc(pending->delivery_context, &pending->operation);
+    if (pthread_mutex_lock(&queue->lock)) {
+        abort();
     }
-    ++*count;
+    bool deliver = !--pending->wake_count && pending->terminal;
+    pthread_mutex_unlock(&queue->lock);
+    return deliver ? deliver_completion(queue, pending) : RUNTIME_STATUS_OK;
+}
+
+static void abort_operation(AsyncQueue *queue, PendingAsyncOperation **link, AsyncNtStatus status,
+                            AsyncCompletionList *completions)
+{
+    async_finish_operation(queue, link, (AsyncResult){.status = status}, true, completions);
 }
 
 static AsyncNtStatus endpoint_close_status(const PendingAsyncOperation *pending)
@@ -93,18 +147,16 @@ static AsyncNtStatus endpoint_close_status(const PendingAsyncOperation *pending)
                                                                      : ASYNC_STATUS_HANDLES_CLOSED;
 }
 
-RuntimeStatus async_abort_queued_endpoint_operations(AsyncQueue *queue, AsyncEndpoint *endpoint)
+void async_abort_queued_endpoint_operations(AsyncQueue *queue, AsyncEndpoint *endpoint,
+                                            AsyncCompletionList *completions)
 {
-    RuntimeStatus status = RUNTIME_STATUS_OK;
-    size_t count = 0;
     for (PendingAsyncOperation **link = &queue->head; *link;) {
         if ((*link)->endpoint == endpoint && (*link)->state != ASYNC_OPERATION_RUNNING) {
-            record_abort(queue, link, endpoint_close_status(*link), &status, &count);
+            abort_operation(queue, link, endpoint_close_status(*link), completions);
         } else {
             link = &(*link)->next;
         }
     }
-    return status;
 }
 
 RuntimeStatus async_queue_create(AsyncQueue **out_queue)
@@ -121,6 +173,11 @@ RuntimeStatus async_queue_create(AsyncQueue **out_queue)
         free(queue);
         return RUNTIME_STATUS_INTERNAL_ERROR;
     }
+    if (pthread_cond_init(&queue->callbacks_done, NULL)) {
+        pthread_mutex_destroy(&queue->lock);
+        free(queue);
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    }
     queue->poller.queue = queue;
     queue->tail = &queue->head;
     *out_queue = queue;
@@ -132,14 +189,24 @@ void async_queue_destroy(AsyncQueue *queue)
     if (!queue) {
         return;
     }
+    if (pthread_mutex_lock(&queue->lock)) {
+        abort();
+    }
+    queue->closing = true;
+    AsyncCompletionList completions = {.tail = &completions.head};
     while (queue->head) {
-        abort_operation(queue, &queue->head, ASYNC_STATUS_CANCELLED);
+        abort_operation(queue, &queue->head, ASYNC_STATUS_CANCELLED, &completions);
     }
-    while (queue->poller.endpoints) {
-        AsyncEndpoint *endpoint = queue->poller.endpoints;
-        queue->poller.endpoints = endpoint->next;
-        async_retire_endpoint(endpoint);
+    AsyncEndpoint *endpoints = queue->poller.endpoints;
+    queue->poller.endpoints = NULL;
+    pthread_mutex_unlock(&queue->lock);
+    async_deliver_completions(queue, &completions);
+    while (endpoints) {
+        AsyncEndpoint *endpoint = endpoints;
+        endpoints = endpoint->next;
+        async_release_endpoint(endpoint);
     }
+    pthread_cond_destroy(&queue->callbacks_done);
     pthread_mutex_destroy(&queue->lock);
     free(queue);
 }
@@ -167,39 +234,38 @@ static bool has_predecessor(const AsyncQueue *queue, const PendingAsyncOperation
     return false;
 }
 
-static RuntimeStatus submit_operation(AsyncQueue *queue, PendingAsyncOperation *pending,
-                                       AsyncSubmission *out_submission)
+static void submit_operation(AsyncQueue *queue, PendingAsyncOperation *pending,
+                             AsyncSubmission *out_submission, AsyncCompletionList *completions)
 {
     const AsyncOperation *operation = &pending->operation;
     AsyncEndpoint *endpoint = pending->endpoint;
-    if (operation->registration.event) {
-        pending->delivery->reset_event(pending->delivery_context, operation);
-    }
-
     AsyncResult result = {.status = ASYNC_STATUS_PENDING};
-    if (endpoint->operations.start && !has_predecessor(queue, pending)) {
+    bool retired = endpoint->retired;
+    if (retired) {
+        result.status = endpoint_close_status(pending);
+    } else if (endpoint->operations.start && !has_predecessor(queue, pending)) {
         result = endpoint->operations.start(endpoint->context, operation);
     }
 
     PendingAsyncOperation **link = queue->tail;
     *link = pending;
     queue->tail = &pending->next;
-    ++endpoint->operation_count;
     *out_submission = (AsyncSubmission){.result = result};
     if (result.status != ASYNC_STATUS_PENDING && result.status != ASYNC_STATUS_ALERTED) {
-        return async_finish_operation(queue, link, result);
+        async_finish_operation(queue, link, result, false, completions);
+        return;
     }
 
     pending->was_pending = result.status == ASYNC_STATUS_PENDING;
     pending->state = pending->was_pending ? ASYNC_OPERATION_WAITING : ASYNC_OPERATION_RUNNING;
     pending->result = result;
     out_submission->id = operation->id;
-    return RUNTIME_STATUS_OK;
 }
 
 static RuntimeStatus register_operation(AsyncQueue *queue, uint32_t process_id,
                                         const AsyncRegistration *registration, const AsyncDeliveryOps *delivery,
-                                        void *delivery_context, AsyncSubmission *out_submission)
+                                        void *delivery_context, AsyncCompletionList *completions,
+                                        AsyncSubmission *out_submission)
 {
     AsyncEndpoint *endpoint = async_find_endpoint(&queue->poller, process_id, registration->handle);
     if (!endpoint) {
@@ -230,8 +296,21 @@ static RuntimeStatus register_operation(AsyncQueue *queue, uint32_t process_id,
     pending->completion_key = endpoint->completion_key;
     pending->completion_flags = endpoint->completion_flags;
     pending->delivery_context = delivery_context;
-    pending->delivery = delivery;
-    return submit_operation(queue, pending, out_submission);
+    if (delivery) {
+        pending->delivery = *delivery;
+    }
+    atomic_fetch_add_explicit(&endpoint->references, 1, memory_order_relaxed);
+    if (registration->event) {
+        track_delivery(queue, pending);
+        pthread_mutex_unlock(&queue->lock);
+        pending->delivery.reset_event(pending->delivery_context, &pending->operation);
+        if (pthread_mutex_lock(&queue->lock)) {
+            abort();
+        }
+        untrack_delivery(queue, pending);
+    }
+    submit_operation(queue, pending, out_submission, completions);
+    return RUNTIME_STATUS_OK;
 }
 
 RuntimeStatus async_queue_register(AsyncQueue *queue, uint32_t process_id,
@@ -250,10 +329,11 @@ RuntimeStatus async_queue_register(AsyncQueue *queue, uint32_t process_id,
         return RUNTIME_STATUS_INTERNAL_ERROR;
     }
 
+    AsyncCompletionList completions = {.tail = &completions.head};
     RuntimeStatus status = register_operation(queue, process_id, registration, delivery,
-                                               delivery_context, out_submission);
+                                               delivery_context, &completions, out_submission);
     pthread_mutex_unlock(&queue->lock);
-    return status;
+    return status == RUNTIME_STATUS_OK ? async_deliver_completions(queue, &completions) : status;
 }
 
 static PendingAsyncOperation **find_operation(AsyncQueue *queue, uint32_t process_id, AsyncOperationId id)
@@ -287,7 +367,7 @@ RuntimeStatus async_queue_get_result(AsyncQueue *queue, uint32_t process_id, Asy
 }
 
 static RuntimeStatus apply_result(AsyncQueue *queue, PendingAsyncOperation **link, AsyncResult result,
-                                  bool mark_pending)
+                                  bool mark_pending, AsyncCompletionList *completions)
 {
     if (!link) {
         return RUNTIME_STATUS_NOT_FOUND;
@@ -297,11 +377,13 @@ static RuntimeStatus apply_result(AsyncQueue *queue, PendingAsyncOperation **lin
     }
     if (result.status != ASYNC_STATUS_PENDING) {
         (*link)->was_pending |= mark_pending;
-        return async_finish_operation(queue, link, result);
+        async_finish_operation(queue, link, result, false, completions);
+        return RUNTIME_STATUS_OK;
     }
     if ((*link)->endpoint->retired) {
         (*link)->was_pending = true;
-        return abort_operation(queue, link, endpoint_close_status(*link));
+        abort_operation(queue, link, endpoint_close_status(*link), completions);
+        return RUNTIME_STATUS_OK;
     }
     (*link)->state = ASYNC_OPERATION_WAITING;
     (*link)->was_pending = true;
@@ -319,9 +401,11 @@ RuntimeStatus async_queue_set_result(AsyncQueue *queue, uint32_t process_id, Asy
         return RUNTIME_STATUS_INTERNAL_ERROR;
     }
 
-    RuntimeStatus status = apply_result(queue, find_operation(queue, process_id, id), result, mark_pending);
+    AsyncCompletionList completions = {.tail = &completions.head};
+    RuntimeStatus status = apply_result(queue, find_operation(queue, process_id, id), result, mark_pending,
+                                        &completions);
     pthread_mutex_unlock(&queue->lock);
-    return status;
+    return status == RUNTIME_STATUS_OK ? async_deliver_completions(queue, &completions) : status;
 }
 
 RuntimeStatus async_queue_take_ready(AsyncQueue *queue, uint32_t process_id, uint32_t thread_id,
@@ -369,30 +453,60 @@ RuntimeStatus async_queue_cancel(AsyncQueue *queue, uint32_t process_id, ServerH
         return RUNTIME_STATUS_INTERNAL_ERROR;
     }
 
-    RuntimeStatus status = RUNTIME_STATUS_OK;
+    AsyncCompletionList completions = {.tail = &completions.head};
     *out_count = 0;
     for (PendingAsyncOperation **link = &queue->head; *link;) {
         if (matches_cancel(*link, process_id, handle, iosb, thread_id)) {
-            record_abort(queue, link, ASYNC_STATUS_CANCELLED, &status, out_count);
+            abort_operation(queue, link, ASYNC_STATUS_CANCELLED, &completions);
+            ++*out_count;
         } else {
             link = &(*link)->next;
         }
     }
     pthread_mutex_unlock(&queue->lock);
-    return *out_count ? status : RUNTIME_STATUS_NOT_FOUND;
+    return *out_count ? async_deliver_completions(queue, &completions) : RUNTIME_STATUS_NOT_FOUND;
 }
 
-static void remove_process_endpoints(AsyncPoller *poller, uint32_t process_id)
+static AsyncEndpoint *remove_process_endpoints(AsyncPoller *poller, uint32_t process_id)
 {
+    AsyncEndpoint *retired = NULL;
     for (AsyncEndpoint **link = &poller->endpoints; *link;) {
         AsyncEndpoint *endpoint = *link;
         if (endpoint->process_id == process_id) {
             *link = endpoint->next;
-            async_retire_endpoint(endpoint);
+            endpoint->retired = true;
+            endpoint->next = retired;
+            retired = endpoint;
         } else {
             link = &endpoint->next;
         }
     }
+    return retired;
+}
+
+static bool has_process_deliveries(const AsyncQueue *queue, uint32_t process_id)
+{
+    for (const PendingAsyncOperation *pending = queue->delivering; pending; pending = pending->delivery_next) {
+        if (pending->operation.process_id == process_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static RuntimeStatus await_process_deliveries(AsyncQueue *queue, uint32_t process_id)
+{
+    if (pthread_mutex_lock(&queue->lock)) {
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    }
+    ++queue->cleanup_waiters;
+    int error = 0;
+    while (!error && has_process_deliveries(queue, process_id)) {
+        error = pthread_cond_wait(&queue->callbacks_done, &queue->lock);
+    }
+    --queue->cleanup_waiters;
+    pthread_mutex_unlock(&queue->lock);
+    return error ? RUNTIME_STATUS_INTERNAL_ERROR : RUNTIME_STATUS_OK;
 }
 
 RuntimeStatus async_queue_cancel_process(AsyncQueue *queue, uint32_t process_id, size_t *out_count)
@@ -404,16 +518,24 @@ RuntimeStatus async_queue_cancel_process(AsyncQueue *queue, uint32_t process_id,
         return RUNTIME_STATUS_INTERNAL_ERROR;
     }
 
-    RuntimeStatus status = RUNTIME_STATUS_OK;
+    AsyncCompletionList completions = {.tail = &completions.head};
     *out_count = 0;
     for (PendingAsyncOperation **link = &queue->head; *link;) {
         if ((*link)->operation.process_id == process_id) {
-            record_abort(queue, link, ASYNC_STATUS_CANCELLED, &status, out_count);
+            abort_operation(queue, link, ASYNC_STATUS_CANCELLED, &completions);
+            ++*out_count;
         } else {
             link = &(*link)->next;
         }
     }
-    remove_process_endpoints(&queue->poller, process_id);
+    AsyncEndpoint *retired = remove_process_endpoints(&queue->poller, process_id);
     pthread_mutex_unlock(&queue->lock);
-    return status;
+    RuntimeStatus status = async_deliver_completions(queue, &completions);
+    RuntimeStatus drained = await_process_deliveries(queue, process_id);
+    while (retired) {
+        AsyncEndpoint *endpoint = retired;
+        retired = endpoint->next;
+        async_release_endpoint(endpoint);
+    }
+    return status == RUNTIME_STATUS_OK ? drained : status;
 }

@@ -1,5 +1,6 @@
 #include "async_io.h"
 #include "runtime.h"
+#include "synchronization.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -426,6 +427,161 @@ static void test_completion_waiter_post_and_close(void)
     io_completion_port_release(port);
 }
 
+typedef struct ReentrantCompletion {
+    AsyncQueue *queue;
+    size_t calls;
+} ReentrantCompletion;
+
+static AsyncResult finish_on_ready(void *context, const AsyncOperation *operation)
+{
+    (void)context;
+    (void)operation;
+    return (AsyncResult){.status = ASYNC_STATUS_SUCCESS};
+}
+
+static void register_and_cancel_from_completion(void *context, const AsyncOperation *operation,
+                                                const AsyncResult *result)
+{
+    ReentrantCompletion *completion = context;
+    CHECK(result->status == ASYNC_STATUS_SUCCESS);
+    CHECK(operation->registration.handle == TEST_HANDLE);
+    ++completion->calls;
+    AsyncRegistration registration = {.handle = SECOND_HANDLE, .thread_id = FIRST_THREAD, .direction = ASYNC_READ};
+    AsyncSubmission submission;
+    CHECK(async_queue_register(completion->queue, FIRST_PID, &registration, NULL, NULL, &submission) ==
+          RUNTIME_STATUS_OK);
+    CHECK(submission.id && submission.result.status == ASYNC_STATUS_PENDING);
+    size_t count;
+    CHECK(async_queue_cancel(completion->queue, FIRST_PID, SECOND_HANDLE, 0, FIRST_THREAD, &count) ==
+          RUNTIME_STATUS_OK);
+    CHECK(count == 1);
+}
+
+static void test_reentrant_completion(void)
+{
+    AsyncQueue *queue = create_queue();
+    AsyncPoller *poller = async_queue_poller(queue);
+    ReentrantCompletion completion = {.queue = queue};
+    static const AsyncEndpointOps operations = {.ready = finish_on_ready, .complete = register_and_cancel_from_completion};
+    Observer observer = {.start_result = {.status = ASYNC_STATUS_PENDING}};
+    register_endpoint(queue, FIRST_PID, SECOND_HANDLE, &observer);
+    AsyncEndpointId endpoint;
+    CHECK(async_poller_register(poller, FIRST_PID, TEST_HANDLE, ASYNC_READ, true, &operations,
+                                &completion, &endpoint) == RUNTIME_STATUS_OK);
+    AsyncRegistration registration = {.handle = TEST_HANDLE, .thread_id = FIRST_THREAD, .direction = ASYNC_READ};
+    AsyncSubmission submission;
+    CHECK(async_queue_register(queue, FIRST_PID, &registration, NULL, NULL, &submission) == RUNTIME_STATUS_OK);
+    CHECK(async_poller_notify(poller, endpoint, ASYNC_READ) == RUNTIME_STATUS_OK);
+    CHECK(completion.calls == 1 && observer.last_result.status == ASYNC_STATUS_CANCELLED);
+    async_queue_destroy(queue);
+}
+
+static void cancel_from_wake(void *context, const AsyncOperation *operation)
+{
+    ReentrantCompletion *completion = context;
+    AsyncOperation snapshot = *operation;
+    size_t count;
+    CHECK(async_queue_cancel(completion->queue, operation->process_id, operation->registration.handle,
+                             0, operation->registration.thread_id, &count) == RUNTIME_STATUS_OK);
+    CHECK(count == 1 && completion->calls == 0);
+    CHECK(operation->id == snapshot.id && operation->registration.handle == snapshot.registration.handle);
+}
+
+static void complete_after_wake(void *context, const AsyncOperation *operation, const AsyncResult *result)
+{
+    ReentrantCompletion *completion = context;
+    CHECK(operation->registration.handle == TEST_HANDLE && result->status == ASYNC_STATUS_CANCELLED);
+    ++completion->calls;
+}
+
+static AsyncResult alert_on_ready(void *context, const AsyncOperation *operation)
+{
+    (void)context;
+    (void)operation;
+    return (AsyncResult){.status = ASYNC_STATUS_ALERTED};
+}
+
+static void test_reentrant_cancel_from_wake(void)
+{
+    AsyncQueue *queue = create_queue();
+    AsyncPoller *poller = async_queue_poller(queue);
+    ReentrantCompletion completion = {.queue = queue};
+    static const AsyncEndpointOps operations = {.ready = alert_on_ready, .complete = complete_after_wake};
+    static const AsyncDeliveryOps delivery = {.wake_system_apc = cancel_from_wake};
+    AsyncEndpointId endpoint;
+    CHECK(async_poller_register(poller, FIRST_PID, TEST_HANDLE, ASYNC_READ, true, &operations,
+                                &completion, &endpoint) == RUNTIME_STATUS_OK);
+    AsyncRegistration registration = {.handle = TEST_HANDLE, .thread_id = FIRST_THREAD, .direction = ASYNC_READ};
+    AsyncSubmission submission;
+    CHECK(async_queue_register(queue, FIRST_PID, &registration, &delivery, &completion, &submission) ==
+          RUNTIME_STATUS_OK);
+    CHECK(async_poller_notify(poller, endpoint, ASYNC_READ) == RUNTIME_STATUS_OK);
+    CHECK(completion.calls == 1);
+    async_queue_destroy(queue);
+}
+
+typedef struct ReservationWaiter {
+    IoCompletionReservation *reservation;
+    SynchronizationThread *thread;
+    IoCompletionPacket packet;
+    IoCompletionWait wait;
+} ReservationWaiter;
+
+static void *wait_for_reservation(void *context)
+{
+    ReservationWaiter *waiter = context;
+    ServerObject *waitable = io_completion_reservation_waitable(waiter->reservation);
+    SynchronizationSelectRequest request = {
+        .thread = waiter->thread, .objects = &waitable, .count = 1, .timeout_nanoseconds = SYNCHRONIZATION_INFINITE
+    };
+    SynchronizationWaitResult result;
+    CHECK(synchronization_select(&request, &result) == RUNTIME_STATUS_OK);
+    CHECK(result.reason == SYNCHRONIZATION_SIGNALED && result.index == 0);
+    CHECK(io_completion_reservation_take(waiter->reservation, &waiter->packet, &waiter->wait) == RUNTIME_STATUS_OK);
+    return NULL;
+}
+
+static void test_completion_reservation(void)
+{
+    static const RuntimeModule logging = {.name = "logging"};
+    RuntimeContext *runtime;
+    CHECK(runtime_create(&runtime) == RUNTIME_STATUS_OK);
+    CHECK(runtime_register_module(runtime, &logging) == RUNTIME_STATUS_OK);
+    CHECK(runtime_register_module(runtime, &synchronization_module) == RUNTIME_STATUS_OK);
+    CHECK(runtime_initialize(runtime) == RUNTIME_STATUS_OK);
+    SynchronizationDomain *domain = synchronization_get_domain(runtime);
+    ReservationWaiter waiter;
+    CHECK(synchronization_thread_create(domain, &waiter.thread) == RUNTIME_STATUS_OK);
+    IoCompletionPort *port;
+    CHECK(io_completion_port_create(&port) == RUNTIME_STATUS_OK);
+    CHECK(io_completion_port_reserve(port, domain, &waiter.reservation) == RUNTIME_STATUS_OK);
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, wait_for_reservation, &waiter) == 0);
+    CHECK(io_completion_port_post(port, &(IoCompletionPacket){.key = COMPLETION_KEY}) == RUNTIME_STATUS_OK);
+    IoCompletionPacket packet;
+    IoCompletionWait wait;
+    CHECK(io_completion_port_dequeue(port, 0, &packet, &wait) == RUNTIME_STATUS_OK && wait == IO_COMPLETION_TIMED_OUT);
+    CHECK(pthread_join(thread, NULL) == 0);
+    CHECK(waiter.wait == IO_COMPLETION_PACKET && waiter.packet.key == COMPLETION_KEY);
+    CHECK(io_completion_reservation_take(waiter.reservation, &packet, &wait) == RUNTIME_STATUS_NOT_FOUND);
+    io_completion_reservation_release(waiter.reservation);
+
+    CHECK(io_completion_port_post(port, &(IoCompletionPacket){.key = COMPLETION_KEY}) == RUNTIME_STATUS_OK);
+    CHECK(io_completion_port_reserve(port, domain, &waiter.reservation) == RUNTIME_STATUS_OK);
+    io_completion_reservation_release(waiter.reservation);
+    CHECK(dequeue_packet(port).key == COMPLETION_KEY);
+
+    CHECK(io_completion_port_reserve(port, domain, &waiter.reservation) == RUNTIME_STATUS_OK);
+    CHECK(pthread_create(&thread, NULL, wait_for_reservation, &waiter) == 0);
+    CHECK(io_completion_port_close(port) == RUNTIME_STATUS_OK);
+    CHECK(pthread_join(thread, NULL) == 0 && waiter.wait == IO_COMPLETION_CLOSED);
+    io_completion_reservation_release(waiter.reservation);
+    io_completion_port_release(port);
+    CHECK(synchronization_thread_exit(waiter.thread) == RUNTIME_STATUS_OK);
+    CHECK(synchronization_thread_destroy(waiter.thread) == RUNTIME_STATUS_OK);
+    CHECK(runtime_destroy(runtime) == RUNTIME_STATUS_OK);
+}
+
 static RuntimeStatus dispatch(RuntimeContext *runtime, GuestProcess *process, uint32_t opcode,
                               const void *input, size_t input_size, void *output, size_t output_size)
 {
@@ -506,6 +662,9 @@ int main(void)
     test_shared_readiness_dispatch();
     test_completion_port_association_and_fifo();
     test_completion_waiter_post_and_close();
+    test_completion_reservation();
+    test_reentrant_completion();
+    test_reentrant_cancel_from_wake();
     test_bus_registration_and_process_exit();
     return EXIT_SUCCESS;
 }

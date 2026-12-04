@@ -1,4 +1,4 @@
-#include "async_io.h"
+#include "async_internal.h"
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -225,6 +225,32 @@ RuntimeStatus async_io_close_port(RuntimeContext *context, GuestProcess *process
     AsyncProcessBinding *binding = runtime ? *find_process(runtime, process) : NULL;
     RuntimeStatus status = binding ? handle_table_close(binding->ports, handle) : RUNTIME_STATUS_NOT_FOUND;
     pthread_mutex_unlock(&runtime_lock);
+    return status;
+}
+
+RuntimeStatus async_lookup_completion_port(RuntimeContext *context, GuestProcess *process, ServerHandle handle,
+                                           IoCompletionPort **out_port)
+{
+    if (!context || !process || !handle || !out_port) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    if (pthread_mutex_lock(&runtime_lock)) {
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    }
+    AsyncRuntime *runtime = *find_runtime(context);
+    AsyncProcessBinding *binding = runtime ? *find_process(runtime, process) : NULL;
+    ServerObject *object;
+    RuntimeStatus status = binding ? handle_table_lookup(binding->ports, handle, ASYNC_COMPLETION_OBJECT_TYPE, &object)
+                                   : RUNTIME_STATUS_NOT_FOUND;
+    pthread_mutex_unlock(&runtime_lock);
+    if (status == RUNTIME_STATUS_OK) {
+        IoCompletionPort *port = server_object_data(object);
+        status = io_completion_port_retain(port);
+        if (status == RUNTIME_STATUS_OK) {
+            *out_port = port;
+        }
+        server_object_release(object);
+    }
     return status;
 }
 

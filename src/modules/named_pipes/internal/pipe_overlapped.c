@@ -71,16 +71,12 @@ void *pipe_dispatch_readiness(void *context)
 
 static AsyncNtStatus start_listener(PipeEndpoint *endpoint)
 {
-    PipeInstance *instance = endpoint->instance;
-    switch (instance->state) {
+    switch (endpoint->instance->state) {
     case NAMED_PIPE_CONNECTED:
         return NAMED_PIPE_STATUS_PIPE_CONNECTED;
     case NAMED_PIPE_CLOSING:
         return NAMED_PIPE_STATUS_PIPE_CLOSING;
     case NAMED_PIPE_DISCONNECTED:
-        instance->state = NAMED_PIPE_LISTENING;
-        pthread_cond_broadcast(&endpoint->runtime->available);
-        break;
     case NAMED_PIPE_LISTENING:
         break;
     }

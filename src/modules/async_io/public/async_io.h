@@ -12,6 +12,8 @@ extern "C" {
 typedef struct AsyncQueue AsyncQueue;
 typedef struct AsyncPoller AsyncPoller;
 typedef struct IoCompletionPort IoCompletionPort;
+typedef struct IoCompletionReservation IoCompletionReservation;
+typedef struct SynchronizationDomain SynchronizationDomain;
 typedef uint64_t AsyncEndpointId;
 typedef uint64_t AsyncOperationId;
 typedef uint32_t AsyncNtStatus;
@@ -54,9 +56,9 @@ typedef struct AsyncOperation {
     AsyncRegistration registration;
 } AsyncOperation;
 
-/* Callbacks run serially under the queue lock with borrowed arguments. They must not block,
- * reenter the module, or enter a lock held by callers of the queue.
- */
+/* Start and ready run under the queue lock and must not block or reenter. Cancel,
+ * complete and release run unlocked and may operate on other work in the queue.
+ * Callback arguments are borrowed for the call. */
 typedef struct AsyncEndpointOps {
     /* Optional initial attempt. PENDING arms readiness and ALERTED hands work to the caller. */
     AsyncResult (*start)(void *endpoint, const AsyncOperation *operation);
@@ -70,7 +72,9 @@ typedef struct AsyncEndpointOps {
     void (*release)(void *endpoint);
 } AsyncEndpointOps;
 
-/* The callback table and context must live through delivery or process cleanup.
+/* The callback table is copied. Keep the context live through delivery or process
+ * cleanup. Callbacks run without the
+ * queue lock and may reenter. Terminal delivery waits for any in-flight wake.
  * Guest addresses are opaque and must be translated by the callback provider.
  * User APCs are enqueued, not invoked. IOSB precedes the user APC or port packet, then the event.
  */
@@ -102,7 +106,7 @@ RuntimeStatus async_queue_register(AsyncQueue *queue, uint32_t process_id,
 /* Claims the oldest retry APC for this PID and thread. The operation must report a result. */
 RuntimeStatus async_queue_take_ready(AsyncQueue *queue, uint32_t process_id, uint32_t thread_id,
                                       AsyncOperation *out_operation, AsyncResult *out_result);
-/* Reads the snapshot of an outstanding operation. A terminal result is delivered, then removed. */
+/* Reads the snapshot of an outstanding operation. Terminal work is removed before delivery. */
 RuntimeStatus async_queue_get_result(AsyncQueue *queue, uint32_t process_id, AsyncOperationId id,
                                       AsyncResult *out_result);
 /* Reports a running operation's result. PENDING re-arms it and ALERTED is invalid.
@@ -114,7 +118,8 @@ RuntimeStatus async_queue_set_result(AsyncQueue *queue, uint32_t process_id, Asy
 /* Cancels queued or ready operations for handle. Zero IOSB or thread ID is a wildcard. */
 RuntimeStatus async_queue_cancel(AsyncQueue *queue, uint32_t process_id, ServerHandle handle,
                                   uint64_t iosb, uint32_t thread_id, size_t *out_count);
-/* Cancels all operations and removes endpoints for this PID. Quiesce its I/O callers first. */
+/* Cancels all operations, removes endpoints, and drains callbacks for this PID.
+ * Quiesce its I/O callers first. Do not call from a queue callback. */
 RuntimeStatus async_queue_cancel_process(AsyncQueue *queue, uint32_t process_id, size_t *out_count);
 
 /* Registers a PID-scoped endpoint using a copied callback table. Keep the provider context
@@ -157,6 +162,21 @@ RuntimeStatus io_completion_port_post(IoCompletionPort *port, const IoCompletion
 RuntimeStatus io_completion_port_dequeue(IoCompletionPort *port, uint64_t timeout_nanoseconds,
                                           IoCompletionPacket *out_packet, IoCompletionWait *out_wait);
 RuntimeStatus io_completion_port_depth(IoCompletionPort *port, size_t *out_depth);
+
+/* Creates a one-shot reservation for the oldest unreserved packet. Its borrowed
+ * waitable signals on reservation or port close. Keep the reservation alive
+ * through the wait. Release returns an unclaimed packet to an open port. */
+RuntimeStatus io_completion_port_reserve(IoCompletionPort *, SynchronizationDomain *,
+                                         IoCompletionReservation **out_reservation);
+ServerObject *io_completion_reservation_waitable(IoCompletionReservation *);
+/* Returns TIMED_OUT while pending, CLOSED after close, or one packet on success.
+ * A packet previously acquired by the reservation survives port close. */
+RuntimeStatus io_completion_reservation_take(IoCompletionReservation *, IoCompletionPacket *, IoCompletionWait *);
+void io_completion_reservation_release(IoCompletionReservation *);
+
+/* Resolves a guest completion-port handle and creates an owned reservation. */
+RuntimeStatus async_io_reserve_completion(RuntimeContext *, GuestProcess *, ServerHandle,
+                                           IoCompletionReservation **out_reservation);
 
 /* Associates an overlapped handle once. The endpoint and its operations retain the port. */
 RuntimeStatus async_queue_associate_port(AsyncQueue *queue, uint32_t process_id, ServerHandle handle,

@@ -4,6 +4,7 @@
 #include "async_io.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 
 typedef enum AsyncOperationState {
     ASYNC_OPERATION_WAITING,
@@ -19,7 +20,7 @@ typedef struct AsyncEndpoint {
     uint32_t directions;
     bool overlapped;
     bool retired;
-    size_t operation_count;
+    atomic_size_t references;
     AsyncEndpointOps operations;
     void *context;
     IoCompletionPort *port;
@@ -29,17 +30,27 @@ typedef struct AsyncEndpoint {
 
 typedef struct PendingAsyncOperation {
     struct PendingAsyncOperation *next;
+    struct PendingAsyncOperation *delivery_next;
+    struct PendingAsyncOperation **delivery_link;
     AsyncOperation operation;
     AsyncOperationState state;
     AsyncResult result;
     bool was_pending;
+    bool terminal;
+    bool aborted;
+    size_t wake_count;
     AsyncEndpoint *endpoint;
-    const AsyncDeliveryOps *delivery;
+    AsyncDeliveryOps delivery;
     void *delivery_context;
     IoCompletionPort *port;
     uint64_t completion_key;
     uint32_t completion_flags;
 } PendingAsyncOperation;
+
+typedef struct AsyncCompletionList {
+    PendingAsyncOperation *head;
+    PendingAsyncOperation **tail;
+} AsyncCompletionList;
 
 struct AsyncPoller {
     AsyncQueue *queue;
@@ -49,18 +60,32 @@ struct AsyncPoller {
 
 struct AsyncQueue {
     pthread_mutex_t lock;
+    pthread_cond_t callbacks_done;
     AsyncPoller poller;
     PendingAsyncOperation *head;
     PendingAsyncOperation **tail;
+    PendingAsyncOperation *delivering;
     AsyncOperationId last_id;
+    size_t cleanup_waiters;
+    bool closing;
 };
 
 AsyncEndpoint *async_find_endpoint(AsyncPoller *poller, uint32_t process_id, ServerHandle handle);
-void async_retire_endpoint(AsyncEndpoint *endpoint);
-void async_release_endpoint_operation(AsyncEndpoint *endpoint);
-RuntimeStatus async_finish_operation(AsyncQueue *queue, PendingAsyncOperation **link, AsyncResult result);
-RuntimeStatus async_abort_queued_endpoint_operations(AsyncQueue *queue, AsyncEndpoint *endpoint);
+void async_release_endpoint(AsyncEndpoint *endpoint);
+void async_finish_operation(AsyncQueue *queue, PendingAsyncOperation **link, AsyncResult result,
+                            bool aborted, AsyncCompletionList *completions);
+void async_abort_queued_endpoint_operations(AsyncQueue *queue, AsyncEndpoint *endpoint,
+                                            AsyncCompletionList *completions);
+RuntimeStatus async_deliver_completions(AsyncQueue *queue, AsyncCompletionList *completions);
+RuntimeStatus async_deliver_wake(AsyncQueue *queue, PendingAsyncOperation *pending);
 bool async_should_post(AsyncResult result, bool was_pending, uint32_t flags);
 RuntimeStatus io_completion_port_retain_open(IoCompletionPort *port);
+RuntimeStatus async_lookup_completion_port(RuntimeContext *, GuestProcess *, ServerHandle, IoCompletionPort **);
+RuntimeStatus async_create_completion_reservation(IoCompletionPort *, void *domain,
+    RuntimeStatus (*create_waitable)(void *domain, IoCompletionReservation *, ServerObject **),
+    RuntimeStatus (*notify_waitable)(ServerObject *), IoCompletionReservation **);
+bool async_completion_reservation_ready(const IoCompletionReservation *);
+void async_publish_completion_reservation(IoCompletionReservation *);
+void async_destroy_completion_reservation(IoCompletionReservation *);
 
 #endif

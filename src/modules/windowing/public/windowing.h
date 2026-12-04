@@ -15,8 +15,8 @@ typedef struct WindowingDesktopScope {
     WindowingHandle desktop;
 } WindowingDesktopScope;
 
-/* The process provider binds a live process before USER calls. Each PID receives
- * its own default station and desktop. The runtime exit hook releases the binding. */
+/* Binds a published process before USER calls. A bound parent's station and
+ * default desktop are inherited, or a new WinSta0 and Default are created. */
 RuntimeStatus windowing_bind_process(RuntimeContext *, GuestProcess *, uint32_t process_id);
 
 /* Names are UTF-8 keys borrowed for the call, matched without ASCII case.
@@ -29,10 +29,24 @@ RuntimeStatus windowing_desktop(RuntimeContext *, GuestProcess *, WindowingHandl
 
 /* A zero thread ID reads the process default rather than a thread override.
  * Switching station selects its default desktop and requires no bound threads.
- * Switching a thread's desktop within the station fails BUSY while it owns windows or hooks. */
+ * A zero thread ID selects the process default for new threads. Switching an
+ * existing thread's desktop fails BUSY while it owns windows or hooks. */
 RuntimeStatus windowing_get_scope(RuntimeContext *, GuestProcess *, uint32_t thread_id, WindowingDesktopScope *);
 RuntimeStatus windowing_select_station(RuntimeContext *, GuestProcess *, WindowingHandle);
 RuntimeStatus windowing_select_desktop(RuntimeContext *, GuestProcess *, uint32_t thread_id, WindowingHandle);
+
+typedef struct WindowingDesktopLocator {
+    uint64_t id;
+    uint64_t offset;
+} WindowingDesktopLocator;
+
+/* Records the shared-memory provider's locator with a nonzero ID. An existing
+ * locator can be set again unchanged but cannot be replaced. */
+RuntimeStatus windowing_set_desktop_locator(RuntimeContext *, GuestProcess *, WindowingHandle desktop,
+                                            WindowingDesktopLocator locator);
+/* Returns NOT_FOUND for an inaccessible desktop or one with no assigned locator. */
+RuntimeStatus windowing_get_desktop_locator(RuntimeContext *, GuestProcess *, WindowingHandle desktop,
+                                            WindowingDesktopLocator *out_locator);
 
 /* Call after the guest thread stops using USER. Destroys only its objects. */
 RuntimeStatus windowing_exit_thread(RuntimeContext *, GuestProcess *, uint32_t thread_id);

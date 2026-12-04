@@ -428,6 +428,32 @@ static void test_jit_lifetime(BridgeFixture *fixture, GuestProcess *wow64, Guest
     CHECK(memory_native_heap_stats(runtime, &stats) == RUNTIME_STATUS_OK && !stats.backing_bytes);
 }
 
+static void test_failed_exit_unregister_preserves_slot(BridgeFixture *fixture)
+{
+    RuntimeContext *runtime = fixture->runtime;
+    GuestProcess exiting = {301, TRANSLATION_MACHINE_ARM64EC};
+    GuestProcess survivor = {302, TRANSLATION_MACHINE_ARM64EC};
+    CHECK(runtime_notify_process_created(runtime, &exiting) == RUNTIME_STATUS_OK);
+    CHECK(runtime_notify_process_created(runtime, &survivor) == RUNTIME_STATUS_OK);
+    TranslationGuest exiting_guest = guest_identity(&exiting);
+    TranslationGuest survivor_guest = guest_identity(&survivor);
+    const TranslationJitHotPath *jit = translation_get_jit_hot_path(runtime);
+    TranslationCodeRange original, occupied, replacement, found;
+    CHECK(jit->allocate(runtime, &exiting_guest, TEST_PAGE_SIZE, &original) == RUNTIME_STATUS_OK);
+    CHECK(jit->allocate(runtime, &survivor_guest, TEST_PAGE_SIZE, &occupied) == RUNTIME_STATUS_OK);
+    *(unsigned char *)original.writable = 0x79;
+
+    fixture->fail_code_unmap = 1;
+    CHECK(runtime_notify_process_exited(runtime, &exiting) == RUNTIME_STATUS_OK);
+    fixture->fail_code_unmap = 0;
+    CHECK(jit->find_code_range(runtime, &exiting_guest, original.executable, &found) == RUNTIME_STATUS_OK);
+    CHECK(found.executable == original.executable && found.writable == original.writable && found.size == original.size);
+    CHECK(jit->allocate(runtime, &survivor_guest, TEST_PAGE_SIZE, &replacement) == RUNTIME_STATUS_OK);
+    CHECK(replacement.executable != original.executable && replacement.writable != original.writable);
+    CHECK(*(unsigned char *)original.writable == 0x79);
+    CHECK(runtime_notify_process_exited(runtime, &survivor) == RUNTIME_STATUS_OK);
+}
+
 enum {
     TEST_TEB_ADDRESS = 0x1000,
     TEST_CPU_ADDRESS = 0x3000,
@@ -533,6 +559,7 @@ int main(void)
     test_protection(&fixture, &first_arm64ec);
     test_engine_views(&fixture, &wow64, &first_arm64ec);
     test_jit_lifetime(&fixture, &wow64, &first_arm64ec, &second_arm64ec);
+    test_failed_exit_unregister_preserves_slot(&fixture);
     test_thread_offsets();
     test_fex_options();
     CHECK(runtime_shutdown(fixture.runtime) == RUNTIME_STATUS_OK);

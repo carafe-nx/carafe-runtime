@@ -410,7 +410,7 @@ RuntimeStatus windowing_get_input(RuntimeContext *context, GuestProcess *process
     RuntimeStatus status = windowing_lock_guest(context, process, &guest);
     if (status == RUNTIME_STATUS_OK) {
         WindowingThread *thread = windowing_thread_find(guest, thread_id);
-        WindowingDesktop *desktop = thread ? thread->desktop : guest->station->default_desktop;
+        WindowingDesktop *desktop = thread ? thread->desktop : guest->desktop;
         *out_input = desktop->input;
         windowing_unlock_state(guest->state);
     }

@@ -1,3 +1,4 @@
+#include <stdbool.h>
 #include <stdlib.h>
 
 #include "translation_internal.h"
@@ -13,6 +14,7 @@ struct TranslationJitMapping {
     TranslationGuest owner;
     size_t offset;
     size_t size;
+    bool owner_exited;
 };
 
 struct TranslationJitArena {
@@ -171,7 +173,9 @@ static RuntimeStatus allocate_range(RuntimeContext *runtime, const TranslationGu
     TranslationJitLocation location;
     status = find_free_range(state, size, &location);
     if (status == RUNTIME_STATUS_OK) {
-        *mapping = (TranslationJitMapping){*location.position, owner, location.offset, size};
+        *mapping = (TranslationJitMapping){
+            .next = *location.position, .owner = owner, .offset = location.offset, .size = size
+        };
         TranslationCodeRange range = code_range(location.arena, mapping);
         status = publish_range(state, &owner, range, 1);
         if (status == RUNTIME_STATUS_OK) {
@@ -278,6 +282,8 @@ static RuntimeStatus release_range(RuntimeContext *runtime, const TranslationGue
         status = RUNTIME_STATUS_NOT_FOUND;
     } else if (location.offset || size != (*location.position)->size) {
         status = RUNTIME_STATUS_INVALID_ARGUMENT;
+    } else if ((*location.position)->owner_exited) {
+        status = RUNTIME_STATUS_BUSY;
     } else {
         status = publish_range(state, &owner, code_range(location.arena, *location.position), 0);
         if (status == RUNTIME_STATUS_OK) {
@@ -311,11 +317,17 @@ static void release_owned_ranges(TranslationState *state, GuestProcess *process)
         TranslationJitMapping **position = &arena->mappings;
         while (*position) {
             TranslationJitMapping *mapping = *position;
-            if (!process || mapping->owner.process == process) {
-                RuntimeStatus status = publish_range(state, &mapping->owner, code_range(arena, mapping), 0);
-                translation_report_cleanup(state->runtime, status);
+            if (process && (mapping->owner.process != process || mapping->owner_exited)) {
+                position = &mapping->next;
+                continue;
+            }
+            RuntimeStatus status = mapping->owner_exited ? RUNTIME_STATUS_OK :
+                publish_range(state, &mapping->owner, code_range(arena, mapping), 0);
+            translation_report_cleanup(state->runtime, status);
+            if (!process || status == RUNTIME_STATUS_OK) {
                 unlink_mapping(position);
             } else {
+                mapping->owner_exited = true;
                 position = &mapping->next;
             }
         }

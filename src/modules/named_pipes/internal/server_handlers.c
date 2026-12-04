@@ -14,6 +14,9 @@ static AsyncNtStatus check_listener(const PipeEndpoint *endpoint)
     if (endpoint->instance->state == NAMED_PIPE_CONNECTED) {
         return NAMED_PIPE_STATUS_PIPE_CONNECTED;
     }
+    if (endpoint->instance->state == NAMED_PIPE_CLOSING) {
+        return NAMED_PIPE_STATUS_PIPE_CLOSING;
+    }
     return endpoint->overlapped ? ASYNC_STATUS_PENDING : NAMED_PIPE_STATUS_NOT_SUPPORTED;
 }
 
@@ -24,7 +27,8 @@ static RuntimeStatus listen_on_pipe(PipeRuntime *runtime, GuestProcess *process,
         return RUNTIME_STATUS_INTERNAL_ERROR;
     }
     pthread_mutex_lock(&runtime->state_lock);
-    AsyncNtStatus status = check_listener(pipe_find_endpoint(runtime, process, registration.handle));
+    PipeEndpoint *endpoint = pipe_find_endpoint(runtime, process, registration.handle);
+    AsyncNtStatus status = check_listener(endpoint);
     pthread_mutex_unlock(&runtime->state_lock);
     RuntimeStatus dispatch_status = RUNTIME_STATUS_OK;
     if (status == ASYNC_STATUS_PENDING) {
@@ -33,6 +37,14 @@ static RuntimeStatus listen_on_pipe(PipeRuntime *runtime, GuestProcess *process,
         ServerRequest request = {ASYNC_OPCODE_REGISTER, &registration, sizeof(registration)};
         ServerReply reply = {out_submission, sizeof(*out_submission), 0};
         dispatch_status = server_bus_dispatch(bus, runtime->context, process, &request, &reply);
+        if (dispatch_status == RUNTIME_STATUS_OK && out_submission->result.status == ASYNC_STATUS_PENDING) {
+            pthread_mutex_lock(&runtime->state_lock);
+            if (endpoint->instance->state == NAMED_PIPE_DISCONNECTED) {
+                endpoint->instance->state = NAMED_PIPE_LISTENING;
+                pthread_cond_broadcast(&runtime->available);
+            }
+            pthread_mutex_unlock(&runtime->state_lock);
+        }
     } else {
         out_submission->result.status = status;
     }

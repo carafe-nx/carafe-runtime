@@ -14,12 +14,25 @@ typedef struct IoCompletionEntry {
     IoCompletionPacket packet;
 } IoCompletionEntry;
 
+struct IoCompletionReservation {
+    IoCompletionReservation *next;
+    IoCompletionPort *port;
+    ServerObject *waitable;
+    RuntimeStatus (*notify_waitable)(ServerObject *);
+    IoCompletionEntry *entry;
+    atomic_bool ready;
+    bool closed;
+    bool taken;
+};
+
 struct IoCompletionPort {
     atomic_size_t references;
     pthread_mutex_t lock;
     pthread_cond_t available;
     IoCompletionEntry *head;
     IoCompletionEntry **tail;
+    IoCompletionReservation *reservations;
+    IoCompletionReservation **reservation_tail;
     size_t depth;
     bool closed;
 };
@@ -62,6 +75,7 @@ RuntimeStatus io_completion_port_create(IoCompletionPort **out_port)
 
     atomic_init(&port->references, 1);
     port->tail = &port->head;
+    port->reservation_tail = &port->reservations;
     *out_port = port;
     return RUNTIME_STATUS_OK;
 }
@@ -115,6 +129,28 @@ void io_completion_port_release(IoCompletionPort *port)
     free(port);
 }
 
+static IoCompletionReservation *remove_reservation(IoCompletionPort *port, IoCompletionReservation **link)
+{
+    IoCompletionReservation *reservation = *link;
+    *link = reservation->next;
+    if (!*link) {
+        port->reservation_tail = link;
+    }
+    return reservation;
+}
+
+void async_publish_completion_reservation(IoCompletionReservation *reservation)
+{
+    atomic_store_explicit(&reservation->ready, true, memory_order_release);
+}
+
+static RuntimeStatus wake_reservation(IoCompletionReservation *reservation)
+{
+    RuntimeStatus status = reservation->notify_waitable(reservation->waitable);
+    server_object_release(reservation->waitable);
+    return status;
+}
+
 RuntimeStatus io_completion_port_close(IoCompletionPort *port)
 {
     if (!port) {
@@ -126,12 +162,50 @@ RuntimeStatus io_completion_port_close(IoCompletionPort *port)
 
     port->closed = true;
     discard_packets(port);
+    IoCompletionReservation *closed = port->reservations;
+    port->reservations = NULL;
+    port->reservation_tail = &port->reservations;
+    for (IoCompletionReservation *reservation = closed; reservation; reservation = reservation->next) {
+        reservation->closed = true;
+    }
     int error = pthread_cond_broadcast(&port->available);
     pthread_mutex_unlock(&port->lock);
-    return error ? RUNTIME_STATUS_INTERNAL_ERROR : RUNTIME_STATUS_OK;
+    RuntimeStatus status = error ? RUNTIME_STATUS_INTERNAL_ERROR : RUNTIME_STATUS_OK;
+    while (closed) {
+        IoCompletionReservation *reservation = closed;
+        closed = reservation->next;
+        RuntimeStatus wake = wake_reservation(reservation);
+        if (status == RUNTIME_STATUS_OK) {
+            status = wake;
+        }
+    }
+    return status;
 }
 
-static RuntimeStatus post_packet(IoCompletionPort *port, const IoCompletionPacket *packet)
+static RuntimeStatus enqueue_packet(IoCompletionPort *port, IoCompletionEntry *entry, bool at_head,
+                                    IoCompletionReservation **out_reservation)
+{
+    if (port->reservations) {
+        IoCompletionReservation *reservation = remove_reservation(port, &port->reservations);
+        reservation->entry = entry;
+        *out_reservation = reservation;
+        return RUNTIME_STATUS_OK;
+    }
+
+    if (at_head && port->head) {
+        entry->next = port->head;
+        port->head = entry;
+    } else {
+        entry->next = NULL;
+        *port->tail = entry;
+        port->tail = &entry->next;
+    }
+    ++port->depth;
+    return pthread_cond_signal(&port->available) ? RUNTIME_STATUS_INTERNAL_ERROR : RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus post_packet(IoCompletionPort *port, const IoCompletionPacket *packet,
+                                 IoCompletionReservation **out_reservation)
 {
     if (port->closed) {
         return RUNTIME_STATUS_NOT_FOUND;
@@ -140,12 +214,8 @@ static RuntimeStatus post_packet(IoCompletionPort *port, const IoCompletionPacke
     if (!entry) {
         return RUNTIME_STATUS_OUT_OF_MEMORY;
     }
-
     *entry = (IoCompletionEntry){.packet = *packet};
-    *port->tail = entry;
-    port->tail = &entry->next;
-    ++port->depth;
-    return pthread_cond_signal(&port->available) ? RUNTIME_STATUS_INTERNAL_ERROR : RUNTIME_STATUS_OK;
+    return enqueue_packet(port, entry, false, out_reservation);
 }
 
 RuntimeStatus io_completion_port_post(IoCompletionPort *port, const IoCompletionPacket *packet)
@@ -157,9 +227,10 @@ RuntimeStatus io_completion_port_post(IoCompletionPort *port, const IoCompletion
         return RUNTIME_STATUS_INTERNAL_ERROR;
     }
 
-    RuntimeStatus status = post_packet(port, packet);
+    IoCompletionReservation *reservation = NULL;
+    RuntimeStatus status = post_packet(port, packet, &reservation);
     pthread_mutex_unlock(&port->lock);
-    return status;
+    return reservation ? wake_reservation(reservation) : status;
 }
 
 static int completion_deadline(uint64_t timeout, struct timespec *deadline)
@@ -198,13 +269,10 @@ static int wait_for_packet(IoCompletionPort *port, uint64_t timeout)
     return error == ETIMEDOUT ? 0 : error;
 }
 
-static IoCompletionWait take_packet(IoCompletionPort *port, IoCompletionPacket *out_packet)
+static IoCompletionEntry *pop_packet(IoCompletionPort *port)
 {
-    if (port->closed) {
-        return IO_COMPLETION_CLOSED;
-    }
     if (!port->head) {
-        return IO_COMPLETION_TIMED_OUT;
+        return NULL;
     }
 
     IoCompletionEntry *entry = port->head;
@@ -213,6 +281,18 @@ static IoCompletionWait take_packet(IoCompletionPort *port, IoCompletionPacket *
         port->tail = &port->head;
     }
     --port->depth;
+    return entry;
+}
+
+static IoCompletionWait take_packet(IoCompletionPort *port, IoCompletionPacket *out_packet)
+{
+    if (port->closed) {
+        return IO_COMPLETION_CLOSED;
+    }
+    IoCompletionEntry *entry = pop_packet(port);
+    if (!entry) {
+        return IO_COMPLETION_TIMED_OUT;
+    }
     *out_packet = entry->packet;
     free(entry);
     return IO_COMPLETION_PACKET;
@@ -247,4 +327,134 @@ RuntimeStatus io_completion_port_depth(IoCompletionPort *port, size_t *out_depth
     *out_depth = port->depth;
     pthread_mutex_unlock(&port->lock);
     return RUNTIME_STATUS_OK;
+}
+
+bool async_completion_reservation_ready(const IoCompletionReservation *reservation)
+{
+    return atomic_load_explicit(&reservation->ready, memory_order_acquire);
+}
+
+void async_destroy_completion_reservation(IoCompletionReservation *reservation)
+{
+    io_completion_port_release(reservation->port);
+    free(reservation);
+}
+
+static RuntimeStatus arm_reservation(IoCompletionReservation *reservation)
+{
+    IoCompletionPort *port = reservation->port;
+    if (pthread_mutex_lock(&port->lock)) {
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    }
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+    reservation->closed = port->closed;
+    reservation->entry = pop_packet(port);
+    if (reservation->closed || reservation->entry) {
+        async_publish_completion_reservation(reservation);
+    } else if ((status = server_object_retain(reservation->waitable)) == RUNTIME_STATUS_OK) {
+        *port->reservation_tail = reservation;
+        port->reservation_tail = &reservation->next;
+    }
+    pthread_mutex_unlock(&port->lock);
+    return status;
+}
+
+RuntimeStatus async_create_completion_reservation(IoCompletionPort *port, void *domain,
+    RuntimeStatus (*create_waitable)(void *, IoCompletionReservation *, ServerObject **),
+    RuntimeStatus (*notify_waitable)(ServerObject *), IoCompletionReservation **out_reservation)
+{
+    if (!port || !domain || !out_reservation) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    IoCompletionReservation *reservation = calloc(1, sizeof(*reservation));
+    if (!reservation) {
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    }
+    RuntimeStatus status = io_completion_port_retain(port);
+    if (status != RUNTIME_STATUS_OK) {
+        free(reservation);
+        return status;
+    }
+    reservation->port = port;
+    reservation->notify_waitable = notify_waitable;
+    atomic_init(&reservation->ready, false);
+    status = create_waitable(domain, reservation, &reservation->waitable);
+    if (status != RUNTIME_STATUS_OK) {
+        async_destroy_completion_reservation(reservation);
+        return status;
+    }
+    status = arm_reservation(reservation);
+    if (status == RUNTIME_STATUS_OK) {
+        *out_reservation = reservation;
+    } else {
+        server_object_release(reservation->waitable);
+    }
+    return status;
+}
+
+ServerObject *io_completion_reservation_waitable(IoCompletionReservation *reservation)
+{
+    return reservation ? reservation->waitable : NULL;
+}
+
+RuntimeStatus io_completion_reservation_take(IoCompletionReservation *reservation,
+                                             IoCompletionPacket *out_packet, IoCompletionWait *out_wait)
+{
+    if (!reservation || !out_packet || !out_wait) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    IoCompletionPort *port = reservation->port;
+    if (pthread_mutex_lock(&port->lock)) {
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    }
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+    if (reservation->taken) {
+        status = RUNTIME_STATUS_NOT_FOUND;
+    } else if (reservation->entry) {
+        *out_packet = reservation->entry->packet;
+        free(reservation->entry);
+        reservation->entry = NULL;
+        reservation->taken = true;
+        *out_wait = IO_COMPLETION_PACKET;
+    } else {
+        *out_wait = reservation->closed ? IO_COMPLETION_CLOSED : IO_COMPLETION_TIMED_OUT;
+    }
+    pthread_mutex_unlock(&port->lock);
+    return status;
+}
+
+void io_completion_reservation_release(IoCompletionReservation *reservation)
+{
+    if (!reservation) {
+        return;
+    }
+    IoCompletionPort *port = reservation->port;
+    if (pthread_mutex_lock(&port->lock)) {
+        abort();
+    }
+    IoCompletionReservation **link = &port->reservations;
+    while (*link && *link != reservation) {
+        link = &(*link)->next;
+    }
+    bool linked = *link != NULL;
+    if (linked) {
+        remove_reservation(port, link);
+    }
+    IoCompletionReservation *next_reservation = NULL;
+    if (reservation->entry) {
+        if (port->closed) {
+            free(reservation->entry);
+        } else {
+            enqueue_packet(port, reservation->entry, true, &next_reservation);
+        }
+        reservation->entry = NULL;
+    }
+    pthread_mutex_unlock(&port->lock);
+    if (linked) {
+        server_object_release(reservation->waitable);
+    }
+    if (next_reservation) {
+        wake_reservation(next_reservation);
+    }
+    server_object_release(reservation->waitable);
 }

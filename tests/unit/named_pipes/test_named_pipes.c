@@ -301,11 +301,17 @@ static AsyncResult retry_once(Fixture *fixture, GuestProcess *guest, const Async
     return result;
 }
 
-static void expect_result(AsyncResult result, AsyncNtStatus status, uint64_t bytes)
+static void check_result(AsyncResult result, AsyncNtStatus status, uint64_t bytes, int line)
 {
-    CHECK(result.status == status);
-    CHECK(result.information == bytes);
+    if (result.status != status || result.information != bytes) {
+        fprintf(stderr, "%s:%d: result (0x%08x, %llu), expected (0x%08x, %llu)\n", __FILE__, line,
+                (unsigned)result.status, (unsigned long long)result.information,
+                (unsigned)status, (unsigned long long)bytes);
+        abort();
+    }
 }
+
+#define expect_result(result, status, bytes) check_result((result), (status), (bytes), __LINE__)
 
 static ServerHandle associate_port(Fixture *fixture, GuestProcess *process, ServerHandle endpoint)
 {
@@ -481,11 +487,13 @@ static void test_fifo_and_rearm(void)
     expect_result(named_pipes_write(fixture.runtime, &fixture.client, client, "abc", 3), ASYNC_STATUS_SUCCESS, 3);
     retry = take_retry(&fixture, &fixture.server, &fixture.server_delivery, first.id);
     expect_result(retry_once(&fixture, &fixture.server, &retry, buffer, sizeof(buffer)), ASYNC_STATUS_SUCCESS, 2);
+    CHECK(event_signaled(&fixture.server_delivery, EVENT_FIRST, WAIT_NANOSECONDS));
     expect_result(first_iosb, ASYNC_STATUS_SUCCESS, 2);
     CHECK(!memcmp(buffer, "ab", 2));
 
     retry = take_retry(&fixture, &fixture.server, &fixture.server_delivery, second.id);
     expect_result(retry_once(&fixture, &fixture.server, &retry, buffer, 1), ASYNC_STATUS_SUCCESS, 1);
+    CHECK(event_signaled(&fixture.server_delivery, EVENT_SECOND, WAIT_NANOSECONDS));
     expect_result(second_iosb, ASYNC_STATUS_SUCCESS, 1);
     CHECK(buffer[0] == 'c');
     stop_fixture(&fixture);
@@ -558,6 +566,45 @@ static void *waiting_client(void *context)
     WaitingClient *waiting = context;
     waiting->status = wait_for_pipe(waiting->fixture, PIPE_NAME(client_name), WAIT_NANOSECONDS);
     return NULL;
+}
+
+static void test_listen_after_client_close_and_disconnect(void)
+{
+    Fixture fixture;
+    start_fixture(&fixture);
+    ServerHandle server = create_server(&fixture, NAMED_PIPE_READ_ACCESS);
+    AsyncResult first_iosb = {ASYNC_STATUS_PENDING, 0};
+    AsyncSubmission first = listen_on_pipe(&fixture, server, &first_iosb);
+    CHECK(first.id && first.result.status == ASYNC_STATUS_PENDING);
+    ServerHandle client = open_client(&fixture, NAMED_PIPE_WRITE_ACCESS, false);
+    CHECK(event_signaled(&fixture.server_delivery, EVENT_FIRST, WAIT_NANOSECONDS));
+    expect_result(first_iosb, ASYNC_STATUS_SUCCESS, 0);
+
+    char buffer[2];
+    expect_result(named_pipes_write(fixture.runtime, &fixture.client, client, "ab", 2), ASYNC_STATUS_SUCCESS, 2);
+    expect_result(named_pipes_read(fixture.runtime, &fixture.server, server, buffer, 1), ASYNC_STATUS_SUCCESS, 1);
+    CHECK(buffer[0] == 'a');
+    CHECK(named_pipes_close(fixture.runtime, &fixture.client, client) == RUNTIME_STATUS_OK);
+    AsyncResult second_iosb = {ASYNC_STATUS_PENDING, 0};
+    expect_result(listen_on_pipe(&fixture, server, &second_iosb).result, NAMED_PIPE_STATUS_PIPE_CLOSING, 0);
+    expect_result(second_iosb, ASYNC_STATUS_PENDING, 0);
+    CHECK(event_signaled(&fixture.server_delivery, EVENT_FIRST, 0));
+    NamedPipeIoctlRequest disconnect = {.code = NAMED_PIPE_FSCTL_DISCONNECT, .registration.handle = server};
+    expect_result(ioctl_pipe(&fixture, &fixture.server, disconnect).submission.result, ASYNC_STATUS_SUCCESS, 0);
+    CHECK(open_pipe(&fixture, NAMED_PIPE_WRITE_ACCESS, false).status == NAMED_PIPE_STATUS_PIPE_NOT_AVAILABLE);
+
+    AsyncSubmission second = listen_on_pipe(&fixture, server, &second_iosb);
+    CHECK(second.id && second.id != first.id && second.result.status == ASYNC_STATUS_PENDING);
+    CHECK(!event_signaled(&fixture.server_delivery, EVENT_FIRST, 0));
+    ServerHandle second_client = open_client(&fixture, NAMED_PIPE_WRITE_ACCESS, false);
+    CHECK(event_signaled(&fixture.server_delivery, EVENT_FIRST, WAIT_NANOSECONDS));
+    expect_result(second_iosb, ASYNC_STATUS_SUCCESS, 0);
+    expect_result(named_pipes_write(fixture.runtime, &fixture.client, second_client, "cd", 2),
+                  ASYNC_STATUS_SUCCESS, 2);
+    expect_result(named_pipes_read(fixture.runtime, &fixture.server, server, buffer, sizeof(buffer)),
+                  ASYNC_STATUS_SUCCESS, sizeof(buffer));
+    CHECK(!memcmp(buffer, "cd", sizeof(buffer)));
+    stop_fixture(&fixture);
 }
 
 static void test_namespace_and_reconnect(void)
@@ -633,6 +680,7 @@ static void test_process_exit_and_read_eof(void)
     AsyncOperation retry = take_retry(&fixture, &fixture.server, &fixture.server_delivery, pending.id);
     expect_result(retry_once(&fixture, &fixture.server, &retry, buffer, sizeof(buffer)),
                   NAMED_PIPE_STATUS_PIPE_BROKEN, 0);
+    CHECK(event_signaled(&fixture.server_delivery, EVENT_FIRST, WAIT_NANOSECONDS));
     expect_result(eof, NAMED_PIPE_STATUS_PIPE_BROKEN, 0);
     CHECK(runtime_notify_process_exited(fixture.runtime, &fixture.server) == RUNTIME_STATUS_OK);
     close_delivery(&fixture.client_delivery);
@@ -648,6 +696,7 @@ int main(void)
     test_fifo_and_rearm();
     test_message_framing();
     test_namespace_and_reconnect();
+    test_listen_after_client_close_and_disconnect();
     test_process_exit_and_read_eof();
     return EXIT_SUCCESS;
 }

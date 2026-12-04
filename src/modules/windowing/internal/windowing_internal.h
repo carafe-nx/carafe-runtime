@@ -35,6 +35,7 @@ typedef enum WindowingObjectType {
 
 typedef struct WindowingObject {
     WindowingGuest *guest;
+    WindowingState *state;
     WindowingHandle handle;
 } WindowingObject;
 
@@ -68,6 +69,8 @@ struct WindowingGuest {
     uint32_t process_id;
     WindowingGuest *next;
     WindowingStation *stations, *station;
+    WindowingStation *inherited_station;
+    WindowingDesktop *desktop;
     WindowingThread *threads;
     WindowingWindow *windows;
     WindowingHookEntry *hooks;
@@ -77,6 +80,7 @@ struct WindowingStation {
     WindowingObject object;
     WindowingStation *next;
     WindowingDesktop *desktops, *default_desktop;
+    size_t references;
     WindowingThread *clipboard_opener;
     WindowingWindow *clipboard_window, *clipboard_owner;
     WindowingClipboardFormat *formats;
@@ -90,6 +94,7 @@ struct WindowingDesktop {
     WindowingStation *station;
     WindowingWindow *roots;
     WindowingInputState input;
+    WindowingDesktopLocator locator;
     char name[];
 };
 
@@ -136,7 +141,6 @@ RuntimeStatus windowing_lock_state(RuntimeContext *, WindowingState **);
 RuntimeStatus windowing_lock_guest(RuntimeContext *, GuestProcess *, WindowingGuest **);
 void windowing_unlock_state(WindowingState *);
 WindowingGuest **windowing_guest_link(WindowingState *, GuestProcess *);
-RuntimeStatus windowing_create_guest(WindowingState *, GuestProcess *, uint32_t);
 void windowing_destroy_guest(WindowingGuest *);
 RuntimeStatus windowing_allocate_handle(WindowingGuest *, WindowingObject *, WindowingObjectType);
 void *windowing_lookup_handle(WindowingGuest *, WindowingHandle, WindowingObjectType);

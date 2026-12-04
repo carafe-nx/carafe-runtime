@@ -81,7 +81,8 @@ static RuntimeStatus lock_clipboard(RuntimeContext *context, GuestProcess *proce
         return status;
     }
     WindowingStation *station = guest->station;
-    if (!station->clipboard_opener || station->clipboard_opener->thread_id != thread_id) {
+    if (!station->clipboard_opener || station->clipboard_opener->guest != guest ||
+        station->clipboard_opener->thread_id != thread_id) {
         windowing_unlock_state(guest->state);
         return RUNTIME_STATUS_PERMISSION_DENIED;
     }
@@ -96,7 +97,7 @@ RuntimeStatus windowing_empty_clipboard(RuntimeContext *context, GuestProcess *p
     if (status == RUNTIME_STATUS_OK) {
         windowing_clipboard_clear(station);
         station->clipboard_owner = station->clipboard_window;
-        windowing_unlock_state(station->object.guest->state);
+        windowing_unlock_state(station->object.state);
     }
     return status;
 }
@@ -107,7 +108,7 @@ RuntimeStatus windowing_close_clipboard(RuntimeContext *context, GuestProcess *p
     RuntimeStatus status = lock_clipboard(context, process, thread_id, &station);
     if (status == RUNTIME_STATUS_OK) {
         close_clipboard(station);
-        windowing_unlock_state(station->object.guest->state);
+        windowing_unlock_state(station->object.state);
     }
     return status;
 }
@@ -160,7 +161,7 @@ RuntimeStatus windowing_set_clipboard(RuntimeContext *context, GuestProcess *pro
     RuntimeStatus status = lock_clipboard(context, process, thread_id, &station);
     if (status == RUNTIME_STATUS_OK) {
         status = store_clipboard_data(station, format, data, size);
-        windowing_unlock_state(station->object.guest->state);
+        windowing_unlock_state(station->object.state);
     }
     return status;
 }
@@ -187,7 +188,7 @@ RuntimeStatus windowing_get_clipboard(RuntimeContext *context, GuestProcess *pro
             memcpy(data, entry->data, entry->size);
         }
     }
-    windowing_unlock_state(station->object.guest->state);
+    windowing_unlock_state(station->object.state);
     return status;
 }
 

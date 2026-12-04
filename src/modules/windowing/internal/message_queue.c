@@ -108,7 +108,7 @@ RuntimeStatus windowing_thread_get(WindowingGuest *guest, uint32_t thread_id, Wi
         }
         thread->guest = guest;
         thread->thread_id = thread_id;
-        thread->desktop = guest->station->default_desktop;
+        thread->desktop = guest->desktop;
         initialize_list(&thread->posted);
         initialize_list(&thread->sent);
         initialize_list(&thread->input);

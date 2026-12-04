@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "runtime.h"
+#include "processes.h"
 #include "synchronization.h"
 #include "windowing.h"
 
@@ -17,6 +18,16 @@
 struct GuestProcess {
     uint32_t process_id;
 };
+
+static GuestProcessRecord process_record;
+
+RuntimeStatus processes_guest_process_query(RuntimeContext *context, uint32_t caller_id,
+                                            ServerHandle handle, GuestProcessRecord *out_record)
+{
+    CHECK(context && handle == GUEST_CURRENT_PROCESS_HANDLE && caller_id == process_record.process_id);
+    *out_record = process_record;
+    return RUNTIME_STATUS_OK;
+}
 
 enum {
     FIRST_THREAD = 11,
@@ -45,10 +56,18 @@ static RuntimeContext *start_runtime(void)
     return context;
 }
 
-static void bind_guest(RuntimeContext *context, GuestProcess *guest)
+static void bind_guest_with_parent(RuntimeContext *context, GuestProcess *guest, const GuestProcess *parent)
 {
     OK(runtime_notify_process_created(context, guest));
+    process_record = (GuestProcessRecord){
+        .process_id = guest->process_id, .parent_process_id = parent ? parent->process_id : 0
+    };
     OK(windowing_bind_process(context, guest, guest->process_id));
+}
+
+static void bind_guest(RuntimeContext *context, GuestProcess *guest)
+{
+    bind_guest_with_parent(context, guest, NULL);
 }
 
 static WindowingHandle create_window(RuntimeContext *context, GuestProcess *process, uint32_t thread,
@@ -74,6 +93,53 @@ static WindowingHandle create_window_on_bus(RuntimeContext *context, GuestProces
           RUNTIME_STATUS_INVALID_ARGUMENT);
     CHECK(reply.size == 0);
     return window;
+}
+
+static void test_default_desktop_inheritance(RuntimeContext *context)
+{
+    GuestProcess parent = { 601 }, child = { 602 };
+    bind_guest(context, &parent);
+    WindowingDesktopScope scope;
+    OK(windowing_get_scope(context, &parent, 0, &scope));
+    WindowingHandle desktop;
+    OK(windowing_desktop(context, &parent, scope.station, "Default", false, &desktop));
+    CHECK(desktop == scope.desktop);
+    OK(windowing_desktop(context, &parent, scope.station, "Startup", true, &desktop));
+    OK(windowing_select_desktop(context, &parent, 0, desktop));
+    bind_guest_with_parent(context, &child, &parent);
+    OK(runtime_notify_process_exited(context, &parent));
+
+    WindowingDesktopScope inherited;
+    OK(windowing_get_scope(context, &child, FIRST_THREAD, &inherited));
+    CHECK(inherited.station == scope.station && inherited.desktop == desktop);
+    OK(windowing_select_desktop(context, &child, FIRST_THREAD, desktop));
+    WindowingHandle window = create_window_on_bus(context, &child);
+    WindowingWindowInfo info;
+    OK(windowing_get_window(context, &child, window, &info));
+    CHECK(info.desktop == desktop);
+    OK(runtime_notify_process_exited(context, &child));
+}
+
+static void test_desktop_locator(RuntimeContext *context)
+{
+    GuestProcess parent = { 611 }, child = { 612 }, other = { 613 };
+    bind_guest(context, &parent);
+    bind_guest_with_parent(context, &child, &parent);
+    bind_guest(context, &other);
+    WindowingDesktopScope scope;
+    OK(windowing_get_scope(context, &parent, 0, &scope));
+    WindowingDesktopLocator locator = {17, 256}, actual;
+    CHECK(windowing_get_desktop_locator(context, &parent, scope.desktop, &actual) == RUNTIME_STATUS_NOT_FOUND);
+    OK(windowing_set_desktop_locator(context, &parent, scope.desktop, locator));
+    OK(windowing_set_desktop_locator(context, &child, scope.desktop, locator));
+    CHECK(windowing_set_desktop_locator(context, &child, scope.desktop, (WindowingDesktopLocator){18, 512}) ==
+          RUNTIME_STATUS_ALREADY_EXISTS);
+    OK(windowing_get_desktop_locator(context, &child, scope.desktop, &actual));
+    CHECK(actual.id == locator.id && actual.offset == locator.offset);
+    CHECK(windowing_get_desktop_locator(context, &other, scope.desktop, &actual) == RUNTIME_STATUS_NOT_FOUND);
+    OK(runtime_notify_process_exited(context, &other));
+    OK(runtime_notify_process_exited(context, &child));
+    OK(runtime_notify_process_exited(context, &parent));
 }
 
 static void test_guest_isolation(RuntimeContext *context)
@@ -454,6 +520,8 @@ static void test_input(RuntimeContext *context)
 int main(void)
 {
     RuntimeContext *context = start_runtime();
+    test_default_desktop_inheritance(context);
+    test_desktop_locator(context);
     test_guest_isolation(context);
     test_queue_and_paint(context);
     test_clipboard_and_hooks(context);

@@ -1,4 +1,5 @@
 #include "windowing_internal.h"
+#include "processes.h"
 
 enum { WINDOWING_NAME_LIMIT = 255 };
 
@@ -26,8 +27,22 @@ RuntimeStatus windowing_allocate_handle(WindowingGuest *guest, WindowingObject *
     server_object_release(reference);
     if (status == RUNTIME_STATUS_OK) {
         object->guest = guest;
+        object->state = guest->state;
     }
     return status;
+}
+
+static bool has_station(const WindowingGuest *guest, const WindowingStation *station)
+{
+    if (station == guest->inherited_station) {
+        return true;
+    }
+    for (const WindowingStation *owned = guest->stations; owned; owned = owned->next) {
+        if (owned == station) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void *windowing_lookup_handle(WindowingGuest *guest, WindowingHandle handle, WindowingObjectType type)
@@ -38,24 +53,31 @@ void *windowing_lookup_handle(WindowingGuest *guest, WindowingHandle handle, Win
     }
     WindowingObject *object = server_object_data(reference);
     server_object_release(reference);
+    if (type == WINDOWING_OBJECT_STATION) {
+        return has_station(guest, (WindowingStation *)object) ? object : NULL;
+    }
+    if (type == WINDOWING_OBJECT_DESKTOP) {
+        return has_station(guest, ((WindowingDesktop *)object)->station) ? object : NULL;
+    }
     return object->guest == guest ? object : NULL;
 }
 
 void windowing_close_handle(WindowingObject *object)
 {
-    if (handle_table_close(object->guest->state->handles, object->handle) != RUNTIME_STATUS_OK) {
+    if (handle_table_close(object->state->handles, object->handle) != RUNTIME_STATUS_OK) {
         abort();
     }
 }
 
-static RuntimeStatus create_desktop(WindowingStation *station, const char *name, WindowingDesktop **out_desktop)
+static RuntimeStatus create_desktop(WindowingGuest *guest, WindowingStation *station,
+                                    const char *name, WindowingDesktop **out_desktop)
 {
     size_t size = strlen(name) + 1;
     WindowingDesktop *desktop = calloc(1, sizeof(*desktop) + size);
     if (!desktop) {
         return RUNTIME_STATUS_OUT_OF_MEMORY;
     }
-    RuntimeStatus status = windowing_allocate_handle(station->object.guest, &desktop->object, WINDOWING_OBJECT_DESKTOP);
+    RuntimeStatus status = windowing_allocate_handle(guest, &desktop->object, WINDOWING_OBJECT_DESKTOP);
     if (status != RUNTIME_STATUS_OK) {
         free(desktop);
         return status;
@@ -68,8 +90,11 @@ static RuntimeStatus create_desktop(WindowingStation *station, const char *name,
     return RUNTIME_STATUS_OK;
 }
 
-static void destroy_station(WindowingStation *station)
+static void release_station(WindowingStation *station)
 {
+    if (--station->references) {
+        return;
+    }
     while (station->desktops) {
         WindowingDesktop *desktop = station->desktops;
         station->desktops = desktop->next;
@@ -93,9 +118,10 @@ static RuntimeStatus create_station(WindowingGuest *guest, const char *name, Win
         free(station);
         return status;
     }
-    status = create_desktop(station, default_desktop_name, &station->default_desktop);
+    station->references = 1;
+    status = create_desktop(guest, station, default_desktop_name, &station->default_desktop);
     if (status != RUNTIME_STATUS_OK) {
-        destroy_station(station);
+        release_station(station);
         return status;
     }
     memcpy(station->name, name, size);
@@ -105,19 +131,38 @@ static RuntimeStatus create_station(WindowingGuest *guest, const char *name, Win
     return RUNTIME_STATUS_OK;
 }
 
-static bool pid_exists(const WindowingState *state, uint32_t process_id)
+static WindowingGuest *find_guest_by_pid(const WindowingState *state, uint32_t process_id)
 {
-    for (const WindowingGuest *guest = state->guests; guest; guest = guest->next) {
+    for (WindowingGuest *guest = state->guests; guest; guest = guest->next) {
         if (guest->process_id == process_id) {
-            return true;
+            return guest;
         }
     }
-    return false;
+    return NULL;
 }
 
-RuntimeStatus windowing_create_guest(WindowingState *state, GuestProcess *process, uint32_t process_id)
+static RuntimeStatus initialize_guest_scope(WindowingGuest *guest, const WindowingGuest *parent)
 {
-    if (*windowing_guest_link(state, process) || pid_exists(state, process_id)) {
+    if (parent) {
+        WindowingStation *station = parent->station;
+        if (station->references == SIZE_MAX) {
+            return RUNTIME_STATUS_LIMIT_REACHED;
+        }
+        ++station->references;
+        guest->inherited_station = guest->station = station;
+        guest->desktop = parent->desktop;
+        return RUNTIME_STATUS_OK;
+    }
+    RuntimeStatus status = create_station(guest, default_station_name, &guest->station);
+    if (status == RUNTIME_STATUS_OK) {
+        guest->desktop = guest->station->default_desktop;
+    }
+    return status;
+}
+
+static RuntimeStatus create_guest(WindowingState *state, GuestProcess *process, const GuestProcessRecord *record)
+{
+    if (*windowing_guest_link(state, process) || find_guest_by_pid(state, record->process_id)) {
         return RUNTIME_STATUS_ALREADY_EXISTS;
     }
     WindowingGuest *guest = calloc(1, sizeof(*guest));
@@ -126,8 +171,8 @@ RuntimeStatus windowing_create_guest(WindowingState *state, GuestProcess *proces
     }
     guest->state = state;
     guest->process = process;
-    guest->process_id = process_id;
-    RuntimeStatus status = create_station(guest, default_station_name, &guest->station);
+    guest->process_id = record->process_id;
+    RuntimeStatus status = initialize_guest_scope(guest, find_guest_by_pid(state, record->parent_process_id));
     if (status != RUNTIME_STATUS_OK) {
         free(guest);
         return status;
@@ -142,10 +187,15 @@ RuntimeStatus windowing_bind_process(RuntimeContext *context, GuestProcess *proc
     if (!process || !process_id) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }
+    GuestProcessRecord record;
+    RuntimeStatus status = processes_guest_process_query(context, process_id, GUEST_CURRENT_PROCESS_HANDLE, &record);
+    if (status != RUNTIME_STATUS_OK) {
+        return status;
+    }
     WindowingState *state;
-    RuntimeStatus status = windowing_lock_state(context, &state);
+    status = windowing_lock_state(context, &state);
     if (status == RUNTIME_STATUS_OK) {
-        status = windowing_create_guest(state, process, process_id);
+        status = create_guest(state, process, &record);
         windowing_unlock_state(state);
     }
     return status;
@@ -162,7 +212,10 @@ void windowing_destroy_guest(WindowingGuest *guest)
     while (guest->stations) {
         WindowingStation *station = guest->stations;
         guest->stations = station->next;
-        destroy_station(station);
+        release_station(station);
+    }
+    if (guest->inherited_station) {
+        release_station(guest->inherited_station);
     }
     free(guest);
 }
@@ -201,6 +254,9 @@ RuntimeStatus windowing_station(RuntimeContext *context, GuestProcess *process, 
     while (station && !matching_names(station->name, name)) {
         station = station->next;
     }
+    if (!station && guest->inherited_station && matching_names(guest->inherited_station->name, name)) {
+        station = guest->inherited_station;
+    }
     if (station) {
         status = create ? RUNTIME_STATUS_ALREADY_EXISTS : RUNTIME_STATUS_OK;
     } else {
@@ -233,7 +289,7 @@ RuntimeStatus windowing_desktop(RuntimeContext *context, GuestProcess *process, 
     if (desktop) {
         status = create ? RUNTIME_STATUS_ALREADY_EXISTS : RUNTIME_STATUS_OK;
     } else {
-        status = create && station ? create_desktop(station, name, &desktop) : RUNTIME_STATUS_NOT_FOUND;
+        status = create && station ? create_desktop(guest, station, name, &desktop) : RUNTIME_STATUS_NOT_FOUND;
     }
     if (desktop) {
         *out_handle = desktop->object.handle;
@@ -252,7 +308,7 @@ RuntimeStatus windowing_get_scope(RuntimeContext *context, GuestProcess *process
     RuntimeStatus status = windowing_lock_guest(context, process, &guest);
     if (status == RUNTIME_STATUS_OK) {
         WindowingThread *thread = windowing_thread_find(guest, thread_id);
-        WindowingDesktop *desktop = thread ? thread->desktop : guest->station->default_desktop;
+        WindowingDesktop *desktop = thread ? thread->desktop : guest->desktop;
         *out_scope = (WindowingDesktopScope){ guest->station->object.handle, desktop->object.handle };
         windowing_unlock_state(guest->state);
     }
@@ -271,8 +327,9 @@ RuntimeStatus windowing_select_station(RuntimeContext *context, GuestProcess *pr
         status = RUNTIME_STATUS_NOT_FOUND;
     } else if (station != guest->station && guest->threads) {
         status = RUNTIME_STATUS_BUSY;
-    } else {
+    } else if (station != guest->station) {
         guest->station = station;
+        guest->desktop = station->default_desktop;
     }
     windowing_unlock_state(guest->state);
     return status;
@@ -290,6 +347,8 @@ RuntimeStatus windowing_select_desktop(RuntimeContext *context, GuestProcess *pr
     WindowingThread *thread;
     if (!desktop || desktop->station != guest->station) {
         status = RUNTIME_STATUS_NOT_FOUND;
+    } else if (!thread_id) {
+        guest->desktop = desktop;
     } else if ((status = windowing_thread_get(guest, thread_id, &thread)) == RUNTIME_STATUS_OK) {
         if (thread->desktop != desktop && (thread->window_count || thread->hook_count ||
                                           guest->station->clipboard_opener == thread)) {
@@ -300,4 +359,48 @@ RuntimeStatus windowing_select_desktop(RuntimeContext *context, GuestProcess *pr
     }
     windowing_unlock_state(guest->state);
     return status;
+}
+
+static RuntimeStatus desktop_locator(RuntimeContext *context, GuestProcess *process, WindowingHandle handle,
+                                     const WindowingDesktopLocator *locator, WindowingDesktopLocator *out_locator)
+{
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK) {
+        return status;
+    }
+    WindowingDesktop *desktop = windowing_lookup_handle(guest, handle, WINDOWING_OBJECT_DESKTOP);
+    if (!desktop) {
+        status = RUNTIME_STATUS_NOT_FOUND;
+    } else if (locator) {
+        if (!desktop->locator.id) {
+            desktop->locator = *locator;
+        } else if (desktop->locator.id != locator->id || desktop->locator.offset != locator->offset) {
+            status = RUNTIME_STATUS_ALREADY_EXISTS;
+        }
+    } else if (!desktop->locator.id) {
+        status = RUNTIME_STATUS_NOT_FOUND;
+    } else {
+        *out_locator = desktop->locator;
+    }
+    windowing_unlock_state(guest->state);
+    return status;
+}
+
+RuntimeStatus windowing_set_desktop_locator(RuntimeContext *context, GuestProcess *process, WindowingHandle desktop,
+                                            WindowingDesktopLocator locator)
+{
+    if (!locator.id) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    return desktop_locator(context, process, desktop, &locator, NULL);
+}
+
+RuntimeStatus windowing_get_desktop_locator(RuntimeContext *context, GuestProcess *process, WindowingHandle desktop,
+                                            WindowingDesktopLocator *out_locator)
+{
+    if (!out_locator) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    return desktop_locator(context, process, desktop, NULL, out_locator);
 }
