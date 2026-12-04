@@ -1,0 +1,4 @@
+%rename link carafe_switch_link
+
+*link:
+-T @carafe_module_specs_script@ %(carafe_switch_link)
