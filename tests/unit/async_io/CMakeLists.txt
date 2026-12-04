@@ -1,0 +1,4 @@
+add_executable(test_async_io test_async_io.c)
+target_link_libraries(test_async_io PRIVATE carafe_module_async_io carafe_core)
+add_test(NAME carafe_async_io COMMAND test_async_io)
+set_tests_properties(carafe_async_io PROPERTIES TIMEOUT 10)
