@@ -10,8 +10,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <switch/runtime/devices/fs_dev.h>
-
 #include <windef.h>
 #include <winternl.h>
 
@@ -20,14 +18,6 @@
 #include "../protocol_internal.h"
 
 enum { WINE_MODE_PERMISSION_BITS = 0777, WINE_DEFAULT_CREATION_MASK = 0022 };
-enum { HORIZON_FILE_SYSTEM_MODULE = 2, HORIZON_FILE_SYSTEM_PATH_NOT_FOUND = 1 };
-
-typedef enum WineSdEntry {
-    WINE_SD_ENTRY_UNKNOWN,
-    WINE_SD_ENTRY_MISSING,
-    WINE_SD_ENTRY_FILE,
-    WINE_SD_ENTRY_DIRECTORY
-} WineSdEntry;
 
 typedef struct WineDirectoryDescriptor {
     char *path;
@@ -122,43 +112,14 @@ unsigned int horizon_registry_flush_key(unsigned int handle)
     return wine_bridge_server_call(connection, &request, &reply);
 }
 
-static WineSdEntry probe_sd_entry(const char *path)
-{
-    static const char sd_path_prefix[] = "sdmc:/";
-    static const char save_path_prefix[] = "save:/";
-    if (strncmp(path, sd_path_prefix, sizeof(sd_path_prefix) - 1) &&
-        strncmp(path, save_path_prefix, sizeof(save_path_prefix) - 1))
-        return WINE_SD_ENTRY_UNKNOWN;
-
-    char native_path[FS_MAX_PATH];
-    FsFileSystem *file_system;
-    int saved_error = errno;
-    int translated = fsdevTranslatePath(path, &file_system, native_path);
-    errno = saved_error;
-    if (translated != 0)
-        return WINE_SD_ENTRY_UNKNOWN;
-
-    FsDirEntryType type;
-    Result result = fsFsGetEntryType(file_system, native_path, &type);
-    if (R_SUCCEEDED(result)) {
-        if (type == FsDirEntryType_Dir)
-            return WINE_SD_ENTRY_DIRECTORY;
-        if (type == FsDirEntryType_File)
-            return WINE_SD_ENTRY_FILE;
-    }
-    if (result == MAKERESULT(HORIZON_FILE_SYSTEM_MODULE, HORIZON_FILE_SYSTEM_PATH_NOT_FOUND))
-        return WINE_SD_ENTRY_MISSING;
-    return WINE_SD_ENTRY_UNKNOWN;
-}
-
 static int stat_resolved_path(const char *path, struct stat *info, bool no_follow)
 {
-    WineSdEntry entry = probe_sd_entry(path);
-    if (entry == WINE_SD_ENTRY_DIRECTORY) {
+    FileSystemNativeEntryType entry = file_system_native_entry_type(path);
+    if (entry == FILE_SYSTEM_NATIVE_ENTRY_DIRECTORY) {
         *info = (struct stat){.st_mode = S_IFDIR | S_IRWXU | S_IRWXG | S_IRWXO, .st_nlink = 1};
         return 0;
     }
-    if (entry == WINE_SD_ENTRY_MISSING) {
+    if (entry == FILE_SYSTEM_NATIVE_ENTRY_MISSING) {
         errno = ENOENT;
         return -1;
     }
@@ -251,10 +212,10 @@ int horizon_path_exists_at(int descriptor, const char *path)
     if (!target)
         return -1;
 
-    WineSdEntry entry = probe_sd_entry(target);
-    if (entry == WINE_SD_ENTRY_DIRECTORY || entry == WINE_SD_ENTRY_FILE)
+    FileSystemNativeEntryType entry = file_system_native_entry_type(target);
+    if (entry == FILE_SYSTEM_NATIVE_ENTRY_DIRECTORY || entry == FILE_SYSTEM_NATIVE_ENTRY_FILE)
         return 0;
-    if (entry == WINE_SD_ENTRY_MISSING) {
+    if (entry == FILE_SYSTEM_NATIVE_ENTRY_MISSING) {
         errno = ENOENT;
         return -1;
     }
@@ -355,11 +316,11 @@ static int open_resolved(const char *path, int flags, mode_t mode)
             return descriptor;
     }
     int open_error = errno;
-    WineSdEntry entry = probe_sd_entry(path);
-    if (entry == WINE_SD_ENTRY_DIRECTORY)
+    FileSystemNativeEntryType entry = file_system_native_entry_type(path);
+    if (entry == FILE_SYSTEM_NATIVE_ENTRY_DIRECTORY)
         return create_directory_descriptor(path);
-    if (entry == WINE_SD_ENTRY_MISSING || entry == WINE_SD_ENTRY_FILE) {
-        errno = flags & O_DIRECTORY ? (entry == WINE_SD_ENTRY_MISSING ? ENOENT : ENOTDIR) : open_error;
+    if (entry == FILE_SYSTEM_NATIVE_ENTRY_MISSING || entry == FILE_SYSTEM_NATIVE_ENTRY_FILE) {
+        errno = flags & O_DIRECTORY ? (entry == FILE_SYSTEM_NATIVE_ENTRY_MISSING ? ENOENT : ENOTDIR) : open_error;
         return -1;
     }
     struct stat info;

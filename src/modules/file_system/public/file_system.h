@@ -10,6 +10,18 @@ extern "C" {
 #endif
 
 #ifdef __SWITCH__
+typedef enum FileSystemNativeEntryType {
+    FILE_SYSTEM_NATIVE_ENTRY_UNKNOWN,
+    FILE_SYSTEM_NATIVE_ENTRY_MISSING,
+    FILE_SYSTEM_NATIVE_ENTRY_FILE,
+    FILE_SYSTEM_NATIVE_ENTRY_DIRECTORY
+} FileSystemNativeEntryType;
+
+/* Queries the entry type of an absolute SD or NAND path without opening it.
+ * Returns UNKNOWN when the path or error requires a full filesystem lookup.
+ */
+FileSystemNativeEntryType file_system_native_entry_type(const char *path);
+
 /* Mounts the current title's NAND save device. An existing mount is borrowed. */
 RuntimeStatus file_system_mount_title_save(bool create_if_missing);
 /* Flushes NAND save data. Returns IO_ERROR if Horizon refuses the commit. */

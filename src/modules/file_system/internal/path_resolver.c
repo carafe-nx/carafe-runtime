@@ -86,14 +86,28 @@ static FileSystemStatus append_component(char *path, size_t capacity, const char
     return FILE_SYSTEM_SUCCESS;
 }
 
+static int path_exists(FileSystemState *state, const char *path)
+{
+#ifdef __SWITCH__
+    FileSystemNativeEntryType entry = file_system_native_entry_type(path);
+    if (entry == FILE_SYSTEM_NATIVE_ENTRY_FILE || entry == FILE_SYSTEM_NATIVE_ENTRY_DIRECTORY)
+        return 0;
+    if (entry == FILE_SYSTEM_NATIVE_ENTRY_MISSING) {
+        errno = ENOENT;
+        return -1;
+    }
+#endif
+    struct stat info;
+    return state ? file_system_cached_stat(state, path, &info) : stat(path, &info);
+}
+
 static FileSystemStatus case_match_component(char *path, size_t capacity, const char *name, bool missing_allowed)
 {
     size_t parent_length = strlen(path);
     FileSystemStatus status = append_component(path, capacity, name);
     if (status != FILE_SYSTEM_SUCCESS)
         return status;
-    struct stat info;
-    if (stat(path, &info) == 0)
+    if (path_exists(NULL, path) == 0)
         return FILE_SYSTEM_SUCCESS;
     if (errno != ENOENT)
         return file_system_status_from_errno(errno);
@@ -144,8 +158,7 @@ static FileSystemStatus resolve_components(FileSystemState *state, const char *r
     FileSystemStatus status = append_component(output, capacity, relative);
     if (status != FILE_SYSTEM_SUCCESS)
         return status;
-    struct stat info;
-    if (file_system_cached_stat(state, output, &info) == 0)
+    if (path_exists(state, output) == 0)
         return FILE_SYSTEM_SUCCESS;
     if (errno != ENOENT)
         return file_system_status_from_errno(errno);
@@ -236,8 +249,7 @@ static FileSystemStatus resolve_switch_drive_c(FileSystemState *state, const cha
                 missing = status;
             continue;
         }
-        struct stat info;
-        if (file_system_cached_stat(state, output, &info) == 0)
+        if (path_exists(state, output) == 0)
             return FILE_SYSTEM_SUCCESS;
         if (errno != ENOENT)
             return file_system_status_from_errno(errno);
