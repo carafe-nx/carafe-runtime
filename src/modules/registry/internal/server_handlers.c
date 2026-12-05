@@ -6,6 +6,8 @@
 static RuntimeStatus enumerate_key(RegistryStore *store, const RegistryServerRequest *input,
                                     RegistryServerReply *output, unsigned char *payload, size_t capacity)
 {
+    if (input->information != REGISTRY_ENUMERATION)
+        return registry_describe_key(store, input, output, payload, capacity);
     size_t width = input->options == REGISTRY_UTF16 ? sizeof(uint16_t) : 1;
     RegistryNameBuffer name = {payload, capacity / width, 0, (RegistryEncoding)input->options};
     RuntimeStatus status = registry_enum_key(store, input->key, input->index, &name, &output->key);
@@ -96,7 +98,11 @@ static RuntimeStatus handle_registry(RuntimeContext *context, GuestProcess *proc
         memcpy(reply->data, &output, sizeof(output));
         reply->size = sizeof(output);
         if (status == RUNTIME_STATUS_OK) {
-            reply->size += output.name_size + output.value_size;
+            if (input.information == REGISTRY_ENUMERATION) {
+                reply->size += output.name_size + output.value_size;
+            } else {
+                reply->size += output.information_size < capacity ? output.information_size : capacity;
+            }
         }
     }
     return status;

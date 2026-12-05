@@ -861,9 +861,11 @@ enum {
     PROTOCOL_COMMIT_MAPPING_RANGE = 73,
     PROTOCOL_GET_MAPPING_FILENAME = 75,
     PROTOCOL_CREATE_KEY = 86,
+    PROTOCOL_ENUM_KEY = 90,
     PROTOCOL_OPEN_KEY = 87,
     PROTOCOL_GET_TOKEN_SID = 229,
     PROTOCOL_SET_VALUE = 91,
+    PROTOCOL_ENUM_VALUE = 93,
     PROTOCOL_QUERY_VALUE = 92,
     PROTOCOL_CREATE_TIMER = 100,
     PROTOCOL_SET_TIMER = 102,
@@ -2190,6 +2192,50 @@ static void test_wire_registry(RuntimeContext *runtime, const TestGuest *guest)
     expect_raw(connection, PROTOCOL_OPEN_KEY, open_root, 3, &root_name, 1, root, 2, NULL, 0, NT_SUCCESS, 0);
     child_name = make_attributes(relative_attributes, sizeof(relative_attributes), root[0], 0, "Child");
     expect_raw(connection, PROTOCOL_CREATE_KEY, create, 3, &child_name, 1, child, 2, NULL, 0, NT_SUCCESS, 0);
+
+    enum { KEY_BASIC = 0, KEY_FULL = 2, KEY_NAME = 3, VALUE_FULL = 1 };
+    const uint32_t query_key[] = {root[0], UINT32_MAX, KEY_BASIC};
+    uint32_t key_info[10];
+    expect_raw(connection, PROTOCOL_ENUM_KEY, query_key, 3, NULL, 0, key_info, 10, NULL, 0, NT_SUCCESS, 0);
+    CHECK(key_info[0] == 1 && key_info[3] == 1 && key_info[7] != 0 && key_info[8] == 8);
+
+    const uint32_t enum_child[] = {root[0], 0, KEY_BASIC};
+    const uint16_t expected_child[] = {'C', 'h', 'i', 'l', 'd'};
+    uint16_t child_text[5];
+    expect_raw(connection, PROTOCOL_ENUM_KEY, enum_child, 3, NULL, 0, key_info, 10, child_text,
+               sizeof(child_text), NT_SUCCESS, sizeof(child_text));
+    CHECK(key_info[8] == sizeof(child_text) && key_info[9] == sizeof(child_text));
+    CHECK(!memcmp(child_text, expected_child, sizeof(child_text)));
+
+    const uint32_t denied_child[] = {key[0], 0, KEY_BASIC};
+    expect_raw(connection, PROTOCOL_ENUM_KEY, denied_child, 3, NULL, 0, key_info, 10, NULL, 0,
+               WINE_BRIDGE_STATUS_ACCESS_DENIED, 0);
+    const uint32_t missing_child[] = {root[0], 1, KEY_BASIC};
+    expect_raw(connection, PROTOCOL_ENUM_KEY, missing_child, 3, NULL, 0, key_info, 10, NULL, 0,
+               WIRE_STATUS_NO_MORE_ENTRIES, 0);
+
+    const uint32_t full_key[] = {root[0], UINT32_MAX, KEY_FULL};
+    expect_raw(connection, PROTOCOL_ENUM_KEY, full_key, 3, NULL, 0, key_info, 10, NULL, 0, NT_SUCCESS, 0);
+    CHECK(key_info[1] == sizeof(child_text) && key_info[4] == sizeof(name) && key_info[5] == sizeof(value));
+
+    const uint32_t query_name[] = {root[0], UINT32_MAX, KEY_NAME};
+    uint16_t absolute_name[64];
+    expect_raw(connection, PROTOCOL_ENUM_KEY, query_name, 3, NULL, 0, key_info, 10, absolute_name,
+               sizeof(absolute_name), NT_SUCCESS, root_name.size);
+    CHECK(key_info[8] == root_name.size && key_info[9] == root_name.size);
+    CHECK(!memcmp(absolute_name, root_name.data, root_name.size));
+
+    const uint32_t enum_value[] = {root[0], 0, VALUE_FULL};
+    uint32_t value_info[4];
+    uint8_t value_data[sizeof(name) + sizeof(value)];
+    expect_raw(connection, PROTOCOL_ENUM_VALUE, enum_value, 3, NULL, 0, value_info, 4, value_data,
+               sizeof(value_data), NT_SUCCESS, sizeof(value_data));
+    CHECK(value_info[0] == REGISTRY_REG_DWORD && value_info[1] == sizeof(value_data) && value_info[2] == sizeof(name));
+    CHECK(!memcmp(value_data, name, sizeof(name)) && !memcmp(value_data + sizeof(name), &value, sizeof(value)));
+    expect_raw(connection, PROTOCOL_ENUM_VALUE, enum_value, 3, NULL, 0, value_info, 4, value_data, 3,
+               NT_SUCCESS, 3);
+    CHECK(value_info[1] == sizeof(value_data) && value_info[2] == 3 && !memcmp(value_data, name, 3));
+
     raw_close(connection, child[0]);
     raw_close(connection, root[0]);
     raw_close(connection, key[0]);

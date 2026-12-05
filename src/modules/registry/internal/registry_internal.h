@@ -123,6 +123,8 @@ RuntimeStatus registry_parse_hive(RegistryStore *store, RegistryNode *base, cons
 RuntimeStatus registry_serialize_hive(const RegistryNode *base, char **data, size_t *size);
 RuntimeStatus registry_pack_value(RegistryStore *store, const RegistryServerRequest *input,
                                   RegistryServerReply *output, unsigned char *payload, size_t capacity);
+RuntimeStatus registry_describe_key(RegistryStore *store, const RegistryServerRequest *input,
+                                     RegistryServerReply *output, unsigned char *payload, size_t capacity);
 RuntimeStatus registry_register_handlers(ServerBus *bus);
 RuntimeStatus registry_acquire_guest(RuntimeContext *context, GuestProcess *process, RegistryStore **out_store);
 

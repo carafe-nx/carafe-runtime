@@ -161,9 +161,32 @@ typedef enum RegistryOpcode {
     REGISTRY_OPCODE_UNLOAD_KEY = 546
 } RegistryOpcode;
 
+typedef enum RegistryInformation {
+    REGISTRY_ENUMERATION,
+    REGISTRY_KEY_BASIC_INFORMATION,
+    REGISTRY_KEY_NODE_INFORMATION,
+    REGISTRY_KEY_FULL_INFORMATION,
+    REGISTRY_KEY_NAME_INFORMATION,
+    REGISTRY_KEY_CACHED_INFORMATION,
+    REGISTRY_VALUE_BASIC_INFORMATION,
+    REGISTRY_VALUE_FULL_INFORMATION,
+    REGISTRY_VALUE_PARTIAL_INFORMATION
+} RegistryInformation;
+
+typedef struct RegistryKeyStatistics {
+    uint64_t last_write_time;
+    size_t subkeys;
+    size_t longest_subkey;
+    size_t longest_class;
+    size_t values;
+    size_t longest_value;
+    size_t largest_data;
+} RegistryKeyStatistics;
+
 /* In-process ServerBus request. key is a parent for create/open/load and the target otherwise.
  * name is a path for create/open/load and a value name for set/query/delete-value.
  * options supplies key options or enumeration output encoding. Data is borrowed until dispatch returns.
+ * Information queries use UTF-16. SIZE_MAX selects the target key itself instead of a subkey.
  */
 typedef struct RegistryServerRequest {
     RegistryKey key;
@@ -174,17 +197,21 @@ typedef struct RegistryServerRequest {
     size_t index;
     uint32_t options;
     uint32_t type;
+    RegistryInformation information;
 } RegistryServerRequest;
 
 /* Create/open/load return this header. Enumeration appends name bytes, then value bytes for enum-value.
  * Query-value appends value bytes only. name_size and value_size count bytes, without a name terminator.
  * LIMIT_REACHED returns the header with required sizes if the reply can hold it.
+ * Information queries return the bounded payload prefix, the full information_size and key statistics.
  */
 typedef struct RegistryServerReply {
     RegistryKeyInfo key;
     size_t name_size;
     size_t value_size;
     uint32_t value_type;
+    size_t information_size;
+    RegistryKeyStatistics statistics;
 } RegistryServerReply;
 
 extern const RuntimeModule registry_module;

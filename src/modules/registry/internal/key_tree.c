@@ -1,9 +1,31 @@
+#define _POSIX_C_SOURCE 200809L
 #include <string.h>
+#include <time.h>
 
 #include "registry_internal.h"
 
 static const uint16_t root_prefix[] = {'\\', 'R', 'e', 'g', 'i', 's', 't', 'r', 'y'};
 static const uint16_t link_value_name[] = {'S', 'y', 'm', 'b', 'o', 'l', 'i', 'c', 'L', 'i', 'n', 'k', 'V', 'a', 'l', 'u', 'e'};
+
+static void touch_key(RegistryNode *node)
+{
+    const uint64_t windows_epoch_offset = UINT64_C(116444736000000000);
+    const uint64_t ticks_per_second = UINT64_C(10000000);
+    const unsigned int nanoseconds_per_tick = 100;
+    struct timespec now;
+#ifdef _WIN32
+    if (timespec_get(&now, TIME_UTC) != TIME_UTC) {
+#else
+    if (clock_gettime(CLOCK_REALTIME, &now) != 0) {
+#endif
+        return;
+    }
+    uint64_t timestamp = windows_epoch_offset + (uint64_t)now.tv_sec * ticks_per_second +
+        (uint64_t)now.tv_nsec / nanoseconds_per_tick;
+    if (timestamp > node->last_write_time) {
+        node->last_write_time = timestamp;
+    }
+}
 
 static RegistryWide node_name(const RegistryNode *node)
 {
@@ -350,6 +372,7 @@ RegistryNode *registry_backing_hive(RegistryNode *node)
 
 void registry_mark_changed(RegistryNode *node)
 {
+    touch_key(node);
     if (node->flags & REGISTRY_KEY_VOLATILE) {
         return;
     }
@@ -517,8 +540,11 @@ static RuntimeStatus resolve_key(RegistryStore *store, RegistryKey parent, Regis
             RegistryWide suffix = device ? location.remaining_path : location.missing;
             status = registry_make_path(store, location.node, suffix, options & ~REGISTRY_KEY_OPEN_LINK, &node);
             if (status == RUNTIME_STATUS_OK) {
+                touch_key(node);
                 if (!(node->flags & REGISTRY_KEY_VOLATILE) || location.missing_ancestors) {
                     registry_mark_changed(location.node);
+                } else {
+                    touch_key(location.node);
                 }
                 *info = (RegistryKeyInfo){node->id, node->flags, true};
             }
@@ -566,6 +592,7 @@ RuntimeStatus registry_delete_key(RegistryStore *store, RegistryKey key)
             status = RUNTIME_STATUS_BUSY;
         } else {
             registry_mark_changed(node);
+            touch_key(node->parent);
             registry_remove_node(store, node);
             status = RUNTIME_STATUS_OK;
         }
@@ -587,6 +614,115 @@ RuntimeStatus registry_enum_key(RegistryStore *store, RegistryKey key, size_t in
     if (child) {
         *info = (RegistryKeyInfo){child->id, child->flags, false};
         status = registry_copy_name(node_name(child), name);
+    }
+    registry_mutex_unlock(&store->tree_mutex);
+    return status;
+}
+
+static void copy_information(unsigned char *payload, size_t capacity, size_t offset, const void *data, size_t size)
+{
+    if (size && offset < capacity) {
+        size_t available = capacity - offset;
+        memcpy(payload + offset, data, size < available ? size : available);
+    }
+}
+
+static size_t copy_absolute_name(const RegistryNode *node, unsigned char *payload, size_t capacity)
+{
+    const uint16_t separator = '\\';
+    size_t bytes = sizeof(root_prefix);
+    for (const RegistryNode *component = node; component->parent; component = component->parent) {
+        bytes += sizeof(separator) + component->name_size * sizeof(uint16_t);
+    }
+    size_t offset = bytes;
+    for (const RegistryNode *component = node; component->parent; component = component->parent) {
+        size_t length = component->name_size * sizeof(uint16_t);
+        offset -= length;
+        copy_information(payload, capacity, offset, component->name, length);
+        offset -= sizeof(separator);
+        copy_information(payload, capacity, offset, &separator, sizeof(separator));
+    }
+    copy_information(payload, capacity, 0, root_prefix, sizeof(root_prefix));
+    return bytes;
+}
+
+static void describe_key_statistics(const RegistryNode *node, RegistryKeyStatistics *statistics)
+{
+    for (size_t index = 0; index < node->child_count; ++index) {
+        const RegistryNode *child = node->children[index];
+        size_t name_bytes = child->name_size * sizeof(uint16_t);
+        size_t class_bytes = child->class_size * sizeof(uint16_t);
+        if (name_bytes > statistics->longest_subkey) {
+            statistics->longest_subkey = name_bytes;
+        }
+        if (class_bytes > statistics->longest_class) {
+            statistics->longest_class = class_bytes;
+        }
+    }
+    for (size_t index = 0; index < node->value_count; ++index) {
+        const RegistryValue *value = node->values[index];
+        size_t name_bytes = value->name_size * sizeof(uint16_t);
+        if (name_bytes > statistics->longest_value) {
+            statistics->longest_value = name_bytes;
+        }
+        if (value->data_size > statistics->largest_data) {
+            statistics->largest_data = value->data_size;
+        }
+    }
+}
+
+static void pack_key_information(const RegistryNode *node, RegistryInformation information,
+                                 RegistryServerReply *output, unsigned char *payload, size_t capacity)
+{
+    size_t name_bytes = node->name_size * sizeof(uint16_t);
+    size_t class_bytes = node->class_size * sizeof(uint16_t);
+    output->statistics = (RegistryKeyStatistics){.last_write_time = node->last_write_time,
+        .subkeys = node->child_count, .values = node->value_count};
+    switch (information) {
+    case REGISTRY_KEY_BASIC_INFORMATION:
+    case REGISTRY_KEY_NODE_INFORMATION:
+        output->name_size = name_bytes;
+        output->information_size = name_bytes;
+        copy_information(payload, capacity, 0, node->name, name_bytes);
+        if (information == REGISTRY_KEY_NODE_INFORMATION) {
+            copy_information(payload, capacity, name_bytes, node->class_name, class_bytes);
+            output->information_size += class_bytes;
+        }
+        break;
+    case REGISTRY_KEY_NAME_INFORMATION:
+        output->name_size = copy_absolute_name(node, payload, capacity);
+        output->information_size = output->name_size;
+        break;
+    case REGISTRY_KEY_FULL_INFORMATION:
+        describe_key_statistics(node, &output->statistics);
+        output->information_size = class_bytes;
+        copy_information(payload, capacity, 0, node->class_name, class_bytes);
+        break;
+    case REGISTRY_KEY_CACHED_INFORMATION:
+        describe_key_statistics(node, &output->statistics);
+        output->name_size = name_bytes;
+        break;
+    default:
+        break;
+    }
+}
+
+RuntimeStatus registry_describe_key(RegistryStore *store, const RegistryServerRequest *input,
+                                     RegistryServerReply *output, unsigned char *payload, size_t capacity)
+{
+    if (input->information < REGISTRY_KEY_BASIC_INFORMATION || input->information > REGISTRY_KEY_CACHED_INFORMATION) {
+        return RUNTIME_STATUS_NOT_SUPPORTED;
+    }
+    registry_mutex_lock(&store->tree_mutex);
+    const RegistryNode *node = registry_get_node(store, input->key);
+    RuntimeStatus status = RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (node) {
+        status = RUNTIME_STATUS_NOT_FOUND;
+        if (input->index == SIZE_MAX || input->index < node->child_count) {
+            const RegistryNode *selected = input->index == SIZE_MAX ? node : node->children[input->index];
+            pack_key_information(selected, input->information, output, payload, capacity);
+            status = RUNTIME_STATUS_OK;
+        }
     }
     registry_mutex_unlock(&store->tree_mutex);
     return status;
@@ -648,13 +784,40 @@ static RuntimeStatus pack_entry(const RegistryValue *entry, RegistryEncoding enc
     return copy_value(entry, &value);
 }
 
+static RuntimeStatus pack_value_information(const RegistryValue *entry, RegistryInformation information,
+                                            RegistryServerReply *output, unsigned char *payload, size_t capacity)
+{
+    if (information < REGISTRY_VALUE_BASIC_INFORMATION || information > REGISTRY_VALUE_PARTIAL_INFORMATION) {
+        return RUNTIME_STATUS_NOT_SUPPORTED;
+    }
+    if (information != REGISTRY_VALUE_PARTIAL_INFORMATION) {
+        output->name_size = entry->name_size * sizeof(uint16_t);
+        copy_information(payload, capacity, 0, entry->name, output->name_size);
+    }
+    if (information != REGISTRY_VALUE_BASIC_INFORMATION) {
+        output->value_size = entry->data_size;
+        copy_information(payload, capacity, output->name_size, entry->data, output->value_size);
+    }
+    output->value_type = entry->type;
+    output->information_size = output->name_size + output->value_size;
+    return RUNTIME_STATUS_OK;
+}
+
 RuntimeStatus registry_pack_value(RegistryStore *store, const RegistryServerRequest *input,
                                   RegistryServerReply *output, unsigned char *payload, size_t capacity)
 {
     registry_mutex_lock(&store->tree_mutex);
-    RegistryValue *entry = indexed_value(registry_get_node(store, input->key), input->index);
-    RuntimeStatus status = entry ? pack_entry(entry, (RegistryEncoding)input->options, output, payload, capacity)
-                                 : RUNTIME_STATUS_NOT_FOUND;
+    RegistryNode *node = registry_get_node(store, input->key);
+    RegistryValue *entry = indexed_value(node, input->index);
+    RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
+    if (input->information != REGISTRY_ENUMERATION) {
+        status = !node ? RUNTIME_STATUS_INVALID_ARGUMENT : RUNTIME_STATUS_NOT_FOUND;
+        if (entry) {
+            status = pack_value_information(entry, input->information, output, payload, capacity);
+        }
+    } else if (entry) {
+        status = pack_entry(entry, (RegistryEncoding)input->options, output, payload, capacity);
+    }
     registry_mutex_unlock(&store->tree_mutex);
     return status;
 }

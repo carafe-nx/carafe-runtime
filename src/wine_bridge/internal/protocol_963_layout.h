@@ -42,8 +42,10 @@ enum {
     WIRE_CREATE_KEY = 86,
     WIRE_OPEN_KEY = 87,
     WIRE_DELETE_KEY = 88,
+    WIRE_ENUM_KEY = 90,
     WIRE_SET_KEY_VALUE = 91,
     WIRE_GET_KEY_VALUE = 92,
+    WIRE_ENUM_KEY_VALUE = 93,
     WIRE_DELETE_KEY_VALUE = 94,
     WIRE_CREATE_TIMER = 100,
     WIRE_OPEN_TIMER = 101,
@@ -744,6 +746,28 @@ typedef struct WireDeleteKeyReply {
     WineBridgeReplyHeader header;
 } WireDeleteKeyReply;
 
+typedef struct WireEnumKeyRequest {
+    WineBridgeRequestHeader header;
+    uint32_t hkey;
+    int32_t index;
+    uint32_t info_class;
+} WireEnumKeyRequest;
+_Static_assert(sizeof(WireEnumKeyRequest) == 24, "enum_key_request wire size");
+
+typedef struct WireEnumKeyReply {
+    WineBridgeReplyHeader header;
+    uint32_t subkeys;
+    uint32_t max_subkey;
+    uint32_t max_class;
+    uint32_t values;
+    uint32_t max_value;
+    uint32_t max_data;
+    uint64_t modif;
+    uint32_t total;
+    uint32_t namelen;
+} WireEnumKeyReply;
+_Static_assert(sizeof(WireEnumKeyReply) == 48, "enum_key_reply wire size");
+
 typedef struct WireSetKeyValueRequest {
     WineBridgeRequestHeader header;
     uint32_t hkey;
@@ -768,6 +792,17 @@ typedef struct WireGetKeyValueReply {
     uint32_t total;
 } WireGetKeyValueReply;
 _Static_assert(sizeof(WireGetKeyValueReply) == 16, "get_key_value_reply wire size");
+
+typedef WireEnumKeyRequest WireEnumKeyValueRequest;
+
+typedef struct WireEnumKeyValueReply {
+    WineBridgeReplyHeader header;
+    uint32_t type;
+    uint32_t total;
+    uint32_t namelen;
+    char pad_20[4];
+} WireEnumKeyValueReply;
+_Static_assert(sizeof(WireEnumKeyValueReply) == 24, "enum_key_value_reply wire size");
 
 typedef struct WireDeleteKeyValueRequest {
     WineBridgeRequestHeader header;
@@ -1899,8 +1934,10 @@ typedef union WireFixedRequest {
     WireCreateKeyRequest create_key;
     WireOpenKeyRequest open_key;
     WireDeleteKeyRequest delete_key;
+    WireEnumKeyRequest enum_key;
     WireSetKeyValueRequest set_key_value;
     WireGetKeyValueRequest get_key_value;
+    WireEnumKeyValueRequest enum_key_value;
     WireDeleteKeyValueRequest delete_key_value;
     WireGetTokenSidRequest get_token_sid;
     WireCreateTimerRequest create_timer;
@@ -2017,8 +2054,10 @@ typedef union WireFixedReply {
     WireCreateKeyReply create_key;
     WireOpenKeyReply open_key;
     WireDeleteKeyReply delete_key;
+    WireEnumKeyReply enum_key;
     WireSetKeyValueReply set_key_value;
     WireGetKeyValueReply get_key_value;
+    WireEnumKeyValueReply enum_key_value;
     WireDeleteKeyValueReply delete_key_value;
     WireGetTokenSidReply get_token_sid;
     WireCreateTimerReply create_timer;

@@ -29,6 +29,7 @@ enum {
     WIRE_KEY_QUERY_VALUE = 1,
     WIRE_KEY_SET_VALUE = 2,
     WIRE_KEY_CREATE_SUB_KEY = 4,
+    WIRE_KEY_ENUMERATE_SUB_KEYS = 8,
     WIRE_DELETE_ACCESS = 0x10000,
     WIRE_ABANDONED_WAIT = 0x80,
     WIRE_TICKS_PER_SECOND = 10000000,
@@ -42,6 +43,7 @@ enum {
 #define WIRE_STATUS_SUSPEND_COUNT_EXCEEDED UINT32_C(0xc000004a)
 #define WIRE_STATUS_NOT_SAME_OBJECT UINT32_C(0xc00001ac)
 #define WIRE_STATUS_PORT_NOT_SET UINT32_C(0xc0000353)
+#define WIRE_STATUS_KEY_DELETED UINT32_C(0xc000017c)
 #define WIRE_CURRENT_PROCESS_TOKEN (UINT32_MAX - UINT32_C(3))
 #define WIRE_CURRENT_EFFECTIVE_TOKEN (UINT32_MAX - UINT32_C(5))
 
@@ -971,7 +973,7 @@ static bool registry_access(uint32_t access, uint32_t required)
 {
     const uint32_t all_rights = WIRE_GENERIC_ALL | WIRE_MAXIMUM_ALLOWED;
     if (access & (WIRE_GENERIC_READ | all_rights))
-        access |= WIRE_KEY_QUERY_VALUE;
+        access |= WIRE_KEY_QUERY_VALUE | WIRE_KEY_ENUMERATE_SUB_KEYS;
     if (access & (WIRE_GENERIC_WRITE | all_rights))
         access |= WIRE_KEY_SET_VALUE | WIRE_KEY_CREATE_SUB_KEY;
     if (access & all_rights)
@@ -1023,6 +1025,92 @@ static WineBridgeNtStatus get_registry_value(WireFrame *frame, const RegistrySer
         return WIRE_STATUS_OBJECT_NAME_NOT_FOUND;
     }
     return status;
+}
+
+static RegistryInformation registry_information(bool value, uint32_t info_class)
+{
+    static const RegistryInformation keys[] = {
+        REGISTRY_KEY_BASIC_INFORMATION, REGISTRY_KEY_NODE_INFORMATION, REGISTRY_KEY_FULL_INFORMATION,
+        REGISTRY_KEY_NAME_INFORMATION, REGISTRY_KEY_CACHED_INFORMATION
+    };
+    static const RegistryInformation values[] = {
+        REGISTRY_VALUE_BASIC_INFORMATION, REGISTRY_VALUE_FULL_INFORMATION, REGISTRY_VALUE_PARTIAL_INFORMATION
+    };
+    size_t count = value ? sizeof(values) / sizeof(*values) : sizeof(keys) / sizeof(*keys);
+    return info_class < count ? (value ? values[info_class] : keys[info_class]) : REGISTRY_ENUMERATION;
+}
+
+static void encode_registry_information(WireFrame *frame, const RegistryServerReply *result, bool value)
+{
+    if (value) {
+        size_t name_bytes = result->name_size < frame->reply->size ? result->name_size : frame->reply->size;
+        frame->output.enum_key_value.type = result->value_type;
+        frame->output.enum_key_value.total = (uint32_t)result->information_size;
+        frame->output.enum_key_value.namelen = (uint32_t)name_bytes;
+        return;
+    }
+    WireEnumKeyReply *output = &frame->output.enum_key;
+    const RegistryKeyStatistics *statistics = &result->statistics;
+    output->subkeys = (uint32_t)statistics->subkeys;
+    output->max_subkey = (uint32_t)statistics->longest_subkey;
+    output->max_class = (uint32_t)statistics->longest_class;
+    output->values = (uint32_t)statistics->values;
+    output->max_value = (uint32_t)statistics->longest_value;
+    output->max_data = (uint32_t)statistics->largest_data;
+    output->modif = statistics->last_write_time;
+    output->total = (uint32_t)result->information_size;
+    output->namelen = (uint32_t)result->name_size;
+}
+
+static WineBridgeNtStatus read_registry_information(WireFrame *frame, const RegistryServerRequest *request, bool value)
+{
+    enum { LOCAL_PAYLOAD_SIZE = 1024 };
+    RegistryServerReply local;
+    unsigned char storage[sizeof(local) + LOCAL_PAYLOAD_SIZE];
+    const size_t capacity = frame->reply->capacity;
+    if (capacity > SIZE_MAX - sizeof(local))
+        return WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL;
+    unsigned char *buffer = capacity <= LOCAL_PAYLOAD_SIZE ? storage : malloc(sizeof(local) + capacity);
+    if (!buffer)
+        return WINE_BRIDGE_STATUS_NO_MEMORY;
+    size_t written;
+    WineBridgeNtStatus status = wire_call(frame, false, value ? REGISTRY_OPCODE_ENUM_VALUE : REGISTRY_OPCODE_ENUM_KEY,
+        request, sizeof(*request), buffer, sizeof(local) + capacity, &written);
+    if (status == WINE_BRIDGE_STATUS_SUCCESS && written < sizeof(local))
+        status = WINE_BRIDGE_STATUS_UNSUCCESSFUL;
+    if (status == WINE_BRIDGE_STATUS_SUCCESS) {
+        memcpy(&local, buffer, sizeof(local));
+        frame->reply->size = written - sizeof(local);
+        if (frame->reply->size)
+            memcpy(frame->reply->data, buffer + sizeof(local), frame->reply->size);
+        encode_registry_information(frame, &local, value);
+    }
+    if (buffer != storage)
+        free(buffer);
+    if (status == WINE_BRIDGE_STATUS_INVALID_HANDLE)
+        return WIRE_STATUS_NO_MORE_ENTRIES;
+    return status == WINE_BRIDGE_STATUS_INVALID_PARAMETER ? WIRE_STATUS_KEY_DELETED : status;
+}
+
+static WineBridgeNtStatus query_registry_information(WireFrame *frame, bool value)
+{
+    const WireEnumKeyRequest *input = value ? &frame->input.enum_key_value : &frame->input.enum_key;
+    RegistryInformation information = registry_information(value, input->info_class);
+    if (frame->data.size || information == REGISTRY_ENUMERATION)
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    bool self = !value && input->index == -1;
+    WireHandle key;
+    RuntimeStatus status = wire_lookup(frame, input->hkey, WIRE_HANDLE_KEY, &key);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    uint32_t access = value ? WIRE_KEY_QUERY_VALUE : WIRE_KEY_ENUMERATE_SUB_KEYS;
+    if (!self && !registry_access(key.access, access))
+        return WINE_BRIDGE_STATUS_ACCESS_DENIED;
+    if (!self && input->index < 0)
+        return WIRE_STATUS_NO_MORE_ENTRIES;
+    const RegistryServerRequest request = {.key = key.native, .index = self ? SIZE_MAX : (size_t)input->index,
+                                           .information = information};
+    return read_registry_information(frame, &request, value);
 }
 
 static WineBridgeNtStatus registry_operation(WireFrame *frame, uint32_t cookie, uint32_t required,
@@ -1127,6 +1215,9 @@ static WineBridgeNtStatus registry_request(WireFrame *frame)
     case WIRE_GET_KEY_VALUE:
         return registry_operation(frame, frame->input.get_key_value.hkey, WIRE_KEY_QUERY_VALUE,
                                   frame->data, (RegistryServerRequest){0});
+    case WIRE_ENUM_KEY:
+    case WIRE_ENUM_KEY_VALUE:
+        return query_registry_information(frame, frame->header->opcode == WIRE_ENUM_KEY_VALUE);
     default:
         return registry_operation(frame, frame->input.delete_key_value.hkey, WIRE_KEY_SET_VALUE,
                                   frame->data, (RegistryServerRequest){0});
@@ -1202,6 +1293,8 @@ WineBridgeNtStatus wine_wire_objects(WireFrame *frame)
     case WIRE_DELETE_KEY:
     case WIRE_SET_KEY_VALUE:
     case WIRE_GET_KEY_VALUE:
+    case WIRE_ENUM_KEY:
+    case WIRE_ENUM_KEY_VALUE:
     case WIRE_DELETE_KEY_VALUE:
         return registry_request(frame);
     default:
