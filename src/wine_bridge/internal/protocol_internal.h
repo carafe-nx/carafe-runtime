@@ -273,6 +273,7 @@ typedef enum WireHandleKind {
 } WireHandleKind;
 
 typedef struct WireObjectDirectory WireObjectDirectory;
+typedef struct WirePipeWait WirePipeWait;
 
 typedef struct WireHandle {
     ServerHandle native;
@@ -284,6 +285,7 @@ typedef struct WireHandle {
     union {
         MemoryMappedSection *mapping;
         WireObjectDirectory *object_directory;
+        WirePipeWait *pipe_wait;
     };
 } WireHandle;
 
@@ -359,6 +361,9 @@ WineBridgeNtStatus wire_scoped_name(WireFrame *frame, uint32_t root, uint32_t at
 RuntimeStatus wire_timeout(int64_t ticks, bool absolute, uint64_t *out_nanoseconds);
 RuntimeStatus wire_registration(WireFrame *frame, WireAsyncData data, WireHandleKind kind, AsyncRegistration *out);
 RuntimeStatus wire_submit_async(WireFrame *frame, const AsyncRegistration *registration, AsyncSubmission *out);
+RuntimeStatus wire_submit_pipe_io(WireFrame *frame, const AsyncRegistration *registration, bool synchronous,
+                                   uint32_t *out_wait, AsyncSubmission *out);
+WineBridgeNtStatus wire_finish_pipe_wait(WireFrame *frame, uint32_t cookie);
 void wire_keep_pipe_write(WireFrame *frame, AsyncOperationId id, WirePipeWrite *write);
 WirePipeWrite *wire_take_pipe_write(WireFrame *frame, AsyncOperationId id);
 RuntimeStatus wire_deliver_iosb(WireFrame *frame, const AsyncRegistration *registration, AsyncResult result);

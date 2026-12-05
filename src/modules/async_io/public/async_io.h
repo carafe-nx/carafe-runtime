@@ -84,6 +84,8 @@ typedef struct AsyncDeliveryOps {
     void (*signal_event)(void *context, const AsyncOperation *operation);
     void (*queue_user_apc)(void *context, const AsyncOperation *operation, const AsyncResult *result);
     void (*wake_system_apc)(void *context, const AsyncOperation *operation);
+    /* Reports terminal delivery after IOSB and guest notifications. */
+    void (*completed)(void *context, const AsyncOperation *operation, const AsyncResult *result);
 } AsyncDeliveryOps;
 
 typedef struct AsyncSubmission {

@@ -951,17 +951,23 @@ static WineBridgeNtStatus select_wait(WireFrame *frame)
     ServerObject *objects[SYNCHRONIZATION_MAX_WAIT_OBJECTS];
     SynchronizationSelectRequest request = {.objects = objects, .alertable = (input->flags & WIRE_SELECT_ALERTABLE) != 0};
     RuntimeStatus status = current_sync_thread(frame, &request.thread);
+    const uint8_t *operation = (const uint8_t *)frame->data.data + WIRE_APC_RESULT_SIZE;
     if (status == RUNTIME_STATUS_OK)
         status = wire_timeout(input->timeout, true, &request.timeout_nanoseconds);
     if (status == RUNTIME_STATUS_OK)
-        status = select_handles(frame, &request, objects,
-                                (const uint8_t *)frame->data.data + WIRE_APC_RESULT_SIZE, input->size);
+        status = select_handles(frame, &request, objects, operation, input->size);
     AsyncQueue *queue = async_io_runtime_queue(frame->connection->runtime);
     if (status == RUNTIME_STATUS_OK)
         status = finish_async_apc(frame, queue);
     WineBridgeNtStatus answer = wire_status(status);
     if (status == RUNTIME_STATUS_OK)
         answer = wait_for_selection(frame, request, queue);
+    uint32_t selection[2];
+    if (answer == WINE_BRIDGE_STATUS_SUCCESS && input->size == sizeof(selection)) {
+        memcpy(selection, operation, sizeof(selection));
+        if (selection[0] == WIRE_SELECT_WAIT)
+            answer = wire_finish_pipe_wait(frame, selection[1]);
+    }
     for (size_t index = 0; index < request.count; ++index)
         server_object_release(objects[index]);
     server_object_release(request.signal);

@@ -440,7 +440,8 @@ static AsyncResult file_io(WireFrame *frame, const WireHandle *handle, uint64_t 
     return (AsyncResult){status, result.io.information};
 }
 
-static WineBridgeNtStatus continue_pipe_write(WireFrame *frame, AsyncRegistration registration, size_t transferred)
+static WineBridgeNtStatus continue_pipe_write(WireFrame *frame, AsyncRegistration registration, size_t transferred,
+                                              bool synchronous)
 {
     if (!registration.iosb || !registration.user || frame->data.size > SIZE_MAX - sizeof(WirePipeWrite))
         return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
@@ -453,7 +454,8 @@ static WineBridgeNtStatus continue_pipe_write(WireFrame *frame, AsyncRegistratio
     registration.direction = ASYNC_WRITE;
     registration.count = (uint32_t)write->size;
     AsyncSubmission submission;
-    RuntimeStatus status = wire_submit_async(frame, &registration, &submission);
+    RuntimeStatus status = wire_submit_pipe_io(frame, &registration, synchronous, &frame->output.write.wait,
+                                               &submission);
     if (status == RUNTIME_STATUS_OK && submission.result.status == ASYNC_STATUS_PENDING)
         wire_keep_pipe_write(frame, submission.id, write);
     else
@@ -501,15 +503,18 @@ static WineBridgeNtStatus read_write(WireFrame *frame, bool writing)
     size_t limit = writing ? frame->data.size : frame->reply->capacity;
     if (result.information > limit)
         return WINE_BRIDGE_STATUS_UNSUCCESSFUL;
+    bool synchronous = (handle.options & WIRE_FILE_SYNCHRONOUS_IO) != 0;
     if (writing && handle.kind == WIRE_HANDLE_PIPE && result.information < limit &&
         (result.status == WINE_BRIDGE_STATUS_SUCCESS || result.status == WIRE_STATUS_PENDING)) {
         frame->output.write.size = (uint32_t)result.information;
-        return continue_pipe_write(frame, registration, (size_t)result.information);
+        return continue_pipe_write(frame, registration, (size_t)result.information, synchronous);
     }
     if (result.status == WIRE_STATUS_PENDING && handle.kind == WIRE_HANDLE_PIPE) {
         registration.direction = writing ? ASYNC_WRITE : ASYNC_READ;
         registration.count = (uint32_t)limit;
-        return submit_async(frame, &registration);
+        AsyncSubmission submission;
+        status = wire_submit_pipe_io(frame, &registration, synchronous, &frame->output.read.wait, &submission);
+        return status == RUNTIME_STATUS_OK ? submission.result.status : wire_status(status);
     }
     if (writing)
         frame->output.write.size = (uint32_t)result.information;

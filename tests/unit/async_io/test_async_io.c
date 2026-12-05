@@ -127,7 +127,8 @@ static const AsyncEndpointOps endpoint_operations = {
 };
 
 static const AsyncDeliveryOps delivery_operations = {
-    write_iosb, reset_event, signal_event, queue_user_apc, wake_system_apc
+    .write_iosb = write_iosb, .reset_event = reset_event, .signal_event = signal_event,
+    .queue_user_apc = queue_user_apc, .wake_system_apc = wake_system_apc
 };
 
 static AsyncRegistration read_registration(void)

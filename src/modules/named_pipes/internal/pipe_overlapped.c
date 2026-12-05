@@ -19,7 +19,7 @@ void pipe_endpoint_release(void *context)
 
 void pipe_schedule_ready(PipeEndpoint *endpoint, uint32_t directions)
 {
-    if (!endpoint || endpoint->closed || !endpoint->overlapped || endpoint->runtime->stopping) {
+    if (!endpoint || endpoint->closed || endpoint->runtime->stopping) {
         return;
     }
     PipeRuntime *runtime = endpoint->runtime;
@@ -152,9 +152,6 @@ RuntimeStatus pipe_register_async_endpoint(PipeEndpoint *endpoint)
         .complete = complete_operation,
         .release = pipe_endpoint_release
     };
-    if (!endpoint->overlapped) {
-        return RUNTIME_STATUS_OK;
-    }
     uint32_t directions = ((endpoint->access & NAMED_PIPE_READ_ACCESS) ? ASYNC_READ : 0) |
                           ((endpoint->access & NAMED_PIPE_WRITE_ACCESS) ? ASYNC_WRITE : 0) |
                           (endpoint->server ? ASYNC_LISTEN : 0);

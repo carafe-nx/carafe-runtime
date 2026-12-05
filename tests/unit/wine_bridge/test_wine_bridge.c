@@ -2241,6 +2241,55 @@ static void test_wire_registry(RuntimeContext *runtime, const TestGuest *guest)
     raw_close(connection, key[0]);
 }
 
+static void test_wire_synchronous_pipe(const TestGuest *guest, sem_t *ready)
+{
+    enum { SYNCHRONOUS_NONALERT = 0x20, GET_ASYNC_RESULT = 134, SELECT_WAIT = 1 };
+    const char name[] = "\\Device\\NamedPipe\\synchronous-read";
+    WineBridgeConnection *connection = guest->connection;
+    uint8_t attributes[128];
+    WineBridgeBytes pipe_name = make_attributes(attributes, sizeof(attributes), 0, 0, name);
+    const uint32_t create[] = {FILE_SYSTEM_READ_DATA, SYNCHRONOUS_NONALERT, FILE_SYSTEM_SHARE_WRITE,
+                               FILE_SYSTEM_OPEN_OR_CREATE, 1, 0, 16, 0, 0, 0, 0};
+    uint32_t pipe[2];
+    expect_raw(connection, PROTOCOL_CREATE_PIPE, create, 11, &pipe_name, 1, pipe, 2, NULL, 0, NT_SUCCESS, 0);
+    uint32_t writer = raw_open_file(connection, name, FILE_SYSTEM_WRITE_DATA, SYNCHRONOUS_NONALERT);
+    const char payload[] = "framed plan";
+    uint32_t read[13] = {0};
+    AsyncResult iosb = {.status = ASYNC_STATUS_PENDING};
+    wire_async_fields(read + 1, pipe[0], &iosb, 0);
+    const uint32_t callback_user = 0x4560;
+    read[5] = callback_user;
+    char received[sizeof(payload)];
+    uint32_t result[2];
+    expect_raw(connection, PROTOCOL_READ, read, 13, NULL, 0, result, 2, received, sizeof(received),
+               ASYNC_STATUS_PENDING, 0);
+    CHECK(result[0] && result[1] == SYNCHRONOUS_NONALERT);
+    const uint32_t wait_cookie = result[0];
+
+    uint32_t write[13] = {0};
+    wire_async_fields(write + 1, writer, NULL, 0);
+    const WineBridgeBytes data = {payload, sizeof(payload)};
+    uint32_t write_reply[4];
+    expect_raw(connection, PROTOCOL_WRITE, write, 13, &data, 1, write_reply, 4, NULL, 0, NT_SUCCESS, 0);
+    wait_for_async_notification(ready);
+    uint32_t apc = take_wire_async_apc(connection, callback_user, (uintptr_t)&iosb, ASYNC_STATUS_ALERTED, 0);
+    const uint32_t get_result[] = {0, callback_user, 0};
+    expect_raw(connection, GET_ASYNC_RESULT, get_result, 3, NULL, 0, NULL, 0, received, sizeof(received),
+               NT_SUCCESS, sizeof(received));
+    CHECK(!memcmp(received, payload, sizeof(payload)));
+    uint32_t select[] = {2, 0, 0, 0, 0, 8, apc};
+    const int64_t completion_timeout_ticks = -INT64_C(10000000);
+    memcpy(select + 3, &completion_timeout_ticks, sizeof(completion_timeout_ticks));
+    const uint32_t previous[10] = {2, NT_SUCCESS, sizeof(received)};
+    const uint32_t wait[] = {SELECT_WAIT, wait_cookie};
+    const WineBridgeBytes select_data[] = {{previous, sizeof(previous)}, {wait, sizeof(wait)}};
+    expect_raw(connection, PROTOCOL_SELECT, select, 7, select_data, 2, result, 2, NULL, 0, NT_SUCCESS, 0);
+    CHECK(iosb.status == NT_SUCCESS && iosb.information == sizeof(received));
+    expect_raw(connection, PROTOCOL_CLOSE, &wait_cookie, 1, NULL, 0, NULL, 0, NULL, 0, NT_INVALID_HANDLE, 0);
+    raw_close(connection, writer);
+    raw_close(connection, pipe[0]);
+}
+
 static void test_wire_completion_wait(RuntimeContext *runtime, const TestGuest *guest)
 {
     WineBridgeConnection *connection = guest->connection;
@@ -2564,6 +2613,7 @@ int main(void)
     test_wire_processes(runtime, &root);
     test_wire_file_and_fd(runtime, &root);
     test_wire_pipe(runtime, &root, &ready);
+    test_wire_synchronous_pipe(&root, &ready);
     test_wire_anonymous_mapping(&root);
     test_wire_wow64_mapping(runtime, &root);
     test_wire_file_mapping(runtime, &root, MEMORY_SEC_COMMIT, GUEST_MACHINE_X64);

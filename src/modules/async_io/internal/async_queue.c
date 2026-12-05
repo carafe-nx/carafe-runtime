@@ -102,6 +102,9 @@ static RuntimeStatus deliver_completion(AsyncQueue *queue, PendingAsyncOperation
     }
 
     RuntimeStatus status = deliver_notifications(pending, &pending->result);
+    if (pending->delivery.completed) {
+        pending->delivery.completed(pending->delivery_context, operation, &pending->result);
+    }
     io_completion_port_release(pending->port);
     async_release_endpoint(endpoint);
     if (pthread_mutex_lock(&queue->lock)) {
