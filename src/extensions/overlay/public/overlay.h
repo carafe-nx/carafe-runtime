@@ -175,6 +175,15 @@ OverlayLoadingStep overlay_loading_step(RuntimeContext *runtime);
 /* Advances a runtime's loading state to a later step. Returns true if it changed. */
 bool overlay_advance_loading(RuntimeContext *runtime, OverlayLoadingStep step);
 
+/* Publishes cumulative bytes read. An increase restarts the stall timer. Returns NOT_FOUND when inactive. */
+RuntimeStatus overlay_loading_set_bytes_read(RuntimeContext *runtime, uint64_t bytes_read);
+
+/* Overrides the settings chord from packaged menu.txt. Returns NOT_FOUND when inactive. */
+RuntimeStatus overlay_loading_set_menu_available(RuntimeContext *runtime, bool available);
+
+/* Returns a visual revision for presentation callbacks, or zero when not loading. */
+uint64_t overlay_loading_generation(RuntimeContext *runtime);
+
 /* Loading starts with the runtime. Only a published guest picture or a visible dialog ends it. */
 bool overlay_loading_active(RuntimeContext *runtime);
 bool overlay_finish_loading(RuntimeContext *runtime);

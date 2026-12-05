@@ -9,6 +9,9 @@
 #include <string.h>
 
 #include "overlay.h"
+
+void test_loading_picture(void);
+int render_loading_preview(int argc, char **argv);
 #include "runtime.h"
 
 #ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
@@ -357,6 +360,13 @@ static void test_shutdown_flush(void)
     assert(runtime_initialize(runtime) == RUNTIME_STATUS_OK);
     assert(overlay_loading_active(runtime));
     assert(overlay_loading_step(runtime) == OVERLAY_LOADING_WINDOWS);
+    uint64_t generation = overlay_loading_generation(runtime);
+    assert(generation != 0);
+    assert(overlay_loading_set_bytes_read(runtime, 5u * 1024u * 1024u) == RUNTIME_STATUS_OK);
+    assert(overlay_loading_generation(runtime) > generation);
+    generation = overlay_loading_generation(runtime);
+    assert(overlay_loading_set_menu_available(runtime, true) == RUNTIME_STATUS_OK);
+    assert(overlay_loading_generation(runtime) > generation);
     GuestProcess process = {0};
     assert(runtime_notify_process_created(runtime, &process) == RUNTIME_STATUS_OK);
     assert(overlay_loading_step(runtime) == OVERLAY_LOADING_GAME);
@@ -367,6 +377,9 @@ static void test_shutdown_flush(void)
     assert(!overlay_finish_loading(NULL));
     assert(overlay_finish_loading(runtime));
     assert(!overlay_loading_active(runtime) && !overlay_finish_loading(runtime));
+    assert(overlay_loading_generation(runtime) == 0);
+    assert(overlay_loading_set_bytes_read(runtime, 1) == RUNTIME_STATUS_NOT_FOUND);
+    assert(overlay_loading_set_menu_available(runtime, false) == RUNTIME_STATUS_NOT_FOUND);
     Overlay *attached_overlay = create_overlay(runtime, &attached);
     Overlay *standalone_overlay = create_overlay(NULL, &standalone);
     assert(overlay_replace(attached_overlay, settings_path, "save", 4) == RUNTIME_STATUS_OK);
@@ -429,10 +442,9 @@ static void test_loading_screen(void)
     uint8_t buffer[TEST_SURFACE_HEIGHT * TEST_STRIDE + TEST_PADDING];
     OverlaySurface surface = make_test_surface(buffer);
     assert(overlay_render_loading(&surface, "Loading", "Starting Wine", 500) == RUNTIME_STATUS_OK);
-    assert(*pixel_at(&surface, 0, 0) == 42);
-    assert(*pixel_at(&surface, 5, 5) == 255);
-    assert(*pixel_at(&surface, 5, 58) == 240);
-    assert(*pixel_at(&surface, 90, 58) == 90);
+    assert(*pixel_at(&surface, 0, 0) == 0);
+    assert(*pixel_at(&surface, 5, 58) == 0);
+    assert(*pixel_at(&surface, 90, 58) == 0);
     assert_guards(buffer);
 }
 
@@ -475,17 +487,17 @@ static void test_cover_blit_and_loading_steps(void)
 
     assert(overlay_render_loading_step(&surface, OVERLAY_LOADING_WINDOWS, "Game", "en", &cover, NULL) ==
            RUNTIME_STATUS_OK);
-    assert(*pixel_at(&surface, 5, 5) == 200);
-    assert(*pixel_at(&surface, 5, 58) == 90);
+    assert(*pixel_at(&surface, 5, 9) == 200);
+    assert(*pixel_at(&surface, 5, 58) == 0);
     assert(overlay_render_loading_step(&surface, OVERLAY_LOADING_GAME, "Game", "en", &cover, NULL) ==
            RUNTIME_STATUS_OK);
-    assert(*pixel_at(&surface, 5, 58) == 240 && *pixel_at(&surface, 60, 58) == 90);
+    assert(*pixel_at(&surface, 5, 58) == 0 && *pixel_at(&surface, 60, 58) == 0);
     assert(overlay_render_loading_step(&surface, OVERLAY_LOADING_FIRST_PICTURE, "Game", "en", &cover, NULL) ==
            RUNTIME_STATUS_OK);
-    assert(*pixel_at(&surface, 60, 58) == 240 && *pixel_at(&surface, 90, 58) == 90);
+    assert(*pixel_at(&surface, 60, 58) == 0 && *pixel_at(&surface, 90, 58) == 0);
     assert(overlay_render_loading_step(&surface, OVERLAY_LOADING_COMPLETE, "Game", "en", &cover, NULL) ==
            RUNTIME_STATUS_OK);
-    assert(*pixel_at(&surface, 90, 58) == 240);
+    assert(*pixel_at(&surface, 90, 58) == 0);
     assert_guards(buffer);
 }
 
@@ -591,8 +603,10 @@ static void test_runtime_settings_menu(void)
 }
 #endif
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc > 1)
+        return render_loading_preview(argc, argv);
     test_normalization();
     test_layer_precedence();
     test_persistent_whiteout();
@@ -604,6 +618,7 @@ int main(void)
     test_error_screen();
     test_menu_screen();
     test_cover_blit_and_loading_steps();
+    test_loading_picture();
     test_jpeg_loader();
     test_font_rendering();
 #ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
