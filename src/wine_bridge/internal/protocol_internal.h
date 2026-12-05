@@ -17,6 +17,8 @@ enum {
     WIRE_FILE_SYNCHRONOUS_IO = 0x30
 };
 
+enum { WIRE_THREAD_CONTEXT_SIZE = 1720 };
+
 #define WIRE_GENERIC_READ UINT32_C(0x80000000)
 #define WIRE_CURRENT_PROCESS UINT32_MAX
 #define WIRE_CURRENT_THREAD (UINT32_MAX - UINT32_C(1))
@@ -33,6 +35,8 @@ enum {
 #define WIRE_STATUS_NO_MORE_ENTRIES UINT32_C(0x8000001a)
 
 enum {
+    WIRE_INIT_THREAD = 6,
+    WIRE_SET_THREAD_INFO = 16,
     WIRE_SET_HANDLE_INFO = 22,
     WIRE_CREATE_MAPPING = 63,
     WIRE_OPEN_MAPPING = 64,
@@ -51,6 +55,37 @@ enum {
     WIRE_OPEN_DIRECTORY = 241,
     WIRE_GET_NEXT_THREAD = 295
 };
+
+typedef struct WireInitThreadRequest {
+    WineBridgeRequestHeader header;
+    int32_t unix_tid;
+    int32_t reply_fd;
+    int32_t wait_fd;
+    uint64_t teb;
+    uint64_t entry;
+} WireInitThreadRequest;
+_Static_assert(sizeof(WireInitThreadRequest) == 40, "init_thread_request wire size");
+
+typedef struct WireInitThreadReply {
+    WineBridgeReplyHeader header;
+    int32_t suspend;
+    uint32_t padding;
+} WireInitThreadReply;
+_Static_assert(sizeof(WireInitThreadReply) == 16, "init_thread_reply wire size");
+
+typedef struct WireSetThreadInfoRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    int32_t priority;
+    int32_t base_priority;
+    uint64_t affinity;
+    uint64_t entry_point;
+    uint32_t token;
+    int32_t disable_boost;
+    uint32_t mask;
+    uint32_t padding;
+} WireSetThreadInfoRequest;
+_Static_assert(sizeof(WireSetThreadInfoRequest) == 56, "set_thread_info_request wire size");
 
 typedef struct WireSetHandleInfoRequest {
     WineBridgeRequestHeader header;
@@ -255,6 +290,8 @@ typedef struct WireFrame {
     const WineBridgeRequestHeader *header;
     union {
         WireFixedRequest input;
+        WireInitThreadRequest init_thread;
+        WireSetThreadInfoRequest set_thread_info;
         WireMappingRequest mapping_input;
         WireSetHandleInfoRequest set_handle_info;
         WireGetNextThreadRequest get_next_thread;
@@ -291,6 +328,12 @@ WineBridgeNtStatus wine_wire_io(WireFrame *frame);
 WineBridgeNtStatus wine_wire_user(WireFrame *frame);
 WineBridgeNtStatus wine_wire_mapping(WireFrame *frame);
 WineBridgeNtStatus wine_wire_descriptor(WireFrame *frame);
+RuntimeStatus wine_bridge_take_client_descriptor(WineBridgeConnection *connection, int source, int *out_descriptor);
+RuntimeStatus wine_bridge_stage_thread(WineBridgeConnection *connection, uint32_t thread_id, int request_fd);
+RuntimeStatus wine_bridge_init_thread_descriptors(WineBridgeConnection *connection, int reply_fd, int wait_fd);
+RuntimeStatus wine_bridge_attach_thread(uint32_t thread_id, WineBridgeConnection **out_connection);
+RuntimeStatus wine_bridge_finish_thread(WineBridgeConnection *connection, uint32_t exit_code);
+RuntimeStatus wine_bridge_cancel_thread(uint32_t thread_id, uint32_t exit_code);
 WineBridgeNtStatus wine_bridge_file_descriptor(WineBridgeConnection *connection, const WireHandle *handle,
                                                 uint32_t cookie, WireGetHandleFdReply *reply);
 WineBridgeNtStatus wire_status(RuntimeStatus status);

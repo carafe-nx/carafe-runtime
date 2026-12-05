@@ -4,10 +4,23 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-#include "wine_bridge_internal.h"
+#include "protocol_internal.h"
+
+typedef struct WineThreadTransport {
+    struct WineThreadTransport *next;
+    RuntimeContext *runtime;
+    GuestProcess *process;
+    WineBridgeConnection *connection;
+    uint32_t thread_id;
+    int request_fd;
+    int reply_fd;
+    int wait_fd;
+    bool attaching;
+} WineThreadTransport;
 
 static pthread_mutex_t descriptor_lock = PTHREAD_MUTEX_INITIALIZER;
 static WineBridgeConnection *connections;
+static WineThreadTransport *thread_transports;
 
 static void lock_descriptors(void)
 {
@@ -68,6 +81,26 @@ static RuntimeStatus close_queues(WineBridgeConnection *connection)
     return incoming == RUNTIME_STATUS_OK ? outgoing : incoming;
 }
 
+static RuntimeStatus close_thread_descriptors(WineThreadTransport *transport)
+{
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+    int *descriptors[] = {&transport->request_fd, &transport->reply_fd, &transport->wait_fd};
+    for (size_t index = 0; index < sizeof(descriptors) / sizeof(*descriptors); ++index) {
+        int *descriptor = descriptors[index];
+        if (*descriptor >= 0 && close(*descriptor) != 0)
+            status = RUNTIME_STATUS_IO_ERROR;
+        *descriptor = -1;
+    }
+    return status;
+}
+
+static void unlink_thread_transport(WineThreadTransport **slot)
+{
+    WineThreadTransport *transport = *slot;
+    *slot = transport->next;
+    free(transport);
+}
+
 static RuntimeStatus close_matching_connections(RuntimeContext *runtime, GuestProcess *process)
 {
     RuntimeStatus status = RUNTIME_STATUS_OK;
@@ -76,6 +109,17 @@ static RuntimeStatus close_matching_connections(RuntimeContext *runtime, GuestPr
         if ((process ? connection->process == process : connection->runtime == runtime) &&
             close_queues(connection) != RUNTIME_STATUS_OK)
             status = RUNTIME_STATUS_IO_ERROR;
+    WineThreadTransport **slot = &thread_transports;
+    while (*slot) {
+        WineThreadTransport *transport = *slot;
+        if (process ? transport->process == process : transport->runtime == runtime) {
+            if (close_thread_descriptors(transport) != RUNTIME_STATUS_OK)
+                status = RUNTIME_STATUS_IO_ERROR;
+            unlink_thread_transport(slot);
+        } else {
+            slot = &transport->next;
+        }
+    }
     unlock_descriptors();
     return status;
 }
@@ -114,6 +158,15 @@ RuntimeStatus wine_bridge_fd_disconnect(WineBridgeConnection *connection)
         slot = &(*slot)->next;
     *slot = connection->next;
     RuntimeStatus status = close_queues(connection);
+    WineThreadTransport **thread_slot = &thread_transports;
+    while (*thread_slot && (*thread_slot)->connection != connection)
+        thread_slot = &(*thread_slot)->next;
+    if (*thread_slot) {
+        RuntimeStatus cleanup = close_thread_descriptors(*thread_slot);
+        unlink_thread_transport(thread_slot);
+        if (status == RUNTIME_STATUS_OK)
+            status = cleanup;
+    }
     unlock_descriptors();
     return status;
 }
@@ -189,7 +242,8 @@ RuntimeStatus wine_bridge_take_fd(WineBridgeConnection *connection, uint64_t coo
 
 RuntimeStatus wine_bridge_server_send_fd(WineBridgeConnection *connection, int descriptor)
 {
-    return connection ? queue_descriptor(connection, &connection->incoming, 0, descriptor, true, false) :
+    return connection ? queue_descriptor(connection, &connection->incoming, (uint32_t)descriptor,
+                                         descriptor, true, false) :
                         RUNTIME_STATUS_INVALID_ARGUMENT;
 }
 
@@ -209,6 +263,163 @@ RuntimeStatus wine_bridge_server_take_client_fd(WineBridgeConnection *connection
 {
     return connection ? take_descriptor(&connection->incoming, false, 0, NULL, out_descriptor) :
                         RUNTIME_STATUS_INVALID_ARGUMENT;
+}
+
+RuntimeStatus wine_bridge_take_client_descriptor(WineBridgeConnection *connection, int source, int *out_descriptor)
+{
+    return connection && source >= 0 ? take_descriptor(&connection->incoming, true, (uint32_t)source,
+                                                        NULL, out_descriptor) : RUNTIME_STATUS_INVALID_ARGUMENT;
+}
+
+static WineThreadTransport **thread_transport_slot(RuntimeContext *runtime, uint32_t thread_id)
+{
+    WineThreadTransport **slot = &thread_transports;
+    while (*slot && ((*slot)->runtime != runtime || (*slot)->thread_id != thread_id))
+        slot = &(*slot)->next;
+    return slot;
+}
+
+RuntimeStatus wine_bridge_stage_thread(WineBridgeConnection *connection, uint32_t thread_id, int request_fd)
+{
+    WineThreadTransport *transport = calloc(1, sizeof(*transport));
+    if (!transport)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    *transport = (WineThreadTransport){.runtime = connection->runtime, .process = connection->process,
+                                      .thread_id = thread_id, .request_fd = request_fd,
+                                      .reply_fd = -1, .wait_fd = -1};
+    lock_descriptors();
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+    if (atomic_load_explicit(&connection->exited, memory_order_relaxed))
+        status = RUNTIME_STATUS_NOT_FOUND;
+    else if (*thread_transport_slot(transport->runtime, thread_id))
+        status = RUNTIME_STATUS_ALREADY_EXISTS;
+    else {
+        transport->next = thread_transports;
+        thread_transports = transport;
+    }
+    unlock_descriptors();
+    if (status != RUNTIME_STATUS_OK)
+        free(transport);
+    return status;
+}
+
+static RuntimeStatus claim_thread(RuntimeContext *runtime, uint32_t thread_id, uint32_t *out_pid)
+{
+    lock_descriptors();
+    WineThreadTransport *transport = *thread_transport_slot(runtime, thread_id);
+    RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
+    if (transport && !transport->connection && !transport->attaching) {
+        transport->attaching = true;
+        *out_pid = processes_guest_process_id(transport->process);
+        status = RUNTIME_STATUS_OK;
+    }
+    unlock_descriptors();
+    return status;
+}
+
+static RuntimeStatus discard_thread_transport(WineThreadTransport **slot)
+{
+    RuntimeStatus status = close_thread_descriptors(*slot);
+    unlink_thread_transport(slot);
+    return status;
+}
+
+RuntimeStatus wine_bridge_attach_thread(uint32_t thread_id, WineBridgeConnection **out_connection)
+{
+    if (!out_connection || !thread_id)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *out_connection = NULL;
+    if (wine_bridge_current_connection())
+        return RUNTIME_STATUS_BUSY;
+    RuntimeContext *runtime = wine_bridge_active_runtime();
+    uint32_t process_id;
+    RuntimeStatus status = claim_thread(runtime, thread_id, &process_id);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WineBridgeConnection *connection = NULL;
+    status = wine_bridge_connect(runtime, process_id, GUEST_CURRENT_PROCESS_HANDLE, thread_id, &connection);
+    if (status == RUNTIME_STATUS_OK)
+        status = wine_bridge_bind_current_connection(connection);
+    lock_descriptors();
+    WineThreadTransport **slot = thread_transport_slot(runtime, thread_id);
+    bool discard = *slot && status != RUNTIME_STATUS_OK;
+    if (!*slot) {
+        status = RUNTIME_STATUS_NOT_FOUND;
+    } else if (discard) {
+        RuntimeStatus cleanup = discard_thread_transport(slot);
+        if (cleanup != RUNTIME_STATUS_OK)
+            status = cleanup;
+    } else {
+        (*slot)->attaching = false;
+        (*slot)->connection = connection;
+    }
+    unlock_descriptors();
+    if (status != RUNTIME_STATUS_OK && connection) {
+        RuntimeStatus cleanup = wine_bridge_disconnect(connection);
+        if (cleanup != RUNTIME_STATUS_OK)
+            status = cleanup;
+    }
+    if (discard) {
+        RuntimeStatus cleanup = processes_guest_thread_exit(runtime, thread_id, wine_bridge_runtime_to_ntstatus(status));
+        if (cleanup != RUNTIME_STATUS_OK && cleanup != RUNTIME_STATUS_NOT_FOUND)
+            status = cleanup;
+    }
+    if (status == RUNTIME_STATUS_OK)
+        *out_connection = connection;
+    return status;
+}
+
+RuntimeStatus wine_bridge_init_thread_descriptors(WineBridgeConnection *connection, int reply_fd, int wait_fd)
+{
+    if (reply_fd < 0 || wait_fd < 0 || reply_fd == wait_fd)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    lock_descriptors();
+    WineThreadTransport *transport = *thread_transport_slot(connection->runtime, connection->thread_id);
+    RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
+    if (transport && transport->connection == connection) {
+        if (transport->reply_fd >= 0) {
+            status = RUNTIME_STATUS_ALREADY_EXISTS;
+        } else if (*descriptor_slot(&connection->incoming, true, (uint32_t)reply_fd) &&
+                   *descriptor_slot(&connection->incoming, true, (uint32_t)wait_fd)) {
+            PendingDescriptor **reply_slot = descriptor_slot(&connection->incoming, true, (uint32_t)reply_fd);
+            transport->reply_fd = pop_descriptor(&connection->incoming, reply_slot, NULL);
+            PendingDescriptor **wait_slot = descriptor_slot(&connection->incoming, true, (uint32_t)wait_fd);
+            transport->wait_fd = pop_descriptor(&connection->incoming, wait_slot, NULL);
+            status = RUNTIME_STATUS_OK;
+        }
+    }
+    unlock_descriptors();
+    return status;
+}
+
+RuntimeStatus wine_bridge_finish_thread(WineBridgeConnection *connection, uint32_t exit_code)
+{
+    if (!connection || !connection->thread_id)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    RuntimeContext *runtime = connection->runtime;
+    uint32_t thread_id = connection->thread_id;
+    RuntimeStatus cleanup = wine_bridge_disconnect(connection);
+    RuntimeStatus status = processes_guest_thread_exit(runtime, thread_id, exit_code);
+    return status == RUNTIME_STATUS_OK ? cleanup : status;
+}
+
+RuntimeStatus wine_bridge_cancel_thread(uint32_t thread_id, uint32_t exit_code)
+{
+    WineBridgeConnection *caller = wine_bridge_current_connection();
+    if (!caller)
+        return RUNTIME_STATUS_NOT_FOUND;
+    RuntimeContext *runtime = caller->runtime;
+    lock_descriptors();
+    WineThreadTransport **slot = thread_transport_slot(runtime, thread_id);
+    WineThreadTransport *transport = *slot;
+    if (!transport || transport->process != caller->process || transport->connection || transport->attaching) {
+        unlock_descriptors();
+        return RUNTIME_STATUS_NOT_FOUND;
+    }
+    RuntimeStatus cleanup = discard_thread_transport(slot);
+    unlock_descriptors();
+    RuntimeStatus status = processes_guest_thread_exit(runtime, thread_id, exit_code);
+    return status == RUNTIME_STATUS_OK ? cleanup : status;
 }
 
 RuntimeStatus wine_bridge_set_fd_resolver(WineBridgeConnection *connection, WineBridgeResolveHandleFd resolve,

@@ -29,6 +29,7 @@ enum {
     GUEST_PROCESS_QUERY_LIMITED_ACCESS = 0x1000,
     GUEST_THREAD_TERMINATE_ACCESS = 0x0001,
     GUEST_THREAD_SUSPEND_RESUME_ACCESS = 0x0002,
+    GUEST_THREAD_SET_ACCESS = 0x0020,
     GUEST_THREAD_QUERY_ACCESS = 0x0040,
     GUEST_THREAD_QUERY_LIMITED_ACCESS = 0x0800,
     GUEST_THREAD_ALL_ACCESS = 0x001fffff,
@@ -90,10 +91,14 @@ typedef struct GuestThreadRecord {
     GuestClientId client_id;
     GuestThreadEnvironment environment;
     uint64_t entry_point;
+    uint64_t affinity;
+    int32_t priority;
+    int32_t base_priority;
     uint32_t suspend_count;
     uint32_t exit_code;
     bool termination_requested;
     bool exited;
+    bool last_thread;
 } GuestThreadRecord;
 
 typedef struct GuestProcessCreateInfo {
@@ -108,6 +113,8 @@ typedef struct GuestThreadCreateInfo {
     uint64_t entry_point;
     uint32_t access;
     bool suspended;
+    bool is_system;
+    bool inheritable;
     void (*request_checkpoint)(void *context);
     void *checkpoint_context;
 } GuestThreadCreateInfo;
@@ -212,6 +219,35 @@ RuntimeStatus processes_get_next_thread(RuntimeContext *runtime, uint32_t guest_
                                        uint32_t *out_next_tid);
 RuntimeStatus processes_guest_thread_query(RuntimeContext *runtime, uint32_t caller_id, ServerHandle handle,
                                            GuestThreadRecord *out_record);
+
+/* Records the Wine startup environment once, before the worker enters guest code. */
+RuntimeStatus processes_guest_thread_initialize(RuntimeContext *runtime, GuestClientId client_id,
+                                                uint64_t native_teb, uint64_t entry_point);
+
+typedef enum GuestThreadUpdateMask {
+    GUEST_THREAD_UPDATE_PRIORITY = 1u << 0,
+    GUEST_THREAD_UPDATE_BASE_PRIORITY = 1u << 1,
+    GUEST_THREAD_UPDATE_AFFINITY = 1u << 2,
+    GUEST_THREAD_UPDATE_ENTRY_POINT = 1u << 4
+} GuestThreadUpdateMask;
+
+typedef struct GuestThreadUpdate {
+    uint32_t mask;
+    int32_t priority;
+    int32_t base_priority;
+    uint64_t affinity;
+    uint64_t entry_point;
+} GuestThreadUpdate;
+
+/* Updates selected metadata through a thread handle or the calling thread pseudohandle. */
+RuntimeStatus processes_guest_thread_update(RuntimeContext *runtime, uint32_t caller_id, ServerHandle handle,
+                                            uint32_t calling_thread_id, const GuestThreadUpdate *update);
+
+/* Records self-termination without signaling exit. A live remote thread is unsupported. */
+RuntimeStatus processes_guest_thread_request_self_exit(RuntimeContext *runtime, uint32_t caller_id,
+                                                       ServerHandle handle, uint32_t calling_thread_id,
+                                                       uint32_t exit_code, bool *out_self);
+
 RuntimeStatus processes_guest_thread_suspend(RuntimeContext *runtime, uint32_t thread_id, uint32_t *out_previous);
 RuntimeStatus processes_guest_thread_resume(RuntimeContext *runtime, uint32_t thread_id, uint32_t *out_previous);
 RuntimeStatus processes_guest_thread_terminate(RuntimeContext *runtime, uint32_t thread_id, uint32_t exit_code);
@@ -281,6 +317,7 @@ typedef struct GuestOpenRequest {
 typedef struct GuestThreadHandleRequest {
     ServerHandle handle;
     uint32_t calling_thread_id;
+    uint32_t access;
 } GuestThreadHandleRequest;
 
 typedef struct GuestTerminateRequest {

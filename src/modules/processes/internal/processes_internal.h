@@ -66,6 +66,9 @@ struct GuestThread {
     void (*request_checkpoint)(void *);
     void *checkpoint_context;
     uint32_t requested_exit_code;
+    bool is_system;
+    bool initialized;
+    bool self_exit_requested;
 };
 
 struct ProcessesDomain {

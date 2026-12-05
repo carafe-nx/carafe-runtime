@@ -7,6 +7,30 @@
 #include "logging.h"
 #include "protocol_internal.h"
 
+#if CARAFE_SWITCH_WINE_FRONTEND
+#define __WINESRC__
+#include <windef.h>
+#include <wine/server_protocol.h>
+#undef __WINESRC__
+
+#define CHECK_THREAD_WIRE_LAYOUT(operation, request_type, reply_type, opcode) \
+    _Static_assert((unsigned)REQ_##operation == (unsigned)(opcode) && \
+                   sizeof(struct operation##_request) == sizeof(request_type) && \
+                   sizeof(struct operation##_reply) == sizeof(reply_type), #operation " protocol layout")
+
+CHECK_THREAD_WIRE_LAYOUT(new_thread, WireNewThreadRequest, WireNewThreadReply, WIRE_NEW_THREAD);
+CHECK_THREAD_WIRE_LAYOUT(init_thread, WireInitThreadRequest, WireInitThreadReply, WIRE_INIT_THREAD);
+CHECK_THREAD_WIRE_LAYOUT(terminate_thread, WireTerminateThreadRequest, WireTerminateThreadReply, WIRE_TERMINATE_THREAD);
+CHECK_THREAD_WIRE_LAYOUT(get_thread_info, WireGetThreadInfoRequest, WireGetThreadInfoReply, WIRE_GET_THREAD_INFO);
+CHECK_THREAD_WIRE_LAYOUT(set_thread_info, WireSetThreadInfoRequest, WineBridgeReplyHeader, WIRE_SET_THREAD_INFO);
+CHECK_THREAD_WIRE_LAYOUT(suspend_thread, WireSuspendThreadRequest, WireSuspendThreadReply, WIRE_SUSPEND_THREAD);
+CHECK_THREAD_WIRE_LAYOUT(resume_thread, WireResumeThreadRequest, WireResumeThreadReply, WIRE_RESUME_THREAD);
+
+#undef CHECK_THREAD_WIRE_LAYOUT
+
+_Static_assert(sizeof(struct context_data) == WIRE_THREAD_CONTEXT_SIZE, "thread context wire size");
+#endif
+
 enum {
     WIRE_INLINE_DATA_SIZE = 512,
     WIRE_FIRST_HANDLE = 0x20,
@@ -99,6 +123,7 @@ typedef struct WireLayout {
 
 static const WireLayout wire_layouts[] = {
     [WIRE_NEW_THREAD] = {sizeof(WireNewThreadRequest), sizeof(WireNewThreadReply), wine_wire_objects},
+    [WIRE_INIT_THREAD] = {sizeof(WireInitThreadRequest), sizeof(WireInitThreadReply), wine_wire_objects},
     [WIRE_TERMINATE_PROCESS] = {sizeof(WireTerminateProcessRequest), sizeof(WireTerminateProcessReply), wine_wire_objects},
     [WIRE_TERMINATE_THREAD] = {sizeof(WireTerminateThreadRequest), sizeof(WireTerminateThreadReply), wine_wire_objects},
     [WIRE_GET_PROCESS_INFO] = {sizeof(WireGetProcessInfoRequest), sizeof(WireGetProcessInfoReply), wine_wire_objects},
@@ -106,6 +131,7 @@ static const WireLayout wire_layouts[] = {
                                      wine_wire_objects},
     [WIRE_GET_OBJECT_INFO] = {sizeof(WireGetProcessInfoRequest), sizeof(WireGetObjectInfoReply), wine_wire_objects},
     [WIRE_GET_THREAD_INFO] = {sizeof(WireGetThreadInfoRequest), sizeof(WireGetThreadInfoReply), wine_wire_objects},
+    [WIRE_SET_THREAD_INFO] = {sizeof(WireSetThreadInfoRequest), sizeof(WineBridgeReplyHeader), wine_wire_objects},
     [WIRE_SUSPEND_THREAD] = {sizeof(WireSuspendThreadRequest), sizeof(WireSuspendThreadReply), wine_wire_objects},
     [WIRE_RESUME_THREAD] = {sizeof(WireResumeThreadRequest), sizeof(WireResumeThreadReply), wine_wire_objects},
     [WIRE_CLOSE_HANDLE] = {sizeof(WireCloseHandleRequest), sizeof(WireCloseHandleReply), wine_wire_objects},

@@ -63,6 +63,7 @@ static RuntimeStatus allocate_thread(ProcessesDomain *domain, GuestProcess *proc
         .exit_code = GUEST_STILL_ACTIVE
     };
     thread->process = process;
+    thread->is_system = info->is_system;
     thread->request_checkpoint = info->request_checkpoint;
     thread->checkpoint_context = info->checkpoint_context;
 
@@ -100,7 +101,7 @@ static RuntimeStatus create_thread_locked(ProcessesDomain *domain, GuestProcess 
         return status;
     }
     status = processes_allocate_handle_locked(domain, caller, thread->waitable, GUEST_HANDLE_THREAD,
-                                              thread, info->access, false, &out_thread->handle);
+                                              thread, info->access, info->inheritable, &out_thread->handle);
     if (status != RUNTIME_STATUS_OK) {
         server_object_release(thread->waitable);
         return status;
@@ -199,9 +200,12 @@ RuntimeStatus processes_thread_query_for_handle(RuntimeContext *runtime, uint32_
         GuestThread *thread;
         status = processes_resolve_thread_locked(domain, processes_find_caller_locked(domain, caller_id),
                                                  request->handle, request->calling_thread_id,
+                                                 request->access ? request->access :
                                                  GUEST_THREAD_QUERY_LIMITED_ACCESS, &thread);
         if (status == RUNTIME_STATUS_OK) {
             *out_thread = thread->record;
+            GuestProcess *process = processes_find_process_locked(domain, out_thread->client_id.process_id);
+            out_thread->last_thread = process && process->record.live_threads == 1;
         }
         processes_domain_unlock(domain);
     }
@@ -213,6 +217,83 @@ RuntimeStatus processes_guest_thread_query(RuntimeContext *runtime, uint32_t cal
 {
     GuestThreadHandleRequest request = {.handle = handle};
     return processes_thread_query_for_handle(runtime, caller_id, &request, out_record);
+}
+
+RuntimeStatus processes_guest_thread_initialize(RuntimeContext *runtime, GuestClientId client_id,
+                                                uint64_t native_teb, uint64_t entry_point)
+{
+    ProcessesDomain *domain;
+    RuntimeStatus status = processes_domain_acquire(runtime, &domain);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    GuestThread *thread = processes_find_thread_locked(domain, client_id.thread_id);
+    if (!thread || thread->record.client_id.process_id != client_id.process_id)
+        status = RUNTIME_STATUS_NOT_FOUND;
+    else if (thread->initialized)
+        status = RUNTIME_STATUS_ALREADY_EXISTS;
+    else if (!thread->is_system && !native_teb)
+        status = RUNTIME_STATUS_INVALID_ARGUMENT;
+    else {
+        thread->record.environment.native_teb = native_teb;
+        thread->record.entry_point = entry_point;
+        thread->initialized = true;
+    }
+    processes_domain_unlock(domain);
+    return status;
+}
+
+RuntimeStatus processes_guest_thread_update(RuntimeContext *runtime, uint32_t caller_id, ServerHandle handle,
+                                            uint32_t calling_thread_id, const GuestThreadUpdate *update)
+{
+    if (!update || ((update->mask & GUEST_THREAD_UPDATE_AFFINITY) && !update->affinity))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    ProcessesDomain *domain;
+    RuntimeStatus status = processes_domain_acquire(runtime, &domain);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    GuestThread *thread;
+    status = processes_resolve_thread_locked(domain, processes_find_caller_locked(domain, caller_id),
+                                             handle, calling_thread_id, GUEST_THREAD_SET_ACCESS, &thread);
+    if (status == RUNTIME_STATUS_OK) {
+        if (update->mask & GUEST_THREAD_UPDATE_AFFINITY)
+            thread->record.affinity = update->affinity;
+        if (update->mask & GUEST_THREAD_UPDATE_PRIORITY)
+            thread->record.priority = update->priority;
+        if (update->mask & GUEST_THREAD_UPDATE_BASE_PRIORITY)
+            thread->record.base_priority = update->base_priority;
+        if (update->mask & GUEST_THREAD_UPDATE_ENTRY_POINT)
+            thread->record.entry_point = update->entry_point;
+    }
+    processes_domain_unlock(domain);
+    return status;
+}
+
+RuntimeStatus processes_guest_thread_request_self_exit(RuntimeContext *runtime, uint32_t caller_id,
+                                                       ServerHandle handle, uint32_t calling_thread_id,
+                                                       uint32_t exit_code, bool *out_self)
+{
+    if (!out_self)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *out_self = false;
+    ProcessesDomain *domain;
+    RuntimeStatus status = processes_domain_acquire(runtime, &domain);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    GuestThread *thread;
+    status = processes_resolve_thread_locked(domain, processes_find_caller_locked(domain, caller_id),
+                                             handle, calling_thread_id, GUEST_THREAD_TERMINATE_ACCESS, &thread);
+    if (status == RUNTIME_STATUS_OK && !thread->record.exited) {
+        if (thread->record.client_id.thread_id == calling_thread_id) {
+            if (!thread->record.termination_requested)
+                thread->requested_exit_code = exit_code;
+            thread->self_exit_requested = true;
+            *out_self = true;
+        } else {
+            status = RUNTIME_STATUS_NOT_SUPPORTED;
+        }
+    }
+    processes_domain_unlock(domain);
+    return status;
 }
 
 static void request_checkpoint(GuestThread *thread)
@@ -401,7 +482,8 @@ static RuntimeStatus exit_thread_locked(ProcessesDomain *domain, GuestThread *th
         return status;
     }
     thread->synchronization = NULL;
-    thread->record.exit_code = thread->record.termination_requested ? thread->requested_exit_code : exit_code;
+    thread->record.exit_code = (thread->record.termination_requested || thread->self_exit_requested) ?
+                               thread->requested_exit_code : exit_code;
     thread->record.exited = true;
     thread->record.suspend_count = 0;
     thread->request_checkpoint = NULL;

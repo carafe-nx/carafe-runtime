@@ -1,5 +1,7 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
 #include <semaphore.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1060,6 +1062,225 @@ static void test_wire_next_thread(const TestGuest *guest)
     raw_close(connection, first);
 }
 
+enum {
+    THREAD_NEW = 2,
+    THREAD_INIT = 6,
+    THREAD_TERMINATE = 8,
+    THREAD_INFO = 14,
+    THREAD_SET_INFO = 16,
+    THREAD_SUSPEND = 17,
+    THREAD_RESUME = 18,
+    THREAD_CREATE_SUSPENDED = 1,
+    THREAD_TERMINATED = 2,
+    THREAD_LAST = 4,
+    THREAD_EXIT_CODE = 81
+};
+
+typedef struct WineThreadFixture {
+    const TestGuest *guest;
+    uint32_t thread_id;
+    int request_writer;
+    int reply_pipe[2];
+    int wait_pipe[2];
+    sem_t attached;
+    sem_t started;
+    sem_t checkpoint;
+    sem_t terminating;
+    sem_t finish;
+} WineThreadFixture;
+
+static void check_request_reader(int writer, bool open)
+{
+    struct pollfd descriptor = {.fd = writer, .events = POLLOUT};
+    CHECK(poll(&descriptor, 1, 0) == 1);
+    CHECK(((descriptor.revents & POLLERR) == 0) == open);
+}
+
+static void stage_wire_thread(const TestGuest *guest, unsigned int flags, int request_pipe[2],
+                              uint32_t thread[2])
+{
+    CHECK(pipe(request_pipe) == 0);
+    const uint32_t request[] = {WIRE_CURRENT_PROCESS, GUEST_THREAD_ALL_ACCESS, flags,
+                                (uint32_t)request_pipe[0], 0};
+    expect_raw(guest->connection, THREAD_NEW, request, 5, NULL, 0, thread, 2, NULL, 0, NT_INVALID_HANDLE, 0);
+    CHECK(!thread[0] && !thread[1]);
+    OK(wine_bridge_server_send_fd(guest->connection, request_pipe[0]));
+    expect_raw(guest->connection, THREAD_NEW, request, 5, NULL, 0, thread, 2, NULL, 0, NT_SUCCESS, 0);
+    CHECK(thread[0] && thread[1] && thread[0] != guest->thread.id && close(request_pipe[0]) == 0);
+    check_request_reader(request_pipe[1], true);
+}
+
+static void wait_for_semaphore(sem_t *semaphore)
+{
+    int result;
+    do {
+        result = sem_wait(semaphore);
+    } while (result == -1 && errno == EINTR);
+    CHECK(result == 0);
+}
+
+static void check_semaphore_blocked(sem_t *semaphore)
+{
+    struct timespec deadline;
+    CHECK(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
+    deadline.tv_nsec += 100000000;
+    if (deadline.tv_nsec >= (long)WAIT_SECOND) {
+        deadline.tv_nsec -= (long)WAIT_SECOND;
+        ++deadline.tv_sec;
+    }
+    int result;
+    do {
+        result = sem_timedwait(semaphore, &deadline);
+    } while (result == -1 && errno == EINTR);
+    CHECK(result == -1 && errno == ETIMEDOUT);
+}
+
+static void *run_wire_thread(void *argument)
+{
+    WineThreadFixture *thread = argument;
+    WineBridgeConnection *connection;
+    OK(wine_bridge_attach_thread(thread->thread_id, &connection));
+    CHECK(connection == wine_bridge_current_connection());
+    CHECK(wine_bridge_connection_process(connection) == thread->guest->process);
+    CHECK(wine_bridge_connection_thread(connection) == thread->thread_id);
+    const uint32_t init[] = {77, (uint32_t)thread->reply_pipe[1], (uint32_t)thread->wait_pipe[1],
+                             0x12345000, 1, 0x401000, 2};
+    uint32_t reply[2];
+    OK(wine_bridge_server_send_fd(connection, thread->wait_pipe[1]));
+    expect_raw(connection, THREAD_INIT, init, 7, NULL, 0, reply, 2, NULL, 0, NT_INVALID_HANDLE, 0);
+    OK(wine_bridge_server_send_fd(connection, thread->reply_pipe[1]));
+    CHECK(sem_post(&thread->attached) == 0);
+    RAW(connection, THREAD_INIT, init, reply);
+    CHECK(reply[0] == 0);
+    expect_raw(connection, THREAD_INIT, init, 7, NULL, 0, reply, 2, NULL, 0,
+               WINE_BRIDGE_STATUS_NAME_COLLISION, 0);
+    CHECK(close(thread->reply_pipe[1]) == 0 && close(thread->wait_pipe[1]) == 0);
+    CHECK(sem_post(&thread->started) == 0);
+    wait_for_semaphore(&thread->checkpoint);
+    const uint32_t select[] = {2, 0, 0, 0, 0, 0, 0};
+    const uint32_t apc_result[10] = {0};
+    const uint32_t context[430] = {GUEST_MACHINE_ARM64};
+    const WineBridgeBytes segments[] = {{apc_result, sizeof(apc_result)}, {context, sizeof(context)}};
+    expect_raw(connection, PROTOCOL_SELECT, select, 7, segments, 2, reply, 2, NULL, 0, NT_SUCCESS, 0);
+    CHECK(reply[1] == 1);
+    const uint32_t terminate[] = {WIRE_CURRENT_THREAD, THREAD_EXIT_CODE, 0};
+    RAW(connection, THREAD_TERMINATE, terminate, reply);
+    CHECK(reply[0] == 1);
+    CHECK(sem_post(&thread->terminating) == 0);
+    wait_for_semaphore(&thread->finish);
+    CHECK(close(thread->request_writer) == 0);
+    OK(wine_bridge_finish_thread(connection, 0));
+    CHECK(!wine_bridge_current_connection());
+    return NULL;
+}
+
+static void wait_wire_thread(const TestGuest *guest, uint32_t handle, WineBridgeNtStatus expected)
+{
+    const uint32_t wait[] = {2, 0, 0, 0, 0, 8, 0};
+    const uint32_t apc_result[10] = {0};
+    const uint32_t selection[] = {1, handle};
+    const WineBridgeBytes segments[] = {{apc_result, sizeof(apc_result)}, {selection, sizeof(selection)}};
+    uint32_t reply[2];
+    expect_raw(guest->connection, PROTOCOL_SELECT, wait, 7, segments, 2, reply, 2, NULL, 0, expected, 0);
+}
+
+static void expect_pipe_reader(int reader, bool writer_open)
+{
+    CHECK(fcntl(reader, F_SETFL, O_NONBLOCK) == 0);
+    char byte;
+    ssize_t result = read(reader, &byte, sizeof(byte));
+    CHECK(writer_open ? result == -1 && errno == EAGAIN : result == 0);
+}
+
+static void test_wire_thread_lifecycle(const TestGuest *guest)
+{
+    WineBridgeConnection *parent = guest->connection;
+    int request_pipe[2];
+    uint32_t thread[2];
+    stage_wire_thread(guest, THREAD_CREATE_SUSPENDED, request_pipe, thread);
+    WineThreadFixture worker = {.guest = guest, .thread_id = thread[0], .request_writer = request_pipe[1]};
+    CHECK(pipe(worker.reply_pipe) == 0 && pipe(worker.wait_pipe) == 0);
+    CHECK(sem_init(&worker.attached, 0, 0) == 0 && sem_init(&worker.started, 0, 0) == 0 &&
+          sem_init(&worker.checkpoint, 0, 0) == 0 && sem_init(&worker.terminating, 0, 0) == 0 &&
+          sem_init(&worker.finish, 0, 0) == 0);
+    pthread_t host;
+    CHECK(pthread_create(&host, NULL, run_wire_thread, &worker) == 0);
+    wait_for_semaphore(&worker.attached);
+    const uint32_t thread_handle[] = {thread[1]};
+    uint32_t counter[2];
+    RAW(parent, THREAD_SUSPEND, thread_handle, counter);
+    CHECK(counter[0] == 1);
+    RAW(parent, THREAD_RESUME, thread_handle, counter);
+    CHECK(counter[0] == 2);
+    check_semaphore_blocked(&worker.started);
+    wait_wire_thread(guest, thread[1], NT_TIMEOUT);
+    RAW(parent, THREAD_RESUME, thread_handle, counter);
+    CHECK(counter[0] == 1);
+    wait_for_semaphore(&worker.started);
+    RAW(parent, THREAD_SUSPEND, thread_handle, counter);
+    CHECK(counter[0] == 0 && sem_post(&worker.checkpoint) == 0);
+    check_semaphore_blocked(&worker.terminating);
+    RAW(parent, THREAD_RESUME, thread_handle, counter);
+    CHECK(counter[0] == 1);
+    wait_for_semaphore(&worker.terminating);
+    expect_pipe_reader(worker.reply_pipe[0], true);
+    expect_pipe_reader(worker.wait_pipe[0], true);
+
+    const uint32_t query[] = {thread[1], GUEST_THREAD_QUERY_ACCESS, 0};
+    uint32_t info[14];
+    RAW(parent, THREAD_INFO, query, info);
+    CHECK(info[0] == guest->object.id && info[1] == thread[0] && info[2] == 0x12345000 && info[3] == 1);
+    CHECK(info[4] == 0x401000 && info[5] == 2 && info[6] && info[8] == GUEST_STILL_ACTIVE && !info[11]);
+    uint32_t update[] = {thread[1], 6, 2, 0x80000002, 0, 0x403000, 3, 0, 0, 0x17, 0};
+    expect_raw(parent, THREAD_SET_INFO, update, 11, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    update[3] = 0x80000000;
+    expect_raw(parent, THREAD_SET_INFO, update, 11, NULL, 0, NULL, 0, NULL, 0, NT_INVALID_PARAMETER, 0);
+    RAW(parent, THREAD_INFO, query, info);
+    CHECK(info[4] == 0x403000 && info[5] == 3 && info[6] == 2 && info[9] == 6 && info[10] == 2);
+    const uint32_t remote[] = {thread[1], 9, 0};
+    expect_raw(parent, THREAD_TERMINATE, remote, 3, NULL, 0, counter, 2, NULL, 0,
+               WINE_BRIDGE_STATUS_NOT_SUPPORTED, 0);
+    CHECK(!counter[0]);
+    wait_wire_thread(guest, thread[1], NT_TIMEOUT);
+    CHECK(sem_post(&worker.finish) == 0 && pthread_join(host, NULL) == 0);
+    expect_pipe_reader(worker.reply_pipe[0], false);
+    expect_pipe_reader(worker.wait_pipe[0], false);
+    CHECK(close(worker.reply_pipe[0]) == 0 && close(worker.wait_pipe[0]) == 0);
+    wait_wire_thread(guest, thread[1], NT_SUCCESS);
+    RAW(parent, THREAD_INFO, query, info);
+    CHECK(!info[2] && !info[3] && info[8] == THREAD_EXIT_CODE && info[12] == (THREAD_TERMINATED | THREAD_LAST));
+    RAW(parent, THREAD_TERMINATE, remote, counter);
+    CHECK(!counter[0]);
+    raw_close(parent, thread[1]);
+    CHECK(sem_destroy(&worker.attached) == 0 && sem_destroy(&worker.started) == 0 &&
+          sem_destroy(&worker.checkpoint) == 0 && sem_destroy(&worker.terminating) == 0 &&
+          sem_destroy(&worker.finish) == 0);
+}
+
+static void test_wire_thread_teardown(RuntimeContext *runtime, const TestGuest *root)
+{
+    TestGuest child = create_guest(runtime, root->object.id, GUEST_MACHINE_X64, NULL, NULL);
+    int cancelled_pipe[2], pending_pipe[2];
+    uint32_t cancelled[2], pending[2];
+    stage_wire_thread(&child, 0, cancelled_pipe, cancelled);
+    stage_wire_thread(&child, THREAD_CREATE_SUSPENDED, pending_pipe, pending);
+    OK(wine_bridge_bind_current_connection(root->connection));
+    CHECK(wine_bridge_cancel_thread(cancelled[0], THREAD_EXIT_CODE) == RUNTIME_STATUS_NOT_FOUND);
+    OK(wine_bridge_bind_current_connection(child.connection));
+    OK(wine_bridge_cancel_thread(cancelled[0], THREAD_EXIT_CODE));
+    wait_wire_thread(&child, cancelled[1], NT_SUCCESS);
+    check_request_reader(cancelled_pipe[1], false);
+    check_request_reader(pending_pipe[1], true);
+    CHECK(close(cancelled_pipe[1]) == 0);
+    OK(processes_guest_thread_exit(runtime, pending[0], THREAD_EXIT_CODE));
+    exit_child(runtime, root, &child);
+    check_request_reader(pending_pipe[1], false);
+    CHECK(close(pending_pipe[1]) == 0);
+    WineBridgeConnection *connection;
+    CHECK(wine_bridge_attach_thread(pending[0], &connection) == RUNTIME_STATUS_NOT_FOUND && !connection);
+    OK(processes_handle_close(runtime, root->object.id, child.object.handle));
+}
+
 static void test_wire_sync(const TestGuest *guest)
 {
     WineBridgeConnection *connection = guest->connection;
@@ -2089,6 +2310,8 @@ int main(void)
     test_wire_sync(&root);
     test_wire_object_directories(runtime, &root);
     test_wire_next_thread(&root);
+    test_wire_thread_lifecycle(&root);
+    test_wire_thread_teardown(runtime, &root);
     test_wire_processes(runtime, &root);
     test_wire_file_and_fd(runtime, &root);
     test_wire_pipe(runtime, &root, &ready);

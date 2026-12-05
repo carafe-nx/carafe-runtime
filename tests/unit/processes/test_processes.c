@@ -632,12 +632,65 @@ static void test_next_thread(const Fixture *fixture)
     OK(processes_handle_close(runtime, process_id, third.handle));
 }
 
+static void test_wine_thread_start_and_exit(const Fixture *fixture)
+{
+    RuntimeContext *runtime = fixture->runtime;
+    uint32_t process_id = fixture->root.id;
+    const GuestThreadCreateInfo creation = {.access = THREAD_ACCESS | GUEST_THREAD_SET_ACCESS, .suspended = true};
+    GuestObjectHandle thread;
+    OK(processes_guest_thread_create(runtime, process_id, process_id, &creation, &thread));
+    const GuestClientId client = {.process_id = process_id, .thread_id = thread.id};
+    const GuestClientId wrong_client = {.process_id = thread.id, .thread_id = thread.id};
+    CHECK(processes_guest_thread_initialize(runtime, wrong_client, 0x12340000, 0x45670000) ==
+          RUNTIME_STATUS_NOT_FOUND);
+    CHECK(processes_guest_thread_initialize(runtime, client, 0, 0x45670000) == RUNTIME_STATUS_INVALID_ARGUMENT);
+    OK(processes_guest_thread_initialize(runtime, client, 0x12340000, 0x45670000));
+    CHECK(processes_guest_thread_initialize(runtime, client, 0x11110000, 0) == RUNTIME_STATUS_ALREADY_EXISTS);
+    GuestThreadRecord record = query_thread(fixture, thread.handle);
+    CHECK(record.environment.native_teb == 0x12340000 && record.entry_point == 0x45670000);
+    CHECK(!record.last_thread && record.suspend_count == 1 && record.exit_code == GUEST_STILL_ACTIVE);
+
+    GuestThreadUpdate update = {
+        .mask = GUEST_THREAD_UPDATE_PRIORITY | GUEST_THREAD_UPDATE_BASE_PRIORITY | GUEST_THREAD_UPDATE_AFFINITY,
+        .priority = -1, .base_priority = 2, .affinity = 4
+    };
+    OK(processes_guest_thread_update(runtime, process_id, GUEST_CURRENT_THREAD_HANDLE, thread.id, &update));
+    record = query_thread(fixture, thread.handle);
+    CHECK(record.priority == -1 && record.base_priority == 2 && record.affinity == 4);
+    update.affinity = 0;
+    CHECK(processes_guest_thread_update(runtime, process_id, thread.handle, thread.id, &update) ==
+          RUNTIME_STATUS_INVALID_ARGUMENT);
+
+    uint32_t previous;
+    OK(processes_guest_thread_resume(runtime, thread.id, &previous));
+    CHECK(previous == 1);
+    uint32_t exit_code;
+    OK(processes_guest_thread_wait_until_runnable(runtime, thread.id, &exit_code));
+    CHECK(exit_code == GUEST_STILL_ACTIVE);
+    bool self;
+    CHECK(processes_guest_thread_request_self_exit(runtime, process_id, thread.handle, fixture->root_thread.id, 9,
+                                                   &self) == RUNTIME_STATUS_NOT_SUPPORTED && !self);
+    OK(processes_guest_thread_request_self_exit(runtime, process_id, GUEST_CURRENT_THREAD_HANDLE, thread.id, 21,
+                                                &self));
+    CHECK(self);
+    ServerObject *waitable = get_handle(fixture, process_id, thread.handle, GUEST_SYNCHRONIZE_ACCESS);
+    CHECK(wait_now(fixture, waitable) == SYNCHRONIZATION_TIMED_OUT);
+    CHECK(query_thread(fixture, thread.handle).exit_code == GUEST_STILL_ACTIVE);
+    OK(processes_guest_thread_exit(runtime, thread.id, 0));
+    CHECK(wait_now(fixture, waitable) == SYNCHRONIZATION_SIGNALED);
+    record = query_thread(fixture, thread.handle);
+    CHECK(record.exited && record.exit_code == 21 && record.last_thread);
+    OK(processes_handle_close(runtime, process_id, thread.handle));
+    server_object_release(waitable);
+}
+
 int main(void)
 {
     test_pe_execution_mode();
     Fixture fixture = start_runtime();
     test_active_teb(&fixture);
     test_next_thread(&fixture);
+    test_wine_thread_start_and_exit(&fixture);
     test_inheritance_and_rollback(&fixture);
     test_threads_and_process_exit(&fixture);
     test_duplicate_open_and_terminate(&fixture);
