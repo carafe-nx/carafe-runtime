@@ -225,6 +225,11 @@ typedef struct MemoryMappingCreate {
     bool open_existing;
 } MemoryMappingCreate;
 
+enum MemoryMappingDescriptorAccess {
+    MEMORY_MAPPING_READ_DATA = 0x0001,
+    MEMORY_MAPPING_WRITE_DATA = 0x0002
+};
+
 typedef struct MemoryMappingInfo {
     uint64_t size;
     uint32_t flags;
@@ -250,6 +255,9 @@ void memory_mapping_release(MemoryMappedSection *mapping);
 
 /* The descriptor and filename are borrowed while a section reference is held. */
 MemoryMappingInfo memory_mapping_info(const MemoryMappedSection *mapping);
+/* Returns a writable server view of a committed anonymous section. The bytes
+ * alias guest shared views and remain valid while the caller owns a reference. */
+RuntimeStatus memory_mapping_server_view(MemoryMappedSection *mapping, void **out_data);
 
 /* Registers an already mapped Wine view. Does not map or unmap host pages.
  * Acquires a section reference until unmap or context teardown. */

@@ -232,7 +232,6 @@ typedef enum WireHandleKind {
     WIRE_HANDLE_KEY,
     WIRE_HANDLE_STATION,
     WIRE_HANDLE_DESKTOP,
-    WIRE_HANDLE_WINDOW,
     WIRE_HANDLE_OBJECT_DIRECTORY
 } WireHandleKind;
 
@@ -305,7 +304,6 @@ RuntimeStatus wire_remove(WireFrame *frame, uint32_t handle, WireHandleKind kind
 RuntimeStatus wire_handle_flags(WireFrame *frame, uint32_t cookie, uint32_t flags, uint32_t mask, uint32_t *out_flags);
 RuntimeStatus wine_bridge_protocol_inherit_handles(GuestProcess *parent, GuestProcess *child,
                                                    const uint32_t *cookies, size_t cookie_count);
-RuntimeStatus wire_export_existing(WireFrame *frame, WireHandleKind kind, ServerHandle native, uint32_t *out_handle);
 RuntimeStatus wire_attributes(WineBridgeBytes data, WireAttributes *out_attributes);
 RuntimeStatus wire_utf16(WineBridgeBytes input, uint16_t **out_name, size_t *out_units);
 RuntimeStatus wire_utf8(WineBridgeBytes input, char **out_name);

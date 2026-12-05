@@ -609,6 +609,19 @@ static RuntimeStatus create_anchor(RuntimeMemoryState *state, MemorySwitchSectio
     return status;
 }
 
+RuntimeStatus memory_switch_section_server_view(RuntimeMemoryState *state, MemorySwitchSection *section,
+                                                 void **out_data)
+{
+    if (!section->anonymous || section->size > SIZE_MAX)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+    if (!section->anchors)
+        status = create_anchor(state, section, &section->anchors, 0, (size_t)section->size);
+    if (status == RUNTIME_STATUS_OK)
+        *out_data = (void *)(uintptr_t)section->anchors->backing.anchor;
+    return status;
+}
+
 static RuntimeStatus destroy_anchor(RuntimeMemoryState *state, MemorySwitchAnchor **slot)
 {
     MemorySwitchAnchor *anchor = *slot;

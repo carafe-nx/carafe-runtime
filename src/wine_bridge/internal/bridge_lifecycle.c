@@ -58,7 +58,7 @@ static RuntimeStatus locate_desktop(void *context, GuestProcess *process, Server
 {
     WineBridgeConnection *connection = context;
     WindowingDesktopLocator locator;
-    RuntimeStatus status = windowing_get_desktop_locator(connection->runtime, process, desktop, &locator);
+    RuntimeStatus status = windowing_ensure_desktop_locator(connection->runtime, process, desktop, &locator);
     if (status == RUNTIME_STATUS_OK)
         *out_locator = (WineBridgeDesktopLocator){locator.id, locator.offset};
     return status;

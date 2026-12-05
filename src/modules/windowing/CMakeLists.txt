@@ -2,13 +2,14 @@ carafe_add_module(NAME carafe_module_windowing SOURCES
     module.c
     internal/station_desktop.c
     internal/window_tree.c
+    internal/user_session.c
     internal/message_queue.c
     internal/input_hid.c
     internal/display_input.c
     internal/floating_keyboard.c
     internal/clipboard_hooks.c
     internal/server_handlers.c
-    DEPENDENCIES carafe_module_synchronization carafe_module_processes
+    DEPENDENCIES carafe_module_synchronization carafe_module_processes carafe_module_memory
 )
 target_link_libraries(carafe_module_windowing PUBLIC m)
 if(NOT CARAFE_SWITCH)

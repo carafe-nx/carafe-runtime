@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #include "protocol_internal.h"
+#include "windowing.h"
 
 _Static_assert(sizeof(WireCreateMappingRequest) == 40, "create_mapping request");
 _Static_assert(sizeof(WireOpenMappingRequest) == 24, "open_mapping request");
@@ -124,6 +125,10 @@ static WineBridgeNtStatus create_mapping(WireFrame *frame)
                                                  attributes.name, &name, &units);
     if (answer != WINE_BRIDGE_STATUS_SUCCESS)
         return answer;
+    if (windowing_is_session_name(name, units, true)) {
+        free(name);
+        return WINE_BRIDGE_STATUS_NAME_COLLISION;
+    }
     FileSystemDescriptor file = {.descriptor = -1, .access = FILE_SYSTEM_READ_DATA | FILE_SYSTEM_WRITE_DATA};
     if (input->file_handle)
         answer = export_mapping_file(frame, input, &file);
@@ -158,13 +163,27 @@ static WineBridgeNtStatus open_mapping(WireFrame *frame)
     WineBridgeNtStatus answer = wire_scoped_name(frame, input->rootdir, input->attributes, frame->data, &name, &units);
     if (answer != WINE_BRIDGE_STATUS_SUCCESS)
         return answer;
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+    uint32_t access = input->access;
+    if (windowing_is_session_name(name, units, input->attributes & WIRE_OBJ_CASE_INSENSITIVE)) {
+        const uint32_t session_rights = WIRE_SECTION_MAP_READ | WIRE_SECTION_QUERY;
+        access = section_access(access & ~WIRE_MAXIMUM_ALLOWED);
+        if (access & (WIRE_SECTION_MAP_WRITE | WIRE_SECTION_MAP_EXECUTE | WIRE_SECTION_EXTEND_SIZE)) {
+            free(name);
+            return WINE_BRIDGE_STATUS_ACCESS_DENIED;
+        }
+        if (input->access & WIRE_MAXIMUM_ALLOWED)
+            access |= session_rights;
+        status = windowing_ensure_session(frame->connection->runtime);
+    }
     MemoryMappedSection *mapping;
-    RuntimeStatus status = memory_mapping_open(frame->connection->runtime, (MemoryMappingName){name, units},
-                                  input->attributes & WIRE_OBJ_CASE_INSENSITIVE, &mapping);
+    if (status == RUNTIME_STATUS_OK)
+        status = memory_mapping_open(frame->connection->runtime, (MemoryMappingName){name, units},
+                                     input->attributes & WIRE_OBJ_CASE_INSENSITIVE, &mapping);
     free(name);
     if (status != RUNTIME_STATUS_OK)
         return status == RUNTIME_STATUS_NOT_FOUND ? WIRE_STATUS_NAME_NOT_FOUND : wire_status(status);
-    return publish_mapping(frame, mapping, input->access, input->attributes, status);
+    return publish_mapping(frame, mapping, access, input->attributes, status);
 }
 
 static RuntimeStatus mapping_context(WireFrame *frame, GuestProcess *process, GuestMemoryContext **out_context)

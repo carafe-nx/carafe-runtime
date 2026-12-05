@@ -98,6 +98,8 @@ static void release_station(WindowingStation *station)
     while (station->desktops) {
         WindowingDesktop *desktop = station->desktops;
         station->desktops = desktop->next;
+        if (desktop->owns_locator)
+            windowing_release_session_object(station->object.state, &desktop->locator);
         windowing_close_handle(&desktop->object);
         free(desktop);
     }
@@ -206,6 +208,8 @@ void windowing_destroy_guest(WindowingGuest *guest)
     while (guest->windows) {
         windowing_destroy_window_tree(guest->windows);
     }
+    windowing_drop_class(guest);
+    windowing_drop_user_handles(guest);
     while (guest->threads) {
         windowing_thread_destroy(guest->threads);
     }

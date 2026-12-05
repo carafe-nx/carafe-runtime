@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "runtime.h"
+#include "memory.h"
 #include "processes.h"
 #include "synchronization.h"
 #include "windowing.h"
@@ -51,6 +52,7 @@ static RuntimeContext *start_runtime(void)
     OK(runtime_register_module(context, &synchronization_module));
     OK(runtime_register_module(context, &graphics));
     OK(runtime_register_module(context, &processes));
+    OK(runtime_register_module(context, &carafe_module_memory));
     OK(runtime_register_module(context, &windowing_module));
     OK(runtime_initialize(context));
     return context;

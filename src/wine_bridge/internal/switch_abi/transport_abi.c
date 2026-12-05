@@ -19,6 +19,7 @@
 
 #include "logging.h"
 #include "named_pipes.h"
+#include "../protocol_963_layout.h"
 #include "../wine_bridge_internal.h"
 
 enum { WINE_TRANSPORT_PIPE_CAPACITY = NAMED_PIPE_DEFAULT_CAPACITY, WINE_TRACE_CAPACITY = 1023 };
@@ -53,6 +54,22 @@ _Static_assert(sizeof(WineBridgeReplyHeader) == sizeof(struct reply_header), "Wi
 _Static_assert(sizeof(union generic_reply) == sizeof(struct request_max_size), "Wine fixed transport reply");
 _Static_assert(__SERVER_MAX_DATA <= WINE_BRIDGE_MAX_REQUEST_SEGMENTS, "Wine request segment limit");
 _Static_assert(sizeof(ssize_t) == sizeof(ptrdiff_t), "Switch ssize_t limit");
+
+#define CHECK_USER_LAYOUT(operation, request_type, reply_type, opcode) \
+    _Static_assert((unsigned)REQ_##operation == (unsigned)(opcode) && \
+                   sizeof(struct operation##_request) == sizeof(request_type) && \
+                   sizeof(struct operation##_reply) == sizeof(reply_type), #operation " protocol layout")
+
+CHECK_USER_LAYOUT(create_class, WireCreateClassRequest, WireCreateClassReply, WIRE_CREATE_CLASS);
+CHECK_USER_LAYOUT(destroy_class, WireDestroyClassRequest, WireDestroyClassReply, WIRE_DESTROY_CLASS);
+CHECK_USER_LAYOUT(set_class_info, WireSetClassInfoRequest, WireSetClassInfoReply, WIRE_SET_CLASS_INFO);
+CHECK_USER_LAYOUT(get_desktop_window, WireGetDesktopWindowRequest, WireGetDesktopWindowReply, WIRE_GET_DESKTOP_WINDOW);
+CHECK_USER_LAYOUT(set_user_object_info, WireSetUserObjectInfoRequest, WireSetUserObjectInfoReply,
+                  WIRE_SET_USER_OBJECT_INFO);
+CHECK_USER_LAYOUT(get_thread_input, WireGetThreadInputRequest, WireGetThreadInputReply, WIRE_GET_THREAD_INPUT);
+CHECK_USER_LAYOUT(get_msg_queue, WireGetMsgQueueRequest, WireGetMsgQueueReply, WIRE_GET_MSG_QUEUE);
+
+#undef CHECK_USER_LAYOUT
 
 int horizon_fast_sync_enabled = 1;
 const char wine_build[] = "wine-11.18-nx";

@@ -98,8 +98,8 @@ static void link_window(WindowingGuest *guest, WindowingWindow *window, Windowin
     ++window->thread->window_count;
 }
 
-static RuntimeStatus create_window_locked(WindowingGuest *guest, const WindowingCreateWindow *request,
-                                          WindowingHandle *out_window)
+RuntimeStatus windowing_create_window_locked(WindowingGuest *guest, const WindowingCreateWindow *request,
+                                             WindowingWindow **out_window)
 {
     WindowingWindow *parent = NULL;
     if (request->parent) {
@@ -129,7 +129,7 @@ static RuntimeStatus create_window_locked(WindowingGuest *guest, const Windowing
     window->bounds = request->bounds;
     window->visible = request->visible;
     link_window(guest, window, parent);
-    *out_window = window->object.handle;
+    *out_window = window;
     return RUNTIME_STATUS_OK;
 }
 
@@ -142,7 +142,10 @@ RuntimeStatus windowing_create_window(RuntimeContext *context, GuestProcess *pro
     WindowingGuest *guest;
     RuntimeStatus status = windowing_lock_guest(context, process, &guest);
     if (status == RUNTIME_STATUS_OK) {
-        status = create_window_locked(guest, request, out_window);
+        WindowingWindow *window;
+        status = windowing_create_window_locked(guest, request, &window);
+        if (status == RUNTIME_STATUS_OK)
+            *out_window = window->object.handle;
         windowing_unlock_state(guest->state);
     }
     return status;
@@ -204,6 +207,7 @@ static void destroy_window(WindowingWindow *window)
     --window->thread->window_count;
     windowing_clipboard_drop_window(window);
     windowing_queue_drop_window(window);
+    windowing_drop_user_window(window);
     windowing_close_handle(&window->object);
     free(window);
 }
@@ -298,6 +302,8 @@ WindowingWindow *windowing_find_paint(const WindowingThread *thread, WindowingHa
 
 static void mark_paint(WindowingWindow *window, WindowingRectangle bounds, uint32_t flags)
 {
+    if (window->system_window)
+        return;
     bool has_bounds = !empty_rectangle(bounds);
     if (has_bounds) {
         window->paint.bounds = window->paint.has_bounds ? combine(window->paint.bounds, bounds) : bounds;
@@ -457,6 +463,98 @@ RuntimeStatus windowing_take_paint(RuntimeContext *context, GuestProcess *proces
     if (window) {
         *out_paint = window->paint;
         window->paint = (WindowingPaint){0};
+        windowing_queue_refresh(window->thread, 0);
+    } else {
+        status = RUNTIME_STATUS_NOT_FOUND;
+    }
+    windowing_unlock_state(guest->state);
+    return status;
+}
+
+static uint32_t update_bits(const WindowingPaint *paint)
+{
+    return paint->flags | (paint->has_bounds ? WINDOWING_PAINT_BOUNDS : 0);
+}
+
+RuntimeStatus windowing_query_paint(RuntimeContext *context, GuestProcess *process, WindowingHandle handle,
+                                    WindowingHandle after, uint32_t requested, bool children, bool consume,
+                                    bool can_return_bounds, WindowingHandle *out_window, WindowingPaint *out_paint)
+{
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    *out_window = 0;
+    *out_paint = (WindowingPaint){0};
+    WindowingWindow *root = windowing_lookup_handle(guest, handle, WINDOWING_OBJECT_WINDOW);
+    WindowingWindow *previous = after ? windowing_lookup_handle(guest, after, WINDOWING_OBJECT_WINDOW) : NULL;
+    if (!root || (after && !previous)) {
+        status = RUNTIME_STATUS_NOT_FOUND;
+    } else if (previous && !windowing_is_descendant(previous, root)) {
+        status = RUNTIME_STATUS_INVALID_ARGUMENT;
+    } else {
+        WindowingWindow *window = previous ? next_in_subtree(root, previous, children) : root;
+        while (window && !(update_bits(&window->paint) & requested))
+            window = children ? next_in_subtree(root, window, true) : NULL;
+        if (window) {
+            *out_window = window->object.handle;
+            *out_paint = window->paint;
+            if (consume && window->paint.has_bounds && !can_return_bounds) {
+                status = RUNTIME_STATUS_LIMIT_REACHED;
+            } else if (consume && (requested & (WINDOWING_PAINT_BOUNDS | WINDOWING_PAINT_INTERNAL))) {
+                window->paint = (WindowingPaint){0};
+                windowing_queue_refresh(window->thread, 0);
+            } else if (consume) {
+                window->paint.flags &= ~requested;
+            }
+        } else if (!previous && consume && root->paint.has_bounds) {
+            *out_window = root->object.handle;
+            *out_paint = (WindowingPaint){.bounds = root->paint.bounds, .has_bounds = true};
+            if (!can_return_bounds)
+                status = RUNTIME_STATUS_LIMIT_REACHED;
+        }
+    }
+    windowing_unlock_state(guest->state);
+    return status;
+}
+
+static WindowingRectangle client_dirty(WindowingWindow *window, const WindowingRectangle *rectangles, size_t count)
+{
+    WindowingRectangle dirty = {0};
+    WindowingOffset offset = {window->bounds.left, window->bounds.top};
+    for (size_t index = 0; index < count; ++index) {
+        WindowingRectangle screen;
+        if (translate_bounds(rectangles[index], offset, &screen)) {
+            WindowingRectangle clipped = intersect(screen, window->bounds);
+            if (!empty_rectangle(clipped))
+                dirty = empty_rectangle(dirty) ? clipped : combine(dirty, clipped);
+        }
+    }
+    return count ? dirty : window->bounds;
+}
+
+RuntimeStatus windowing_redraw_client(RuntimeContext *context, GuestProcess *process, WindowingHandle handle,
+                                      uint32_t flags, bool invalidate, bool validate, bool clear_internal,
+                                      bool clear_erase, bool clear_frame, const WindowingRectangle *rectangles,
+                                      size_t count)
+{
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingWindow *window = windowing_lookup_handle(guest, handle, WINDOWING_OBJECT_WINDOW);
+    if (window) {
+        if (validate)
+            window->paint = (WindowingPaint){0};
+        if (clear_internal)
+            window->paint.flags &= ~WINDOWING_PAINT_INTERNAL;
+        if (clear_erase)
+            window->paint.flags &= ~WINDOWING_PAINT_ERASE;
+        if (clear_frame)
+            window->paint.flags &= ~WINDOWING_PAINT_FRAME;
+        if (invalidate || (flags & WINDOWING_PAINT_INTERNAL))
+            invalidate_window(window, invalidate ? client_dirty(window, rectangles, count) : (WindowingRectangle){0},
+                              flags);
         windowing_queue_refresh(window->thread, 0);
     } else {
         status = RUNTIME_STATUS_NOT_FOUND;

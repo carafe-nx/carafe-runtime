@@ -24,6 +24,7 @@ struct MemoryMappedSection {
     MemoryMappingName name;
     size_t references;
     uint8_t *committed;
+    void *server_view;
 #ifdef __SWITCH__
     MemorySwitchSection *shared;
 #endif
@@ -86,6 +87,9 @@ static void release_mapping(MemoryMappedSection *mapping)
     *slot = mapping->next;
 #ifdef __SWITCH__
     memory_switch_section_destroy(mapping->state, mapping->shared);
+#else
+    if (mapping->server_view && munmap(mapping->server_view, (size_t)mapping->info.size))
+        memory_report_cleanup(RUNTIME_STATUS_IO_ERROR);
 #endif
     if (mapping->info.descriptor >= 0 && close(mapping->info.descriptor))
         memory_report_cleanup(RUNTIME_STATUS_IO_ERROR);
@@ -293,6 +297,33 @@ RuntimeStatus memory_mapping_open(RuntimeContext *runtime, MemoryMappingName nam
 MemoryMappingInfo memory_mapping_info(const MemoryMappedSection *mapping)
 {
     return mapping->info;
+}
+
+RuntimeStatus memory_mapping_server_view(MemoryMappedSection *mapping, void **out_data)
+{
+    if (!mapping || !out_data || mapping->info.flags != MEMORY_SEC_COMMIT || mapping->info.size > SIZE_MAX)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    memory_lock();
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+    if (!mapping->server_view) {
+#ifdef __SWITCH__
+        if (!mapping->shared)
+            status = memory_switch_section_create(mapping->info.descriptor, mapping->info.size, &mapping->shared);
+        if (status == RUNTIME_STATUS_OK)
+            status = memory_switch_section_server_view(mapping->state, mapping->shared, &mapping->server_view);
+#else
+        void *address = mmap(NULL, (size_t)mapping->info.size, PROT_READ | PROT_WRITE,
+                             MAP_SHARED, mapping->info.descriptor, 0);
+        if (address == MAP_FAILED)
+            status = descriptor_status(errno);
+        else
+            mapping->server_view = address;
+#endif
+    }
+    if (status == RUNTIME_STATUS_OK)
+        *out_data = mapping->server_view;
+    memory_unlock();
+    return status;
 }
 
 static bool valid_view(const GuestMemoryContext *context, uint64_t base, uint64_t size)

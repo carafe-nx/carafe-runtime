@@ -50,6 +50,7 @@ enum {
     WIRE_CANCEL_TIMER = 103,
     WIRE_GET_TIMER_INFO = 104,
     WIRE_GET_MSG_QUEUE_HANDLE = 113,
+    WIRE_GET_MSG_QUEUE = 114,
     WIRE_SET_QUEUE_MASK = 116,
     WIRE_GET_QUEUE_STATUS = 117,
     WIRE_SEND_MESSAGE = 119,
@@ -65,8 +66,21 @@ enum {
     WIRE_SET_NAMED_PIPE_INFO = 141,
     WIRE_CREATE_WINDOW = 142,
     WIRE_DESTROY_WINDOW = 143,
+    WIRE_GET_DESKTOP_WINDOW = 144,
+    WIRE_GET_WINDOW_INFO = 146,
+    WIRE_INIT_WINDOW_INFO = 147,
+    WIRE_SET_WINDOW_INFO = 148,
     WIRE_GET_WINDOW_TREE = 155,
     WIRE_SET_WINDOW_POS = 156,
+    WIRE_GET_WINDOW_TEXT = 158,
+    WIRE_SET_WINDOW_TEXT = 159,
+    WIRE_GET_WINDOW_REGION = 162,
+    WIRE_SET_WINDOW_REGION = 163,
+    WIRE_GET_UPDATE_REGION = 164,
+    WIRE_REDRAW_WINDOW = 166,
+    WIRE_SET_WINDOW_PROPERTY = 167,
+    WIRE_REMOVE_WINDOW_PROPERTY = 168,
+    WIRE_GET_WINDOW_PROPERTY = 169,
     WIRE_CREATE_WINSTATION = 171,
     WIRE_OPEN_WINSTATION = 172,
     WIRE_CLOSE_WINSTATION = 173,
@@ -77,6 +91,12 @@ enum {
     WIRE_CLOSE_DESKTOP = 182,
     WIRE_GET_THREAD_DESKTOP = 183,
     WIRE_SET_THREAD_DESKTOP = 184,
+    WIRE_SET_USER_OBJECT_INFO = 185,
+    WIRE_GET_THREAD_INPUT = 189,
+    WIRE_CREATE_CLASS = 204,
+    WIRE_DESTROY_CLASS = 205,
+    WIRE_SET_CLASS_INFO = 206,
+    WIRE_GET_CLASS_INFO = 207,
     WIRE_OPEN_CLIPBOARD = 208,
     WIRE_CLOSE_CLIPBOARD = 209,
     WIRE_EMPTY_CLIPBOARD = 210,
@@ -92,6 +112,8 @@ enum {
     WIRE_SET_COMPLETION_INFO = 270,
     WIRE_ADD_FD_COMPLETION = 271,
     WIRE_SET_FD_COMPLETION_MODE = 272,
+    WIRE_ALLOC_USER_HANDLE = 278,
+    WIRE_FREE_USER_HANDLE = 279,
     WIRE_QUERY_DIRECTORY_FILE = 308
 };
 
@@ -1434,7 +1456,348 @@ typedef struct WireQueryDirectoryFileReply {
 } WireQueryDirectoryFileReply;
 _Static_assert(sizeof(WireQueryDirectoryFileReply) == 16, "query_directory_file_reply wire size");
 
+typedef struct WireGetMsgQueueRequest {
+    WineBridgeRequestHeader header;
+    uint32_t padding;
+} WireGetMsgQueueRequest;
+_Static_assert(sizeof(WireGetMsgQueueRequest) == 16, "get_msg_queue request wire size");
+
+typedef struct WireGetMsgQueueReply {
+    WineBridgeReplyHeader header;
+    WireObjLocator locator;
+} WireGetMsgQueueReply;
+_Static_assert(sizeof(WireGetMsgQueueReply) == 24, "get_msg_queue reply wire size");
+
+typedef struct WireGetDesktopWindowRequest {
+    WineBridgeRequestHeader header;
+    int32_t force;
+} WireGetDesktopWindowRequest;
+_Static_assert(sizeof(WireGetDesktopWindowRequest) == 16, "get_desktop_window request wire size");
+
+typedef struct WireGetDesktopWindowReply {
+    WineBridgeReplyHeader header;
+    uint32_t top_window;
+    uint32_t message_window;
+} WireGetDesktopWindowReply;
+_Static_assert(sizeof(WireGetDesktopWindowReply) == 16, "get_desktop_window reply wire size");
+
+typedef struct WireGetWindowInfoRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    int32_t offset;
+    uint32_t size;
+} WireGetWindowInfoRequest;
+_Static_assert(sizeof(WireGetWindowInfoRequest) == 24, "get_window_info request wire size");
+
+typedef struct WireGetWindowInfoReply {
+    WineBridgeReplyHeader header;
+    uint32_t last_active;
+    uint32_t padding;
+    uint64_t value;
+} WireGetWindowInfoReply;
+_Static_assert(sizeof(WireGetWindowInfoReply) == 24, "get_window_info reply wire size");
+
+typedef struct WireInitWindowInfoRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint32_t style;
+    uint32_t extended_style;
+} WireInitWindowInfoRequest;
+_Static_assert(sizeof(WireInitWindowInfoRequest) == 24, "init_window_info request wire size");
+
+typedef struct WireInitWindowInfoReply {
+    WineBridgeReplyHeader header;
+} WireInitWindowInfoReply;
+_Static_assert(sizeof(WireInitWindowInfoReply) == 8, "init_window_info reply wire size");
+
+typedef struct WireSetWindowInfoRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    int32_t offset;
+    uint32_t size;
+    uint64_t value;
+    uint32_t ansi;
+    uint32_t internal;
+} WireSetWindowInfoRequest;
+_Static_assert(sizeof(WireSetWindowInfoRequest) == 40, "set_window_info request wire size");
+
+typedef struct WireSetWindowInfoReply {
+    WineBridgeReplyHeader header;
+    uint64_t old_value;
+    uint32_t old_ansi;
+    uint32_t padding;
+} WireSetWindowInfoReply;
+_Static_assert(sizeof(WireSetWindowInfoReply) == 24, "set_window_info reply wire size");
+
+typedef struct WireSetUserObjectInfoRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint32_t flags;
+    uint32_t object_flags;
+} WireSetUserObjectInfoRequest;
+_Static_assert(sizeof(WireSetUserObjectInfoRequest) == 24, "set_user_object_info request wire size");
+
+typedef struct WireSetUserObjectInfoReply {
+    WineBridgeReplyHeader header;
+    uint32_t desktop;
+    uint32_t old_flags;
+} WireSetUserObjectInfoReply;
+_Static_assert(sizeof(WireSetUserObjectInfoReply) == 16, "set_user_object_info reply wire size");
+
+typedef struct WireGetThreadInputRequest {
+    WineBridgeRequestHeader header;
+    uint32_t thread_id;
+} WireGetThreadInputRequest;
+_Static_assert(sizeof(WireGetThreadInputRequest) == 16, "get_thread_input request wire size");
+
+typedef struct WireGetThreadInputReply {
+    WineBridgeReplyHeader header;
+    WireObjLocator locator;
+} WireGetThreadInputReply;
+_Static_assert(sizeof(WireGetThreadInputReply) == 24, "get_thread_input reply wire size");
+
+typedef struct WireCreateClassRequest {
+    WineBridgeRequestHeader header;
+    uint32_t atom;
+    uint32_t function_id;
+    uint32_t ansi;
+    uint64_t client_pointer;
+    uint32_t name_offset;
+    uint32_t padding;
+} WireCreateClassRequest;
+_Static_assert(sizeof(WireCreateClassRequest) == 40, "create_class request wire size");
+
+typedef struct WireCreateClassReply {
+    WineBridgeReplyHeader header;
+    WireObjLocator locator;
+    uint32_t atom;
+    uint32_t padding;
+} WireCreateClassReply;
+_Static_assert(sizeof(WireCreateClassReply) == 32, "create_class reply wire size");
+
+typedef struct WireDestroyClassRequest {
+    WineBridgeRequestHeader header;
+    uint32_t atom;
+    uint64_t instance;
+} WireDestroyClassRequest;
+_Static_assert(sizeof(WireDestroyClassRequest) == 24, "destroy_class request wire size");
+
+typedef struct WireDestroyClassReply {
+    WineBridgeReplyHeader header;
+    uint64_t client_pointer;
+    uint32_t background;
+    uint32_t padding;
+    uint64_t menu_name;
+} WireDestroyClassReply;
+_Static_assert(sizeof(WireDestroyClassReply) == 32, "destroy_class reply wire size");
+
+typedef struct WireSetClassInfoRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+    int32_t offset;
+    uint32_t size;
+    uint64_t value;
+    uint32_t ansi;
+    uint32_t padding;
+} WireSetClassInfoRequest;
+_Static_assert(sizeof(WireSetClassInfoRequest) == 40, "set_class_info request wire size");
+
+typedef struct WireSetClassInfoReply {
+    WineBridgeReplyHeader header;
+    uint64_t old_value;
+} WireSetClassInfoReply;
+_Static_assert(sizeof(WireSetClassInfoReply) == 16, "set_class_info reply wire size");
+
+typedef struct WireGetClassInfoRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+    int32_t offset;
+    uint32_t size;
+} WireGetClassInfoRequest;
+_Static_assert(sizeof(WireGetClassInfoRequest) == 24, "get_class_info request wire size");
+
+typedef struct WireGetClassInfoReply {
+    WineBridgeReplyHeader header;
+    uint64_t value;
+} WireGetClassInfoReply;
+_Static_assert(sizeof(WireGetClassInfoReply) == 16, "get_class_info reply wire size");
+
+typedef struct WireGetUpdateRegionRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+    uint32_t from_child;
+    uint32_t flags;
+} WireGetUpdateRegionRequest;
+_Static_assert(sizeof(WireGetUpdateRegionRequest) == 24, "get_update_region request wire size");
+
+typedef struct WireGetUpdateRegionReply {
+    WineBridgeReplyHeader header;
+    uint32_t child;
+    uint32_t flags;
+    uint32_t total_size;
+    uint32_t padding;
+} WireGetUpdateRegionReply;
+_Static_assert(sizeof(WireGetUpdateRegionReply) == 24, "get_update_region reply wire size");
+
+typedef struct WireRedrawWindowRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+    uint32_t flags;
+    uint32_t padding;
+} WireRedrawWindowRequest;
+_Static_assert(sizeof(WireRedrawWindowRequest) == 24, "redraw_window request wire size");
+
+typedef struct WireRedrawWindowReply {
+    WineBridgeReplyHeader header;
+} WireRedrawWindowReply;
+_Static_assert(sizeof(WireRedrawWindowReply) == 8, "redraw_window reply wire size");
+
+typedef struct WireSetWindowPropertyRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+    uint64_t value;
+    uint32_t atom;
+    uint32_t padding;
+} WireSetWindowPropertyRequest;
+_Static_assert(sizeof(WireSetWindowPropertyRequest) == 32, "set_window_property request wire size");
+
+typedef struct WireSetWindowPropertyReply {
+    WineBridgeReplyHeader header;
+} WireSetWindowPropertyReply;
+_Static_assert(sizeof(WireSetWindowPropertyReply) == 8, "set_window_property reply wire size");
+
+typedef struct WireRemoveWindowPropertyRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+    uint32_t atom;
+    uint32_t padding;
+} WireRemoveWindowPropertyRequest;
+_Static_assert(sizeof(WireRemoveWindowPropertyRequest) == 24, "remove_window_property request wire size");
+
+typedef struct WireRemoveWindowPropertyReply {
+    WineBridgeReplyHeader header;
+    uint64_t value;
+} WireRemoveWindowPropertyReply;
+_Static_assert(sizeof(WireRemoveWindowPropertyReply) == 16, "remove_window_property reply wire size");
+
+typedef struct WireGetWindowPropertyRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+    uint32_t atom;
+    uint32_t padding;
+} WireGetWindowPropertyRequest;
+_Static_assert(sizeof(WireGetWindowPropertyRequest) == 24, "get_window_property request wire size");
+
+typedef struct WireGetWindowPropertyReply {
+    WineBridgeReplyHeader header;
+    uint64_t value;
+} WireGetWindowPropertyReply;
+_Static_assert(sizeof(WireGetWindowPropertyReply) == 16, "get_window_property reply wire size");
+
+typedef struct WireAllocateUserHandleRequest {
+    WineBridgeRequestHeader header;
+    uint16_t type;
+    uint16_t padding;
+} WireAllocateUserHandleRequest;
+_Static_assert(sizeof(WireAllocateUserHandleRequest) == 16, "alloc_user_handle request wire size");
+
+typedef struct WireAllocateUserHandleReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    uint32_t padding;
+} WireAllocateUserHandleReply;
+_Static_assert(sizeof(WireAllocateUserHandleReply) == 16, "alloc_user_handle reply wire size");
+
+typedef struct WireFreeUserHandleRequest {
+    WineBridgeRequestHeader header;
+    uint16_t type;
+    uint16_t padding;
+    uint32_t handle;
+    uint32_t tail_padding;
+} WireFreeUserHandleRequest;
+_Static_assert(sizeof(WireFreeUserHandleRequest) == 24, "free_user_handle request wire size");
+
+typedef struct WireFreeUserHandleReply {
+    WineBridgeReplyHeader header;
+} WireFreeUserHandleReply;
+_Static_assert(sizeof(WireFreeUserHandleReply) == 8, "free_user_handle reply wire size");
+
+typedef struct WireGetWindowTextRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+} WireGetWindowTextRequest;
+_Static_assert(sizeof(WireGetWindowTextRequest) == 16, "get_window_text request wire size");
+
+typedef struct WireGetWindowTextReply {
+    WineBridgeReplyHeader header;
+    uint32_t length;
+    uint32_t padding;
+} WireGetWindowTextReply;
+_Static_assert(sizeof(WireGetWindowTextReply) == 16, "get_window_text reply wire size");
+
+typedef struct WireSetWindowTextRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+} WireSetWindowTextRequest;
+_Static_assert(sizeof(WireSetWindowTextRequest) == 16, "set_window_text request wire size");
+
+typedef struct WireSetWindowTextReply {
+    WineBridgeReplyHeader header;
+} WireSetWindowTextReply;
+_Static_assert(sizeof(WireSetWindowTextReply) == 8, "set_window_text reply wire size");
+
+typedef struct WireGetWindowRegionRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+    uint32_t surface;
+    uint32_t padding;
+} WireGetWindowRegionRequest;
+_Static_assert(sizeof(WireGetWindowRegionRequest) == 24, "get_window_region request wire size");
+
+typedef struct WireGetWindowRegionReply {
+    WineBridgeReplyHeader header;
+    WireRectangle visible;
+    uint32_t total_size;
+    uint32_t padding;
+} WireGetWindowRegionReply;
+_Static_assert(sizeof(WireGetWindowRegionReply) == 32, "get_window_region reply wire size");
+
+typedef struct WireSetWindowRegionRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+    int32_t redraw;
+    uint32_t padding;
+} WireSetWindowRegionRequest;
+_Static_assert(sizeof(WireSetWindowRegionRequest) == 24, "set_window_region request wire size");
+
+typedef struct WireSetWindowRegionReply {
+    WineBridgeReplyHeader header;
+} WireSetWindowRegionReply;
+_Static_assert(sizeof(WireSetWindowRegionReply) == 8, "set_window_region reply wire size");
+
 typedef union WireFixedRequest {
+    WireGetWindowTextRequest get_window_text;
+    WireSetWindowTextRequest set_window_text;
+    WireGetWindowRegionRequest get_window_region;
+    WireSetWindowRegionRequest set_window_region;
+    WireAllocateUserHandleRequest alloc_user_handle;
+    WireFreeUserHandleRequest free_user_handle;
+    WireGetUpdateRegionRequest get_update_region;
+    WireRedrawWindowRequest redraw_window;
+    WireSetWindowPropertyRequest set_window_property;
+    WireRemoveWindowPropertyRequest remove_window_property;
+    WireGetWindowPropertyRequest get_window_property;
+    WireGetMsgQueueRequest get_msg_queue;
+    WireGetDesktopWindowRequest get_desktop_window;
+    WireGetWindowInfoRequest get_window_info;
+    WireInitWindowInfoRequest init_window_info;
+    WireSetWindowInfoRequest set_window_info;
+    WireSetUserObjectInfoRequest set_user_object_info;
+    WireGetThreadInputRequest get_thread_input;
+    WireCreateClassRequest create_class;
+    WireDestroyClassRequest destroy_class;
+    WireSetClassInfoRequest set_class_info;
+    WireGetClassInfoRequest get_class_info;
     WireNewThreadRequest new_thread;
     WireTerminateProcessRequest terminate_process;
     WireTerminateThreadRequest terminate_thread;
@@ -1525,6 +1888,28 @@ typedef union WireFixedRequest {
 } WireFixedRequest;
 
 typedef union WireFixedReply {
+    WireGetWindowTextReply get_window_text;
+    WireSetWindowTextReply set_window_text;
+    WireGetWindowRegionReply get_window_region;
+    WireSetWindowRegionReply set_window_region;
+    WireAllocateUserHandleReply alloc_user_handle;
+    WireFreeUserHandleReply free_user_handle;
+    WireGetUpdateRegionReply get_update_region;
+    WireRedrawWindowReply redraw_window;
+    WireSetWindowPropertyReply set_window_property;
+    WireRemoveWindowPropertyReply remove_window_property;
+    WireGetWindowPropertyReply get_window_property;
+    WireGetMsgQueueReply get_msg_queue;
+    WireGetDesktopWindowReply get_desktop_window;
+    WireGetWindowInfoReply get_window_info;
+    WireInitWindowInfoReply init_window_info;
+    WireSetWindowInfoReply set_window_info;
+    WireSetUserObjectInfoReply set_user_object_info;
+    WireGetThreadInputReply get_thread_input;
+    WireCreateClassReply create_class;
+    WireDestroyClassReply destroy_class;
+    WireSetClassInfoReply set_class_info;
+    WireGetClassInfoReply get_class_info;
     WireNewThreadReply new_thread;
     WireTerminateProcessReply terminate_process;
     WireTerminateThreadReply terminate_thread;

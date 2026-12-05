@@ -57,6 +57,7 @@ static WireObjectDirectory builtin_object_directories[] = {
     OBJECT_DIRECTORY(u"\\KnownDlls", false),
     OBJECT_DIRECTORY(u"\\KnownDlls32", false),
     OBJECT_DIRECTORY(u"\\KnownDllsArm32", false),
+    OBJECT_DIRECTORY(u"\\KernelObjects", false),
     OBJECT_DIRECTORY(u"\\NLS", false),
 };
 
@@ -187,6 +188,17 @@ static const WireLayout wire_layouts[] = {
     [WIRE_SET_FD_COMPLETION_MODE] = {sizeof(WireSetFdCompletionModeRequest), sizeof(WireSetFdCompletionModeReply), wine_wire_io},
     [WIRE_QUERY_DIRECTORY_FILE] = {sizeof(WireQueryDirectoryFileRequest), sizeof(WireQueryDirectoryFileReply), wine_wire_io},
     [WIRE_GET_MSG_QUEUE_HANDLE] = {sizeof(WireGetMsgQueueHandleRequest), sizeof(WireGetMsgQueueHandleReply), wine_wire_user},
+    [WIRE_GET_MSG_QUEUE] = {sizeof(WireGetMsgQueueRequest), sizeof(WireGetMsgQueueReply), wine_wire_user},
+    [WIRE_GET_DESKTOP_WINDOW] = {sizeof(WireGetDesktopWindowRequest), sizeof(WireGetDesktopWindowReply), wine_wire_user},
+    [WIRE_GET_WINDOW_INFO] = {sizeof(WireGetWindowInfoRequest), sizeof(WireGetWindowInfoReply), wine_wire_user},
+    [WIRE_INIT_WINDOW_INFO] = {sizeof(WireInitWindowInfoRequest), sizeof(WireInitWindowInfoReply), wine_wire_user},
+    [WIRE_SET_WINDOW_INFO] = {sizeof(WireSetWindowInfoRequest), sizeof(WireSetWindowInfoReply), wine_wire_user},
+    [WIRE_SET_USER_OBJECT_INFO] = {sizeof(WireSetUserObjectInfoRequest), sizeof(WireSetUserObjectInfoReply), wine_wire_user},
+    [WIRE_GET_THREAD_INPUT] = {sizeof(WireGetThreadInputRequest), sizeof(WireGetThreadInputReply), wine_wire_user},
+    [WIRE_CREATE_CLASS] = {sizeof(WireCreateClassRequest), sizeof(WireCreateClassReply), wine_wire_user},
+    [WIRE_DESTROY_CLASS] = {sizeof(WireDestroyClassRequest), sizeof(WireDestroyClassReply), wine_wire_user},
+    [WIRE_SET_CLASS_INFO] = {sizeof(WireSetClassInfoRequest), sizeof(WireSetClassInfoReply), wine_wire_user},
+    [WIRE_GET_CLASS_INFO] = {sizeof(WireGetClassInfoRequest), sizeof(WireGetClassInfoReply), wine_wire_user},
     [WIRE_SET_QUEUE_MASK] = {sizeof(WireSetQueueMaskRequest), sizeof(WireSetQueueMaskReply), wine_wire_user},
     [WIRE_GET_QUEUE_STATUS] = {sizeof(WireGetQueueStatusRequest), sizeof(WireGetQueueStatusReply), wine_wire_user},
     [WIRE_SEND_MESSAGE] = {sizeof(WireSendMessageRequest), sizeof(WireSendMessageReply), wine_wire_user},
@@ -196,6 +208,15 @@ static const WireLayout wire_layouts[] = {
     [WIRE_DESTROY_WINDOW] = {sizeof(WireDestroyWindowRequest), sizeof(WireDestroyWindowReply), wine_wire_user},
     [WIRE_GET_WINDOW_TREE] = {sizeof(WireGetWindowTreeRequest), sizeof(WireGetWindowTreeReply), wine_wire_user},
     [WIRE_SET_WINDOW_POS] = {sizeof(WireSetWindowPosRequest), sizeof(WireSetWindowPosReply), wine_wire_user},
+    [WIRE_GET_WINDOW_TEXT] = {sizeof(WireGetWindowTextRequest), sizeof(WireGetWindowTextReply), wine_wire_user},
+    [WIRE_SET_WINDOW_TEXT] = {sizeof(WireSetWindowTextRequest), sizeof(WireSetWindowTextReply), wine_wire_user},
+    [WIRE_GET_WINDOW_REGION] = {sizeof(WireGetWindowRegionRequest), sizeof(WireGetWindowRegionReply), wine_wire_user},
+    [WIRE_SET_WINDOW_REGION] = {sizeof(WireSetWindowRegionRequest), sizeof(WireSetWindowRegionReply), wine_wire_user},
+    [WIRE_GET_UPDATE_REGION] = {sizeof(WireGetUpdateRegionRequest), sizeof(WireGetUpdateRegionReply), wine_wire_user},
+    [WIRE_REDRAW_WINDOW] = {sizeof(WireRedrawWindowRequest), sizeof(WireRedrawWindowReply), wine_wire_user},
+    [WIRE_SET_WINDOW_PROPERTY] = {sizeof(WireSetWindowPropertyRequest), sizeof(WireSetWindowPropertyReply), wine_wire_user},
+    [WIRE_REMOVE_WINDOW_PROPERTY] = {sizeof(WireRemoveWindowPropertyRequest), sizeof(WireRemoveWindowPropertyReply), wine_wire_user},
+    [WIRE_GET_WINDOW_PROPERTY] = {sizeof(WireGetWindowPropertyRequest), sizeof(WireGetWindowPropertyReply), wine_wire_user},
     [WIRE_CREATE_WINSTATION] = {sizeof(WireCreateWinstationRequest), sizeof(WireCreateWinstationReply), wine_wire_user},
     [WIRE_OPEN_WINSTATION] = {sizeof(WireOpenWinstationRequest), sizeof(WireOpenWinstationReply), wine_wire_user},
     [WIRE_CLOSE_WINSTATION] = {sizeof(WireCloseWinstationRequest), sizeof(WireCloseWinstationReply), wine_wire_user},
@@ -211,6 +232,8 @@ static const WireLayout wire_layouts[] = {
     [WIRE_EMPTY_CLIPBOARD] = {sizeof(WireEmptyClipboardRequest), sizeof(WireEmptyClipboardReply), wine_wire_user},
     [WIRE_SET_CLIPBOARD_DATA] = {sizeof(WireSetClipboardDataRequest), sizeof(WireSetClipboardDataReply), wine_wire_user},
     [WIRE_GET_CLIPBOARD_DATA] = {sizeof(WireGetClipboardDataRequest), sizeof(WireGetClipboardDataReply), wine_wire_user},
+    [WIRE_ALLOC_USER_HANDLE] = {sizeof(WireAllocateUserHandleRequest), sizeof(WireAllocateUserHandleReply), wine_wire_user},
+    [WIRE_FREE_USER_HANDLE] = {sizeof(WireFreeUserHandleRequest), sizeof(WireFreeUserHandleReply), wine_wire_user},
 };
 
 static pthread_mutex_t handle_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -396,15 +419,6 @@ RuntimeStatus wire_publish(WireFrame *frame, WireHandle handle, bool canonical, 
     RuntimeStatus status = *out_handle ? RUNTIME_STATUS_OK : allocate_wire_slot(state, handle, out_handle);
     unlock_handles();
     return status;
-}
-
-RuntimeStatus wire_export_existing(WireFrame *frame, WireHandleKind kind, ServerHandle native, uint32_t *out_handle)
-{
-    lock_handles();
-    WireProcess *state = *process_slot(frame->connection->process);
-    *out_handle = state && native ? find_handle(state, kind, native) : 0;
-    unlock_handles();
-    return !native || *out_handle ? RUNTIME_STATUS_OK : RUNTIME_STATUS_NOT_FOUND;
 }
 
 static WireSlot *find_wire_slot(WireProcess *state, uint32_t handle, WireHandleKind kind)
@@ -804,7 +818,7 @@ RuntimeStatus wire_handle_flags(WireFrame *frame, uint32_t cookie, uint32_t flag
     lock_handles();
     WireSlot *slot = lookup_wire_slot(frame, cookie, WIRE_HANDLE_ANY);
     RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
-    if (slot && slot->handle.kind != WIRE_HANDLE_WINDOW) {
+    if (slot) {
         uint32_t previous = slot->handle.flags;
         uint32_t updated = (previous & ~mask) | (flags & mask);
         status = RUNTIME_STATUS_OK;

@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include <string.h>
 
 #include "protocol_internal.h"
 #include "windowing.h"
@@ -10,22 +11,41 @@ enum {
     WIRE_MESSAGE_QUEUE_SHIFT = 16,
     WIRE_SWP_SHOW_WINDOW = 0x0040,
     WIRE_SWP_HIDE_WINDOW = 0x0080,
-    WIRE_VISIBLE_STYLE = 0x10000000
+    WIRE_USER_OBJECT_SET_FLAGS = 1,
+    WIRE_REDRAW_INVALIDATE = 0x0001,
+    WIRE_REDRAW_INTERNAL = 0x0002,
+    WIRE_REDRAW_ERASE = 0x0004,
+    WIRE_REDRAW_VALIDATE = 0x0008,
+    WIRE_REDRAW_NO_INTERNAL = 0x0010,
+    WIRE_REDRAW_NO_ERASE = 0x0020,
+    WIRE_REDRAW_ALL_CHILDREN = 0x0080,
+    WIRE_REDRAW_FRAME = 0x0400,
+    WIRE_REDRAW_NO_FRAME = 0x0800,
+    WIRE_UPDATE_NONCLIENT = 0x001,
+    WIRE_UPDATE_ERASE = 0x002,
+    WIRE_UPDATE_PAINT = 0x004,
+    WIRE_UPDATE_INTERNAL = 0x008,
+    WIRE_UPDATE_ALL_CHILDREN = 0x010,
+    WIRE_UPDATE_NO_REGION = 0x040
 };
 
 #define WIRE_STATUS_BUFFER_OVERFLOW UINT32_C(0x80000005)
 #define WIRE_STATUS_OBJECT_NAME_NOT_FOUND UINT32_C(0xc0000034)
+#define WIRE_STATUS_CLASS_ALREADY_EXISTS UINT32_C(0xc0010582)
+#define WIRE_STATUS_CLASS_DOES_NOT_EXIST UINT32_C(0xc0010583)
+#define WIRE_STATUS_CLASS_HAS_WINDOWS UINT32_C(0xc0010584)
 
 static RuntimeStatus optional_window(WireFrame *frame, uint32_t cookie, WindowingHandle *out_window)
 {
     *out_window = 0;
     if (!cookie)
         return RUNTIME_STATUS_OK;
-    WireHandle handle;
-    RuntimeStatus status = wire_lookup(frame, cookie, WIRE_HANDLE_WINDOW, &handle);
-    if (status == RUNTIME_STATUS_OK)
-        *out_window = handle.native;
-    return status;
+    return windowing_user_lookup(frame->connection->runtime, frame->connection->process, cookie, out_window);
+}
+
+static RuntimeStatus export_window(WireFrame *frame, WindowingHandle window, uint32_t *out_cookie)
+{
+    return windowing_user_export(frame->connection->runtime, frame->connection->process, window, out_cookie);
 }
 
 static WineBridgeNtStatus named_scope(WireFrame *frame, bool station, bool create)
@@ -130,60 +150,57 @@ static WineBridgeNtStatus close_scope(WireFrame *frame, uint32_t cookie, WireHan
 static WineBridgeNtStatus create_window(WireFrame *frame)
 {
     const WireCreateWindowRequest *input = &frame->input.create_window;
-    if (frame->data.size % sizeof(uint16_t))
-        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
-    if (input->owner)
-        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
-    WindowingCreateWindow request = {.thread_id = frame->connection->thread_id,
-                                     .visible = (input->style & WIRE_VISIBLE_STYLE) != 0};
-    RuntimeStatus status = optional_window(frame, input->parent, &request.parent);
+    uint16_t *name;
+    size_t units;
+    RuntimeStatus status = wire_utf16(frame->data, &name, &units);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
-    WindowingHandle native;
-    WineBridgeNtStatus answer = wire_call(frame, false, WINDOWING_CREATE_WINDOW, &request, sizeof(request),
-                                          &native, sizeof(native), NULL);
-    if (answer != WINE_BRIDGE_STATUS_SUCCESS)
-        return answer;
-    WireHandle handle = {.native = native, .kind = WIRE_HANDLE_WINDOW};
-    status = wire_publish(frame, handle, true, &frame->output.create_window.handle);
-    if (status != RUNTIME_STATUS_OK) {
-        answer = wire_call(frame, false, WINDOWING_DESTROY_WINDOW, &native, sizeof(native), NULL, 0, NULL);
-        return answer == WINE_BRIDGE_STATUS_SUCCESS ? wire_status(status) : answer;
+    WindowingUserWindowRequest request = {
+        .thread_id = frame->connection->thread_id, .parent = input->parent, .owner = input->owner,
+        .atom = input->atom, .class_instance = input->class_instance, .instance = input->instance,
+        .class_name = name, .class_name_units = units, .dpi_context = input->dpi_context,
+        .style = input->style, .extended_style = input->ex_style, .ansi = input->ansi != 0,
+        .dpi = {input->dpi.num, input->dpi.den}, .raw_dpi = {input->raw_dpi.num, input->raw_dpi.den}
+    };
+    WindowingUserWindowResult result;
+    status = windowing_create_user_window(frame->connection->runtime, frame->connection->process, &request, &result);
+    free(name);
+    if (status == RUNTIME_STATUS_OK) {
+        frame->output.create_window.handle = result.handle;
+        frame->output.create_window.parent = result.parent;
+        frame->output.create_window.owner = result.owner;
+        frame->output.create_window.class_ptr = result.class_pointer;
     }
-    frame->output.create_window.parent = input->parent;
-    return answer;
+    return wire_status(status);
 }
 
 static WineBridgeNtStatus destroy_window(WireFrame *frame)
 {
     uint32_t cookie = frame->input.destroy_window.handle;
-    WireHandle handle;
-    RuntimeStatus status = wire_lookup(frame, cookie, WIRE_HANDLE_WINDOW, &handle);
+    WindowingHandle handle;
+    RuntimeStatus status = optional_window(frame, cookie, &handle);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
-    WineBridgeNtStatus answer = wire_call(frame, false, WINDOWING_DESTROY_WINDOW, &handle.native,
-                                          sizeof(handle.native), NULL, 0, NULL);
-    return answer == WINE_BRIDGE_STATUS_SUCCESS ? wire_status(wire_remove(frame, cookie, WIRE_HANDLE_WINDOW, &handle)) :
-                                                answer;
+    return wire_call(frame, false, WINDOWING_DESTROY_WINDOW, &handle, sizeof(handle), NULL, 0, NULL);
 }
 
 static WineBridgeNtStatus get_window_tree(WireFrame *frame)
 {
-    WireHandle handle;
-    RuntimeStatus status = wire_lookup(frame, frame->input.get_window_tree.handle, WIRE_HANDLE_WINDOW, &handle);
+    WindowingHandle handle;
+    RuntimeStatus status = optional_window(frame, frame->input.get_window_tree.handle, &handle);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
     WindowingWindowInfo info;
-    WineBridgeNtStatus answer = wire_call(frame, false, WINDOWING_GET_WINDOW_TREE, &handle.native,
-                                          sizeof(handle.native), &info, sizeof(info), NULL);
+    WineBridgeNtStatus answer = wire_call(frame, false, WINDOWING_GET_WINDOW_TREE, &handle,
+                                          sizeof(handle), &info, sizeof(info), NULL);
     if (answer != WINE_BRIDGE_STATUS_SUCCESS)
         return answer;
     WireGetWindowTreeReply *output = &frame->output.get_window_tree;
-    status = wire_export_existing(frame, WIRE_HANDLE_WINDOW, info.window.parent, &output->parent);
+    status = export_window(frame, info.window.parent, &output->parent);
     if (status == RUNTIME_STATUS_OK)
-        status = wire_export_existing(frame, WIRE_HANDLE_WINDOW, info.next_sibling, &output->next_sibling);
+        status = export_window(frame, info.next_sibling, &output->next_sibling);
     if (status == RUNTIME_STATUS_OK)
-        status = wire_export_existing(frame, WIRE_HANDLE_WINDOW, info.first_child, &output->first_child);
+        status = export_window(frame, info.first_child, &output->first_child);
     return wire_status(status);
 }
 
@@ -192,24 +209,28 @@ static WineBridgeNtStatus position_window(WireFrame *frame)
     const WireSetWindowPosRequest *input = &frame->input.set_window_pos;
     if (frame->data.size % sizeof(WireRectangle))
         return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
-    WireHandle handle;
-    RuntimeStatus status = wire_lookup(frame, input->handle, WIRE_HANDLE_WINDOW, &handle);
+    WindowingHandle handle;
+    RuntimeStatus status = optional_window(frame, input->handle, &handle);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
     WindowingWindowInfo current;
-    WineBridgeNtStatus answer = wire_call(frame, false, WINDOWING_GET_WINDOW_TREE, &handle.native,
-                                          sizeof(handle.native), &current, sizeof(current), NULL);
+    WineBridgeNtStatus answer = wire_call(frame, false, WINDOWING_GET_WINDOW_TREE, &handle,
+                                          sizeof(handle), &current, sizeof(current), NULL);
     if (answer != WINE_BRIDGE_STATUS_SUCCESS)
         return answer;
     WireRectangle bounds = input->window;
     WindowingServerPositionRequest request = {
-        .window = handle.native, .bounds = {bounds.left, bounds.top, bounds.right, bounds.bottom},
+        .window = handle, .bounds = {bounds.left, bounds.top, bounds.right, bounds.bottom},
         .visible = !(input->swp_flags & WIRE_SWP_HIDE_WINDOW) &&
                    ((input->swp_flags & WIRE_SWP_SHOW_WINDOW) || current.window.visible)
     };
     answer = wire_call(frame, false, WINDOWING_POSITION_WINDOW, &request, sizeof(request), NULL, 0, NULL);
-    if (answer == WINE_BRIDGE_STATUS_SUCCESS)
-        frame->output.set_window_pos.new_style = request.visible ? WIRE_VISIBLE_STYLE : 0;
+    if (answer == WINE_BRIDGE_STATUS_SUCCESS) {
+        WireSetWindowPosReply *reply = &frame->output.set_window_pos;
+        answer = wire_status(windowing_user_window_styles(frame->connection->runtime, frame->connection->process,
+            handle, false, &reply->new_style, &reply->new_ex_style));
+        reply->surface_win = input->handle;
+    }
     return answer;
 }
 
@@ -312,7 +333,7 @@ static WineBridgeNtStatus get_message(WireFrame *frame)
     if (result.send_token)
         return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
     WireGetMessageReply *output = &frame->output.get_message;
-    RuntimeStatus status = wire_export_existing(frame, WIRE_HANDLE_WINDOW, result.window, &output->win);
+    RuntimeStatus status = export_window(frame, result.window, &output->win);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
     output->msg = result.code;
@@ -330,7 +351,7 @@ static WineBridgeNtStatus clipboard_owner(WireFrame *frame, uint32_t *out_owner)
     WindowingHandle owner;
     RuntimeStatus status = windowing_clipboard_owner(frame->connection->runtime, frame->connection->process, &owner);
     if (status == RUNTIME_STATUS_OK)
-        status = wire_export_existing(frame, WIRE_HANDLE_WINDOW, owner, out_owner);
+        status = export_window(frame, owner, out_owner);
     return wire_status(status);
 }
 
@@ -377,6 +398,302 @@ static WineBridgeNtStatus clipboard_request(WireFrame *frame)
     }
 }
 
+static WineBridgeNtStatus class_registration(WireFrame *frame, bool create)
+{
+    WindowingClassRegistration request = {0};
+    WineBridgeBytes data = frame->data;
+    if (create) {
+        const WireCreateClassRequest *input = &frame->input.create_class;
+        if (data.size < sizeof(request.info))
+            return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+        memcpy(&request.info, data.data, sizeof(request.info));
+        data.data = (const unsigned char *)data.data + sizeof(request.info);
+        data.size -= sizeof(request.info);
+        request.atom = input->atom;
+        request.function_id = input->function_id;
+        request.ansi = input->ansi != 0;
+        request.client_pointer = input->client_pointer;
+        request.name_offset = input->name_offset;
+    } else {
+        request.atom = frame->input.destroy_class.atom;
+        request.info.instance = frame->input.destroy_class.instance;
+    }
+    uint16_t *name;
+    RuntimeStatus status = wire_utf16(data, &name, &request.name_units);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    request.name = name;
+    RuntimeContext *runtime = frame->connection->runtime;
+    GuestProcess *process = frame->connection->process;
+    if (create) {
+        WindowingDesktopLocator locator;
+        WireCreateClassReply *output = &frame->output.create_class;
+        status = windowing_register_class(runtime, process, &request, &output->atom, &locator);
+        if (status == RUNTIME_STATUS_OK)
+            output->locator = (WireObjLocator){locator.id, locator.offset};
+    } else {
+        WindowingClassResources resources;
+        status = windowing_unregister_class(runtime, process, &request, &resources);
+        if (status == RUNTIME_STATUS_OK) {
+            frame->output.destroy_class.client_pointer = resources.client_pointer;
+            frame->output.destroy_class.background = resources.background;
+            frame->output.destroy_class.menu_name = resources.menu_name;
+        }
+    }
+    free(name);
+    switch (status) {
+    case RUNTIME_STATUS_ALREADY_EXISTS: return WIRE_STATUS_CLASS_ALREADY_EXISTS;
+    case RUNTIME_STATUS_NOT_FOUND: return WIRE_STATUS_CLASS_DOES_NOT_EXIST;
+    case RUNTIME_STATUS_BUSY: return WIRE_STATUS_CLASS_HAS_WINDOWS;
+    default: return wire_status(status);
+    }
+}
+
+static WineBridgeNtStatus class_value(WireFrame *frame, bool set)
+{
+    const WireSetClassInfoRequest *change = &frame->input.set_class_info;
+    const WireGetClassInfoRequest *query = &frame->input.get_class_info;
+    WindowingUserValue value = {
+        .set = set, .offset = set ? change->offset : query->offset, .size = set ? change->size : query->size,
+        .value = set ? change->value : 0, .ansi = set && change->ansi
+    };
+    return wire_status(windowing_user_class_value(frame->connection->runtime, frame->connection->process,
+        set ? change->window : query->window, &value,
+        set ? &frame->output.set_class_info.old_value : &frame->output.get_class_info.value));
+}
+
+static WineBridgeNtStatus window_value(WireFrame *frame, bool set)
+{
+    const WireSetWindowInfoRequest *change = &frame->input.set_window_info;
+    const WireGetWindowInfoRequest *query = &frame->input.get_window_info;
+    WindowingUserValue value = {
+        .set = set, .offset = set ? change->offset : query->offset, .size = set ? change->size : query->size,
+        .value = set ? change->value : 0, .ansi = set && change->ansi, .internal = set && change->internal
+    };
+    uint32_t handle = set ? change->handle : query->handle;
+    bool old_ansi;
+    RuntimeStatus status = windowing_user_window_value(frame->connection->runtime, frame->connection->process,
+        handle, &value, set ? &frame->output.set_window_info.old_value : &frame->output.get_window_info.value,
+        &old_ansi);
+    if (status == RUNTIME_STATUS_OK) {
+        if (set)
+            frame->output.set_window_info.old_ansi = old_ansi;
+        else
+            frame->output.get_window_info.last_active = handle;
+    }
+    return wire_status(status);
+}
+
+static WineBridgeNtStatus initialize_window(WireFrame *frame)
+{
+    const WireInitWindowInfoRequest *input = &frame->input.init_window_info;
+    WindowingHandle handle;
+    RuntimeStatus status = optional_window(frame, input->handle, &handle);
+    uint32_t style = input->style, extended_style = input->extended_style;
+    if (status == RUNTIME_STATUS_OK)
+        status = windowing_user_window_styles(frame->connection->runtime, frame->connection->process,
+                                              handle, true, &style, &extended_style);
+    return wire_status(status);
+}
+
+static WineBridgeNtStatus user_object_info(WireFrame *frame)
+{
+    const WireSetUserObjectInfoRequest *input = &frame->input.set_user_object_info;
+    WireHandle handle;
+    RuntimeStatus status = wire_lookup(frame, input->handle, WIRE_HANDLE_ANY, &handle);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    if (handle.kind != WIRE_HANDLE_STATION && handle.kind != WIRE_HANDLE_DESKTOP)
+        return WIRE_STATUS_OBJECT_TYPE_MISMATCH;
+    WindowingUserObjectInfo info;
+    status = windowing_user_object_info(frame->connection->runtime, frame->connection->process, handle.native,
+        handle.kind == WIRE_HANDLE_DESKTOP, input->flags & WIRE_USER_OBJECT_SET_FLAGS, input->object_flags, &info);
+    if (status == RUNTIME_STATUS_OK) {
+        frame->output.set_user_object_info.old_flags = info.flags;
+        frame->output.set_user_object_info.desktop = info.desktop;
+    }
+    return wire_status(status);
+}
+
+static WineBridgeNtStatus shared_thread_object(WireFrame *frame, bool input)
+{
+    WineBridgeConnection *connection = frame->connection;
+    uint32_t thread_id = input ? frame->input.get_thread_input.thread_id : connection->thread_id;
+    WindowingDesktopLocator locator = {0};
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+    if (thread_id) {
+        status = input ? windowing_input_locator(connection->runtime, connection->process, thread_id, &locator) :
+                         windowing_queue_locator(connection->runtime, connection->process, thread_id, &locator);
+    }
+    if (status == RUNTIME_STATUS_OK) {
+        WireObjLocator *output = input ? &frame->output.get_thread_input.locator :
+                                        &frame->output.get_msg_queue.locator;
+        *output = (WireObjLocator){locator.id, locator.offset};
+    }
+    return wire_status(status);
+}
+
+static WineBridgeNtStatus window_property(WireFrame *frame, WindowingPropertyOperation operation)
+{
+    uint32_t handle, atom;
+    uint64_t value = 0, old_value;
+    if (operation == WINDOWING_SET_PROPERTY) {
+        handle = frame->input.set_window_property.window;
+        atom = frame->input.set_window_property.atom;
+        value = frame->input.set_window_property.value;
+    } else {
+        handle = frame->input.get_window_property.window;
+        atom = frame->input.get_window_property.atom;
+    }
+    uint16_t *name;
+    size_t units;
+    RuntimeStatus status = wire_utf16(frame->data, &name, &units);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    status = windowing_user_window_property(frame->connection->runtime, frame->connection->process,
+                                            handle, operation, atom, name, units, value, &old_value);
+    free(name);
+    if (status == RUNTIME_STATUS_OK && operation != WINDOWING_SET_PROPERTY) {
+        if (operation == WINDOWING_REMOVE_PROPERTY)
+            frame->output.remove_window_property.value = old_value;
+        else
+            frame->output.get_window_property.value = old_value;
+    }
+    return wire_status(status);
+}
+
+static WineBridgeNtStatus redraw_window(WireFrame *frame)
+{
+    const WireRedrawWindowRequest *request = &frame->input.redraw_window;
+    uint32_t flags = request->flags;
+    if (frame->data.size % sizeof(WireRectangle))
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    uint32_t paint_flags = (flags & WIRE_REDRAW_INTERNAL ? WINDOWING_PAINT_INTERNAL : 0) |
+                           (flags & WIRE_REDRAW_ERASE ? WINDOWING_PAINT_ERASE : 0) |
+                           (flags & WIRE_REDRAW_FRAME ? WINDOWING_PAINT_FRAME : 0) |
+                           (flags & WIRE_REDRAW_ALL_CHILDREN ? WINDOWING_PAINT_CHILDREN : 0);
+    WindowingHandle window;
+    RuntimeStatus status = optional_window(frame, request->window, &window);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    size_t count = frame->data.size / sizeof(WireRectangle);
+    WindowingRectangle *rectangles = count ? malloc(count * sizeof(*rectangles)) : NULL;
+    if (count && !rectangles)
+        return WINE_BRIDGE_STATUS_NO_MEMORY;
+    for (size_t index = 0; index < count; ++index) {
+        WireRectangle rectangle;
+        memcpy(&rectangle, (const uint8_t *)frame->data.data + index * sizeof(rectangle), sizeof(rectangle));
+        rectangles[index] = (WindowingRectangle){rectangle.left, rectangle.top, rectangle.right, rectangle.bottom};
+    }
+    status = windowing_redraw_client(frame->connection->runtime, frame->connection->process, window, paint_flags,
+        flags & WIRE_REDRAW_INVALIDATE, flags & WIRE_REDRAW_VALIDATE, flags & WIRE_REDRAW_NO_INTERNAL,
+        flags & WIRE_REDRAW_NO_ERASE, flags & WIRE_REDRAW_NO_FRAME, rectangles, count);
+    free(rectangles);
+    return wire_status(status);
+}
+
+static WineBridgeNtStatus set_window_text(WireFrame *frame)
+{
+    uint16_t *text;
+    size_t units;
+    RuntimeStatus status = wire_utf16(frame->data, &text, &units);
+    if (status == RUNTIME_STATUS_OK) {
+        status = windowing_user_set_window_text(frame->connection->runtime, frame->connection->process,
+                                                 frame->input.set_window_text.window, text, units);
+        free(text);
+    }
+    return wire_status(status);
+}
+
+static WineBridgeNtStatus get_window_text(WireFrame *frame)
+{
+    size_t length;
+    RuntimeStatus status = windowing_user_get_window_text(frame->connection->runtime, frame->connection->process,
+        frame->input.get_window_text.window, frame->reply->data, frame->reply->capacity, &frame->reply->size, &length);
+    if (status == RUNTIME_STATUS_OK)
+        frame->output.get_window_text.length = (uint32_t)length;
+    return wire_status(status);
+}
+
+static WineBridgeNtStatus get_window_region(WireFrame *frame)
+{
+    const WireGetWindowRegionRequest *request = &frame->input.get_window_region;
+    WireGetWindowRegionReply *reply = &frame->output.get_window_region;
+    WindowingRectangle visible;
+    size_t total = 0;
+    _Static_assert(sizeof(WireRectangle) == sizeof(WindowingRectangle), "region rectangle");
+    RuntimeStatus status = windowing_user_get_window_region(frame->connection->runtime, frame->connection->process,
+        request->window, request->surface != 0, &visible, frame->reply->data, frame->reply->capacity, &total);
+    reply->total_size = (uint32_t)total;
+    if (status == RUNTIME_STATUS_LIMIT_REACHED)
+        return WIRE_STATUS_BUFFER_OVERFLOW;
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    reply->visible = (WireRectangle){visible.left, visible.top, visible.right, visible.bottom};
+    frame->reply->size = total;
+    return WINE_BRIDGE_STATUS_SUCCESS;
+}
+
+static WineBridgeNtStatus set_window_region(WireFrame *frame)
+{
+    if (frame->data.size % sizeof(WireRectangle))
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    WindowingHandle window;
+    uint32_t cookie = frame->input.set_window_region.window;
+    RuntimeStatus status = windowing_user_set_window_region(frame->connection->runtime, frame->connection->process,
+        cookie, frame->data.data, frame->data.size / sizeof(WireRectangle));
+    if (status == RUNTIME_STATUS_OK && frame->input.set_window_region.redraw) {
+        status = optional_window(frame, cookie, &window);
+        if (status == RUNTIME_STATUS_OK) {
+            WindowingInvalidation invalidate = {.window = window, .whole_window = true,
+                .flags = WINDOWING_PAINT_FRAME | WINDOWING_PAINT_ERASE | WINDOWING_PAINT_CHILDREN};
+            status = windowing_invalidate(frame->connection->runtime, frame->connection->process, &invalidate);
+        }
+    }
+    return wire_status(status);
+}
+
+static WineBridgeNtStatus update_region(WireFrame *frame)
+{
+    const WireGetUpdateRegionRequest *request = &frame->input.get_update_region;
+    WireGetUpdateRegionReply *reply = &frame->output.get_update_region;
+    WindowingHandle window, after, updated;
+    RuntimeStatus status = optional_window(frame, request->window, &window);
+    if (status == RUNTIME_STATUS_OK)
+        status = optional_window(frame, request->from_child, &after);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    uint32_t flags = request->flags;
+    uint32_t requested = (flags & WIRE_UPDATE_NONCLIENT ? WINDOWING_PAINT_FRAME : 0) |
+                         (flags & WIRE_UPDATE_ERASE ? WINDOWING_PAINT_ERASE : 0) |
+                         (flags & WIRE_UPDATE_PAINT ? WINDOWING_PAINT_BOUNDS : 0) |
+                         (flags & WIRE_UPDATE_INTERNAL ? WINDOWING_PAINT_INTERNAL : 0);
+    bool region = !(flags & WIRE_UPDATE_NO_REGION);
+    WindowingPaint paint;
+    status = windowing_query_paint(frame->connection->runtime, frame->connection->process, window, after, requested,
+        flags & WIRE_UPDATE_ALL_CHILDREN, region, frame->reply->capacity >= sizeof(WireRectangle), &updated, &paint);
+    if (status == RUNTIME_STATUS_LIMIT_REACHED) {
+        reply->total_size = sizeof(WireRectangle);
+        return WIRE_STATUS_BUFFER_OVERFLOW;
+    }
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    status = export_window(frame, updated, &reply->child);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    reply->flags = flags & ((paint.flags & WINDOWING_PAINT_FRAME ? WIRE_UPDATE_NONCLIENT : 0) |
+                           (paint.flags & WINDOWING_PAINT_ERASE ? WIRE_UPDATE_ERASE : 0) |
+                           (paint.flags & WINDOWING_PAINT_INTERNAL ? WIRE_UPDATE_INTERNAL : 0) |
+                           (paint.has_bounds ? WIRE_UPDATE_PAINT : 0));
+    if (region && paint.has_bounds) {
+        WireRectangle rectangle = {paint.bounds.left, paint.bounds.top, paint.bounds.right, paint.bounds.bottom};
+        memcpy(frame->reply->data, &rectangle, sizeof(rectangle));
+        reply->total_size = sizeof(rectangle);
+        frame->reply->size = sizeof(rectangle);
+    }
+    return WINE_BRIDGE_STATUS_SUCCESS;
+}
+
 WineBridgeNtStatus wine_wire_user(WireFrame *frame)
 {
     uint32_t opcode = frame->header->opcode;
@@ -386,7 +703,15 @@ WineBridgeNtStatus wine_wire_user(WireFrame *frame)
     case WIRE_CREATE_DESKTOP: return named_scope(frame, false, true);
     case WIRE_OPEN_DESKTOP: return named_scope(frame, false, false);
     case WIRE_CREATE_WINDOW: return create_window(frame);
+    case WIRE_CREATE_CLASS: return class_registration(frame, true);
+    case WIRE_DESTROY_CLASS: return class_registration(frame, false);
     case WIRE_SET_WINDOW_POS: return position_window(frame);
+    case WIRE_REDRAW_WINDOW: return redraw_window(frame);
+    case WIRE_SET_WINDOW_TEXT: return set_window_text(frame);
+    case WIRE_SET_WINDOW_REGION: return set_window_region(frame);
+    case WIRE_SET_WINDOW_PROPERTY: return window_property(frame, WINDOWING_SET_PROPERTY);
+    case WIRE_GET_WINDOW_PROPERTY: return window_property(frame, WINDOWING_GET_PROPERTY);
+    case WIRE_REMOVE_WINDOW_PROPERTY: return window_property(frame, WINDOWING_REMOVE_PROPERTY);
     case WIRE_SEND_MESSAGE: return post_message(frame);
     case WIRE_SET_CLIPBOARD_DATA: return clipboard_request(frame);
     default: break;
@@ -401,6 +726,27 @@ WineBridgeNtStatus wine_wire_user(WireFrame *frame)
     case WIRE_CLOSE_WINSTATION: return close_scope(frame, frame->input.close_winstation.handle, WIRE_HANDLE_STATION);
     case WIRE_CLOSE_DESKTOP: return close_scope(frame, frame->input.close_desktop.handle, WIRE_HANDLE_DESKTOP);
     case WIRE_DESTROY_WINDOW: return destroy_window(frame);
+    case WIRE_GET_DESKTOP_WINDOW:
+        return wire_status(windowing_get_desktop_windows(frame->connection->runtime, frame->connection->process,
+            frame->connection->thread_id, &frame->output.get_desktop_window.top_window,
+            &frame->output.get_desktop_window.message_window));
+    case WIRE_GET_WINDOW_INFO: return window_value(frame, false);
+    case WIRE_SET_WINDOW_INFO: return window_value(frame, true);
+    case WIRE_INIT_WINDOW_INFO: return initialize_window(frame);
+    case WIRE_GET_CLASS_INFO: return class_value(frame, false);
+    case WIRE_SET_CLASS_INFO: return class_value(frame, true);
+    case WIRE_SET_USER_OBJECT_INFO: return user_object_info(frame);
+    case WIRE_GET_THREAD_INPUT: return shared_thread_object(frame, true);
+    case WIRE_GET_MSG_QUEUE: return shared_thread_object(frame, false);
+    case WIRE_GET_UPDATE_REGION: return update_region(frame);
+    case WIRE_GET_WINDOW_TEXT: return get_window_text(frame);
+    case WIRE_GET_WINDOW_REGION: return get_window_region(frame);
+    case WIRE_ALLOC_USER_HANDLE:
+        return wire_status(windowing_allocate_user_handle(frame->connection->runtime, frame->connection->process,
+            frame->connection->thread_id, frame->input.alloc_user_handle.type, &frame->output.alloc_user_handle.handle));
+    case WIRE_FREE_USER_HANDLE:
+        return wire_status(windowing_free_user_handle(frame->connection->runtime, frame->connection->process,
+            frame->input.free_user_handle.handle, frame->input.free_user_handle.type));
     case WIRE_GET_WINDOW_TREE: return get_window_tree(frame);
     case WIRE_GET_MSG_QUEUE_HANDLE: return get_queue_handle(frame);
     case WIRE_SET_QUEUE_MASK: return queue_status(frame, true);

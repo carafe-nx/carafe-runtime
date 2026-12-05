@@ -168,6 +168,7 @@ void windowing_queue_refresh(WindowingThread *thread, uint32_t fresh_bits)
     uint32_t bits = queue_bits(thread);
     thread->changed_bits = (thread->changed_bits | ~thread->wake_bits | fresh_bits) & bits;
     thread->wake_bits = bits;
+    windowing_update_shared_queue(thread);
     bool signaled = queue_signaled(thread);
     if (was_signaled != signaled) {
         set_waitable(thread, signaled);
@@ -178,6 +179,7 @@ static void acknowledge_changes(WindowingThread *thread, uint32_t mask)
 {
     bool was_signaled = queue_signaled(thread);
     thread->changed_bits &= ~mask;
+    windowing_update_shared_queue(thread);
     if (was_signaled && !queue_signaled(thread)) {
         set_waitable(thread, false);
     }
@@ -310,6 +312,8 @@ void windowing_thread_destroy(WindowingThread *thread)
     discard_outgoing_sends(thread);
     windowing_clipboard_drop_thread(thread);
     windowing_hooks_drop_thread(thread);
+    windowing_release_session_object(thread->guest->state, &thread->queue_locator);
+    windowing_release_session_object(thread->guest->state, &thread->input_locator);
     set_waitable(thread, true);
     server_object_release(thread->waitable);
     free(thread);
@@ -716,6 +720,7 @@ RuntimeStatus windowing_set_queue_mask(RuntimeContext *context, GuestProcess *pr
         bool was_signaled = queue_signaled(thread);
         thread->wake_mask = wake_mask;
         thread->changed_mask = changed_mask;
+        windowing_update_shared_queue(thread);
         if (was_signaled != queue_signaled(thread)) {
             set_waitable(thread, !was_signaled);
         }

@@ -342,6 +342,7 @@ static RuntimeStatus enqueue_key(WindowingWindow *window, const WindowingKeyInpu
     RuntimeStatus status = windowing_queue_input(window, &message, 1);
     if (status == RUNTIME_STATUS_OK) {
         update_key(state, key, message_key);
+        windowing_update_shared_input(window->thread);
     }
     return status;
 }
@@ -414,6 +415,7 @@ static RuntimeStatus enqueue_mouse(WindowingWindow *window, const WindowingMouse
         input->mouse_x = mouse->x;
         input->mouse_y = mouse->y;
         input->mouse_buttons = mouse->buttons;
+        windowing_update_shared_input(window->thread);
     }
     return status;
 }

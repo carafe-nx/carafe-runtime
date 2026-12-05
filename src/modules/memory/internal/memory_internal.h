@@ -112,6 +112,7 @@ bool memory_switch_same_descriptor(int first, int second);
 RuntimeStatus memory_mapping_retain_locked(MemoryMappedSection *mapping);
 void memory_mapping_release_locked(MemoryMappedSection *mapping);
 RuntimeStatus memory_switch_section_create(int descriptor, uint64_t size, MemorySwitchSection **out_section);
+RuntimeStatus memory_switch_section_server_view(RuntimeMemoryState *, MemorySwitchSection *, void **);
 void memory_switch_section_destroy(RuntimeMemoryState *state, MemorySwitchSection *section);
 size_t memory_switch_section_slice(const MemorySwitchSection *section, uint64_t offset, size_t size);
 RuntimeStatus memory_switch_shared_attach(MemoryAllocationRegion *region, MemorySwitchSection *section,

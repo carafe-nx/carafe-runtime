@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "runtime.h"
+#include "memory.h"
 #include "synchronization.h"
 #include "windowing.h"
 
@@ -25,6 +26,9 @@ typedef struct WindowingSend WindowingSend;
 typedef struct WindowingTimerEntry WindowingTimerEntry;
 typedef struct WindowingClipboardFormat WindowingClipboardFormat;
 typedef struct WindowingHookEntry WindowingHookEntry;
+typedef struct WindowingSession WindowingSession;
+typedef struct WindowingClass WindowingClass;
+typedef struct WindowingProperty WindowingProperty;
 
 typedef enum WindowingObjectType {
     WINDOWING_OBJECT_STATION = 1,
@@ -76,6 +80,7 @@ struct WindowingState {
     SynchronizationDomain *synchronization;
     WindowingGuest *guests;
     WindowingPublication *publications;
+    WindowingSession *session;
     uint64_t clock_ms, next_publication, next_send;
     WindowingInputObserver input_observer;
     WindowingSwitchPad raw_pad;
@@ -108,6 +113,8 @@ struct WindowingGuest {
     WindowingThread *threads;
     WindowingWindow *windows;
     WindowingHookEntry *hooks;
+    WindowingClass *classes;
+    uint32_t next_class_atom;
 };
 
 struct WindowingStation {
@@ -115,6 +122,7 @@ struct WindowingStation {
     WindowingStation *next;
     WindowingDesktop *desktops, *default_desktop;
     size_t references;
+    uint32_t flags;
     WindowingThread *clipboard_opener;
     WindowingWindow *clipboard_window, *clipboard_owner;
     WindowingClipboardFormat *formats;
@@ -129,6 +137,8 @@ struct WindowingDesktop {
     WindowingWindow *roots;
     WindowingInputState input;
     WindowingDesktopLocator locator;
+    uint32_t flags;
+    bool owns_locator;
     char name[];
 };
 
@@ -138,6 +148,7 @@ struct WindowingThread {
     WindowingDesktop *desktop;
     uint32_t thread_id, pending_count, window_count, hook_count;
     uint32_t wake_mask, changed_mask, wake_bits, changed_bits;
+    WindowingDesktopLocator queue_locator, input_locator;
     bool quit_pending;
     uint32_t quit_code;
     ServerObject *waitable;
@@ -160,6 +171,15 @@ struct WindowingWindow {
     WindowingThread *thread;
     WindowingRectangle bounds;
     WindowingPaint paint;
+    WindowingDesktopLocator locator;
+    WindowingClass *window_class;
+    WindowingProperty *properties;
+    uint16_t *title;
+    size_t title_units;
+    WindowingRectangle *region;
+    size_t region_count;
+    uint32_t user_handle, style, extended_style, user_owner;
+    uint32_t system_window;
     WindowingPublication publications[WINDOWING_SURFACE_VULKAN];
     bool visible;
 };
@@ -183,6 +203,14 @@ void windowing_close_handle(WindowingObject *);
 RuntimeStatus windowing_thread_get(WindowingGuest *, uint32_t, WindowingThread **);
 WindowingThread *windowing_thread_find(WindowingGuest *, uint32_t);
 void windowing_thread_destroy(WindowingThread *);
+void windowing_update_shared_queue(WindowingThread *);
+void windowing_update_shared_input(WindowingThread *);
+void windowing_release_session_object(WindowingState *, WindowingDesktopLocator *);
+void windowing_destroy_session(WindowingState *);
+void windowing_drop_class(WindowingGuest *);
+void windowing_drop_user_handles(WindowingGuest *);
+void windowing_drop_user_window(WindowingWindow *);
+RuntimeStatus windowing_create_window_locked(WindowingGuest *, const WindowingCreateWindow *, WindowingWindow **);
 void windowing_queue_refresh(WindowingThread *, uint32_t fresh_bits);
 void windowing_queue_drop_window(WindowingWindow *);
 RuntimeStatus windowing_queue_input(WindowingWindow *, const WindowingMessage *, size_t);

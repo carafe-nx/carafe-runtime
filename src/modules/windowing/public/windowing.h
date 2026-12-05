@@ -55,6 +55,105 @@ typedef struct WindowingRectangle {
     int32_t left, top, right, bottom;
 } WindowingRectangle;
 
+enum { WINDOWING_CLASS_NAME_LIMIT = 255 };
+
+typedef struct WindowingClassInfo {
+    uint32_t atom, style, class_extra, window_extra;
+    uint32_t cursor, background, icon, small_icon;
+    uint64_t instance, procedure, menu_name;
+} WindowingClassInfo;
+
+typedef struct WindowingClassRegistration {
+    WindowingClassInfo info;
+    uint64_t client_pointer;
+    const uint16_t *name;
+    size_t name_units;
+    uint32_t atom, function_id, name_offset;
+    bool ansi;
+} WindowingClassRegistration;
+
+typedef struct WindowingClassResources {
+    uint64_t client_pointer, menu_name;
+    uint32_t background;
+} WindowingClassResources;
+
+typedef struct WindowingRatio {
+    uint16_t numerator, denominator;
+} WindowingRatio;
+
+typedef struct WindowingUserWindowRequest {
+    uint32_t thread_id, parent, owner, atom, dpi_context, style, extended_style;
+    uint64_t class_instance, instance;
+    const uint16_t *class_name;
+    size_t class_name_units;
+    WindowingRatio dpi, raw_dpi;
+    bool ansi;
+} WindowingUserWindowRequest;
+
+typedef struct WindowingUserWindowResult {
+    uint32_t handle, parent, owner;
+    uint64_t class_pointer;
+} WindowingUserWindowResult;
+
+typedef struct WindowingUserValue {
+    int32_t offset;
+    uint32_t size;
+    uint64_t value;
+    bool set, ansi, internal;
+} WindowingUserValue;
+
+typedef struct WindowingUserObjectInfo {
+    uint32_t flags;
+    bool desktop;
+} WindowingUserObjectInfo;
+
+typedef enum WindowingPropertyOperation {
+    WINDOWING_GET_PROPERTY,
+    WINDOWING_SET_PROPERTY,
+    WINDOWING_REMOVE_PROPERTY
+} WindowingPropertyOperation;
+
+/* Initializes the session backing for named section clients on demand. */
+RuntimeStatus windowing_ensure_session(RuntimeContext *);
+bool windowing_is_session_name(const uint16_t *name, size_t units, bool case_insensitive);
+RuntimeStatus windowing_ensure_desktop_locator(RuntimeContext *, GuestProcess *, WindowingHandle,
+                                               WindowingDesktopLocator *);
+RuntimeStatus windowing_queue_locator(RuntimeContext *, GuestProcess *, uint32_t, WindowingDesktopLocator *);
+RuntimeStatus windowing_input_locator(RuntimeContext *, GuestProcess *, uint32_t, WindowingDesktopLocator *);
+RuntimeStatus windowing_user_object_info(RuntimeContext *, GuestProcess *, WindowingHandle, bool desktop,
+                                         bool set, uint32_t flags, WindowingUserObjectInfo *);
+RuntimeStatus windowing_register_class(RuntimeContext *, GuestProcess *, const WindowingClassRegistration *,
+                                       uint32_t *out_atom, WindowingDesktopLocator *);
+RuntimeStatus windowing_unregister_class(RuntimeContext *, GuestProcess *, const WindowingClassRegistration *,
+                                         WindowingClassResources *);
+RuntimeStatus windowing_create_user_window(RuntimeContext *, GuestProcess *, const WindowingUserWindowRequest *,
+                                           WindowingUserWindowResult *);
+RuntimeStatus windowing_get_desktop_windows(RuntimeContext *, GuestProcess *, uint32_t thread_id,
+                                            uint32_t *out_top, uint32_t *out_message);
+RuntimeStatus windowing_user_lookup(RuntimeContext *, GuestProcess *, uint32_t handle, WindowingHandle *);
+RuntimeStatus windowing_user_export(RuntimeContext *, GuestProcess *, WindowingHandle, uint32_t *out_handle);
+RuntimeStatus windowing_user_window_value(RuntimeContext *, GuestProcess *, uint32_t handle,
+                                          const WindowingUserValue *, uint64_t *old_value, bool *old_ansi);
+RuntimeStatus windowing_user_class_value(RuntimeContext *, GuestProcess *, uint32_t handle,
+                                         const WindowingUserValue *, uint64_t *old_value);
+RuntimeStatus windowing_user_window_styles(RuntimeContext *, GuestProcess *, WindowingHandle,
+                                           bool set, uint32_t *style, uint32_t *extended_style);
+RuntimeStatus windowing_user_window_property(RuntimeContext *, GuestProcess *, uint32_t handle,
+                                             WindowingPropertyOperation, uint32_t atom, const uint16_t *name,
+                                             size_t name_units, uint64_t value, uint64_t *out_value);
+RuntimeStatus windowing_allocate_user_handle(RuntimeContext *, GuestProcess *, uint32_t thread_id, uint16_t type,
+                                             uint32_t *out_handle);
+RuntimeStatus windowing_free_user_handle(RuntimeContext *, GuestProcess *, uint32_t handle, uint16_t type);
+RuntimeStatus windowing_user_set_window_text(RuntimeContext *, GuestProcess *, uint32_t handle,
+                                             const uint16_t *text, size_t units);
+RuntimeStatus windowing_user_get_window_text(RuntimeContext *, GuestProcess *, uint32_t handle,
+                                             void *text, size_t capacity, size_t *written, size_t *total);
+RuntimeStatus windowing_user_set_window_region(RuntimeContext *, GuestProcess *, uint32_t handle,
+                                               const WindowingRectangle *rectangles, size_t count);
+RuntimeStatus windowing_user_get_window_region(RuntimeContext *, GuestProcess *, uint32_t handle, bool surface,
+                                               WindowingRectangle *visible, void *rectangles, size_t capacity,
+                                               size_t *total);
+
 typedef struct WindowingCreateWindow {
     uint32_t thread_id;
     WindowingHandle parent;
@@ -83,7 +182,8 @@ enum WindowingPaintFlags {
     WINDOWING_PAINT_ERASE = 1u << 0,
     WINDOWING_PAINT_FRAME = 1u << 1,
     WINDOWING_PAINT_INTERNAL = 1u << 2,
-    WINDOWING_PAINT_CHILDREN = 1u << 3
+    WINDOWING_PAINT_CHILDREN = 1u << 3,
+    WINDOWING_PAINT_BOUNDS = 1u << 4
 };
 
 typedef struct WindowingInvalidation {
@@ -103,6 +203,12 @@ typedef struct WindowingPaint {
  * Taking the update validates it. Removing WM_PAINT alone does not validate it. */
 RuntimeStatus windowing_invalidate(RuntimeContext *, GuestProcess *, const WindowingInvalidation *);
 RuntimeStatus windowing_take_paint(RuntimeContext *, GuestProcess *, WindowingHandle, WindowingPaint *);
+RuntimeStatus windowing_query_paint(RuntimeContext *, GuestProcess *, WindowingHandle, WindowingHandle after,
+                                    uint32_t requested, bool children, bool consume, bool can_return_bounds,
+                                    WindowingHandle *out_window, WindowingPaint *out_paint);
+RuntimeStatus windowing_redraw_client(RuntimeContext *, GuestProcess *, WindowingHandle, uint32_t paint_flags,
+                                      bool invalidate, bool validate, bool clear_internal, bool clear_erase,
+                                      bool clear_frame, const WindowingRectangle *rectangles, size_t count);
 
 enum WindowingQueueBits {
     WINDOWING_QUEUE_KEY = 0x0001,

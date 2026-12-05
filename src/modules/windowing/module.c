@@ -133,6 +133,7 @@ static void shutdown_windowing(RuntimeContext *context)
         state->guests = guest->next;
         windowing_destroy_guest(guest);
     }
+    windowing_destroy_session(state);
     handle_table_destroy(state->handles);
     windowing_unlock_state(state);
     if (pthread_mutex_destroy(&state->lock) != 0) {
@@ -141,7 +142,7 @@ static void shutdown_windowing(RuntimeContext *context)
     free(state);
 }
 
-static const char *const dependencies[] = { "graphics", "synchronization", "processes", NULL };
+static const char *const dependencies[] = { "graphics", "synchronization", "processes", "memory", NULL };
 
 const RuntimeModule windowing_module = {
     .name = "windowing",

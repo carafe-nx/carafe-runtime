@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1873,26 +1874,52 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     uint32_t desktop[2];
     expect_raw(connection, PROTOCOL_CREATE_DESKTOP, create_scope, 3, &name, 1, desktop, 2, NULL, 0, NT_SUCCESS, 0);
     uint32_t desktop_result[4];
-    expect_raw(connection, PROTOCOL_SET_DESKTOP, desktop, 1, NULL, 0, desktop_result, 4, NULL, 0, NT_INVALID_HANDLE, 0);
-    WindowingHandle native_desktop;
-    OK(windowing_desktop(runtime, guest.process, 0, "WireDesktop", false, &native_desktop));
-    const WineBridgeDesktopLocator mapped = {.id = 41, .offset = sizeof(uint64_t)};
-    OK(wine_bridge_publish_desktop_locator(connection, native_desktop, mapped));
     CHECK(wine_bridge_current_process() == parent->process);
     OK(wine_bridge_bind_current_connection(connection));
     CHECK(wine_bridge_current_process() == guest.process);
     expect_raw(connection, PROTOCOL_SET_DESKTOP, desktop, 1, NULL, 0, desktop_result, 4, NULL, 0, NT_SUCCESS, 0);
     uint64_t locator[2];
     memcpy(locator, desktop_result, sizeof(locator));
-    CHECK(locator[0] == mapped.id && locator[1] == mapped.offset);
+    CHECK(locator[0] && locator[1]);
     const uint32_t thread[] = {guest.thread.id};
     uint32_t get_desktop[6];
     RAW(connection, PROTOCOL_GET_DESKTOP, thread, get_desktop);
     CHECK(!memcmp(desktop_result, get_desktop, sizeof(desktop_result)) && get_desktop[4] == desktop[0]);
 
     uint32_t create_window[13] = {0};
+    WindowingClassInfo class_info = {.instance = 17, .procedure = UINT64_C(0x1234567887654321)};
+    const uint32_t create_class[] = {41, 0, 0, 88, 0, 0, 0};
+    WineBridgeBytes class_data = {&class_info, sizeof(class_info)};
+    uint32_t class_reply[6];
+    expect_raw(connection, 204, create_class, 7, &class_data, 1, class_reply, 6, NULL, 0, NT_SUCCESS, 0);
+    CHECK(class_reply[0] && class_reply[2] && class_reply[4] == 41);
+    create_window[2] = class_reply[4];
+    create_window[3] = 17;
     uint32_t window[6];
     RAW(connection, PROTOCOL_CREATE_WINDOW, create_window, window);
+    CHECK(window[4] == 88);
+    static const uint16_t section_name[] = u"\\KernelObjects\\__wine_session";
+    MemoryMappedSection *session;
+    OK(memory_mapping_open(runtime, (MemoryMappingName){section_name, sizeof(section_name) / 2 - 1}, false, &session));
+    MemoryMappingInfo section = memory_mapping_info(session);
+    const unsigned char *session_bytes = mmap(NULL, section.size, PROT_READ, MAP_SHARED, section.descriptor, 0);
+    CHECK(session_bytes != MAP_FAILED);
+    enum {
+        FIRST_USER_HANDLE = 0x20, USER_ENTRY_SIZE = 32, USER_ENTRY_ID_OFFSET = 16,
+        USER_ENTRY_IDENTITY_OFFSET = 24, SHARED_PAYLOAD_OFFSET = 16, SHARED_PROCEDURE_OFFSET = 72
+    };
+    size_t entry = ((window[0] & UINT16_MAX) - FIRST_USER_HANDLE) / 2 * USER_ENTRY_SIZE;
+    uint64_t window_offset, window_id, procedure, identity;
+    memcpy(&window_offset, session_bytes + entry, sizeof(window_offset));
+    memcpy(&window_id, session_bytes + entry + USER_ENTRY_ID_OFFSET, sizeof(window_id));
+    memcpy(&identity, session_bytes + entry + USER_ENTRY_IDENTITY_OFFSET, sizeof(identity));
+    CHECK(identity == ((window[0] & ~UINT32_C(0xffff)) | 1));
+    CHECK(window_offset < section.size && window_id);
+    memcpy(&procedure, session_bytes + window_offset + SHARED_PAYLOAD_OFFSET + SHARED_PROCEDURE_OFFSET,
+           sizeof(procedure));
+    CHECK(procedure == class_info.procedure);
+    WindowingHandle child_scope;
+    CHECK(windowing_user_lookup(runtime, parent->process, window[0], &child_scope) == RUNTIME_STATUS_NOT_FOUND);
     create_window[0] = window[0];
     uint32_t child[6];
     RAW(connection, PROTOCOL_CREATE_WINDOW, create_window, child);
@@ -1925,6 +1952,10 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     RAW(connection, PROTOCOL_CLOSE_CLIPBOARD, empty, clipboard);
     expect_raw(connection, PROTOCOL_DESTROY_WINDOW, child, 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
     expect_raw(connection, PROTOCOL_DESTROY_WINDOW, window, 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    memcpy(&identity, session_bytes + entry + USER_ENTRY_IDENTITY_OFFSET, sizeof(identity));
+    CHECK(identity == (window[0] & ~UINT32_C(0xffff)));
+    CHECK(!munmap((void *)session_bytes, section.size));
+    memory_mapping_release(session);
 
     int descriptor = open("/dev/null", O_RDONLY);
     CHECK(descriptor >= 0);

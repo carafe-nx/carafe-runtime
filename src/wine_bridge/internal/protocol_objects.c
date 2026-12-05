@@ -79,7 +79,7 @@ static WineBridgeNtStatus close_wire_handle(WireFrame *frame, uint32_t cookie)
 {
     WireHandle handle;
     RuntimeStatus status = wire_lookup(frame, cookie, WIRE_HANDLE_ANY, &handle);
-    if (status != RUNTIME_STATUS_OK || handle.kind == WIRE_HANDLE_WINDOW)
+    if (status != RUNTIME_STATUS_OK)
         return WINE_BRIDGE_STATUS_INVALID_HANDLE;
     status = wire_remove(frame, cookie, handle.kind, &handle);
     if (status != RUNTIME_STATUS_OK)
