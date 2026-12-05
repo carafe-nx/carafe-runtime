@@ -59,6 +59,13 @@ FileSystemStatus file_system_set_roots(RuntimeContext *runtime, const char *driv
             free(state->drive_z);
             state->drive_c = new_c;
             state->drive_z = new_z;
+        memset(state->drive_c_read_layers, 0, sizeof(state->drive_c_read_layers));
+#ifdef __SWITCH__
+        if (!strcmp(new_c, FILE_SYSTEM_SWITCH_DRIVE_C)) {
+            state->drive_c_read_layers[0] = FILE_SYSTEM_SWITCH_SD_DRIVE_C;
+            state->drive_c_read_layers[1] = FILE_SYSTEM_SWITCH_ROMFS_DRIVE_C;
+        }
+#endif
             file_system_invalidate_stats(state);
         }
     }
@@ -164,6 +171,8 @@ RuntimeStatus file_system_start(RuntimeContext *runtime)
     state->drive_z = copy_root(default_z);
 #ifdef __SWITCH__
     state->resource_root = FILE_SYSTEM_SWITCH_RESOURCE_ROOT;
+    state->drive_c_read_layers[0] = FILE_SYSTEM_SWITCH_SD_DRIVE_C;
+    state->drive_c_read_layers[1] = FILE_SYSTEM_SWITCH_ROMFS_DRIVE_C;
 #endif
     if (!state->drive_c || !state->drive_z || pthread_mutex_lock(&state_mutex)) {
         RuntimeStatus status = state->drive_c && state->drive_z

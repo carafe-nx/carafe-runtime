@@ -1,0 +1,31 @@
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -3073,3 +3073,7 @@ static char *horizon_dir_entry_unix_name( const char *dir, const WCHAR *name, unsi
++#ifdef CARAFE_WINE_RUNTIME
++extern char *horizon_resolve_directory_entry( const char *path );
++#endif
++
+ /* The in-process Horizon server returns one matching name per call. Fill the
+  * entry as the unix directory path does, from the file's attributes, and skip
+  * names that disappear before they can be examined. */
+@@ -3130,6 +3134,19 @@ static NTSTATUS horizon_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io
+         data.names = &names;
+         data.size = data.count = 1;
+         status = get_dir_data_entry( &data, buffer, io, length, info_class, &last_info );
++#ifdef CARAFE_WINE_RUNTIME
++        if (!status && !last_info)
++        {
++            char *visible_path = horizon_resolve_directory_entry( unix_name );
++
++            if (visible_path)
++            {
++                names.unix_name = visible_path;
++                status = get_dir_data_entry( &data, buffer, io, length, info_class, &last_info );
++                free( visible_path );
++            }
++        }
++#endif
+         free( unix_name );
+         free( long_name );
+         if (status && status != STATUS_BUFFER_OVERFLOW) break;

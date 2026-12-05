@@ -231,16 +231,25 @@ FileSystemStatus file_system_prepare_save_parent(FileSystemState *state, GuestPr
     return FILE_SYSTEM_SUCCESS;
 }
 
-static FileSystemStatus resolve_switch_drive_c(FileSystemState *state, const char *path, char *relative,
-                                               char *output, size_t capacity)
+#endif
+
+static const char *drive_c_layer(const FileSystemState *state, size_t layer)
 {
-    const char *roots[] = {state->drive_c, FILE_SYSTEM_SWITCH_SD_DRIVE_C, FILE_SYSTEM_SWITCH_ROMFS_DRIVE_C};
+    return layer ? state->drive_c_read_layers[layer - 1] : state->drive_c;
+}
+
+static FileSystemStatus resolve_layered_drive_c(FileSystemState *state, const char *path, char *relative,
+                                                char *output, size_t capacity)
+{
     FileSystemStatus missing = FILE_SYSTEM_PATH_NOT_FOUND;
-    for (size_t index = 0; index < sizeof(roots) / sizeof(*roots); ++index) {
+    for (size_t index = 0; index <= FILE_SYSTEM_DRIVE_C_READ_LAYER_COUNT; ++index) {
+        const char *root = drive_c_layer(state, index);
+        if (!root)
+            continue;
         FileSystemStatus status = normalize_relative(path, relative, FILE_SYSTEM_PATH_CAPACITY);
         if (status != FILE_SYSTEM_SUCCESS)
             return status;
-        status = resolve_components(state, roots[index], relative, output, capacity);
+        status = resolve_components(state, root, relative, output, capacity);
         if (status != FILE_SYSTEM_SUCCESS && status != FILE_SYSTEM_PATH_NOT_FOUND &&
             status != FILE_SYSTEM_NAME_NOT_FOUND)
             return status;
@@ -257,7 +266,6 @@ static FileSystemStatus resolve_switch_drive_c(FileSystemState *state, const cha
     }
     return missing;
 }
-#endif
 
 FileSystemStatus file_system_resolve_path(FileSystemState *state, GuestProcess *process, const char *path,
                                           bool modifying, char *out_path, size_t capacity)
@@ -303,9 +311,9 @@ FileSystemStatus file_system_resolve_path(FileSystemState *state, GuestProcess *
 #ifdef __SWITCH__
     if (drive == 'Z' && modifying && !strcmp(state->drive_z, "sdmc:/"))
         return FILE_SYSTEM_ACCESS_DENIED;
-    if (drive == 'C' && !modifying && !strcmp(state->drive_c, FILE_SYSTEM_SWITCH_DRIVE_C))
-        return resolve_switch_drive_c(state, path + 2, relative, out_path, capacity);
 #endif
+    if (drive == 'C' && !modifying && state->drive_c_read_layers[0])
+        return resolve_layered_drive_c(state, path + 2, relative, out_path, capacity);
     return resolve_components(state, drive == 'C' ? state->drive_c : state->drive_z, relative, out_path, capacity);
 }
 
@@ -331,6 +339,40 @@ static bool root_suffix(const char *path, const char *root, const char **out_suf
     return true;
 }
 
+FileSystemStatus file_system_lower_directory(FileSystemState *state, const char *path, char *output, size_t capacity)
+{
+    if (!state->drive_c_read_layers[0] || state->overlay.resolve)
+        return FILE_SYSTEM_NO_MORE_FILES;
+    const char *relative_path = NULL;
+    for (size_t layer = 0; layer <= FILE_SYSTEM_DRIVE_C_READ_LAYER_COUNT; ++layer) {
+        const char *root = drive_c_layer(state, layer);
+        if (!root)
+            continue;
+        if (!relative_path) {
+            if (!root_suffix(path, root, &relative_path))
+                relative_path = NULL;
+            continue;
+        }
+        char relative[FILE_SYSTEM_PATH_CAPACITY];
+        FileSystemStatus status = normalize_relative(relative_path, relative, sizeof(relative));
+        if (status != FILE_SYSTEM_SUCCESS)
+            return status;
+        status = resolve_components(state, root, relative, output, capacity);
+        if (status == FILE_SYSTEM_NAME_NOT_FOUND || status == FILE_SYSTEM_PATH_NOT_FOUND)
+            continue;
+        if (status != FILE_SYSTEM_SUCCESS)
+            return status;
+        struct stat info;
+        if (file_system_cached_stat(state, output, &info)) {
+            if (errno == ENOENT)
+                continue;
+            return file_system_status_from_errno(errno);
+        }
+        return S_ISDIR(info.st_mode) ? FILE_SYSTEM_SUCCESS : FILE_SYSTEM_NO_MORE_FILES;
+    }
+    return FILE_SYSTEM_NO_MORE_FILES;
+}
+
 FileSystemStatus file_system_reverse_path(FileSystemState *state, const char *path, char *output, size_t capacity)
 {
     const char *resource;
@@ -351,11 +393,9 @@ FileSystemStatus file_system_reverse_path(FileSystemState *state, const char *pa
     const char *relative_c;
     const char *relative_z;
     bool on_c = root_suffix(path, state->drive_c, &relative_c);
-#ifdef __SWITCH__
-    if (!on_c && !strcmp(state->drive_c, FILE_SYSTEM_SWITCH_DRIVE_C))
-        on_c = root_suffix(path, FILE_SYSTEM_SWITCH_SD_DRIVE_C, &relative_c) ||
-               root_suffix(path, FILE_SYSTEM_SWITCH_ROMFS_DRIVE_C, &relative_c);
-#endif
+    for (size_t layer = 0; !on_c && layer < FILE_SYSTEM_DRIVE_C_READ_LAYER_COUNT; ++layer)
+        if (state->drive_c_read_layers[layer])
+            on_c = root_suffix(path, state->drive_c_read_layers[layer], &relative_c);
     bool on_z = root_suffix(path, state->drive_z, &relative_z);
     if (!on_c && !on_z)
         return FILE_SYSTEM_PATH_NOT_FOUND;

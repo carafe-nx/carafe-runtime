@@ -263,6 +263,9 @@ static FileSystemStatus open_disk(FileSystemState *state, FileSystemOpenFile *fi
 #endif
     if (status != FILE_SYSTEM_SUCCESS)
         return status;
+    const char *windows_path = file_system_nt_namespace(request->path);
+    file->layered_directory = state->drive_c_read_layers[0] && !state->overlay.resolve &&
+        file_system_uppercase((unsigned char)windows_path[0]) == 'C' && windows_path[1] == ':';
     file->path = strdup(path);
     if (!file->path)
         return FILE_SYSTEM_NO_MEMORY;
@@ -287,7 +290,7 @@ static FileSystemStatus open_disk(FileSystemState *state, FileSystemOpenFile *fi
 
 static FileSystemStatus destroy_file(FileSystemOpenFile *file)
 {
-    FileSystemStatus status = FILE_SYSTEM_SUCCESS;
+    FileSystemStatus status = file_system_close_lower_directory(file);
     if (file->route)
         file->route->operations.close(file->route->context, file->device);
     if (file->directory && closedir(file->directory))
