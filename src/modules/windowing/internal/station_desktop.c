@@ -84,6 +84,7 @@ static RuntimeStatus create_desktop(WindowingGuest *guest, WindowingStation *sta
     }
     memcpy(desktop->name, name, size);
     desktop->station = station;
+    desktop->cursor_clip = (WindowingRectangle){0, 0, WINDOWING_TOUCH_WIDTH, WINDOWING_TOUCH_HEIGHT};
     desktop->next = station->desktops;
     station->desktops = desktop;
     *out_desktop = desktop;

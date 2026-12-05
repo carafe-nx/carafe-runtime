@@ -649,6 +649,16 @@ static void test_display_input(RuntimeContext *context)
     CHECK(pointer.x == 25 && pointer.y == 500 && pointer.moved && pointer.buttons == WINDOWING_POINTER_LEFT);
     OK(windowing_take_display_input(context, &input));
     CHECK(input.placed && input.x == 25 && input.y == 500);
+    sample.touching = false;
+    sample.now_ns += POLL_NS;
+    OK(windowing_submit_display_sample(context, &sample));
+    OK(windowing_take_display_input(context, &input));
+    CHECK(input.released == WINDOWING_POINTER_LEFT);
+    sample.touching = true;
+    sample.now_ns += POLL_NS;
+    OK(windowing_submit_display_sample(context, &sample));
+    OK(windowing_take_display_input(context, &input));
+    CHECK(input.placed && !input.moved && input.pressed == WINDOWING_POINTER_LEFT);
 }
 
 static void test_floating_keyboard(RuntimeContext *context)

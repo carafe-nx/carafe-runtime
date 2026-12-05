@@ -12,6 +12,7 @@ enum {
     USER_ALIGNMENT = 8,
     USER_HOOK_COUNT = 17,
     USER_CLASS_GLOBAL = 0x4000,
+    USER_STYLE_LAYOUT_RTL = 0x00400000,
     USER_FIRST_STRING_ATOM = 0xc000,
     USER_LAST_STRING_ATOM = 0xffff,
     USER_DESKTOP_ATOM = 0x8001,
@@ -246,6 +247,8 @@ static void copy_input_windows(SharedInput *shared, const WindowingThread *threa
     shared->move_size = thread->capture_move_size ? shared->capture : 0;
     shared->caret = thread->caret.window;
     shared->caret_bounds = thread->caret.bounds;
+    shared->cursor = thread->cursor_handle;
+    shared->cursor_count = thread->cursor_count;
 }
 
 void windowing_update_shared_input(WindowingThread *thread)
@@ -258,7 +261,8 @@ void windowing_update_shared_input(WindowingThread *thread)
         begin_update(object);
         shared->cursor_x = desktop->input.mouse_x;
         shared->cursor_y = desktop->input.mouse_y;
-        shared->cursor_changed = (uint32_t)thread->guest->state->clock_ms;
+        shared->cursor_changed = desktop->cursor_changed;
+        shared->cursor_clip = desktop->cursor_clip;
         write_key_state(shared->keys, &desktop->input);
         ++shared->key_serial;
         end_update(object);
@@ -350,9 +354,10 @@ RuntimeStatus windowing_ensure_desktop_locator(RuntimeContext *context, GuestPro
         if (status == RUNTIME_STATUS_OK) {
             SharedDesktop *shared = (SharedDesktop *)object->data;
             shared->flags = desktop->flags;
-            shared->cursor_clip = (WindowingRectangle){0, 0, WINDOWING_TOUCH_WIDTH, WINDOWING_TOUCH_HEIGHT};
+            shared->cursor_clip = desktop->cursor_clip;
             shared->cursor_x = desktop->input.mouse_x;
             shared->cursor_y = desktop->input.mouse_y;
+            shared->cursor_changed = desktop->cursor_changed;
             write_key_state(shared->keys, &desktop->input);
             shared->monitor_serial = desktop->station->monitor_revision;
             end_update(object);
@@ -779,7 +784,7 @@ static uint32_t handle_index(uint32_t handle)
     return ((handle & UINT16_MAX) - USER_FIRST_HANDLE) / 2;
 }
 
-static WindowingWindow *lookup_user_window(WindowingGuest *guest, uint32_t handle)
+WindowingWindow *lookup_user_window(WindowingGuest *guest, uint32_t handle)
 {
     WindowingSession *session = guest->state->session;
     uint32_t index = handle_index(handle);
@@ -1126,6 +1131,168 @@ RuntimeStatus windowing_list_user_windows(RuntimeContext *context, GuestProcess 
 static int32_t caret_coordinate(int64_t value)
 {
     return value > INT32_MAX ? INT32_MAX : value < INT32_MIN ? INT32_MIN : (int32_t)value;
+}
+
+RuntimeStatus windowing_set_user_parent(RuntimeContext *context, GuestProcess *process, uint32_t handle,
+                                       uint32_t parent_handle, uint32_t *old_parent, uint32_t *full_parent)
+{
+    if (!old_parent || !full_parent)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingWindow *window = lookup_user_window(guest, handle);
+    WindowingWindow *parent = lookup_user_window(guest, parent_handle);
+    if (!window || (parent_handle && !parent)) {
+        status = RUNTIME_STATUS_NOT_FOUND;
+    } else {
+        uint32_t original = window_user_handle(window->parent);
+        status = windowing_reparent_locked(window, parent);
+        if (status == RUNTIME_STATUS_OK) {
+            *old_parent = original;
+            *full_parent = window_user_handle(parent);
+        }
+    }
+    windowing_unlock_state(guest->state);
+    return status;
+}
+
+RuntimeStatus windowing_user_parents(RuntimeContext *context, GuestProcess *process, uint32_t handle,
+                                     void *handles, size_t capacity, size_t *count)
+{
+    if (!count || (capacity && !handles))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *count = 0;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status == RUNTIME_STATUS_OK) {
+        WindowingWindow *window = lookup_user_window(guest, handle);
+        for (WindowingWindow *parent = window ? window->parent : NULL; parent; parent = parent->parent)
+            append_list_window(guest, parent, 0, handles, capacity, count);
+        windowing_unlock_state(guest->state);
+    }
+    return status;
+}
+
+static void append_class_windows(WindowingGuest *guest, WindowingWindow *first, const WindowingClassWindows *request,
+                                 void *handles, size_t capacity, size_t *count)
+{
+    for (WindowingWindow *window = first; window; window = window->sibling)
+        if ((!request->atom && !request->units) ||
+            (window->window_class && class_matches(window->window_class, request->atom, request->name, request->units)))
+            append_list_window(guest, window, 0, handles, capacity, count);
+}
+
+RuntimeStatus windowing_class_windows(RuntimeContext *context, GuestProcess *process, uint32_t thread_id,
+                                     const WindowingClassWindows *request, void *handles, size_t capacity, size_t *count)
+{
+    if (!request || !count || (capacity && !handles) || (request->units && !request->name))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *count = 0;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingThread *thread = windowing_thread_find(guest, thread_id);
+    WindowingDesktop *desktop = thread ? thread->desktop : guest->desktop;
+    WindowingWindow *parent = request->parent ? lookup_user_window(guest, request->parent) :
+                              find_desktop_window(guest, desktop, USER_TOP_WINDOW);
+    WindowingWindow *child = lookup_user_window(guest, request->child);
+    if ((request->parent && !parent) || (request->child && !child)) {
+        status = RUNTIME_STATUS_NOT_FOUND;
+    } else if (!child || child->parent == parent) {
+        WindowingWindow *first = child ? child->sibling : parent ? parent->children : NULL;
+        append_class_windows(guest, first, request, handles, capacity, count);
+        if (!request->parent && !child) {
+            WindowingWindow *message = find_desktop_window(guest, desktop, USER_MESSAGE_WINDOW);
+            if (message)
+                append_class_windows(guest, message->children, request, handles, capacity, count);
+        }
+    }
+    windowing_unlock_state(guest->state);
+    return status;
+}
+
+static int64_t scale_client_origin(int64_t value, WindowingRatio dpi)
+{
+    if (!dpi.numerator)
+        return value;
+    int32_t denominator = WINDOWING_DEFAULT_DPI * dpi.denominator;
+    int64_t scaled = value * dpi.numerator;
+    return (scaled + (scaled < 0 ? -denominator / 2 : denominator / 2)) / denominator;
+}
+
+RuntimeStatus windowing_user_offset(RuntimeContext *context, GuestProcess *process, uint32_t from, uint32_t to,
+                                    WindowingRatio dpi, int32_t *x, int32_t *y, bool *mirror)
+{
+    if (!x || !y || !mirror || (dpi.numerator && !dpi.denominator))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    const WindowingWindow *source = lookup_user_window(guest, from);
+    const WindowingWindow *target = lookup_user_window(guest, to);
+    if ((from && !source) || (to && !target)) {
+        status = RUNTIME_STATUS_NOT_FOUND;
+    } else {
+        bool source_rtl = source && (source->extended_style & USER_STYLE_LAYOUT_RTL);
+        bool target_rtl = target && (target->extended_style & USER_STYLE_LAYOUT_RTL);
+        int64_t horizontal = scale_client_origin(source ? (source_rtl ? source->client_bounds.right :
+            source->client_bounds.left) : 0, dpi) - scale_client_origin(target ? (target_rtl ?
+            target->client_bounds.right : target->client_bounds.left) : 0, dpi);
+        int64_t vertical = scale_client_origin(source ? source->client_bounds.top : 0, dpi) -
+                           scale_client_origin(target ? target->client_bounds.top : 0, dpi);
+        *x = caret_coordinate(source_rtl ? -horizontal : horizontal);
+        *y = caret_coordinate(vertical);
+        *mirror = source_rtl != target_rtl;
+    }
+    windowing_unlock_state(guest->state);
+    return status;
+}
+
+static WindowingRectangle relative_rectangle(WindowingRectangle rectangle, WindowingRectangle origin,
+                                             WindowingRatio dpi, bool mirror)
+{
+    int64_t left = mirror ? (int64_t)origin.right - rectangle.right : (int64_t)rectangle.left - origin.left;
+    int64_t right = mirror ? (int64_t)origin.right - rectangle.left : (int64_t)rectangle.right - origin.left;
+    return (WindowingRectangle){
+        caret_coordinate(scale_client_origin(left, dpi)),
+        caret_coordinate(scale_client_origin((int64_t)rectangle.top - origin.top, dpi)),
+        caret_coordinate(scale_client_origin(right, dpi)),
+        caret_coordinate(scale_client_origin((int64_t)rectangle.bottom - origin.top, dpi))
+    };
+}
+
+RuntimeStatus windowing_user_rectangles(RuntimeContext *context, GuestProcess *process, uint32_t handle,
+                                       WindowingCoordinates coordinates, WindowingRatio dpi,
+                                       WindowingUserRectangles *out)
+{
+    if (!out || coordinates < WINDOWING_COORDINATES_CLIENT || coordinates > WINDOWING_COORDINATES_SCREEN ||
+        (dpi.numerator && !dpi.denominator))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    const WindowingWindow *window = lookup_user_window(guest, handle);
+    if (!window) {
+        status = RUNTIME_STATUS_NOT_FOUND;
+    } else {
+        const WindowingWindow *reference = coordinates == WINDOWING_COORDINATES_PARENT ? window->parent :
+            coordinates == WINDOWING_COORDINATES_SCREEN ? NULL : window;
+        WindowingRectangle origin = !reference ? (WindowingRectangle){0} :
+            coordinates == WINDOWING_COORDINATES_WINDOW ? reference->bounds : reference->client_bounds;
+        bool mirror = reference && (reference->extended_style & USER_STYLE_LAYOUT_RTL);
+        *out = (WindowingUserRectangles){
+            relative_rectangle(window->bounds, origin, dpi, mirror),
+            relative_rectangle(window->client_bounds, origin, dpi, mirror),
+            relative_rectangle(window->visible_bounds, origin, dpi, mirror)
+        };
+    }
+    windowing_unlock_state(guest->state);
+    return status;
 }
 
 static void publish_input_windows(WindowingThread *thread)

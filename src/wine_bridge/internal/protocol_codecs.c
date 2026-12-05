@@ -26,10 +26,25 @@ CHECK_THREAD_WIRE_LAYOUT(get_thread_info, WireGetThreadInfoRequest, WireGetThrea
 CHECK_THREAD_WIRE_LAYOUT(set_thread_info, WireSetThreadInfoRequest, WineBridgeReplyHeader, WIRE_SET_THREAD_INFO);
 CHECK_THREAD_WIRE_LAYOUT(suspend_thread, WireSuspendThreadRequest, WireSuspendThreadReply, WIRE_SUSPEND_THREAD);
 CHECK_THREAD_WIRE_LAYOUT(resume_thread, WireResumeThreadRequest, WireResumeThreadReply, WIRE_RESUME_THREAD);
+CHECK_THREAD_WIRE_LAYOUT(send_hardware_message, WireSendHardwareMessageRequest, WireSendHardwareMessageReply,
+                         WIRE_SEND_HARDWARE_MESSAGE);
+CHECK_THREAD_WIRE_LAYOUT(accept_hardware_message, WireAcceptHardwareMessageRequest, WineBridgeReplyHeader,
+                         WIRE_ACCEPT_HARDWARE_MESSAGE);
+CHECK_THREAD_WIRE_LAYOUT(set_parent, WireSetParentRequest, WireSetParentReply, WIRE_SET_PARENT);
+CHECK_THREAD_WIRE_LAYOUT(get_window_parents, WireGetWindowParentsRequest, WireUserHandleListReply, WIRE_GET_WINDOW_PARENTS);
+CHECK_THREAD_WIRE_LAYOUT(get_class_windows, WireGetClassWindowsRequest, WireUserHandleListReply, WIRE_GET_CLASS_WINDOWS);
+CHECK_THREAD_WIRE_LAYOUT(get_windows_offset, WireGetWindowsOffsetRequest, WireGetWindowsOffsetReply, WIRE_GET_WINDOWS_OFFSET);
+CHECK_THREAD_WIRE_LAYOUT(get_window_rectangles, WireGetWindowRectanglesRequest, WireGetWindowRectanglesReply,
+                         WIRE_GET_WINDOW_RECTANGLES);
+CHECK_THREAD_WIRE_LAYOUT(get_clipboard_info, WireGetClipboardInfoRequest, WireGetClipboardInfoReply, WIRE_GET_CLIPBOARD_INFO);
+CHECK_THREAD_WIRE_LAYOUT(get_directory_entries, WireGetDirectoryEntriesRequest, WireGetDirectoryEntriesReply,
+                         WIRE_GET_DIRECTORY_ENTRIES);
+CHECK_THREAD_WIRE_LAYOUT(set_cursor, WireSetCursorRequest, WireSetCursorReply, WIRE_SET_CURSOR);
 
 #undef CHECK_THREAD_WIRE_LAYOUT
 
 _Static_assert(sizeof(struct context_data) == WIRE_THREAD_CONTEXT_SIZE, "thread context wire size");
+_Static_assert(sizeof(struct hardware_msg_data) == sizeof(WireHardwareMessageData), "hardware message data wire size");
 #endif
 
 enum {
@@ -170,6 +185,7 @@ static const WireLayout wire_layouts[] = {
                                          wine_wire_objects},
     [WIRE_CREATE_DIRECTORY] = {sizeof(WireCreateDirectoryRequest), sizeof(WireDirectoryHandleReply), wine_wire_objects},
     [WIRE_OPEN_DIRECTORY] = {sizeof(WireOpenDirectoryRequest), sizeof(WireDirectoryHandleReply), wine_wire_objects},
+    [WIRE_GET_DIRECTORY_ENTRIES] = {sizeof(WireGetDirectoryEntriesRequest), sizeof(WireGetDirectoryEntriesReply), wine_wire_objects},
     [WIRE_GET_NEXT_THREAD] = {sizeof(WireGetNextThreadRequest), sizeof(WireOpenThreadReply), wine_wire_objects},
     [WIRE_CREATE_TIMER] = {sizeof(WireCreateTimerRequest), sizeof(WireCreateTimerReply), wine_wire_objects},
     [WIRE_OPEN_TIMER] = {sizeof(WireOpenTimerRequest), sizeof(WireOpenTimerReply), wine_wire_objects},
@@ -251,6 +267,14 @@ static const WireLayout wire_layouts[] = {
                                   wine_wire_user},
     [WIRE_GET_WINDOW_TREE] = {sizeof(WireGetWindowTreeRequest), sizeof(WireGetWindowTreeReply), wine_wire_user},
     [WIRE_GET_WINDOW_LIST] = {sizeof(WireGetWindowListRequest), sizeof(WireGetWindowListReply), wine_wire_user},
+    [WIRE_SET_PARENT] = {sizeof(WireSetParentRequest), sizeof(WireSetParentReply), wine_wire_user},
+    [WIRE_GET_WINDOW_PARENTS] = {sizeof(WireGetWindowParentsRequest), sizeof(WireUserHandleListReply), wine_wire_user},
+    [WIRE_GET_CLASS_WINDOWS] = {sizeof(WireGetClassWindowsRequest), sizeof(WireUserHandleListReply), wine_wire_user},
+    [WIRE_GET_WINDOWS_OFFSET] = {sizeof(WireGetWindowsOffsetRequest), sizeof(WireGetWindowsOffsetReply), wine_wire_user},
+    [WIRE_GET_WINDOW_RECTANGLES] = {sizeof(WireGetWindowRectanglesRequest), sizeof(WireGetWindowRectanglesReply), wine_wire_user},
+    [WIRE_SEND_HARDWARE_MESSAGE] = {sizeof(WireSendHardwareMessageRequest), sizeof(WireSendHardwareMessageReply), wine_wire_user},
+    [WIRE_ACCEPT_HARDWARE_MESSAGE] = {sizeof(WireAcceptHardwareMessageRequest), sizeof(WineBridgeReplyHeader), wine_wire_user},
+    [WIRE_SET_CURSOR] = {sizeof(WireSetCursorRequest), sizeof(WireSetCursorReply), wine_wire_user},
     [WIRE_SET_CARET_WINDOW] = {sizeof(WireSetCaretWindowRequest), sizeof(WireCaretReply), wine_wire_user},
     [WIRE_SET_CARET_INFO] = {sizeof(WireSetCaretInfoRequest), sizeof(WireCaretReply), wine_wire_user},
     [WIRE_SET_FOREGROUND_WINDOW] = {sizeof(WireSetForegroundWindowRequest), sizeof(WireSetForegroundWindowReply),
@@ -290,6 +314,7 @@ static const WireLayout wire_layouts[] = {
     [WIRE_EMPTY_CLIPBOARD] = {sizeof(WireEmptyClipboardRequest), sizeof(WireEmptyClipboardReply), wine_wire_user},
     [WIRE_SET_CLIPBOARD_DATA] = {sizeof(WireSetClipboardDataRequest), sizeof(WireSetClipboardDataReply), wine_wire_user},
     [WIRE_GET_CLIPBOARD_DATA] = {sizeof(WireGetClipboardDataRequest), sizeof(WireGetClipboardDataReply), wine_wire_user},
+    [WIRE_GET_CLIPBOARD_INFO] = {sizeof(WireGetClipboardInfoRequest), sizeof(WireGetClipboardInfoReply), wine_wire_user},
     [WIRE_ALLOC_USER_HANDLE] = {sizeof(WireAllocateUserHandleRequest), sizeof(WireAllocateUserHandleReply), wine_wire_user},
     [WIRE_FREE_USER_HANDLE] = {sizeof(WireFreeUserHandleRequest), sizeof(WireFreeUserHandleReply), wine_wire_user},
 };
@@ -727,6 +752,103 @@ static size_t object_parent_units(const uint16_t *path, size_t units)
     while (units > 1 && path[--units] != '\\')
         ;
     return units ? units : 1;
+}
+
+typedef struct WireObjectDirectoryListing {
+    WireFrame *frame;
+    uint32_t skip, remaining;
+    WineBridgeNtStatus status;
+} WireObjectDirectoryListing;
+
+static void append_object_directory_entry(WireObjectDirectoryListing *listing, const uint16_t *name,
+                                          size_t name_units, const uint16_t *type, size_t type_units)
+{
+    if (!listing->remaining || listing->status == WIRE_STATUS_MORE_ENTRIES)
+        return;
+    if (listing->skip) {
+        --listing->skip;
+        return;
+    }
+    WireFrame *frame = listing->frame;
+    WireGetDirectoryEntriesReply *output = &frame->output.get_directory_entries;
+    uint32_t lengths[] = {(uint32_t)(name_units * sizeof(*name)), (uint32_t)(type_units * sizeof(*type))};
+    uint32_t string_bytes = lengths[0] + lengths[1];
+    enum { ENTRY_ALIGNMENT = 4 };
+    size_t entry_size = (sizeof(lengths) + string_bytes + ENTRY_ALIGNMENT - 1) & ~(size_t)(ENTRY_ALIGNMENT - 1);
+    output->total_length += string_bytes;
+    if (entry_size > frame->reply->capacity - frame->reply->size) {
+        listing->status = WIRE_STATUS_MORE_ENTRIES;
+        return;
+    }
+    unsigned char *destination = (unsigned char *)frame->reply->data + frame->reply->size;
+    memcpy(destination, lengths, sizeof(lengths));
+    memcpy(destination + sizeof(lengths), name, lengths[0]);
+    memcpy(destination + sizeof(lengths) + lengths[0], type, lengths[1]);
+    memset(destination + sizeof(lengths) + string_bytes, 0, entry_size - sizeof(lengths) - string_bytes);
+    frame->reply->size += entry_size;
+    ++output->count;
+    --listing->remaining;
+    listing->status = WINE_BRIDGE_STATUS_SUCCESS;
+}
+
+static void append_subdirectory(WireObjectDirectoryListing *listing, const WireObjectDirectory *parent,
+                                const WireObjectDirectory *child)
+{
+    static const uint16_t directory_type[] = u"Directory";
+    if (child == parent || child->units <= parent->units ||
+        object_parent_units(child->path, child->units) != parent->units ||
+        (child->parent != parent && memcmp(parent->path, child->path, parent->units * sizeof(uint16_t))))
+        return;
+    size_t start = parent->units + (parent->units > 1);
+    append_object_directory_entry(listing, child->path + start, child->units - start,
+                                  directory_type, sizeof(directory_type) / sizeof(*directory_type) - 1);
+}
+
+static void append_dos_devices(WireObjectDirectoryListing *listing, const WireObjectDirectory *directory)
+{
+    enum { DRIVE_NAME_UNITS = 2 };
+    static const uint16_t link_type[] = u"SymbolicLink";
+    static const uint16_t drives[][DRIVE_NAME_UNITS] = {{'C', ':'}, {'Z', ':'}};
+    static const uint16_t local_devices[] = u"\\??", dos_devices[] = u"\\DosDevices", global_devices[] = u"\\GLOBAL??";
+    if (!matches_directory(directory, local_devices, sizeof(local_devices) / sizeof(*local_devices) - 1, 0) &&
+        !matches_directory(directory, dos_devices, sizeof(dos_devices) / sizeof(*dos_devices) - 1, 0) &&
+        !matches_directory(directory, global_devices, sizeof(global_devices) / sizeof(*global_devices) - 1, 0))
+        return;
+    for (size_t index = 0; index < sizeof(drives) / sizeof(*drives); ++index)
+        append_object_directory_entry(listing, drives[index], DRIVE_NAME_UNITS, link_type,
+                                      sizeof(link_type) / sizeof(*link_type) - 1);
+}
+
+WineBridgeNtStatus wire_list_object_directory(WireFrame *frame)
+{
+    enum { DIRECTORY_QUERY = 1 };
+    const WireGetDirectoryEntriesRequest *request = &frame->input.get_directory_entries;
+    if (frame->data.size)
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    lock_handles();
+    WireSlot *slot = lookup_wire_slot(frame, request->handle, WIRE_HANDLE_ANY);
+    WineBridgeNtStatus status;
+    if (!slot) {
+        status = WINE_BRIDGE_STATUS_INVALID_HANDLE;
+    } else if (slot->handle.kind != WIRE_HANDLE_OBJECT_DIRECTORY) {
+        status = WIRE_STATUS_OBJECT_TYPE_MISMATCH;
+    } else if (!(slot->handle.access & (DIRECTORY_QUERY | WIRE_GENERIC_READ | WIRE_GENERIC_ALL | WIRE_MAXIMUM_ALLOWED))) {
+        status = WINE_BRIDGE_STATUS_ACCESS_DENIED;
+    } else {
+        const WireObjectDirectory *parent = slot->handle.object_directory;
+        WireObjectDirectoryListing listing = {frame, request->index, request->max_count, WIRE_STATUS_NO_MORE_ENTRIES};
+        if (parent->units) {
+            append_dos_devices(&listing, parent);
+            for (size_t index = 0; index < sizeof(builtin_object_directories) / sizeof(*builtin_object_directories); ++index)
+                append_subdirectory(&listing, parent, &builtin_object_directories[index]);
+            for (const WireObjectDirectory *child = object_directories; child; child = child->next)
+                if (child->parent == parent && child->runtime == frame->connection->runtime)
+                    append_subdirectory(&listing, parent, child);
+        }
+        status = listing.status;
+    }
+    unlock_handles();
+    return status;
 }
 
 static WineBridgeNtStatus publish_directory(WireFrame *frame, WireObjectDirectory *directory, uint32_t access,

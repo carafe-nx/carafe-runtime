@@ -9,6 +9,14 @@ enum {
     WIRE_MESSAGE_HARDWARE = 7,
     WIRE_MESSAGE_REMOVE = 1,
     WIRE_MESSAGE_QUEUE_SHIFT = 16,
+    WIRE_INPUT_MOUSE = 0,
+    WIRE_INPUT_KEYBOARD = 1,
+    WIRE_INPUT_DEVICE_KEYBOARD = 1,
+    WIRE_INPUT_DEVICE_MOUSE = 2,
+    WIRE_HWMSG_INJECTED = 1,
+    WIRE_KEY_EXTENDED = 1,
+    WIRE_KEY_UP = 2,
+    WIRE_KEY_UNICODE = 4,
     WIRE_SWP_NO_ZORDER = 0x0004,
     WIRE_SWP_SHOW_WINDOW = 0x0040,
     WIRE_SWP_HIDE_WINDOW = 0x0080,
@@ -415,13 +423,14 @@ static WineBridgeNtStatus post_message(WireFrame *frame)
 static WineBridgeNtStatus get_message(WireFrame *frame)
 {
     const WireGetMessageRequest *input = &frame->input.get_message;
-    if (input->hw_id || input->internal)
-        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
+    if (input->internal)
+        return WIRE_STATUS_PENDING;
     WindowingMessageFilter request = {
         .thread_id = frame->connection->thread_id, .categories = (input->flags >> WIRE_MESSAGE_QUEUE_SHIFT) &
                                                                  WINDOWING_QUEUE_ALL,
         .first_code = input->get_first, .last_code = input->get_last ? input->get_last : UINT32_MAX,
-        .remove = (input->flags & WIRE_MESSAGE_REMOVE) != 0
+        .remove = (input->flags & WIRE_MESSAGE_REMOVE) != 0,
+        .acknowledge_input = true, .skip_input_id = input->hw_id
     };
     if (input->get_win == UINT32_MAX || input->get_win == 1) {
         request.window = WINDOWING_THREAD_MESSAGES;
@@ -449,11 +458,153 @@ static WineBridgeNtStatus get_message(WireFrame *frame)
     output->msg = result.code;
     output->wparam = result.parameter;
     output->lparam = result.detail;
-    output->type = result.category & WINDOWING_QUEUE_INPUT ? WIRE_MESSAGE_HARDWARE : WIRE_MESSAGE_POSTED;
+    output->type = result.input_id ? WIRE_MESSAGE_HARDWARE : WIRE_MESSAGE_POSTED;
     output->x = result.x;
     output->y = result.y;
     output->time = (uint32_t)result.time_ms;
+    if (result.input_id) {
+        WireHardwareMessageData hardware = {
+            .info = result.input_info, .size = sizeof(hardware), .id = result.input_id, .flags = result.input_flags,
+            .device = result.category == WINDOWING_QUEUE_KEY ? WIRE_INPUT_DEVICE_KEYBOARD : WIRE_INPUT_DEVICE_MOUSE,
+            .origin = result.input_origin
+        };
+        output->total = sizeof(hardware);
+        if (frame->reply->capacity < sizeof(hardware))
+            return WIRE_STATUS_BUFFER_OVERFLOW;
+        memcpy(frame->reply->data, &hardware, sizeof(hardware));
+        frame->reply->size = sizeof(hardware);
+    }
     return WINE_BRIDGE_STATUS_SUCCESS;
+}
+
+static WineBridgeNtStatus send_hardware_message(WireFrame *frame)
+{
+    const WireSendHardwareMessageRequest *input = &frame->input.send_hardware_message;
+    WindowingHardwareInput hardware = {
+        .window = input->window,
+        .origin = input->flags & WIRE_HWMSG_INJECTED ? WINDOWING_INPUT_INJECTED : WINDOWING_INPUT_HARDWARE
+    };
+    if (input->input.type == WIRE_INPUT_MOUSE) {
+        if (input->input.mouse.raw_count || frame->data.size)
+            return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
+        hardware.x = input->input.mouse.x;
+        hardware.y = input->input.mouse.y;
+        hardware.mouse_data = input->input.mouse.data;
+        hardware.flags = input->input.mouse.flags;
+        hardware.info = input->input.mouse.info;
+        hardware.time = input->input.mouse.time;
+    } else if (input->input.type == WIRE_INPUT_KEYBOARD) {
+        if (frame->data.size || input->input.keyboard.virtual_key > UINT8_MAX)
+            return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+        uint32_t flags = input->input.keyboard.flags;
+        hardware.keyboard = true;
+        hardware.unicode_packet = (flags & WIRE_KEY_UNICODE) && !input->input.keyboard.virtual_key;
+        if (hardware.unicode_packet)
+            hardware.unicode = input->input.keyboard.scan;
+        hardware.key = (WindowingKeyInput){
+            .virtual_key = (uint8_t)input->input.keyboard.virtual_key,
+            .scan_code = input->input.keyboard.scan,
+            .down = !(flags & WIRE_KEY_UP), .extended = (flags & WIRE_KEY_EXTENDED) != 0
+        };
+        hardware.info = input->input.keyboard.info;
+        hardware.time = input->input.keyboard.time;
+    } else {
+        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
+    }
+    WineBridgeConnection *connection = frame->connection;
+    WindowingCursorPosition position = {0};
+    RuntimeStatus status = windowing_send_hardware_input(connection->runtime, connection->process,
+                                                        connection->thread_id, &hardware, &position);
+    WireSendHardwareMessageReply *output = &frame->output.send_hardware_message;
+    output->previous_x = position.previous_x;
+    output->previous_y = position.previous_y;
+    output->x = position.x;
+    output->y = position.y;
+    return wire_status(status);
+}
+
+static WineBridgeNtStatus change_cursor(WireFrame *frame)
+{
+    const WireSetCursorRequest *input = &frame->input.set_cursor;
+    WindowingCursorChange change = {
+        .flags = input->flags, .handle = input->handle, .count = input->show_count, .x = input->x, .y = input->y,
+        .clip = {input->clip[0], input->clip[1], input->clip[2], input->clip[3]}
+    };
+    WindowingCursorResult result;
+    WineBridgeConnection *connection = frame->connection;
+    RuntimeStatus status = windowing_change_cursor(connection->runtime, connection->process,
+                                                   connection->thread_id, &change, &result);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    WireSetCursorReply *output = &frame->output.set_cursor;
+    output->previous_handle = result.previous_handle;
+    output->previous_count = result.previous_count;
+    output->previous_x = result.position.previous_x;
+    output->previous_y = result.position.previous_y;
+    output->x = result.position.x;
+    output->y = result.position.y;
+    output->clip[0] = result.clip.left;
+    output->clip[1] = result.clip.top;
+    output->clip[2] = result.clip.right;
+    output->clip[3] = result.clip.bottom;
+    output->changed = result.changed;
+    return WINE_BRIDGE_STATUS_SUCCESS;
+}
+
+static WineBridgeNtStatus window_search(WireFrame *frame, bool classes)
+{
+    WineBridgeConnection *connection = frame->connection;
+    const size_t capacity = frame->reply->capacity / sizeof(uint32_t);
+    size_t count = 0;
+    RuntimeStatus status;
+    if (classes) {
+        const WireGetClassWindowsRequest *input = &frame->input.get_class_windows;
+        WindowingClassWindows search = {.parent = input->parent, .child = input->child, .atom = input->atom};
+        uint16_t *name = NULL;
+        status = wire_utf16(frame->data, &name, &search.units);
+        if (status == RUNTIME_STATUS_OK) {
+            search.name = name;
+            status = windowing_class_windows(connection->runtime, connection->process, connection->thread_id,
+                                             &search, frame->reply->data, capacity, &count);
+        }
+        free(name);
+    } else {
+        status = windowing_user_parents(connection->runtime, connection->process, frame->input.get_window_parents.handle,
+                                       frame->reply->data, capacity, &count);
+    }
+    if (status != RUNTIME_STATUS_OK)
+        return status == RUNTIME_STATUS_NOT_FOUND ? WIRE_STATUS_INVALID_WINDOW_HANDLE : wire_status(status);
+    frame->output.user_handle_list.count = (uint32_t)count;
+    if (classes && count > capacity)
+        return WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL;
+    frame->reply->size = (count < capacity ? count : capacity) * sizeof(uint32_t);
+    return WINE_BRIDGE_STATUS_SUCCESS;
+}
+
+static WineBridgeNtStatus get_windows_offset(WireFrame *frame)
+{
+    const WireGetWindowsOffsetRequest *input = &frame->input.get_windows_offset;
+    WireGetWindowsOffsetReply *output = &frame->output.get_windows_offset;
+    bool mirror = false;
+    RuntimeStatus status = windowing_user_offset(frame->connection->runtime, frame->connection->process,
+        input->from, input->to, (WindowingRatio){input->dpi.num, input->dpi.den}, &output->x, &output->y, &mirror);
+    output->mirror = mirror;
+    return status == RUNTIME_STATUS_NOT_FOUND ? WIRE_STATUS_INVALID_WINDOW_HANDLE : wire_status(status);
+}
+
+static WineBridgeNtStatus get_window_rectangles(WireFrame *frame)
+{
+    const WireGetWindowRectanglesRequest *input = &frame->input.get_window_rectangles;
+    WindowingUserRectangles result;
+    RuntimeStatus status = windowing_user_rectangles(frame->connection->runtime, frame->connection->process,
+        input->handle, input->relative, (WindowingRatio){input->dpi.num, input->dpi.den}, &result);
+    if (status == RUNTIME_STATUS_OK) {
+        WireGetWindowRectanglesReply *output = &frame->output.get_window_rectangles;
+        memcpy(output->window, &result.window, sizeof(output->window));
+        memcpy(output->client, &result.client, sizeof(output->client));
+        memcpy(output->visible, &result.visible, sizeof(output->visible));
+    }
+    return status == RUNTIME_STATUS_NOT_FOUND ? WIRE_STATUS_INVALID_WINDOW_HANDLE : wire_status(status);
 }
 
 static WineBridgeNtStatus clipboard_owner(WireFrame *frame, uint32_t *out_owner)
@@ -472,6 +623,18 @@ static WineBridgeNtStatus clipboard_request(WireFrame *frame)
     uint32_t thread = frame->connection->thread_id;
     RuntimeStatus status;
     switch (frame->header->opcode) {
+    case WIRE_GET_CLIPBOARD_INFO: {
+        WindowingClipboardInfo info;
+        status = windowing_clipboard_info(runtime, process, &info);
+        if (status == RUNTIME_STATUS_OK) {
+            WireGetClipboardInfoReply *output = &frame->output.get_clipboard_info;
+            output->window = info.window;
+            output->owner = info.owner;
+            output->viewer = info.viewer;
+            output->sequence = info.sequence;
+        }
+        return wire_status(status);
+    }
     case WIRE_OPEN_CLIPBOARD: {
         WindowingHandle window;
         status = optional_window(frame, frame->input.open_clipboard.window, &window);
@@ -982,6 +1145,8 @@ WineBridgeNtStatus wine_wire_user(WireFrame *frame)
     case WIRE_GET_WINDOW_PROPERTY: return window_property(frame, WINDOWING_GET_PROPERTY);
     case WIRE_REMOVE_WINDOW_PROPERTY: return window_property(frame, WINDOWING_REMOVE_PROPERTY);
     case WIRE_SEND_MESSAGE: return post_message(frame);
+    case WIRE_SEND_HARDWARE_MESSAGE: return send_hardware_message(frame);
+    case WIRE_GET_CLASS_WINDOWS: return window_search(frame, true);
     case WIRE_SET_CLIPBOARD_DATA: return clipboard_request(frame);
     default: break;
     }
@@ -1023,6 +1188,18 @@ WineBridgeNtStatus wine_wire_user(WireFrame *frame)
     case WIRE_GET_WINDOWS_AT_POINT: return get_windows_at_point(frame);
     case WIRE_GET_WINDOW_TREE: return get_window_tree(frame);
     case WIRE_GET_WINDOW_LIST: return get_window_list(frame);
+    case WIRE_SET_PARENT: {
+        const WireSetParentRequest *input = &frame->input.set_parent;
+        WireSetParentReply *output = &frame->output.set_parent;
+        RuntimeStatus status = windowing_set_user_parent(frame->connection->runtime, frame->connection->process,
+                                                         input->handle, input->parent,
+                                                         &output->old_parent, &output->full_parent);
+        return status == RUNTIME_STATUS_NOT_FOUND ? WIRE_STATUS_INVALID_WINDOW_HANDLE : wire_status(status);
+    }
+    case WIRE_GET_WINDOW_PARENTS: return window_search(frame, false);
+    case WIRE_GET_WINDOWS_OFFSET: return get_windows_offset(frame);
+    case WIRE_GET_WINDOW_RECTANGLES: return get_window_rectangles(frame);
+    case WIRE_SET_CURSOR: return change_cursor(frame);
     case WIRE_SET_CARET_WINDOW: return caret_request(frame, true);
     case WIRE_SET_CARET_INFO: return caret_request(frame, false);
     case WIRE_SET_FOREGROUND_WINDOW: return set_foreground_window(frame);
@@ -1038,6 +1215,9 @@ WineBridgeNtStatus wine_wire_user(WireFrame *frame)
     case WIRE_SET_QUEUE_MASK: return queue_status(frame, true);
     case WIRE_GET_QUEUE_STATUS: return queue_status(frame, false);
     case WIRE_GET_MESSAGE: return get_message(frame);
+    case WIRE_ACCEPT_HARDWARE_MESSAGE:
+        return wire_status(windowing_accept_input(frame->connection->runtime, frame->connection->process,
+            frame->connection->thread_id, frame->input.accept_hardware_message.id));
     case WIRE_POST_QUIT_MESSAGE: {
         WindowingServerThreadRequest request = {.thread_id = frame->connection->thread_id,
                                                  .exit_code = (uint32_t)frame->input.post_quit_message.exit_code};
@@ -1047,6 +1227,7 @@ WineBridgeNtStatus wine_wire_user(WireFrame *frame)
     case WIRE_CLOSE_CLIPBOARD:
     case WIRE_EMPTY_CLIPBOARD:
     case WIRE_GET_CLIPBOARD_DATA:
+    case WIRE_GET_CLIPBOARD_INFO:
         return clipboard_request(frame);
     default:
         return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;

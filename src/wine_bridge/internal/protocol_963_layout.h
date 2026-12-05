@@ -64,7 +64,9 @@ enum {
     WIRE_GET_QUEUE_STATUS = 117,
     WIRE_SEND_MESSAGE = 119,
     WIRE_POST_QUIT_MESSAGE = 120,
+    WIRE_SEND_HARDWARE_MESSAGE = 121,
     WIRE_GET_MESSAGE = 122,
+    WIRE_ACCEPT_HARDWARE_MESSAGE = 124,
     WIRE_REGISTER_ASYNC = 132,
     WIRE_CANCEL_ASYNC = 133,
     WIRE_GET_ASYNC_RESULT = 134,
@@ -79,12 +81,17 @@ enum {
     WIRE_GET_WINDOW_INFO = 146,
     WIRE_INIT_WINDOW_INFO = 147,
     WIRE_SET_WINDOW_INFO = 148,
+    WIRE_SET_PARENT = 150,
+    WIRE_GET_WINDOW_PARENTS = 151,
     WIRE_GET_WINDOW_LIST = 152,
+    WIRE_GET_CLASS_WINDOWS = 153,
     WIRE_GET_WINDOWS_AT_POINT = 154,
     WIRE_GET_WINDOW_TREE = 155,
     WIRE_SET_WINDOW_POS = 156,
+    WIRE_GET_WINDOW_RECTANGLES = 157,
     WIRE_GET_WINDOW_TEXT = 158,
     WIRE_SET_WINDOW_TEXT = 159,
+    WIRE_GET_WINDOWS_OFFSET = 160,
     WIRE_GET_VISIBLE_REGION = 161,
     WIRE_GET_WINDOW_REGION = 162,
     WIRE_SET_WINDOW_REGION = 163,
@@ -121,7 +128,9 @@ enum {
     WIRE_EMPTY_CLIPBOARD = 210,
     WIRE_SET_CLIPBOARD_DATA = 211,
     WIRE_GET_CLIPBOARD_DATA = 212,
+    WIRE_GET_CLIPBOARD_INFO = 216,
     WIRE_GET_TOKEN_SID = 229,
+    WIRE_GET_DIRECTORY_ENTRIES = 242,
     WIRE_GET_OBJECT_INFO = 246,
     WIRE_ALLOCATE_LOCALLY_UNIQUE_ID = 250,
     WIRE_CREATE_COMPLETION = 264,
@@ -138,6 +147,7 @@ enum {
     WIRE_SET_FD_COMPLETION_MODE = 272,
     WIRE_ALLOC_USER_HANDLE = 278,
     WIRE_FREE_USER_HANDLE = 279,
+    WIRE_SET_CURSOR = 280,
     WIRE_QUERY_DIRECTORY_FILE = 308
 };
 
@@ -145,6 +155,142 @@ typedef struct WireRatio {
     uint16_t num;
     uint16_t den;
 } WireRatio;
+
+typedef struct WireSetParentRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle, parent, padding;
+} WireSetParentRequest;
+
+typedef struct WireSetParentReply {
+    WineBridgeReplyHeader header;
+    uint32_t old_parent, full_parent;
+} WireSetParentReply;
+
+typedef struct WireGetWindowParentsRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+} WireGetWindowParentsRequest;
+
+typedef struct WireGetClassWindowsRequest {
+    WineBridgeRequestHeader header;
+    uint32_t parent, child, atom;
+} WireGetClassWindowsRequest;
+
+typedef struct WireUserHandleListReply {
+    WineBridgeReplyHeader header;
+    uint32_t count, padding;
+} WireUserHandleListReply;
+
+typedef struct WireGetWindowsOffsetRequest {
+    WineBridgeRequestHeader header;
+    uint32_t from, to;
+    WireRatio dpi;
+} WireGetWindowsOffsetRequest;
+
+typedef struct WireGetWindowsOffsetReply {
+    WineBridgeReplyHeader header;
+    int32_t x, y, mirror;
+    uint32_t padding;
+} WireGetWindowsOffsetReply;
+
+typedef struct WireGetWindowRectanglesRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    int32_t relative;
+    WireRatio dpi;
+} WireGetWindowRectanglesRequest;
+
+typedef struct WireGetWindowRectanglesReply {
+    WineBridgeReplyHeader header;
+    int32_t window[4], client[4], visible[4];
+} WireGetWindowRectanglesReply;
+
+typedef struct WireGetClipboardInfoRequest {
+    WineBridgeRequestHeader header;
+    uint32_t padding;
+} WireGetClipboardInfoRequest;
+
+typedef struct WireGetClipboardInfoReply {
+    WineBridgeReplyHeader header;
+    uint32_t window, owner, viewer, sequence;
+} WireGetClipboardInfoReply;
+
+typedef struct WireGetDirectoryEntriesRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle, index, max_count;
+} WireGetDirectoryEntriesRequest;
+
+typedef struct WireGetDirectoryEntriesReply {
+    WineBridgeReplyHeader header;
+    uint32_t total_length, count;
+} WireGetDirectoryEntriesReply;
+
+typedef struct WireSendHardwareMessageRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+    union {
+        int32_t type;
+        struct {
+            int32_t type, x, y;
+            uint32_t data, flags, time;
+            uint64_t info;
+            uint32_t raw_count;
+        } mouse;
+        struct {
+            int32_t type;
+            uint16_t virtual_key, scan;
+            uint32_t flags, time;
+            uint64_t info;
+        } keyboard;
+    } input;
+    uint32_t flags, padding;
+} WireSendHardwareMessageRequest;
+
+typedef struct WireSendHardwareMessageReply {
+    WineBridgeReplyHeader header;
+    int32_t wait, previous_x, previous_y, x, y;
+    uint32_t padding;
+} WireSendHardwareMessageReply;
+
+typedef struct WireAcceptHardwareMessageRequest {
+    WineBridgeRequestHeader header;
+    uint32_t id;
+} WireAcceptHardwareMessageRequest;
+
+typedef struct WireHardwareMessageData {
+    uint64_t info;
+    uint32_t size, padding, id, flags, device, origin, raw_input[4];
+} WireHardwareMessageData;
+
+typedef struct WireSetCursorRequest {
+    WineBridgeRequestHeader header;
+    uint32_t flags, handle;
+    int32_t show_count, x, y, clip[4];
+} WireSetCursorRequest;
+
+typedef struct WireSetCursorReply {
+    WineBridgeReplyHeader header;
+    uint32_t previous_handle;
+    int32_t previous_count, previous_x, previous_y, x, y, clip[4];
+    uint32_t changed, padding;
+} WireSetCursorReply;
+
+_Static_assert(sizeof(WireSetParentRequest) == 24 && sizeof(WireSetParentReply) == 16, "set_parent wire size");
+_Static_assert(sizeof(WireGetWindowParentsRequest) == 16 && sizeof(WireUserHandleListReply) == 16,
+               "get_window_parents wire size");
+_Static_assert(sizeof(WireGetClassWindowsRequest) == 24, "get_class_windows wire size");
+_Static_assert(sizeof(WireGetWindowsOffsetRequest) == 24 && sizeof(WireGetWindowsOffsetReply) == 24,
+               "get_windows_offset wire size");
+_Static_assert(sizeof(WireGetWindowRectanglesRequest) == 24 && sizeof(WireGetWindowRectanglesReply) == 56,
+               "get_window_rectangles wire size");
+_Static_assert(sizeof(WireGetClipboardInfoRequest) == 16 && sizeof(WireGetClipboardInfoReply) == 24,
+               "get_clipboard_info wire size");
+_Static_assert(sizeof(WireGetDirectoryEntriesRequest) == 24 && sizeof(WireGetDirectoryEntriesReply) == 16,
+               "get_directory_entries wire size");
+_Static_assert(sizeof(WireSendHardwareMessageRequest) == 64 && sizeof(WireSendHardwareMessageReply) == 32 &&
+               sizeof(WireAcceptHardwareMessageRequest) == 16 && sizeof(WireHardwareMessageData) == 48,
+               "hardware message wire size");
+_Static_assert(sizeof(WireSetCursorRequest) == 48 && sizeof(WireSetCursorReply) == 56, "set_cursor wire size");
 
 typedef struct WireGetTokenSidRequest {
     WineBridgeRequestHeader header;
@@ -2076,6 +2222,16 @@ typedef struct WireSetWindowRegionReply {
 _Static_assert(sizeof(WireSetWindowRegionReply) == 8, "set_window_region reply wire size");
 
 typedef union WireFixedRequest {
+    WireSetParentRequest set_parent;
+    WireGetWindowParentsRequest get_window_parents;
+    WireGetClassWindowsRequest get_class_windows;
+    WireGetWindowsOffsetRequest get_windows_offset;
+    WireGetWindowRectanglesRequest get_window_rectangles;
+    WireGetClipboardInfoRequest get_clipboard_info;
+    WireGetDirectoryEntriesRequest get_directory_entries;
+    WireSendHardwareMessageRequest send_hardware_message;
+    WireAcceptHardwareMessageRequest accept_hardware_message;
+    WireSetCursorRequest set_cursor;
     WireGetWindowTextRequest get_window_text;
     WireSetWindowTextRequest set_window_text;
     WireGetWindowRegionRequest get_window_region;
@@ -2205,6 +2361,14 @@ typedef union WireFixedRequest {
 } WireFixedRequest;
 
 typedef union WireFixedReply {
+    WireSetParentReply set_parent;
+    WireUserHandleListReply user_handle_list;
+    WireGetWindowsOffsetReply get_windows_offset;
+    WireGetWindowRectanglesReply get_window_rectangles;
+    WireGetClipboardInfoReply get_clipboard_info;
+    WireGetDirectoryEntriesReply get_directory_entries;
+    WireSendHardwareMessageReply send_hardware_message;
+    WireSetCursorReply set_cursor;
     WireGetWindowTextReply get_window_text;
     WireSetWindowTextReply set_window_text;
     WireGetWindowRegionReply get_window_region;

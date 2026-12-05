@@ -1067,6 +1067,23 @@ static void test_wire_object_directories(RuntimeContext *runtime, const TestGues
     const WineBridgeNtStatus name_collision = UINT32_C(0xc0000035);
     uint32_t named = open_object_directory(connection, 0, "\\basenamedobjects", NT_SUCCESS);
     uint32_t known = open_object_directory(connection, 0, "\\KnownDlls", NT_SUCCESS);
+    uint32_t devices = open_object_directory(connection, 0, "\\??", NT_SUCCESS);
+    const uint32_t all_drives[] = {devices, 0, UINT32_MAX};
+    uint32_t listing[2];
+    unsigned char entries[72];
+    expect_raw(connection, 242, all_drives, 3, NULL, 0, listing, 2, entries, sizeof(entries), NT_SUCCESS, 72);
+    const uint32_t lengths[] = {4, 24};
+    CHECK(listing[0] == 56 && listing[1] == 2 && !memcmp(entries, lengths, sizeof(lengths)));
+    CHECK(!memcmp(entries + sizeof(lengths), u"C:SymbolicLink", 28));
+    CHECK(!memcmp(entries + 36 + sizeof(lengths), u"Z:SymbolicLink", 28));
+    expect_raw(connection, 242, all_drives, 3, NULL, 0, listing, 2, entries, 36, UINT32_C(0x00000105), 36);
+    CHECK(listing[0] == 56 && listing[1] == 1);
+    const uint32_t last_drive[] = {devices, 1, 1}, after_drives[] = {devices, 2, 1};
+    expect_raw(connection, 242, last_drive, 3, NULL, 0, listing, 2, entries, 36, NT_SUCCESS, 36);
+    CHECK(listing[0] == 28 && listing[1] == 1 && !memcmp(entries + sizeof(lengths), u"Z:", 4));
+    expect_raw(connection, 242, after_drives, 3, NULL, 0, listing, 2, NULL, 0, UINT32_C(0x8000001a), 0);
+    CHECK(!listing[0] && !listing[1]);
+    raw_close(connection, devices);
     uint32_t flags[] = {known, WIRE_HANDLE_PROTECT_FROM_CLOSE, WIRE_HANDLE_PROTECT_FROM_CLOSE};
     uint32_t old_flags[2];
     RAW(connection, PROTOCOL_SET_HANDLE_INFO, flags, old_flags);
@@ -2442,8 +2459,10 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     uint32_t create_window[13] = {0};
     WindowingClassInfo class_info = {.instance = 17, .procedure = UINT64_C(0x1234567887654321)};
     const uint32_t create_class[] = {41, 0, 0, 88, 0, 0, 0};
+    const uint32_t create_desktop_class[] = {0x8001, 0, 0, 0, 0, 0, 0};
     WineBridgeBytes class_data = {&class_info, sizeof(class_info)};
     uint32_t class_reply[6];
+    expect_raw(connection, 204, create_desktop_class, 7, &class_data, 1, class_reply, 6, NULL, 0, NT_SUCCESS, 0);
     expect_raw(connection, 204, create_class, 7, &class_data, 1, class_reply, 6, NULL, 0, NT_SUCCESS, 0);
     CHECK(class_reply[0] && class_reply[2] && class_reply[4] == 41);
     create_window[2] = class_reply[4];
@@ -2451,6 +2470,16 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     uint32_t window[6];
     RAW(connection, PROTOCOL_CREATE_WINDOW, create_window, window);
     CHECK(window[4] == 88);
+    const uint32_t key_down[] = {window[0], 1, 0x0001001b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t hardware_reply[6];
+    RAW(connection, 121, key_down, hardware_reply);
+    const uint32_t get_hardware[] = {1, 0, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t message_reply[12], hardware_data[12];
+    expect_raw(connection, 122, get_hardware, 9, NULL, 0, message_reply, 12,
+               hardware_data, sizeof(hardware_data), NT_SUCCESS, sizeof(hardware_data));
+    CHECK(message_reply[0] == window[0] && message_reply[1] == 0x0100 && message_reply[2] == 0x1b);
+    CHECK(hardware_data[4] != 0 && hardware_data[6] == 1);
+    expect_raw(connection, 124, &hardware_data[4], 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
     static const uint16_t section_name[] = u"\\KernelObjects\\__wine_session";
     MemoryMappedSection *session;
     OK(memory_mapping_open(runtime, (MemoryMappingName){section_name, sizeof(section_name) / 2 - 1}, false, &session));
@@ -2479,6 +2508,28 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     uint32_t tree[8];
     expect_raw(connection, PROTOCOL_WINDOW_TREE, child, 1, NULL, 0, tree, 8, NULL, 0, NT_SUCCESS, 0);
     CHECK(tree[0] == window[0]);
+    uint32_t ancestors[2] = {0}, parent_reply[2];
+    expect_raw(connection, 151, child, 1, NULL, 0, parent_reply, 2,
+               ancestors, sizeof(uint32_t), NT_SUCCESS, sizeof(uint32_t));
+    CHECK(parent_reply[0] == 2 && ancestors[0] == window[0]);
+    expect_raw(connection, 151, child, 1, NULL, 0, parent_reply, 2,
+               ancestors, sizeof(ancestors), NT_SUCCESS, sizeof(ancestors));
+    CHECK(parent_reply[0] == 2 && ancestors[1]);
+    const uint32_t cyclic_parent[] = {window[0], child[0], 0};
+    expect_raw(connection, 150, cyclic_parent, 3, NULL, 0, parent_reply, 2, NULL, 0, NT_INVALID_PARAMETER, 0);
+    const uint32_t move_to_desktop[] = {child[0], ancestors[1], 0};
+    RAW(connection, 150, move_to_desktop, parent_reply);
+    CHECK(parent_reply[0] == window[0] && parent_reply[1] == ancestors[1]);
+    const uint32_t restore_parent[] = {child[0], window[0], 0};
+    RAW(connection, 150, restore_parent, parent_reply);
+    CHECK(parent_reply[0] == ancestors[1] && parent_reply[1] == window[0]);
+    const uint32_t class_search[] = {window[0], 0, 41};
+    expect_raw(connection, 153, class_search, 3, NULL, 0, parent_reply, 2, NULL, 0, NT_BUFFER_TOO_SMALL, 0);
+    CHECK(parent_reply[0] == 1);
+    uint32_t class_match;
+    expect_raw(connection, 153, class_search, 3, NULL, 0, parent_reply, 2,
+               &class_match, sizeof(class_match), NT_SUCCESS, sizeof(class_match));
+    CHECK(parent_reply[0] == 1 && class_match == child[0]);
 
     const uint32_t list_children[] = {0, window[0], guest.thread.id, 1, 0};
     uint32_t listed[2], list_reply[2];
@@ -2544,6 +2595,38 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     CHECK(positioned[2] == window[0]);
     RAW(connection, PROTOCOL_POSITION_WINDOW, child_position, positioned);
     CHECK(positioned[2] == window[0]);
+    const uint32_t offset[] = {child[0], window[0], 192 | (1 << 16)};
+    uint32_t relative[4];
+    RAW(connection, 160, offset, relative);
+    CHECK(relative[0] == 8 && relative[1] == 12 && !relative[2]);
+    const uint32_t screen_geometry[] = {child[0], 3, 0}, parent_geometry[] = {child[0], 2, 0};
+    uint32_t rectangles[12];
+    RAW(connection, 157, screen_geometry, rectangles);
+    CHECK(rectangles[0] == 44 && rectangles[1] == 56 && rectangles[2] == 130 && rectangles[3] == 100);
+    RAW(connection, 157, parent_geometry, rectangles);
+    CHECK(rectangles[0] == 4 && rectangles[1] == 6 && rectangles[2] == 90 && rectangles[3] == 50);
+    const uint32_t set_cursor[] = {1 | 2 | 4 | 8, 77, UINT32_MAX, 127, 119, 32, 40, 120, 120};
+    uint32_t cursor_reply[12];
+    RAW(connection, 280, set_cursor, cursor_reply);
+    CHECK(!cursor_reply[0] && !cursor_reply[1] && cursor_reply[4] == 119 && cursor_reply[5] == 119);
+    const uint32_t query_cursor[] = {16, 0, 0, 0, 0, 0, 0, 0, 0};
+    RAW(connection, 280, query_cursor, cursor_reply);
+    CHECK(cursor_reply[0] == 77 && cursor_reply[1] == UINT32_MAX &&
+          cursor_reply[8] == 1280 && cursor_reply[9] == 720);
+    const uint32_t mouse_down[] = {0, 0, 60, 65, 0, 0x8003, 123, 42, 0, 0, 0, 0, 0};
+    RAW(connection, 121, mouse_down, hardware_reply);
+    CHECK(hardware_reply[3] == 60 && hardware_reply[4] == 65);
+    expect_raw(connection, 122, get_hardware, 9, NULL, 0, message_reply, 12,
+               hardware_data, sizeof(hardware_data), NT_SUCCESS, sizeof(hardware_data));
+    CHECK(message_reply[0] == window[0] && message_reply[1] == 0x0200 &&
+          message_reply[7] == 60 && message_reply[8] == 65 && message_reply[9] == 123 &&
+          hardware_data[0] == 42 && hardware_data[6] == 2);
+    const uint32_t next_hardware[] = {1, 0, 0, 0, hardware_data[4], 0, 0, 0, 0};
+    expect_raw(connection, 122, next_hardware, 9, NULL, 0, message_reply, 12,
+               hardware_data, sizeof(hardware_data), NT_SUCCESS, sizeof(hardware_data));
+    CHECK(message_reply[1] == 0x0201 && message_reply[2] == 1 && hardware_data[4] != next_hardware[4]);
+    expect_raw(connection, 124, &hardware_data[4], 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    expect_raw(connection, 124, &next_hardware[4], 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
     const uint32_t query_dc[] = {child[0], 0, 0};
     uint32_t dc_reply[12];
     WindowingRectangle clip, expected_clip = {44, 56, 112, 100};
@@ -2589,7 +2672,13 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     expect_raw(connection, PROTOCOL_GET_CLIPBOARD, query, 5, NULL, 0, result, 4, text, sizeof(text),
                NT_SUCCESS, sizeof(text));
     CHECK(result[1] == window[0] && result[3] == sizeof(text) && !memcmp(text, value, sizeof(text)));
+    uint32_t clipboard_info[4];
+    RAW(connection, 216, empty, clipboard_info);
+    CHECK(clipboard_info[0] == window[0] && clipboard_info[1] == window[0] &&
+          !clipboard_info[2] && clipboard_info[3] == 2);
     RAW(connection, PROTOCOL_CLOSE_CLIPBOARD, empty, clipboard);
+    RAW(connection, 216, empty, clipboard_info);
+    CHECK(!clipboard_info[0] && clipboard_info[1] == window[0] && clipboard_info[3] == 2);
 
     enum { INITIALIZE_WINDOW_INFO = 147, STYLE_LAYERED = 0x00080000, LAYERED_ALPHA = 0x02 };
     const uint32_t initialize_layered[] = {child[0], 0, STYLE_LAYERED};

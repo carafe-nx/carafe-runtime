@@ -1246,6 +1246,8 @@ WineBridgeNtStatus wine_wire_objects(WireFrame *frame)
 {
     if (frame->header->opcode == WIRE_CREATE_DIRECTORY || frame->header->opcode == WIRE_OPEN_DIRECTORY)
         return object_directory(frame);
+    if (frame->header->opcode == WIRE_GET_DIRECTORY_ENTRIES)
+        return wire_list_object_directory(frame);
     uint32_t opcode = frame->header->opcode;
     switch (opcode) {
     case WIRE_ALLOCATE_LOCALLY_UNIQUE_ID:

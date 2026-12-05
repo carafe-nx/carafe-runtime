@@ -87,6 +87,21 @@ static void unlink_sibling(WindowingWindow *window)
     }
 }
 
+RuntimeStatus windowing_reparent_locked(WindowingWindow *window, WindowingWindow *parent)
+{
+    if (!window->parent || window->system_window ||
+        (parent && (parent->thread->desktop != window->thread->desktop ||
+                    windowing_is_descendant(parent, window))))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (window->parent != parent) {
+        unlink_sibling(window);
+        window->parent = parent;
+        link_sibling(window, parent ? &parent->children : &window->thread->desktop->roots);
+        windowing_queue_refresh(window->thread, 0);
+    }
+    return RUNTIME_STATUS_OK;
+}
+
 static void link_window(WindowingGuest *guest, WindowingWindow *window, WindowingWindow *parent)
 {
     window->parent = parent;
@@ -759,6 +774,20 @@ static const WindowingWindow *child_at_point(const WindowingWindow *parent, Wind
         !rectangle_contains_point(parent->client_bounds, point))
         return NULL;
     return sibling_at_point(parent->children, point);
+}
+
+WindowingWindow *windowing_pointer_target(WindowingDesktop *desktop, int32_t x, int32_t y)
+{
+    WindowingScreenPoint point = {x, y};
+    for (WindowingWindow *root = desktop->roots; root; root = root->sibling) {
+        if (!root->visible)
+            continue;
+        WindowingWindow *first = root->system_window ? root->children : root;
+        for (WindowingWindow *window = first; window; window = root->system_window ? window->sibling : NULL)
+            if (window_contains_point(window, point))
+                return window;
+    }
+    return NULL;
 }
 
 static size_t list_windows_at_point(const WindowingWindow *root, WindowingScreenPoint point, void *output,

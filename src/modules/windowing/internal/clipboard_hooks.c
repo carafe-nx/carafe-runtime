@@ -97,6 +97,7 @@ RuntimeStatus windowing_empty_clipboard(RuntimeContext *context, GuestProcess *p
     if (status == RUNTIME_STATUS_OK) {
         windowing_clipboard_clear(station);
         station->clipboard_owner = station->clipboard_window;
+        ++station->clipboard_sequence;
         windowing_unlock_state(station->object.state);
     }
     return status;
@@ -148,6 +149,7 @@ static RuntimeStatus store_clipboard_data(WindowingStation *station, uint32_t fo
     free(previous);
     *link = entry;
     station->clipboard_bytes = retained + sizeof(*entry) + size;
+    ++station->clipboard_sequence;
     return RUNTIME_STATUS_OK;
 }
 
@@ -202,6 +204,24 @@ RuntimeStatus windowing_clipboard_owner(RuntimeContext *context, GuestProcess *p
     if (status == RUNTIME_STATUS_OK) {
         WindowingWindow *owner = guest->station->clipboard_owner;
         *out_window = owner ? owner->object.handle : SERVER_HANDLE_INVALID;
+        windowing_unlock_state(guest->state);
+    }
+    return status;
+}
+
+RuntimeStatus windowing_clipboard_info(RuntimeContext *context, GuestProcess *process, WindowingClipboardInfo *out)
+{
+    if (!out)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status == RUNTIME_STATUS_OK) {
+        const WindowingStation *station = guest->station;
+        *out = (WindowingClipboardInfo){
+            .window = station->clipboard_window ? station->clipboard_window->user_handle : 0,
+            .owner = station->clipboard_owner ? station->clipboard_owner->user_handle : 0,
+            .sequence = station->clipboard_sequence
+        };
         windowing_unlock_state(guest->state);
     }
     return status;

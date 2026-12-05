@@ -398,6 +398,8 @@ typedef struct WindowingMessage {
     uint64_t time_ms;
     uint32_t code, category;
     int32_t x, y;
+    uint64_t input_info;
+    uint32_t input_id, input_flags, input_origin;
 } WindowingMessage;
 
 typedef struct WindowingMessageFilter {
@@ -406,7 +408,12 @@ typedef struct WindowingMessageFilter {
     WindowingHandle window;
     uint32_t first_code, last_code;
     bool remove;
+    bool acknowledge_input;
+    uint32_t skip_input_id;
 } WindowingMessageFilter;
+
+/* Acknowledges a previously read hardware message on the specified queue. */
+RuntimeStatus windowing_accept_input(RuntimeContext *, GuestProcess *, uint32_t thread_id, uint32_t input_id);
 
 #define WINDOWING_THREAD_MESSAGES UINT64_MAX
 #define WINDOWING_NO_TIMER_DEADLINE UINT64_MAX
@@ -469,6 +476,13 @@ RuntimeStatus windowing_set_clipboard(RuntimeContext *, GuestProcess *, uint32_t
 RuntimeStatus windowing_get_clipboard(RuntimeContext *, GuestProcess *, uint32_t thread_id,
                                       uint32_t format, void *data, size_t capacity, size_t *out_size);
 RuntimeStatus windowing_clipboard_owner(RuntimeContext *, GuestProcess *, WindowingHandle *);
+
+typedef struct WindowingClipboardInfo {
+    uint32_t window, owner, viewer, sequence;
+} WindowingClipboardInfo;
+
+/* Returns the station clipboard's current USER handles and change sequence. */
+RuntimeStatus windowing_clipboard_info(RuntimeContext *, GuestProcess *, WindowingClipboardInfo *);
 
 typedef struct WindowingHook {
     uint32_t thread_id;
@@ -638,7 +652,7 @@ typedef struct WindowingKeyInput {
 
 enum WindowingMouseButton {
     WINDOWING_MOUSE_LEFT = 1, WINDOWING_MOUSE_RIGHT = 2,
-    WINDOWING_MOUSE_MIDDLE = 16
+    WINDOWING_MOUSE_MIDDLE = 16, WINDOWING_MOUSE_EXTRA1 = 32, WINDOWING_MOUSE_EXTRA2 = 64
 };
 
 typedef struct WindowingMouseInput {
@@ -658,6 +672,91 @@ typedef struct WindowingInputState {
 RuntimeStatus windowing_submit_key(RuntimeContext *, GuestProcess *, WindowingHandle, const WindowingKeyInput *);
 RuntimeStatus windowing_submit_mouse(RuntimeContext *, GuestProcess *, WindowingHandle, const WindowingMouseInput *);
 RuntimeStatus windowing_get_input(RuntimeContext *, GuestProcess *, uint32_t thread_id, WindowingInputState *);
+
+enum WindowingMousePacketFlags {
+    WINDOWING_MOUSE_MOVE = 0x0001, WINDOWING_MOUSE_LEFT_DOWN = 0x0002, WINDOWING_MOUSE_LEFT_UP = 0x0004,
+    WINDOWING_MOUSE_RIGHT_DOWN = 0x0008, WINDOWING_MOUSE_RIGHT_UP = 0x0010,
+    WINDOWING_MOUSE_MIDDLE_DOWN = 0x0020, WINDOWING_MOUSE_MIDDLE_UP = 0x0040,
+    WINDOWING_MOUSE_EXTRA_DOWN = 0x0080, WINDOWING_MOUSE_EXTRA_UP = 0x0100,
+    WINDOWING_MOUSE_WHEEL = 0x0800, WINDOWING_MOUSE_HORIZONTAL_WHEEL = 0x1000,
+    WINDOWING_MOUSE_ABSOLUTE = 0x8000
+};
+
+enum WindowingInputOrigin {
+    WINDOWING_INPUT_HARDWARE = 1, WINDOWING_INPUT_INJECTED = 2
+};
+
+typedef struct WindowingHardwareInput {
+    uint32_t window, time, flags, origin;
+    uint64_t info;
+    int32_t x, y;
+    uint32_t mouse_data;
+    uint16_t unicode;
+    WindowingKeyInput key;
+    bool keyboard, unicode_packet;
+} WindowingHardwareInput;
+
+typedef struct WindowingCursorPosition {
+    int32_t previous_x, previous_y, x, y;
+} WindowingCursorPosition;
+
+/* Routes a hardware packet on the caller's desktop and reports the cursor change. */
+RuntimeStatus windowing_send_hardware_input(RuntimeContext *, GuestProcess *, uint32_t thread_id,
+                                            const WindowingHardwareInput *, WindowingCursorPosition *);
+
+enum WindowingCursorFlags {
+    WINDOWING_CURSOR_HANDLE = 1, WINDOWING_CURSOR_COUNT = 2, WINDOWING_CURSOR_POSITION = 4,
+    WINDOWING_CURSOR_CLIP = 8, WINDOWING_CURSOR_NO_CLIP = 16, WINDOWING_CURSOR_FULLSCREEN_CLIP = 32
+};
+
+typedef struct WindowingCursorChange {
+    uint32_t flags, handle;
+    int32_t count, x, y;
+    WindowingRectangle clip;
+} WindowingCursorChange;
+
+typedef struct WindowingCursorResult {
+    uint32_t previous_handle, changed;
+    int32_t previous_count;
+    WindowingCursorPosition position;
+    WindowingRectangle clip;
+} WindowingCursorResult;
+
+/* Updates thread cursor appearance and desktop position or clipping. */
+RuntimeStatus windowing_change_cursor(RuntimeContext *, GuestProcess *, uint32_t thread_id,
+                                     const WindowingCursorChange *, WindowingCursorResult *);
+
+typedef struct WindowingClassWindows {
+    uint32_t parent, child, atom;
+    const uint16_t *name;
+    size_t units;
+} WindowingClassWindows;
+
+/* Reparents an existing USER window and returns the previous and full new parent handles. */
+RuntimeStatus windowing_set_user_parent(RuntimeContext *, GuestProcess *, uint32_t window, uint32_t parent,
+                                       uint32_t *old_parent, uint32_t *full_parent);
+/* Copies closest-first USER ancestors and returns the full count, even if truncated. */
+RuntimeStatus windowing_user_parents(RuntimeContext *, GuestProcess *, uint32_t window,
+                                    void *handles, size_t capacity, size_t *count);
+/* Lists matching child USER handles after the optional preceding child. */
+RuntimeStatus windowing_class_windows(RuntimeContext *, GuestProcess *, uint32_t thread_id,
+                                     const WindowingClassWindows *, void *handles, size_t capacity, size_t *count);
+/* Computes the client-coordinate offset and RTL mirroring between USER windows. */
+RuntimeStatus windowing_user_offset(RuntimeContext *, GuestProcess *, uint32_t from, uint32_t to,
+                                   WindowingRatio dpi, int32_t *x, int32_t *y, bool *mirror);
+
+typedef enum WindowingCoordinates {
+    WINDOWING_COORDINATES_CLIENT, WINDOWING_COORDINATES_WINDOW,
+    WINDOWING_COORDINATES_PARENT, WINDOWING_COORDINATES_SCREEN
+} WindowingCoordinates;
+
+typedef struct WindowingUserRectangles {
+    WindowingRectangle window, client, visible;
+} WindowingUserRectangles;
+
+/* Returns current window rectangles in the requested coordinate space and DPI. */
+RuntimeStatus windowing_user_rectangles(RuntimeContext *, GuestProcess *, uint32_t window,
+                                       WindowingCoordinates, WindowingRatio, WindowingUserRectangles *);
 
 typedef enum WindowingOpcode {
     WINDOWING_GET_QUEUE_WAITABLE = 113,

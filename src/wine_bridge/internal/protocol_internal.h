@@ -35,6 +35,7 @@ enum { WIRE_THREAD_CONTEXT_SIZE = 1720 };
 #define WIRE_STATUS_INVALID_DEVICE_REQUEST UINT32_C(0xc0000010)
 #define WIRE_STATUS_HANDLE_NOT_CLOSABLE UINT32_C(0xc0000235)
 #define WIRE_STATUS_NO_MORE_ENTRIES UINT32_C(0x8000001a)
+#define WIRE_STATUS_MORE_ENTRIES UINT32_C(0x00000105)
 
 enum {
     WIRE_INIT_THREAD = 6,
@@ -356,6 +357,7 @@ RuntimeStatus wire_utf16(WineBridgeBytes input, uint16_t **out_name, size_t *out
 RuntimeStatus wire_utf8(WineBridgeBytes input, char **out_name);
 WineBridgeNtStatus wire_object_directory(WireFrame *frame, bool create, uint32_t root, uint32_t access,
                                            uint32_t attributes, WineBridgeBytes name, uint32_t *out_handle);
+WineBridgeNtStatus wire_list_object_directory(WireFrame *);
 WineBridgeNtStatus wire_scoped_name(WireFrame *frame, uint32_t root, uint32_t attributes, WineBridgeBytes name,
                                     uint16_t **out_name, size_t *out_units);
 RuntimeStatus wire_timeout(int64_t ticks, bool absolute, uint64_t *out_nanoseconds);

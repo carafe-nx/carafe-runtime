@@ -74,7 +74,7 @@ typedef struct WindowingDisplayState {
     double x, y, motion_x, motion_y;
     int32_t sent_x, sent_y, wheel, horizontal_wheel;
     uint32_t buttons, pressed, released;
-    bool sampled, moved, placed, last_poll_moved, cursor_visible;
+    bool sampled, moved, placed, last_poll_moved, cursor_visible, touch_active;
 } WindowingDisplayState;
 
 struct WindowingState {
@@ -88,6 +88,7 @@ struct WindowingState {
     WindowingSession *session;
     WindowingAtom *system_atoms, *user_atoms;
     uint64_t clock_ms, next_publication, next_send;
+    uint32_t next_input_id;
     WindowingInputObserver input_observer;
     WindowingSwitchPad raw_pad;
     WindowingGamepad gamepad;
@@ -135,6 +136,7 @@ struct WindowingStation {
     WindowingWindow *clipboard_window, *clipboard_owner;
     WindowingClipboardFormat *formats;
     size_t clipboard_bytes;
+    uint32_t clipboard_sequence;
     char name[];
 };
 
@@ -145,6 +147,8 @@ struct WindowingDesktop {
     WindowingWindow *roots;
     WindowingWindow *foreground;
     WindowingInputState input;
+    WindowingRectangle cursor_clip;
+    uint32_t cursor_changed;
     WindowingDesktopLocator locator;
     uint32_t flags;
     bool owns_locator;
@@ -157,6 +161,8 @@ struct WindowingThread {
     WindowingDesktop *desktop;
     uint32_t thread_id, pending_count, window_count, hook_count;
     uint32_t wake_mask, changed_mask, wake_bits, changed_bits;
+    uint32_t cursor_handle;
+    int32_t cursor_count;
     WindowingDesktopLocator queue_locator, input_locator;
     WindowingCaret caret;
     WindowingWindow *active, *focus, *capture;
@@ -231,6 +237,9 @@ RuntimeStatus windowing_create_window_locked(WindowingGuest *, const WindowingCr
 void windowing_queue_refresh(WindowingThread *, uint32_t fresh_bits);
 void windowing_queue_drop_window(WindowingWindow *);
 RuntimeStatus windowing_queue_input(WindowingWindow *, const WindowingMessage *, size_t);
+RuntimeStatus windowing_reparent_locked(WindowingWindow *, WindowingWindow *);
+WindowingWindow *windowing_pointer_target(WindowingDesktop *, int32_t, int32_t);
+WindowingWindow *lookup_user_window(WindowingGuest *, uint32_t);
 
 bool windowing_window_visible(const WindowingWindow *);
 RuntimeStatus windowing_change_visibility(WindowingWindow *, bool visible);

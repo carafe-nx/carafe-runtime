@@ -164,9 +164,10 @@ void windowing_update_display_locked(WindowingState *state, const WindowingDispl
     uint32_t buttons = 0;
     if (sample->touching && !touch_consumed) {
         moved = place_pointer(display, sample->touch_x, sample->touch_y);
-        display->placed |= moved;
+        display->placed |= moved || !display->touch_active;
         buttons |= WINDOWING_POINTER_LEFT;
     }
+    display->touch_active = sample->touching && !touch_consumed;
     uint64_t keys[sizeof(display->held_keys) / sizeof(*display->held_keys)] = {0};
     if (!keyboard && state->keyboard_mouse_mode && sample->pad.connected) {
         map_keys(&sample->pad, held, keys);

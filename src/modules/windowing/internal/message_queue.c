@@ -205,6 +205,11 @@ static RuntimeStatus enqueue(WindowingThread *thread, WindowingMessageList *list
             return RUNTIME_STATUS_OUT_OF_MEMORY;
         }
         append_message(&pending, entry);
+        if (entry->message.input_origin) {
+            if (!++thread->guest->state->next_input_id)
+                ++thread->guest->state->next_input_id;
+            entry->message.input_id = thread->guest->state->next_input_id;
+        }
         categories |= entry->message.category;
     }
     if (pending.head) {
@@ -562,12 +567,17 @@ static bool take_queued_message(WindowingThread *thread, WindowingMessageList *l
                                 const WindowingMessageFilter *filter, WindowingMessage *out_message)
 {
     WindowingQueuedMessage **link = &list->head;
+    if (list == &thread->input && filter->skip_input_id) {
+        while (*link && (*link)->message.input_id != filter->skip_input_id)
+            link = &(*link)->next;
+        link = *link ? &(*link)->next : &list->head;
+    }
     while (*link) {
         WindowingMessage *message = &(*link)->message;
         if ((message->category & filter->categories) && code_matches(filter, message->code) &&
             window_matches(thread->guest, filter->window, message->window)) {
             *out_message = *message;
-            if (filter->remove) {
+            if (filter->remove && !(filter->acknowledge_input && message->input_id)) {
                 remove_message(thread, list, link);
             }
             return true;
@@ -575,6 +585,28 @@ static bool take_queued_message(WindowingThread *thread, WindowingMessageList *l
         link = &(*link)->next;
     }
     return false;
+}
+
+RuntimeStatus windowing_accept_input(RuntimeContext *context, GuestProcess *process, uint32_t thread_id, uint32_t id)
+{
+    if (!id)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingThread *thread = windowing_thread_find(guest, thread_id);
+    if (thread) {
+        WindowingQueuedMessage **link = &thread->input.head;
+        while (*link && (*link)->message.input_id != id)
+            link = &(*link)->next;
+        if (*link) {
+            remove_message(thread, &thread->input, link);
+            windowing_queue_refresh(thread, 0);
+        }
+    }
+    windowing_unlock_state(guest->state);
+    return status;
 }
 
 static uint64_t future_deadline(uint64_t now, uint64_t period)
