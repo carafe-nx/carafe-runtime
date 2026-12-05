@@ -683,6 +683,17 @@ static void test_floating_keyboard(RuntimeContext *context)
         }
     }
     CHECK(differs);
+    const size_t full_stride = ((size_t)DISPLAY_WIDTH + 1) * sizeof(uint32_t);
+    uint32_t *overlay_pixels = malloc(full_stride * DISPLAY_HEIGHT);
+    CHECK(overlay_pixels);
+    memset(overlay_pixels, 0x55, full_stride * DISPLAY_HEIGHT);
+    OK(windowing_osk_copy_blended(context, DISPLAY_WIDTH, DISPLAY_HEIGHT, overlay_pixels, full_stride,
+                                  true, &generation));
+    CHECK(generation == frame.generation && overlay_pixels[0] == 0);
+    CHECK(overlay_pixels[DISPLAY_WIDTH] == UINT32_C(0x55555555));
+    const size_t first_keyboard_pixel = (size_t)frame.y * (DISPLAY_WIDTH + 1) + (size_t)frame.x;
+    CHECK((overlay_pixels[first_keyboard_pixel] >> 24) == 0xcc);
+    free(overlay_pixels);
     free(rgba);
     free(bgra);
 
@@ -704,6 +715,24 @@ static void test_floating_keyboard(RuntimeContext *context)
     CHECK(windowing_osk_frame(context, DISPLAY_WIDTH, DISPLAY_HEIGHT, &frame) == RUNTIME_STATUS_NOT_FOUND);
 }
 
+static void test_pointer_clamps_to_scaled_display(RuntimeContext *context)
+{
+    const WindowingRectangle picture = {160, 0, 1120, 720};
+    WindowingDisplayInput input;
+    OK(windowing_pointer_set_position(context, 0, 500));
+    OK(windowing_take_display_input(context, &input));
+    OK(windowing_set_display_cursor_bounds(context, &picture));
+    OK(windowing_take_display_input(context, &input));
+    CHECK(input.placed && input.moved && input.x == picture.left && input.y == 500);
+    OK(windowing_pointer_follow(context, 1279, 900));
+    OK(windowing_take_display_input(context, &input));
+    CHECK(input.x == picture.right - 1 && input.y == picture.bottom - 1);
+    OK(windowing_set_display_cursor_bounds(context, NULL));
+    OK(windowing_pointer_set_position(context, 1279, 0));
+    OK(windowing_take_display_input(context, &input));
+    CHECK(input.x == 1279 && !input.y);
+}
+
 int main(void)
 {
     RuntimeContext *context = start_runtime();
@@ -716,6 +745,7 @@ int main(void)
     test_surface_selection(context);
     test_input(context);
     test_display_input(context);
+    test_pointer_clamps_to_scaled_display(context);
     OK(runtime_destroy(context));
     context = start_runtime();
     test_floating_keyboard(context);

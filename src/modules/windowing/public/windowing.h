@@ -520,6 +520,8 @@ RuntimeStatus windowing_pointer_poll(RuntimeContext *, WindowingPointer *);
 RuntimeStatus windowing_take_display_input(RuntimeContext *, WindowingDisplayInput *);
 RuntimeStatus windowing_pointer_follow(RuntimeContext *, int32_t x, int32_t y);
 RuntimeStatus windowing_pointer_set_position(RuntimeContext *, int32_t x, int32_t y);
+/* Clamps pointer input to a raw display rectangle. NULL restores the full display. */
+RuntimeStatus windowing_set_display_cursor_bounds(RuntimeContext *, const WindowingRectangle *clip);
 RuntimeStatus windowing_set_cursor_visible(RuntimeContext *, bool visible);
 
 /* Get visible overlay geometry, or NOT_FOUND when hidden. Copy into caller-owned
@@ -527,6 +529,9 @@ RuntimeStatus windowing_set_cursor_visible(RuntimeContext *, bool visible);
 RuntimeStatus windowing_osk_frame(RuntimeContext *, uint32_t width, uint32_t height, WindowingOskFrame *);
 RuntimeStatus windowing_osk_copy(RuntimeContext *, uint32_t width, uint32_t height, void *pixels,
                                  size_t stride_bytes, bool rgba, uint32_t *out_generation);
+/* Writes straight-alpha BGRA for GPU blending. A full-size destination places the keyboard at its screen location. */
+RuntimeStatus windowing_osk_copy_blended(RuntimeContext *, uint32_t width, uint32_t height, void *pixels,
+                                         size_t stride_bytes, bool full_size, uint32_t *out_generation);
 
 /* Read a change counter and paint the current pointer and keyboard into an RGBA screen.
  * The optional bounds receive the union of the pixels touched by both overlays. */

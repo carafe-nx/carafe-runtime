@@ -235,6 +235,8 @@ RuntimeStatus graphics_present_display(GraphicsEngine *engine, const GraphicsDis
             release_retired_layers(display);
             display->dirty = false;
             display->overlay_generation = generation;
+            if (overlay && overlay->presented)
+                overlay->presented(overlay->context);
             return RUNTIME_STATUS_OK;
         }
         graphics_switch_compositor_detach(display);
@@ -261,6 +263,8 @@ RuntimeStatus graphics_present_display(GraphicsEngine *engine, const GraphicsDis
     if (overlay)
         overlay->draw(overlay->context, &frame, NULL);
     engine->backend.end_framebuffer(engine->backend_context);
+    if (overlay && overlay->presented)
+        overlay->presented(overlay->context);
     display->dirty = false;
     display->overlay_generation = generation;
     return RUNTIME_STATUS_OK;

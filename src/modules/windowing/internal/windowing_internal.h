@@ -67,6 +67,7 @@ typedef struct WindowingFloatingKeyboard {
 
 typedef struct WindowingDisplayState {
     WindowingFloatingKeyboard keyboard;
+    WindowingRectangle pointer_bounds;
     uint64_t generation, now_ns, pad_buttons, swallowed_buttons;
     uint64_t held_keys[4], pressed_keys[4], released_keys[4], delivered_keys[4];
     double x, y, motion_x, motion_y;

@@ -434,3 +434,47 @@ RuntimeStatus windowing_osk_copy(RuntimeContext *runtime, uint32_t width, uint32
     }
     return status;
 }
+
+static void set_keyboard_opacity(uint32_t *pixels, size_t stride, const WindowingOskFrame *frame)
+{
+    const uint32_t alpha = UINT32_C(0xcc000000);
+    const uint32_t rgb_mask = UINT32_C(0x00ffffff);
+    for (uint32_t row = 0; row < frame->height; ++row) {
+        uint32_t *line = pixels + row * stride;
+        for (uint32_t column = 0; column < frame->width; ++column)
+            line[column] = (line[column] & rgb_mask) | alpha;
+    }
+}
+
+RuntimeStatus windowing_osk_copy_blended(RuntimeContext *runtime, uint32_t width, uint32_t height, void *pixels,
+                                         size_t stride, bool full_size, uint32_t *out_generation)
+{
+    if (!width || !height || !pixels || !out_generation || stride % sizeof(uint32_t))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingState *state;
+    RuntimeStatus status = windowing_lock_state(runtime, &state);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingOskFrame frame;
+    if (!windowing_osk_layout(state, width, height, &frame)) {
+        status = RUNTIME_STATUS_NOT_FOUND;
+    } else {
+        const uint32_t columns = full_size ? width : frame.width;
+        const uint32_t rows = full_size ? height : frame.height;
+        if (stride / sizeof(uint32_t) < columns || stride > SIZE_MAX / rows) {
+            status = RUNTIME_STATUS_INVALID_ARGUMENT;
+        } else {
+            uint32_t *keyboard = pixels;
+            if (full_size) {
+                for (uint32_t row = 0; row < rows; ++row)
+                    memset((uint8_t *)pixels + row * stride, 0, (size_t)columns * sizeof(uint32_t));
+                keyboard += (size_t)frame.y * (stride / sizeof(uint32_t)) + frame.x;
+            }
+            windowing_draw_osk_locked(state, &frame, keyboard, stride, false);
+            set_keyboard_opacity(keyboard, stride / sizeof(uint32_t), &frame);
+            *out_generation = frame.generation;
+        }
+    }
+    windowing_unlock_state(state);
+    return status;
+}

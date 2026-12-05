@@ -342,6 +342,10 @@ static void test_shutdown_flush(void)
     assert(runtime_register_module(runtime, &overlay_module) == RUNTIME_STATUS_OK);
 #endif
     assert(runtime_initialize(runtime) == RUNTIME_STATUS_OK);
+    assert(overlay_loading_active(runtime));
+    assert(!overlay_finish_loading(NULL));
+    assert(overlay_finish_loading(runtime));
+    assert(!overlay_loading_active(runtime) && !overlay_finish_loading(runtime));
     Overlay *attached_overlay = create_overlay(runtime, &attached);
     Overlay *standalone_overlay = create_overlay(NULL, &standalone);
     assert(overlay_replace(attached_overlay, settings_path, "save", 4) == RUNTIME_STATUS_OK);

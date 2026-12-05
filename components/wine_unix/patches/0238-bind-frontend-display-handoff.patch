@@ -1,0 +1,691 @@
+Carafe Runtime: bridge frontend-managed display surfaces and publish guest pictures.
+
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -3003,6 +3003,13 @@
+     }
+     SERVER_END_REQ;
+ 
++#ifdef __SWITCH__
++    if (ret && rect && !IsRectEmpty( rect ))
++    {
++        extern void wine_nx_cursor_clip( int left, int top, int right, int bottom );
++        wine_nx_cursor_clip( rect->left, rect->top, rect->right, rect->bottom );
++    }
++#endif
+     return ret;
+ }
+ 
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -43,6 +43,10 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(msg);
+ WINE_DECLARE_DEBUG_CHANNEL(key);
+ WINE_DECLARE_DEBUG_CHANNEL(relay);
++
++#ifdef __SWITCH__
++extern void wine_nx_screen_input_waits( unsigned int thread );
++#endif
+ 
+ #ifdef __SWITCH__
+ extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+@@ -3502,6 +3506,9 @@
+ 
+     process_driver_events( QS_ALLINPUT, wake_mask, changed_mask );
+     if (!(changed_mask & QS_SMRESULT) && (event = get_user_thread_info()->idle_event)) NtSetEvent( event, NULL );
++#ifdef __SWITCH__
++    if (!(changed_mask & QS_SMRESULT)) wine_nx_screen_input_waits( GetCurrentThreadId() );
++#endif
+ 
+ #ifdef __SWITCH__
+     /* The Switch display driver polls controller and touch input from the
+@@ -3736,6 +3743,7 @@
+     {
+ #ifdef __SWITCH__
+         LARGE_INTEGER delay = {.QuadPart = -100000}; /* poll every 10 ms until Horizon queues are event-backed */
++        wine_nx_screen_input_waits( GetCurrentThreadId() );
+         NtDelayExecution( FALSE, &delay );
+         check_for_driver_events();
+ #else
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -305,6 +305,8 @@
+     struct vulkan_device *nx_device;
+     BOOL nx_displaced;
+     uint64_t nx_acquired;
++    uint64_t nx_screen_token;
++    struct swapchain *nx_next_screen_swapchain;
+ #endif
+ #ifdef WINE_NX_MESA_SWITCH
+     uint64_t nx_last_present;
+@@ -2129,8 +2131,8 @@
+     instance->p_vkDestroySurfaceKHR( instance->host.instance, surface->obj.host.surface, NULL /* allocator */ );
+ #if defined(__SWITCH__) && defined(WINE_NX_MESA_SWITCH)
+     {
+-        extern void wine_nx_gl_release_window(void);
+-        wine_nx_gl_release_window();
++        extern void wine_nx_vk_release_window( uintptr_t window );
++        wine_nx_vk_release_window( (uintptr_t)surface->hwnd );
+     }
+ #endif
+     use_window_client_surface( surface->client, FALSE );
+@@ -3037,12 +3039,31 @@
+ }
+ 
+ #if defined(__SWITCH__) && defined(WINE_NX_MESA_SWITCH)
+-extern void wine_nx_vk_swapchain_made(void);
+-extern void wine_nx_vk_swapchain_gone(void);
+-
+-static void nx_swapchain_gone(void)
+-{
+-    wine_nx_vk_swapchain_gone();
++extern int wine_nx_vk_take_window( uintptr_t window );
++extern void wine_nx_vk_cancel_take( uintptr_t window );
++extern uint64_t wine_nx_vk_swapchain_made( uintptr_t window, uint64_t native_swapchain );
++extern void wine_nx_vk_swapchain_gone( uintptr_t window, uint64_t token );
++
++static void nx_swapchain_gone( const struct swapchain *swapchain )
++{
++    wine_nx_vk_swapchain_gone( (uintptr_t)swapchain->surface->hwnd, swapchain->nx_screen_token );
++}
++
++static BOOL nx_swapchain_take( struct surface *surface )
++{
++    return wine_nx_vk_take_window( (uintptr_t)surface->hwnd );
++}
++
++static void nx_swapchain_cancel( struct surface *surface )
++{
++    wine_nx_vk_cancel_take( (uintptr_t)surface->hwnd );
++}
++
++static BOOL nx_swapchain_made( struct swapchain *swapchain )
++{
++    swapchain->nx_screen_token = wine_nx_vk_swapchain_made( (uintptr_t)swapchain->surface->hwnd,
++                                                           (uintptr_t)swapchain->obj.host.swapchain );
++    return !!swapchain->nx_screen_token;
+ }
+ 
+ static BOOL nx_swapchain_displaced( const struct swapchain *swapchain )
+@@ -3050,8 +3071,22 @@
+     return swapchain->nx_displaced;
+ }
+ #else
+-static void nx_swapchain_gone(void)
+-{
++static void nx_swapchain_gone( const struct swapchain *swapchain )
++{
++}
++
++static BOOL nx_swapchain_take( struct surface *surface )
++{
++    return TRUE;
++}
++
++static void nx_swapchain_cancel( struct surface *surface )
++{
++}
++
++static BOOL nx_swapchain_made( struct swapchain *swapchain )
++{
++    return TRUE;
+ }
+ 
+ static BOOL nx_swapchain_displaced( const struct swapchain *swapchain )
+@@ -3201,16 +3236,14 @@
+         present_modes->pPresentModes = &create_info_host.presentMode;
+     }
+ #endif
+-#if defined(__SWITCH__) && defined(WINE_NX_MESA_SWITCH)
+-    {
+-        extern void wine_nx_vk_take_window(void);
+-        wine_nx_vk_swapchain_made();
+-        wine_nx_vk_take_window();
+-    }
+-#endif
++    if (!nx_swapchain_take( surface ))
++    {
++        free( swapchain );
++        return VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
++    }
+     if ((res = device->p_vkCreateSwapchainKHR( device->host.device, &create_info_host, NULL, &host_swapchain )))
+     {
+-        nx_swapchain_gone();
++        nx_swapchain_cancel( surface );
+         free( swapchain );
+         return res;
+     }
+@@ -3218,7 +3251,13 @@
+     vulkan_object_init( &swapchain->obj.obj, host_swapchain );
+     swapchain->surface = surface;
+     swapchain->extents = create_info->imageExtent;
+-    instance->p_insert_object( instance, &swapchain->obj.obj );
++    if (!nx_swapchain_made( swapchain ))
++    {
++        device->p_vkDestroySwapchainKHR( device->host.device, host_swapchain, NULL );
++        nx_swapchain_cancel( surface );
++        free( swapchain );
++        return VK_ERROR_OUT_OF_HOST_MEMORY;
++    }
+ 
+     if (swapchain->fshack_dpi)
+     {
+@@ -3230,7 +3269,7 @@
+         {
+             ERR( "creating fs hack images failed: %d\n", res );
+             device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
+-            nx_swapchain_gone();
++            nx_swapchain_gone( swapchain );
+             free( swapchain );
+             return res;
+         }
+@@ -3239,7 +3278,7 @@
+         {
+             ERR( "creating blit images failed: %d\n", res );
+             device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
+-            nx_swapchain_gone();
++            nx_swapchain_gone( swapchain );
+             free( swapchain );
+             return res;
+         }
+@@ -3253,6 +3292,7 @@
+         swapchain->lsfg = wine_nx_lsfg_create( instance->host.instance, physical_device->host.physical_device,
+                                              device->host.device, host_swapchain, &create_info_host );
+ #endif
++    instance->p_insert_object( instance, &swapchain->obj.obj );
+     *ret = swapchain->obj.client.swapchain;
+     return VK_SUCCESS;
+ }
+@@ -3303,7 +3343,7 @@
+     if (!nx_swapchain_displaced( swapchain ))
+     {
+         device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
+-        nx_swapchain_gone();
++        nx_swapchain_gone( swapchain );
+     }
+     instance->p_remove_object( instance, &swapchain->obj.obj );
+ 
+@@ -3674,11 +3714,11 @@
+ 
+ static LONG nx_scaled_presents;
+ 
+-static void nx_window_picture_submitted(void)
+-{
+-    extern void wine_nx_window_picture_presented(void) __attribute__((weak));
+-
+-    if (wine_nx_window_picture_presented) wine_nx_window_picture_presented();
++extern void wine_nx_window_picture_presented( uintptr_t window, unsigned int process, int submitted );
++
++static void nx_window_picture_submitted( const struct swapchain *swapchain )
++{
++    wine_nx_window_picture_presented( (uintptr_t)swapchain->surface->hwnd, GetCurrentProcessId(), TRUE );
+ }
+ 
+ /* Submits the scaling blit. On a few presents it also copies the scaled screen
+@@ -3711,7 +3751,7 @@
+     if (presents != 30 && presents != 90 && presents % 1800)
+     {
+         if (!device->p_vkQueueSubmit( queue->host.queue, 1, submit_info, VK_NULL_HANDLE ))
+-            nx_window_picture_submitted();
++            nx_window_picture_submitted( swapchain );
+         return;
+     }
+ 
+@@ -3765,7 +3805,7 @@
+     submit_info->pCommandBuffers = cmds;
+     submit_info->commandBufferCount++;
+     if ((res = device->p_vkQueueSubmit( queue->host.queue, 1, submit_info, fence ))) goto done;
+-    nx_window_picture_submitted();
++    nx_window_picture_submitted( swapchain );
+     if ((res = device->p_vkWaitForFences( device->host.device, 1, &fence, VK_TRUE, 5000000000ull )))
+     {
+         /* Still queued: leave its objects alive rather than free them under the GPU. */
+@@ -3792,7 +3832,7 @@
+ 
+ failed:
+     if (!device->p_vkQueueSubmit( queue->host.queue, 1, submit_info, VK_NULL_HANDLE ))
+-        nx_window_picture_submitted();
++        nx_window_picture_submitted( swapchain );
+ done:
+     if (res) nx_vk_trace( "[NXVK] scaled present %d read back failed: %d", (int)presents, res );
+     if (fence) device->p_vkDestroyFence( device->host.device, fence, NULL );
+@@ -3857,7 +3897,8 @@
+     struct nx_menu_gpu menu;
+ };
+ 
+-extern int wine_nx_osk_translucent( void ) __attribute__((weak));
++extern int wine_nx_osk_translucent( void );
++extern unsigned int wine_nx_osk_blend_copy( int width, int height, void *pixels, int stride, int full_size );
+ 
+ static void nx_menu_release( struct vulkan_device *device, struct nx_osk_overlay *osk );
+ 
+@@ -4465,8 +4506,7 @@
+     uint32_t index, i, count = 0;
+     VkFence fence = VK_NULL_HANDLE;
+ 
+-    if (!wine_nx_osk_frame( swapchain->nx_extent.width, swapchain->nx_extent.height, &frame ) || frame.x || frame.y ||
+-        frame.width != (int)swapchain->nx_extent.width || frame.height != (int)swapchain->nx_extent.height)
++    if (!wine_nx_osk_frame( swapchain->nx_extent.width, swapchain->nx_extent.height, &frame ))
+         return FALSE;
+     if (!nx_menu_prepare( device, swapchain, queue->info.queueFamilyIndex )) return FALSE;
+     menu = &swapchain->nx_osk->menu;
+@@ -4480,8 +4520,8 @@
+             device->p_vkResetFences( device->host.device, 1, &menu->upload_fence );
+             menu->uploading = FALSE;
+         }
+-        if (!(menu->generation = wine_nx_osk_copy( swapchain->nx_extent.width, swapchain->nx_extent.height,
+-                                                   menu->pixels, swapchain->nx_extent.width * 4, 0 )))
++        if (!(menu->generation = wine_nx_osk_blend_copy( swapchain->nx_extent.width, swapchain->nx_extent.height,
++                                                         menu->pixels, swapchain->nx_extent.width * 4, 1 )))
+             return FALSE;
+         submits[count].commandBufferCount = 1;
+         submits[count].pCommandBuffers = &menu->upload;
+@@ -4531,7 +4571,7 @@
+     if (present_info->swapchainCount != 1) return;
+     swapchain = swapchain_from_handle( client_swapchains[0] );
+     if (!swapchain->nx_osk_usable) return;
+-    if (swapchain->nx_menu_drawable && wine_nx_osk_translucent && wine_nx_osk_translucent())
++    if (swapchain->nx_menu_drawable && wine_nx_osk_translucent())
+     {
+         if (nx_menu_present( queue, present_info, swapchain, pool )) return;
+     }
+@@ -4672,7 +4712,6 @@
+ 
+     pthread_mutex_lock( &present_lock );
+ #ifdef __SWITCH__
+-    if (!blit_count && present_info->swapchainCount) nx_window_picture_submitted();
+     nx_osk_present( queue, present_info, client_swapchains, &pool );
+ #endif
+ #ifdef WINE_NX_MESA_SWITCH
+@@ -4715,6 +4754,10 @@
+         client_surface_present( surface->client );
+ 
+         if (swapchain_res < VK_SUCCESS) continue;
++#ifdef __SWITCH__
++        if (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR)
++            wine_nx_window_picture_presented( (uintptr_t)surface->hwnd, GetCurrentProcessId(), FALSE );
++#endif
+         if (!get_surface_rect( surface->hwnd, &client_rect, NtUserGetDpiForWindow( surface->hwnd ) ))
+         {
+             WARN( "Swapchain window %p is invalid, returning VK_ERROR_OUT_OF_DATE_KHR\n", surface->hwnd );
+@@ -5622,8 +5665,12 @@
+ {
+     struct vulkan_device *device = swapchain->nx_device;
+ 
+-    nx_screen_waiting = TRUE;
+-    while (nx_screen_users) pthread_cond_wait( &nx_screen_idle, &nx_screen_lock );
++    device->p_vkDeviceWaitIdle( device->host.device );
++    if (swapchain->nx_osk)
++    {
++        nx_osk_free( device, swapchain->nx_osk );
++        swapchain->nx_osk = NULL;
++    }
+     if (swapchain->nx_acquired && device->p_vkReleaseSwapchainImagesEXT)
+     {
+         VkReleaseSwapchainImagesInfoEXT release = { .sType = VK_STRUCTURE_TYPE_RELEASE_SWAPCHAIN_IMAGES_INFO_EXT };
+@@ -5646,28 +5693,33 @@
+     }
+     device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
+     swapchain->nx_displaced = TRUE;
+-    nx_swapchain_gone();
++    nx_swapchain_gone( swapchain );
++}
++
++void wine_nx_vk_displace_screen( uintptr_t window )
++{
++    struct swapchain *swapchain;
++
++    pthread_mutex_lock( &nx_screen_lock );
++    while (nx_screen_waiting) pthread_cond_wait( &nx_screen_idle, &nx_screen_lock );
++    for (swapchain = nx_screen_swapchain; swapchain; swapchain = swapchain->nx_next_screen_swapchain)
++    {
++        if ((uintptr_t)swapchain->surface->hwnd == window && !swapchain->nx_displaced &&
++            (swapchain->nx_device->extensions.has_VK_KHR_present_wait ||
++             swapchain->nx_device->extensions.has_VK_KHR_present_wait2))
++        {
++            pthread_mutex_unlock( &nx_screen_lock );
++            return;
++        }
++    }
++    nx_screen_waiting = TRUE;
++    while (nx_screen_users) pthread_cond_wait( &nx_screen_idle, &nx_screen_lock );
++    for (swapchain = nx_screen_swapchain; swapchain; swapchain = swapchain->nx_next_screen_swapchain)
++        if ((uintptr_t)swapchain->surface->hwnd == window && !swapchain->nx_displaced)
++            nx_displace_swapchain( swapchain );
+     nx_screen_waiting = FALSE;
+     pthread_cond_broadcast( &nx_screen_idle );
+-}
+-
+-void wine_nx_vk_displace_screen(void)
+-{
+-    struct swapchain *swapchain;
+-    BOOL displaced = FALSE;
+-
+-    pthread_mutex_lock( &nx_screen_lock );
+-    swapchain = nx_screen_swapchain;
+-    if (swapchain && !swapchain->nx_displaced && !swapchain->nx_device->extensions.has_VK_KHR_present_wait &&
+-        !swapchain->nx_device->extensions.has_VK_KHR_present_wait2)
+-    {
+-        nx_displace_swapchain( swapchain );
+-        displaced = TRUE;
+-    }
+     pthread_mutex_unlock( &nx_screen_lock );
+-    if (displaced)
+-        nx_vk_trace( "[NXVK] a window was drawn with GDI over the Vulkan swapchain; the compositor shows the windows "
+-                     "until the program presents again" );
+ }
+ 
+ static VkResult nx_vkCreateSwapchainKHR( VkDevice client_device, const VkSwapchainCreateInfoKHR *create_info,
+@@ -5677,10 +5729,12 @@
+     VkResult res;
+ 
+     pthread_mutex_lock( &nx_screen_lock );
++    while (nx_screen_waiting) pthread_cond_wait( &nx_screen_idle, &nx_screen_lock );
+     if (!(res = win32u_vkCreateSwapchainKHR( client_device, create_info, allocator, ret )))
+     {
+         swapchain = swapchain_from_handle( *ret );
+         swapchain->nx_device = vulkan_device_from_handle( client_device );
++        swapchain->nx_next_screen_swapchain = nx_screen_swapchain;
+         nx_screen_swapchain = swapchain;
+     }
+     pthread_mutex_unlock( &nx_screen_lock );
+@@ -5690,17 +5744,25 @@
+ static void nx_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client_swapchain,
+                                       const VkAllocationCallbacks *allocator )
+ {
++    struct swapchain *swapchain = swapchain_from_handle( client_swapchain );
++    struct swapchain **link;
++
+     pthread_mutex_lock( &nx_screen_lock );
+-    if (client_swapchain && nx_screen_swapchain == swapchain_from_handle( client_swapchain ))
+-        nx_screen_swapchain = NULL;
++    while (nx_screen_waiting) pthread_cond_wait( &nx_screen_idle, &nx_screen_lock );
++    for (link = &nx_screen_swapchain; *link; link = &(*link)->nx_next_screen_swapchain)
++        if (*link == swapchain)
++        {
++            *link = swapchain->nx_next_screen_swapchain;
++            break;
++        }
++    win32u_vkDestroySwapchainKHR( client_device, client_swapchain, allocator );
+     pthread_mutex_unlock( &nx_screen_lock );
+-    win32u_vkDestroySwapchainKHR( client_device, client_swapchain, allocator );
+ }
+ 
+ static void nx_note_acquired( struct swapchain *swapchain, VkResult res, uint32_t image_index )
+ {
+     if ((res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) && image_index < 64)
+-        swapchain->nx_acquired |= 1ull << image_index;
++        __atomic_fetch_or( &swapchain->nx_acquired, 1ull << image_index, __ATOMIC_RELAXED );
+ }
+ 
+ static VkResult nx_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchainKHR client_swapchain, uint64_t timeout,
+@@ -5761,19 +5823,23 @@
+     uint32_t entered = 0;
+     VkResult res;
+ 
++    pthread_mutex_lock( &nx_screen_lock );
++    while (nx_screen_waiting) pthread_cond_wait( &nx_screen_idle, &nx_screen_lock );
+     while (entered < present_info->swapchainCount &&
+-           nx_screen_enter( swapchain_from_handle( present_info->pSwapchains[entered] ) ))
++           !swapchain_from_handle( present_info->pSwapchains[entered] )->nx_displaced)
+         entered++;
++    nx_screen_users++;
++    pthread_mutex_unlock( &nx_screen_lock );
+     if (entered == present_info->swapchainCount)
+     {
+         for (uint32_t i = 0; i < present_info->swapchainCount; ++i)
+             if (present_info->pImageIndices[i] < 64)
+-                swapchain_from_handle( present_info->pSwapchains[i] )->nx_acquired &=
+-                    ~(1ull << present_info->pImageIndices[i]);
++                __atomic_fetch_and( &swapchain_from_handle( present_info->pSwapchains[i] )->nx_acquired,
++                                    ~(1ull << present_info->pImageIndices[i]), __ATOMIC_RELAXED );
+         res = win32u_vkQueuePresentKHR( client_queue, present_info );
+     }
+     else res = nx_present_refused( client_queue, present_info );
+-    while (entered--) nx_screen_leave();
++    nx_screen_leave();
+     return res;
+ }
+ #else
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -4989,7 +4989,7 @@
+ #endif
+ 
+ #ifdef __SWITCH__
+-unsigned int wine_nx_dialogs_shown;
++extern void wine_nx_screen_dialog_shown( unsigned int thread );
+ #endif
+ 
+ static BOOL show_window( HWND hwnd, INT cmd )
+@@ -5021,7 +5021,7 @@
+     }
+     if (!(style & WS_CHILD) && cmd != SW_HIDE &&
+         get_class_long( hwnd, GCW_ATOM, FALSE ) == LOWORD(DIALOG_CLASS_ATOM))
+-        __atomic_add_fetch( &wine_nx_dialogs_shown, 1, __ATOMIC_RELAXED );
++        wine_nx_screen_dialog_shown( NtUserGetWindowThread( hwnd, NULL ) );
+     if (nx_fullscreen && (cmd == SW_SHOW || cmd == SW_SHOWNORMAL || cmd == SW_SHOWDEFAULT))
+         cmd = SW_SHOWMAXIMIZED;
+ #endif
+--- a/dlls/win32u/winnx_drv.c
++++ b/dlls/win32u/winnx_drv.c
+@@ -48,10 +48,9 @@
+  * framebuffer (starting it on the first call); each window surface then feeds
+  * a layer of it (horizon-wine/source/compositor.h). */
+ extern int   wine_nx_compositor_enabled( void );
+-extern int   wine_nx_screen_wants_pictures( void );
+-extern void  wine_nx_screen_picture_drawn( DWORD thread, int redrawn );
+-extern int   wine_nx_layer_redrawn( struct wine_nx_layer *layer, const uint32_t *pixels, int stride,
+-                                    int left, int top, int right, int bottom );
++extern int   wine_nx_screen_wants_pictures( uintptr_t window );
++extern void  wine_nx_screen_prepare_gdi( uintptr_t window );
++extern void  wine_nx_screen_picture_drawn( uintptr_t window );
+ 
+ /* Buttons reported by wine_nx_pointer_poll(). */
+ #define WINE_NX_POINTER_LEFT  0x1
+@@ -492,18 +491,22 @@
+     DWORD *fb;
+     int sy, sx;
+ 
++    BOOL picture = drawn && entry && entry->visible && wine_nx_screen_wants_pictures( (uintptr_t)surface->hwnd ) &&
++                   wine_nx_client_lit( nx_surface, dirty, color_bits, sw );
++
+     (void)rect;
+ 
+-    if (drawn && entry && entry->visible && wine_nx_screen_wants_pictures() &&
+-        wine_nx_client_lit( nx_surface, dirty, color_bits, sw ))
+-        wine_nx_screen_picture_drawn( NtUserGetWindowThread( surface->hwnd, NULL ),
+-                                      wine_nx_layer_redrawn( nx_surface->layer, color_bits, sw, dirty->left, dirty->top,
+-                                                             dirty->right, dirty->bottom ) );
++
+ 
+     /* The compositor keeps every pixel; where the window shows is its placement. */
+     if (nx_surface->layer)
+     {
+         wine_nx_layer_update( nx_surface->layer, color_bits, sw, dirty->left, dirty->top, dirty->right, dirty->bottom );
++        if (picture)
++        {
++            wine_nx_screen_prepare_gdi( (uintptr_t)surface->hwnd );
++            wine_nx_screen_picture_drawn( (uintptr_t)surface->hwnd );
++        }
+         return TRUE;
+     }
+ 
+@@ -516,6 +519,7 @@
+ 
+     nxdrv_trace_hot( "[NXDRV] flush dirty=%d,%d-%d,%d", blit.left, blit.top, blit.right, blit.bottom );
+     trace_surface_samples( color_info, color_bits );
++    if (picture) wine_nx_screen_prepare_gdi( (uintptr_t)surface->hwnd );
+     fb = wine_nx_fb_lock( &fbw, &fbh, &fbstride );
+     nxdrv_trace_hot( "[NXDRV] fb_lock -> fb=%d fbw=%d fbh=%d stride=%d", fb ? 1 : 0, fbw, fbh, fbstride );
+     if (!fb) return TRUE;
+@@ -543,6 +547,7 @@
+     }
+ 
+     wine_nx_fb_unlock();
++    if (picture) wine_nx_screen_picture_drawn( (uintptr_t)surface->hwnd );
+     /* Some applications (including OpenTTD's GDI backend) flush a surface
+      * from an update path that does not pass through NtUserEndPaint.  The
+      * dirty pixels are already copied above; publish that buffer here so the
+--- a/dlls/win32u/winnx_opengl.c
++++ b/dlls/win32u/winnx_opengl.c
+@@ -33,8 +33,9 @@
+ 
+ /* The runtime hands the screen's NWindow to one OpenGL surface at a time
+  * (horizon-wine/source/runtime.c). */
+-extern void *wine_nx_gl_acquire_window( void );
+-extern void wine_nx_gl_release_window( void );
++extern void *wine_nx_gl_acquire_window( uintptr_t window );
++extern void wine_nx_gl_release_window( uintptr_t window );
++extern void wine_nx_gl_picture_presented( uintptr_t window );
+ extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+ 
+ static const struct egl_platform *egl;
+@@ -44,6 +45,7 @@
+ struct nx_gl_drawable
+ {
+     struct opengl_drawable base;
++    HWND hwnd;
+     BOOL screen;  /* this drawable shares the screen's EGL surface */
+ };
+ 
+@@ -56,6 +58,7 @@
+ static EGLSurface nx_screen_surface;
+ static unsigned int nx_screen_refs;
+ static int nx_screen_format;
++static HWND nx_screen_hwnd;
+ 
+ static struct nx_gl_drawable *impl_from_opengl_drawable( struct opengl_drawable *base )
+ {
+@@ -101,12 +104,11 @@
+     {
+         surface = nx_screen_surface;
+         nx_screen_surface = NULL;
++        nx_screen_hwnd = NULL;
++        funcs->p_eglDestroySurface( egl->display, surface );
++        wine_nx_gl_release_window( (uintptr_t)gl->hwnd );
+     }
+     pthread_mutex_unlock( &nx_screen_mutex );
+-
+-    if (!surface) return;
+-    funcs->p_eglDestroySurface( egl->display, surface );
+-    wine_nx_gl_release_window();
+ }
+ 
+ static void nx_drawable_flush( struct opengl_drawable *base, UINT flags )
+@@ -147,7 +149,8 @@
+ static BOOL nx_osk_shown;
+ static unsigned int nx_screen_clears;
+ 
+-extern int wine_nx_osk_translucent( void ) __attribute__((weak));
++extern int wine_nx_osk_translucent( void );
++extern unsigned int wine_nx_osk_blend_copy( int width, int height, void *pixels, int stride, int full_size );
+ 
+ static PFN_glCreateShader p_glCreateShader;
+ static PFN_glShaderSource p_glShaderSource;
+@@ -412,7 +415,7 @@
+         osk->generation = 0;
+     }
+     if (osk->pixels && osk->generation != frame.generation &&
+-        (osk->generation = wine_nx_osk_copy( width, height, osk->pixels, frame.width * 4, 0 )))
++        (osk->generation = wine_nx_osk_blend_copy( width, height, osk->pixels, frame.width * 4, 0 )))
+         funcs->p_glTexSubImage2D( GL_TEXTURE_2D, 0, 0, 0, frame.width, frame.height, GL_BGRA, GL_UNSIGNED_BYTE,
+                                   osk->pixels );
+     if (osk->generation)
+@@ -422,7 +425,7 @@
+         p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, 0 );
+         if (scissor) funcs->p_glDisable( GL_SCISSOR_TEST );
+         if (srgb) funcs->p_glDisable( GL_FRAMEBUFFER_SRGB );
+-        drawn = wine_nx_osk_translucent && wine_nx_osk_translucent() && nx_menu_gl_draw( osk, &frame, height );
++        drawn = wine_nx_osk_translucent() && nx_menu_gl_draw( osk, &frame, height );
+         /* The picture's first row is its top; the window's first is its bottom. */
+         if (!drawn)
+             p_glBlitFramebuffer( 0, 0, frame.width, frame.height, frame.x, height - frame.y,
+@@ -468,6 +471,7 @@
+ 
+ static BOOL nx_drawable_swap( struct opengl_drawable *base )
+ {
++    struct nx_gl_drawable *gl = impl_from_opengl_drawable( base );
+     unsigned long long start;
+     BOOL ret;
+ 
+@@ -483,6 +487,7 @@
+         nx_screen_clears--;
+         nx_screen_clear();
+     }
++    if (ret && gl->screen) wine_nx_gl_picture_presented( (uintptr_t)gl->hwnd );
+     return ret;
+ }
+ 
+@@ -545,13 +550,14 @@
+ 
+     gl = opengl_drawable_create( &nx_drawable_funcs, format, client, NULL );
+     if (!gl) return FALSE;
++    gl->hwnd = hwnd;
+     gl->base.buffer_map[0] = GL_BACK_LEFT;
+     gl->base.buffer_map[1] = GL_BACK_RIGHT;
+     gl->base.buffer_map[GL_FRONT - GL_FRONT_LEFT] = GL_BACK;
+     gl->base.buffer_map[GL_FRONT_AND_BACK - GL_FRONT_LEFT] = GL_BACK;
+ 
+     pthread_mutex_lock( &nx_screen_mutex );
+-    if (nx_screen_surface && nx_screen_format == format)
++    if (nx_screen_surface && nx_screen_format == format && nx_screen_hwnd == hwnd)
+     {
+         /* Another drawable of this window still has the screen; share it. */
+         gl->base.surface = nx_screen_surface;
+@@ -571,7 +577,7 @@
+     }
+     pthread_mutex_unlock( &nx_screen_mutex );
+ 
+-    if (!(window = wine_nx_gl_acquire_window()))
++    if (!(window = wine_nx_gl_acquire_window( (uintptr_t)hwnd )))
+     {
+         ERR( "hwnd %p: the screen already has an OpenGL surface\n", hwnd );
+         goto err;
+@@ -583,13 +589,14 @@
+         ERR( "hwnd %p: eglCreateWindowSurface failed, error %#x\n", hwnd, funcs->p_eglGetError() );
+         /* nothing is sharing the screen yet, so give it back here */
+         gl->screen = FALSE;
+-        wine_nx_gl_release_window();
++        wine_nx_gl_release_window( (uintptr_t)hwnd );
+         goto err;
+     }
+ 
+     pthread_mutex_lock( &nx_screen_mutex );
+     nx_screen_surface = gl->base.surface;
+     nx_screen_format = format;
++    nx_screen_hwnd = hwnd;
+     nx_screen_refs = 1;
+     pthread_mutex_unlock( &nx_screen_mutex );
+     if (!previous) nx_screen_first_frame( gl, format );
+--- a/dlls/win32u/winnx_vulkan.c
++++ b/dlls/win32u/winnx_vulkan.c
+@@ -32,8 +32,8 @@
+ 
+ /* The runtime hands the screen's NWindow to one surface at a time
+  * (horizon-wine/source/runtime.c); OpenGL and Vulkan take turns with it. */
+-extern void *wine_nx_vk_reserve_window( void );
+-extern void wine_nx_gl_release_window( void );
++extern void *wine_nx_vk_reserve_window( uintptr_t window );
++extern void wine_nx_vk_release_window( uintptr_t window );
+ extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+ 
+ /* VK_NN_vi_surface, which Wine's Vulkan headers do not describe: mesa-switch's
+@@ -102,7 +102,7 @@
+ 
+     TRACE( "hwnd %p, raw %u, instance %p\n", hwnd, client->raw, instance );
+ 
+-    if (!(info.window = wine_nx_vk_reserve_window()))
++    if (!(info.window = wine_nx_vk_reserve_window( (uintptr_t)hwnd )))
+     {
+         ERR( "hwnd %p: the screen already has an OpenGL or Vulkan surface\n", hwnd );
+         return VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
+@@ -111,7 +111,7 @@
+     {
+         ERR( "hwnd %p: vkCreateViSurfaceNN failed, res %d\n", hwnd, res );
+         nx_log( "[NXVK] hwnd %p: vkCreateViSurfaceNN failed, res %d", hwnd, res );
+-        wine_nx_gl_release_window();
++        wine_nx_vk_release_window( (uintptr_t)hwnd );
+         return res;
+     }
+ 

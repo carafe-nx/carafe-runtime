@@ -47,6 +47,7 @@ typedef struct GraphicsDisplayOverlay {
     uint64_t (*generation)(void *context);
     void (*draw)(void *context, const GraphicsFramebuffer *frame, GraphicsDisplayBounds *out_bounds);
     void *context;
+    void (*presented)(void *context);
 } GraphicsDisplayOverlay;
 
 typedef struct GraphicsPublication {
@@ -235,6 +236,18 @@ RuntimeStatus graphics_swapchain_made(RuntimeContext *runtime, const GraphicsSwa
                                         uint64_t native_swapchain, GraphicsSwapchain *out_swapchain);
 RuntimeStatus graphics_swapchain_gone(RuntimeContext *runtime, GraphicsWindow window, GraphicsSwapchain swapchain);
 RuntimeStatus graphics_swapchain_destroy(RuntimeContext *runtime, GraphicsWindow window, GraphicsSwapchain swapchain);
+
+/* Tracks a swapchain owned and destroyed by the frontend. Cancel a take if
+ * creation failed. Report gone only after the frontend has retired its native handle. */
+RuntimeStatus graphics_observe_swapchain(RuntimeContext *runtime, GraphicsWindow window,
+                                         uint64_t native_swapchain, GraphicsSwapchain *out_swapchain);
+RuntimeStatus graphics_forget_swapchain(RuntimeContext *runtime, GraphicsWindow window, GraphicsSwapchain swapchain);
+RuntimeStatus graphics_cancel_window_take(RuntimeContext *runtime, GraphicsWindow window);
+
+/* Acknowledges a successful frontend submission on the current native display. */
+RuntimeStatus graphics_publish_external_frame(RuntimeContext *runtime, GraphicsWindow window,
+                                              GraphicsSurfaceSource source, bool primary_image);
+bool graphics_vulkan_owns_window(RuntimeContext *runtime, GraphicsWindow window);
 
 /* Displace retires the window's native Vulkan swapchains and yields VI. An
  * in-flight present returns BUSY. Quiesce native image acquisition and use

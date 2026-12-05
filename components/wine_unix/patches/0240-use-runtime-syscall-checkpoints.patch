@@ -1,0 +1,36 @@
+Carafe Runtime: check for guest stops on syscall return and keep large-view selection race-free.
+
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -659,6 +659,12 @@
+         wine_nx_runtime_trace( buf );
+     }
+ 
++#ifdef CARAFE_WINE_RUNTIME
++    {
++        extern void wine_nx_runtime_child_checkpoint(void);
++        wine_nx_runtime_child_checkpoint();
++    }
++#endif
+     return result;
+ }
+ 
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2881,14 +2881,8 @@
+ 
+ static BOOL carafe_large_guest_views(void)
+ {
+-    static int enabled = -1;
+-
+-    if (enabled < 0)
+-    {
+-        const char *value = getenv( "CARAFE_LARGE_GUEST_PAGES" );
+-        enabled = value && !strcmp( value, "1" );
+-    }
+-    return enabled;
++    const char *value = getenv( "CARAFE_LARGE_GUEST_PAGES" );
++    return value && !strcmp( value, "1" );
+ }
+ 
+ /***********************************************************************

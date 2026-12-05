@@ -409,6 +409,58 @@ static void test_surface_precedence_and_primary_publication(void)
     finish_fixture(&fixture);
 }
 
+static void test_frontend_owned_swapchains_and_first_picture(void)
+{
+    Fixture fixture;
+    initialize_fixture(&fixture);
+    FakeGraphics *backend = &fixture.backend;
+    RuntimeContext *runtime = backend->runtime;
+    const GraphicsWindowRequest window = window_request(&fixture.first_process, 5);
+    const GraphicsWindowRequest foreign = window_request(&fixture.second_process, 5);
+    void *native_window;
+    GraphicsSwapchain first, replacement;
+
+    CHECK_OK(graphics_reserve_window(runtime, &window, &native_window));
+    CHECK_OK(graphics_reserve_window(runtime, &window, &native_window));
+    CHECK_OK(graphics_take_window(runtime, window.window));
+    CHECK(graphics_publish_external_frame(runtime, window.window, GRAPHICS_SURFACE_VULKAN, false) ==
+          RUNTIME_STATUS_NOT_FOUND);
+    CHECK_OK(graphics_cancel_window_take(runtime, window.window));
+    CHECK(!backend->publication_count);
+    CHECK_OK(graphics_take_window(runtime, window.window));
+    CHECK_OK(graphics_observe_swapchain(runtime, window.window, FIRST_NATIVE_SWAPCHAIN, &first));
+    CHECK_OK(graphics_observe_swapchain(runtime, window.window, FIRST_NATIVE_SWAPCHAIN + 1, &replacement));
+    CHECK(!backend->publication_count);
+    CHECK(graphics_publish_external_frame(runtime, foreign.window, GRAPHICS_SURFACE_VULKAN, true) ==
+          RUNTIME_STATUS_NOT_FOUND);
+    CHECK_OK(graphics_publish_external_frame(runtime, window.window, GRAPHICS_SURFACE_VULKAN, true));
+    CHECK(backend->publication_count == 1 && backend->publications[0].primary_image);
+    CHECK_OK(graphics_publish_external_frame(runtime, window.window, GRAPHICS_SURFACE_VULKAN, false));
+    CHECK(backend->publication_count == 1);
+    CHECK(graphics_publish_gdi(runtime, window.window) == RUNTIME_STATUS_BUSY);
+    CHECK(graphics_swapchain_gone(runtime, window.window, first) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK_OK(graphics_forget_swapchain(runtime, window.window, first));
+    CHECK(graphics_vulkan_owns_window(runtime, window.window));
+    CHECK_OK(graphics_forget_swapchain(runtime, window.window, replacement));
+    CHECK(!graphics_vulkan_owns_window(runtime, window.window) && !backend->destruction_count);
+    CHECK_OK(graphics_publish_gdi(runtime, window.window));
+    check_active(backend, window.window, GRAPHICS_SURFACE_GDI);
+
+    CHECK_OK(graphics_gl_acquire_window(runtime, &window, &native_window));
+    check_active(backend, window.window, GRAPHICS_SURFACE_GDI);
+    CHECK(graphics_take_window(runtime, window.window) == RUNTIME_STATUS_BUSY);
+    CHECK_OK(graphics_publish_external_frame(runtime, window.window, GRAPHICS_SURFACE_OPENGL, false));
+    check_active(backend, window.window, GRAPHICS_SURFACE_OPENGL);
+    CHECK_OK(graphics_gl_release_window(runtime, window.window));
+    check_active(backend, window.window, GRAPHICS_SURFACE_GDI);
+
+    CHECK_OK(graphics_take_window(runtime, window.window));
+    CHECK_OK(graphics_cancel_window_take(runtime, window.window));
+    CHECK_OK(graphics_release_window(runtime, window.window));
+    CHECK_OK(graphics_release_window(runtime, window.window));
+    finish_fixture(&fixture);
+}
+
 typedef struct PresentationThread {
     RuntimeContext *runtime;
     GraphicsPresentRequest request;
@@ -694,6 +746,7 @@ int main(void)
 {
     test_reservation_and_swapchain_lifecycle();
     test_surface_precedence_and_primary_publication();
+    test_frontend_owned_swapchains_and_first_picture();
     test_in_flight_present_blocks_retirement();
     test_shared_memory_and_guest_exit();
     test_direct_submission_mesa_observer_and_config();

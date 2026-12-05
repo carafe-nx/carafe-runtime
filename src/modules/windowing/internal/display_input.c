@@ -21,13 +21,16 @@ enum {
     WINDOWING_NS_PER_SECOND = 1000000000
 };
 
-static double clamp_coordinate(double value, int32_t extent)
+static double clamp_coordinate(double value, int32_t start, int32_t end)
 {
-    return value < 0 ? 0 : value > extent - 1 ? extent - 1 : value;
+    return value < start ? start : value > end - 1 ? end - 1 : value;
 }
+
+static const WindowingRectangle display_bounds = {0, 0, WINDOWING_TOUCH_WIDTH, WINDOWING_TOUCH_HEIGHT};
 
 void windowing_initialize_display(WindowingDisplayState *display)
 {
+    display->pointer_bounds = display_bounds;
     display->sent_x = WINDOWING_TOUCH_WIDTH / 2;
     display->sent_y = WINDOWING_TOUCH_HEIGHT / 2;
     display->x = display->sent_x;
@@ -39,12 +42,38 @@ void windowing_initialize_display(WindowingDisplayState *display)
 static bool place_pointer(WindowingDisplayState *display, double x, double y)
 {
     int32_t old_x = (int32_t)display->x, old_y = (int32_t)display->y;
-    display->x = clamp_coordinate(x, WINDOWING_TOUCH_WIDTH);
-    display->y = clamp_coordinate(y, WINDOWING_TOUCH_HEIGHT);
+    display->x = clamp_coordinate(x, display->pointer_bounds.left, display->pointer_bounds.right);
+    display->y = clamp_coordinate(y, display->pointer_bounds.top, display->pointer_bounds.bottom);
     bool changed = old_x != (int32_t)display->x || old_y != (int32_t)display->y;
     if (changed && display->cursor_visible)
         ++display->generation;
     return changed;
+}
+
+RuntimeStatus windowing_set_display_cursor_bounds(RuntimeContext *runtime, const WindowingRectangle *clip)
+{
+    WindowingRectangle bounds = display_bounds;
+    if (clip) {
+        bounds.left = clip->left > bounds.left ? clip->left : bounds.left;
+        bounds.top = clip->top > bounds.top ? clip->top : bounds.top;
+        bounds.right = clip->right < bounds.right ? clip->right : bounds.right;
+        bounds.bottom = clip->bottom < bounds.bottom ? clip->bottom : bounds.bottom;
+        if (bounds.left >= bounds.right || bounds.top >= bounds.bottom)
+            return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+
+    WindowingState *state;
+    RuntimeStatus status = windowing_lock_state(runtime, &state);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingDisplayState *display = &state->display;
+    display->pointer_bounds = bounds;
+    if (place_pointer(display, display->x, display->y)) {
+        display->placed = true;
+        display->moved = true;
+    }
+    windowing_unlock_state(state);
+    return RUNTIME_STATUS_OK;
 }
 
 static double clamp_motion(double motion)

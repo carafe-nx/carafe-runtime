@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdbool.h>
 
 #include "module.h"
 
@@ -123,6 +124,10 @@ RuntimeStatus overlay_surface_draw_text(OverlaySurface *surface, OverlayRect rec
 /* Paints loading progress in thousandths. Title and status are borrowed for this call. */
 RuntimeStatus overlay_render_loading(OverlaySurface *surface, const char *title, const char *status,
                                      uint32_t progress);
+
+/* Loading starts with the runtime. Only a published guest picture or a visible dialog ends it. */
+bool overlay_loading_active(RuntimeContext *runtime);
+bool overlay_finish_loading(RuntimeContext *runtime);
 
 /* Paints an error screen. Title and detail are borrowed for this call. */
 RuntimeStatus overlay_render_error(OverlaySurface *surface, const char *title, const char *detail);

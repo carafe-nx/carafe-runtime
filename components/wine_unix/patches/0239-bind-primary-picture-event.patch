@@ -1,0 +1,135 @@
+Carafe Runtime: route the process-owned picture event to swapchain publication.
+
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4523,6 +4523,10 @@
+ 
+     if (!wine_nx_loader_ready || !wine_nx_main_module) return STATUS_INVALID_PARAMETER;
+ 
++    {
++        extern void carafe_wine_prepare_picture_environment( RTL_USER_PROCESS_PARAMETERS *params );
++        carafe_wine_prepare_picture_environment( NtCurrentTeb()->Peb->ProcessParameters );
++    }
+     wine_nx_last_import_dll[0] = 0;
+     wine_nx_last_import_status = STATUS_SUCCESS;
+     RtlEnterCriticalSection( &loader_section );
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -1940,11 +1940,66 @@
+ }
+ #endif
+ 
++#ifdef CARAFE_WINE_RUNTIME
++void carafe_wine_prepare_picture_environment( RTL_USER_PROCESS_PARAMETERS *params )
++{
++    extern void wine_nx_bind_picture_event( unsigned int process, uintptr_t handle );
++    extern void wine_nx_runtime_trace( const char *line );
++    static const char name[] = "WINE_NX_WINDOW_PICTURE_EVENT=";
++    static const WCHAR nameW[] = {'W','I','N','E','_','N','X','_','W','I','N','D','O','W','_',
++                                  'P','I','C','T','U','R','E','_','E','V','E','N','T'};
++    const unsigned int process = HandleToULong( PsGetCurrentProcessId() );
++    char publication[sizeof(name) + 2 * sizeof(unsigned long) + 1 + 2 * sizeof(uintptr_t)];
++    SIZE_T chars, size;
++    WCHAR *environment = NULL;
++    HANDLE event;
++    int length;
++    NTSTATUS status;
++
++    if (!params || !params->Environment || params->EnvironmentSize < sizeof(WCHAR)) return;
++    chars = params->EnvironmentSize / sizeof(WCHAR) - 1;
++    if (find_env_var( params->Environment, chars, nameW, ARRAY_SIZE(nameW) )) return;
++    status = NtCreateEvent( &event, EVENT_MODIFY_STATE, NULL, NotificationEvent, FALSE );
++    if (status)
++    {
++        wine_nx_runtime_trace( "[NXSCREEN] publication event creation failed" );
++        return;
++    }
++    length = snprintf( publication, sizeof(publication), "%s%lx:%lx", name,
++                       (unsigned long)process, (unsigned long)(uintptr_t)event );
++    if (length <= 0 || (size_t)length >= sizeof(publication) ||
++        chars > SIZE_MAX / sizeof(WCHAR) - length - 2)
++    {
++        NtClose( event );
++        return;
++    }
++    size = (chars + length + 2) * sizeof(WCHAR);
++    status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&environment, 0, &size,
++                                      MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE );
++    if (status)
++    {
++        NtClose( event );
++        wine_nx_runtime_trace( "[NXSCREEN] publication environment allocation failed" );
++        return;
++    }
++    memcpy( environment, params->Environment, chars * sizeof(WCHAR) );
++    ascii_to_unicode( environment + chars, publication, length + 1 );
++    environment[chars + length + 1] = 0;
++    params->Environment = environment;
++    params->EnvironmentSize = (chars + length + 2) * sizeof(WCHAR);
++    params->EnvironmentVersion++;
++    wine_nx_bind_picture_event( process, (uintptr_t)event );
++}
++#endif
++
+ #ifdef __SWITCH__
+ NTSTATUS wine_nx_init_wow64_peb( RTL_USER_PROCESS_PARAMETERS *params, void *module )
+ {
+     if (main_image_info.Machine != IMAGE_FILE_MACHINE_I386) return STATUS_INVALID_IMAGE_FORMAT;
+     main_module = module;
++#ifdef CARAFE_WINE_RUNTIME
++    carafe_wine_prepare_picture_environment( params );
++#endif
+     init_peb( params, FALSE );
+     return wow_peb && wow_peb->ProcessParameters ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+ }
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1876,6 +1876,12 @@
+     for (i = 0; i < ARRAY_SIZE(names); i++)
+         if (!find_named_export( module, exports, names[i] )) return STATUS_PROCEDURE_NOT_FOUND;
+ 
++#ifdef CARAFE_WINE_RUNTIME
++    {
++        extern void carafe_wine_prepare_picture_environment( RTL_USER_PROCESS_PARAMETERS *params );
++        carafe_wine_prepare_picture_environment( peb->ProcessParameters );
++    }
++#endif
+     load_ntdll_functions( module );
+     redirect_ntdll_functions( module );
+     shared = (void *)find_named_export( module, exports, "wine_nx_user_shared_data" );
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -1187,6 +1187,14 @@
+ /******************************************************************************
+  *              NtSetEvent (NTDLL.@)
+  */
++static void notify_window_publication( HANDLE handle, NTSTATUS status )
++{
++#ifdef CARAFE_WINE_RUNTIME
++    extern void wine_nx_picture_event_signaled( unsigned int process, uintptr_t handle );
++    if (!status) wine_nx_picture_event_signaled( HandleToULong( PsGetCurrentProcessId() ), (uintptr_t)handle );
++#endif
++}
++
+ NTSTATUS WINAPI NtSetEvent( HANDLE handle, LONG *prev_state )
+ {
+     unsigned int ret;
+@@ -1194,7 +1202,10 @@
+     TRACE( "handle %p, prev_state %p\n", handle, prev_state );
+ 
+     if ((ret = inproc_set_event( handle, prev_state )) != STATUS_NOT_IMPLEMENTED)
++    {
++        notify_window_publication( handle, ret );
+         return ret;
++    }
+ 
+     SERVER_START_REQ( event_op )
+     {
+@@ -1204,6 +1215,7 @@
+         if (!ret && prev_state) *prev_state = reply->state;
+     }
+     SERVER_END_REQ;
++    notify_window_publication( handle, ret );
+     return ret;
+ }
+ 

@@ -42,6 +42,7 @@ typedef struct GraphicsSwapchainRecord {
     uintptr_t device;
     uint64_t native_swapchain;
     const void *allocator;
+    bool frontend_owned;
 } GraphicsSwapchainRecord;
 
 struct GraphicsMemoryRecord;

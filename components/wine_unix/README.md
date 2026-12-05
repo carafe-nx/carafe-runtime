@@ -59,7 +59,8 @@ The built-in patches are applied in filename order to the volume copy.
 the residual Box64 exit trace from ntdll.
 `0129` is copied byte-for-byte from `carafe/runtime/patches/autorun/` so
 the Wine client fills the I/O status block for immediate server completions.
-Other legacy patches are not applied wholesale. Additional Wine Unix patches in
+Wave 19A's imported and adapted Wine frontend patches are accounted for in
+[`PATCH-AUDIT.md`](PATCH-AUDIT.md). Additional Wine Unix patches in
 `${CARAFE_EXTRA_PATCHES_DIR}/wine_unix/*.patch` run afterward and invalidate
 the cache if changed. They must preserve protocol 963.
 

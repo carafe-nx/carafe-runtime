@@ -46,8 +46,9 @@ bool graphics_window_has_live_swapchain(const GraphicsEngine *engine, const Grap
 static void retire_swapchain(GraphicsEngine *engine, GraphicsSwapchainRecord *record)
 {
     if (record->native_swapchain) {
-        engine->backend.destroy_swapchain(engine->backend_context, record->device, record->native_swapchain,
-                                          record->allocator);
+        if (!record->frontend_owned)
+            engine->backend.destroy_swapchain(engine->backend_context, record->device, record->native_swapchain,
+                                              record->allocator);
         record->native_swapchain = 0;
     }
 }
@@ -56,6 +57,10 @@ RuntimeStatus graphics_retire_swapchains(GraphicsEngine *engine, GraphicsWindowR
 {
     if (engine->presenting)
         return RUNTIME_STATUS_BUSY;
+    for (const GraphicsSwapchainRecord *record = engine->swapchains; record; record = record->next) {
+        if (record->reservation == reservation && record->frontend_owned && record->native_swapchain)
+            return RUNTIME_STATUS_BUSY;
+    }
     for (GraphicsSwapchainRecord *record = engine->swapchains; record; record = record->next) {
         if (record->reservation == reservation)
             retire_swapchain(engine, record);
@@ -81,6 +86,37 @@ void graphics_forget_swapchains(GraphicsEngine *engine, GraphicsWindowReservatio
 static bool owns_vulkan_screen(const GraphicsEngine *engine, GraphicsWindow window)
 {
     return engine->screen_source == GRAPHICS_SURFACE_VULKAN && graphics_windows_equal(engine->screen.window, window);
+}
+
+bool graphics_vulkan_owns_window(RuntimeContext *runtime, GraphicsWindow window)
+{
+    GraphicsEngine *engine;
+    if (graphics_lock(runtime, &engine) != RUNTIME_STATUS_OK)
+        return false;
+    bool owns_screen = owns_vulkan_screen(engine, window);
+    graphics_unlock();
+    return owns_screen;
+}
+
+RuntimeStatus graphics_cancel_window_take(RuntimeContext *runtime, GraphicsWindow window)
+{
+    if (!graphics_window_valid(window))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    GraphicsEngine *engine;
+    RuntimeStatus status = graphics_lock(runtime, &engine);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    if (!owns_vulkan_screen(engine, window)) {
+        status = RUNTIME_STATUS_NOT_FOUND;
+    } else {
+        GraphicsWindowReservation *reservation = *graphics_reservation_link(engine, window);
+        if (!graphics_window_has_live_swapchain(engine, reservation)) {
+            graphics_yield_screen(engine);
+            graphics_publish_fallback(engine);
+        }
+    }
+    graphics_unlock();
+    return status;
 }
 
 static void store_swapchain(GraphicsEngine *engine, GraphicsWindowReservation *reservation,
@@ -164,16 +200,17 @@ static bool native_swapchain_registered(const GraphicsEngine *engine, uintptr_t 
     return false;
 }
 
-RuntimeStatus graphics_swapchain_made(RuntimeContext *runtime, const GraphicsSwapchainRequest *request,
-                                        uint64_t native_swapchain, GraphicsSwapchain *out_swapchain)
+static RuntimeStatus register_swapchain(RuntimeContext *runtime, const GraphicsSwapchainRequest *request,
+                                        uint64_t native_swapchain, bool frontend_owned, GraphicsSwapchain *out_swapchain)
 {
-    if (!request || !graphics_window_valid(request->window) || !request->device || !native_swapchain || !out_swapchain)
+    if (!request || !graphics_window_valid(request->window) || (!frontend_owned && !request->device) ||
+        !native_swapchain || !out_swapchain)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     GraphicsEngine *engine;
     RuntimeStatus status = graphics_lock(runtime, &engine);
     if (status != RUNTIME_STATUS_OK)
         return status;
-    if (!engine->backend.destroy_swapchain)
+    if (!frontend_owned && !engine->backend.destroy_swapchain)
         status = RUNTIME_STATUS_NOT_SUPPORTED;
     else if (!owns_vulkan_screen(engine, request->window))
         status = RUNTIME_STATUS_BUSY;
@@ -192,6 +229,7 @@ RuntimeStatus graphics_swapchain_made(RuntimeContext *runtime, const GraphicsSwa
     status = graphics_next_handle(&record->handle);
     if (status == RUNTIME_STATUS_OK) {
         GraphicsWindowReservation *reservation = *graphics_reservation_link(engine, request->window);
+        record->frontend_owned = frontend_owned;
         store_swapchain(engine, reservation, request, record, native_swapchain);
         *out_swapchain = record->handle;
     } else {
@@ -201,7 +239,21 @@ RuntimeStatus graphics_swapchain_made(RuntimeContext *runtime, const GraphicsSwa
     return status;
 }
 
-RuntimeStatus graphics_swapchain_gone(RuntimeContext *runtime, GraphicsWindow window, GraphicsSwapchain swapchain)
+RuntimeStatus graphics_swapchain_made(RuntimeContext *runtime, const GraphicsSwapchainRequest *request,
+                                      uint64_t native_swapchain, GraphicsSwapchain *out_swapchain)
+{
+    return register_swapchain(runtime, request, native_swapchain, false, out_swapchain);
+}
+
+RuntimeStatus graphics_observe_swapchain(RuntimeContext *runtime, GraphicsWindow window,
+                                         uint64_t native_swapchain, GraphicsSwapchain *out_swapchain)
+{
+    const GraphicsSwapchainRequest request = {.window = window};
+    return register_swapchain(runtime, &request, native_swapchain, true, out_swapchain);
+}
+
+static RuntimeStatus forget_swapchain(RuntimeContext *runtime, GraphicsWindow window, GraphicsSwapchain swapchain,
+                                      bool frontend_owned)
 {
     if (!graphics_window_valid(window) || !swapchain)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
@@ -211,7 +263,7 @@ RuntimeStatus graphics_swapchain_gone(RuntimeContext *runtime, GraphicsWindow wi
         return status;
     GraphicsSwapchainRecord **link = graphics_swapchain_link(engine, window, swapchain);
     GraphicsSwapchainRecord *record = *link;
-    if (!record) {
+    if (!record || record->frontend_owned != frontend_owned) {
         status = RUNTIME_STATUS_NOT_FOUND;
     } else if (record->native_swapchain && engine->presenting) {
         status = RUNTIME_STATUS_BUSY;
@@ -229,6 +281,16 @@ RuntimeStatus graphics_swapchain_gone(RuntimeContext *runtime, GraphicsWindow wi
     }
     graphics_unlock();
     return status;
+}
+
+RuntimeStatus graphics_swapchain_gone(RuntimeContext *runtime, GraphicsWindow window, GraphicsSwapchain swapchain)
+{
+    return forget_swapchain(runtime, window, swapchain, false);
+}
+
+RuntimeStatus graphics_forget_swapchain(RuntimeContext *runtime, GraphicsWindow window, GraphicsSwapchain swapchain)
+{
+    return forget_swapchain(runtime, window, swapchain, true);
 }
 
 RuntimeStatus graphics_swapchain_destroy(RuntimeContext *runtime, GraphicsWindow window, GraphicsSwapchain swapchain)
@@ -281,7 +343,7 @@ static RuntimeStatus resolve_present(GraphicsEngine *engine, const GraphicsPrese
 {
     if (request->source == GRAPHICS_SURFACE_VULKAN) {
         *out_record = *graphics_swapchain_link(engine, request->window, request->swapchain);
-        if (!*out_record || !(*out_record)->native_swapchain)
+        if (!*out_record || !(*out_record)->native_swapchain || (*out_record)->frontend_owned)
             return RUNTIME_STATUS_NOT_FOUND;
     }
     if (engine->screen_source != request->source || !graphics_windows_equal(engine->screen.window, request->window))
@@ -289,6 +351,28 @@ static RuntimeStatus resolve_present(GraphicsEngine *engine, const GraphicsPrese
     if (!engine->backend.present)
         return RUNTIME_STATUS_NOT_SUPPORTED;
     return engine->presenting ? RUNTIME_STATUS_BUSY : RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus graphics_publish_external_frame(RuntimeContext *runtime, GraphicsWindow window,
+                                              GraphicsSurfaceSource source, bool primary_image)
+{
+    if (!graphics_window_valid(window) ||
+        (source != GRAPHICS_SURFACE_OPENGL && source != GRAPHICS_SURFACE_VULKAN))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    GraphicsEngine *engine;
+    RuntimeStatus status = graphics_lock(runtime, &engine);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    if (engine->screen_source != source || !graphics_windows_equal(engine->screen.window, window)) {
+        status = RUNTIME_STATUS_NOT_FOUND;
+    } else if (source == GRAPHICS_SURFACE_VULKAN &&
+               !graphics_window_has_live_swapchain(engine, *graphics_reservation_link(engine, window))) {
+        status = RUNTIME_STATUS_NOT_FOUND;
+    } else {
+        graphics_publish(engine, window, source, primary_image);
+    }
+    graphics_unlock();
+    return status;
 }
 
 RuntimeStatus graphics_present(RuntimeContext *runtime, const GraphicsPresentRequest *request)

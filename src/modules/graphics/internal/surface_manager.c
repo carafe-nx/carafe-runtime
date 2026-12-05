@@ -218,7 +218,7 @@ RuntimeStatus graphics_publish_gdi(RuntimeContext *runtime, GraphicsWindow windo
         return status;
     if (engine->screen_source == GRAPHICS_SURFACE_VULKAN && graphics_windows_equal(engine->screen.window, window))
         status = displace_window(engine, window, false);
-    if (status == RUNTIME_STATUS_OK) {
+    if (status == RUNTIME_STATUS_OK || status == RUNTIME_STATUS_BUSY) {
         engine->last_gdi = window;
         if (engine->screen_source == GRAPHICS_SURFACE_NONE)
             graphics_publish(engine, window, GRAPHICS_SURFACE_GDI, false);
