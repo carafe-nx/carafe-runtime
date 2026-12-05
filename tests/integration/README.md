@@ -27,6 +27,9 @@ on executable auto-detection. Run every test in both architectures. For the
 guest-process test, leave both child executables next to each parent. Do not
 launch the children directly. The parent runs both child architectures six
 times by default and accepts a repeat count from 1 to 256.
+For the packaged-font test, copy a valid TrueType font next to the executable
+as `packaged-font.ttf` before packing. The font must be read from the package,
+with no writable overlay copy masking it.
 
 | Executable | Coverage | Result |
 | --- | --- | --- |
@@ -38,6 +41,7 @@ times by default and accepts a repeat count from 1 to 256.
 | `copy-identity-test.exe` | Distinct-file copy and exact or case/path-aliased self-copy without data loss. | stdout or stderr. |
 | `file-rename-test.exe` | Move to a new name, reject a collision without replacement, and replace a file while preserving the source contents. | stdout or stderr. |
 | `paint-queue-test.exe` | Paint delivery for a second window while the first is pending, queue ownership, nonremoving peek, validation and show-triggered paint. | stdout or stderr. |
+| `packaged-font-test.exe` | Registers a private Win32 font stored in the read-only game package. | Exit code or stderr. |
 
 These are short-lived console programs. Collect the result file or captured
 stdout/stderr and the process exit status. Exit code 0 means pass. Do not use

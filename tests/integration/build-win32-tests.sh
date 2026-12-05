@@ -41,6 +41,7 @@ for architecture in x86 x64; do
     build_test "$target_compiler" copy_identity_test.c "$destination/copy-identity-test.exe"
     build_test "$target_compiler" file_rename_test.c "$destination/file-rename-test.exe"
     build_test "$target_compiler" paint_queue_test.c "$destination/paint-queue-test.exe" -luser32
+    build_test "$target_compiler" packaged_font_test.c "$destination/packaged-font-test.exe" -lgdi32
     build_test "$target_compiler" guest_process_windows_test.c "$destination/guest-window-$architecture.exe" \
         -DGUEST_PROCESS_CHILD -luser32
 done
