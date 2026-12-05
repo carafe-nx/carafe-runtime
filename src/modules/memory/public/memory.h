@@ -126,7 +126,8 @@ RuntimeStatus memory_advise_subrange(RuntimeContext *context, uint32_t guest_pid
                                      uint32_t advice);
 
 /* Protects or releases an owned span across adjacent allocations. A gap or a
- * foreign allocation returns NOT_FOUND. Protection can discard old contents. */
+ * foreign allocation returns NOT_FOUND. With discard, replaces a file mapping
+ * with private backing while keeping its address range reserved. */
 RuntimeStatus memory_protect_owned_span(RuntimeContext *runtime, uint32_t guest_pid, MemoryView view,
                                        MemoryProtection protection, bool discard);
 RuntimeStatus memory_release_owned_span(RuntimeContext *runtime, uint32_t guest_pid, MemoryView view);

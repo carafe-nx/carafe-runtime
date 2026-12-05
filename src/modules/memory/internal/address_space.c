@@ -286,7 +286,8 @@ RuntimeStatus memory_allocate(GuestMemoryContext *context, const MemoryAllocatio
 typedef enum MemoryRangeAction {
     MEMORY_RANGE_PROTECT,
     MEMORY_RANGE_RELEASE,
-    MEMORY_RANGE_ADVISE
+    MEMORY_RANGE_ADVISE,
+    MEMORY_RANGE_REPLACE
 } MemoryRangeAction;
 
 typedef struct MemoryRangeRequest {
@@ -359,6 +360,24 @@ static RuntimeStatus isolate_range(MemoryAllocationRegion *first, const MemoryRa
     return memory_split_region(last, request->end, &right);
 }
 
+static RuntimeStatus discard_range_backing(MemoryAllocationRegion *region)
+{
+#ifdef __SWITCH__
+    if (region->shared_mapping) {
+        RuntimeStatus status = memory_switch_shared_detach(region, true);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+        memory_mapping_release_locked(region->shared_mapping);
+        region->shared_mapping = NULL;
+        region->shared_offset = 0;
+        return RUNTIME_STATUS_OK;
+    }
+#endif
+    if (region->section_view)
+        return RUNTIME_STATUS_NOT_SUPPORTED;
+    return memory_platform_advise(region, MEMORY_ADVICE_DONTNEED);
+}
+
 static RuntimeStatus apply_range_action(MemoryAllocationRegion *region, const MemoryRangeRequest *request)
 {
     switch (request->action) {
@@ -368,6 +387,8 @@ static RuntimeStatus apply_range_action(MemoryAllocationRegion *region, const Me
         return memory_drop_region(region);
     case MEMORY_RANGE_ADVISE:
         return memory_platform_advise(region, request->advice);
+    case MEMORY_RANGE_REPLACE:
+        return discard_range_backing(region);
     }
     return RUNTIME_STATUS_INVALID_ARGUMENT;
 }
@@ -494,8 +515,7 @@ RuntimeStatus memory_protect_owned_span(RuntimeContext *runtime, uint32_t guest_
     GuestMemoryContext *owner = find_guest_range_owner(runtime, guest_pid);
     RuntimeStatus status = RUNTIME_STATUS_OK;
     if (discard) {
-        request.action = MEMORY_RANGE_ADVISE;
-        request.advice = MEMORY_ADVICE_DONTNEED;
+        request.action = MEMORY_RANGE_REPLACE;
         status = apply_range(owner, &request);
     }
     request.action = MEMORY_RANGE_PROTECT;
