@@ -1,0 +1,14 @@
+diff --git a/dlls/win32u/winnx_drv.c b/dlls/win32u/winnx_drv.c
+--- a/dlls/win32u/winnx_drv.c
++++ b/dlls/win32u/winnx_drv.c
+@@ -1007,9 +1007,7 @@ void wine_nx_drv_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint,
+             {
+                 nxdrv_trace( "[NXDRV] initial redraw hwnd=%p", (int)(ULONG_PTR)hwnd, 0, 0, 0 );
+                 NtUserRedrawWindow( hwnd, NULL, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME |
+-                                   RDW_ALLCHILDREN | RDW_UPDATENOW );
+-                wine_nx_surface_mark_full_dirty( surface );
+-                wine_nx_surface_present_full( surface );
++                                   RDW_ALLCHILDREN );
+             }
+         }
+         else window_surface_flush( surface );
