@@ -18,6 +18,20 @@ static void check_packaged_contents(const WCHAR *pattern)
     CHECK(found);
 }
 
+static void check_case_insensitive_file(const WCHAR *directory)
+{
+    WCHAR path[MAX_PATH];
+    CHECK(swprintf(path, MAX_PATH, L"%lsPACKAGED-DIRECTORY\\MARKER.TXT", directory) > 0);
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(file != INVALID_HANDLE_VALUE);
+    BYTE first_byte;
+    DWORD bytes_read;
+    CHECK(ReadFile(file, &first_byte, sizeof(first_byte), &bytes_read, NULL));
+    CHECK(bytes_read == sizeof(first_byte));
+    CHECK(CloseHandle(file));
+}
+
 int wmain(void)
 {
     static const WCHAR directory_name[] = L"packaged-directory";
@@ -27,6 +41,8 @@ int wmain(void)
     WCHAR *separator = wcsrchr(directory, L'\\');
     CHECK(separator != NULL);
     size_t base_length = (size_t)(separator + 1 - directory);
+    directory[base_length] = L'\0';
+    check_case_insensitive_file(directory);
     CHECK(base_length + sizeof(directory_name) / sizeof(*directory_name) + 2 <= MAX_PATH);
     memcpy(directory + base_length, directory_name, sizeof(directory_name));
     CHECK(swprintf(pattern, MAX_PATH, L"%ls\\*", directory) > 0);

@@ -242,6 +242,33 @@ static const char *resolve_at(int descriptor, const char *path, char *output, si
     return directory && join_path(output, capacity, directory, path) == 0 ? output : NULL;
 }
 
+int horizon_path_exists_at(int descriptor, const char *path)
+{
+    char resolved[FILE_SYSTEM_PATH_CAPACITY];
+    const char *target = resolve_at(descriptor, path, resolved, sizeof(resolved));
+    if (!target)
+        return -1;
+
+    WineSdEntry entry = probe_sd_entry(target);
+    if (entry == WINE_SD_ENTRY_DIRECTORY || entry == WINE_SD_ENTRY_FILE)
+        return 0;
+    if (entry == WINE_SD_ENTRY_MISSING) {
+        errno = ENOENT;
+        return -1;
+    }
+
+    struct stat info;
+    int result = stat(target, &info);
+    return result < 0 && errno == EIO ? horizon_stat_open_file(target, &info) : result;
+}
+
+DIR *horizon_open_directory_at(int descriptor, const char *path)
+{
+    char resolved[FILE_SYSTEM_PATH_CAPACITY];
+    const char *target = resolve_at(descriptor, path, resolved, sizeof(resolved));
+    return target ? opendir(target) : NULL;
+}
+
 static int create_directory_descriptor(const char *path)
 {
     char absolute[FILE_SYSTEM_PATH_CAPACITY];
