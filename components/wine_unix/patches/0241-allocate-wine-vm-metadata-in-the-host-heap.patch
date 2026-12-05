@@ -1,0 +1,36 @@
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -1719,9 +1719,12 @@
+ #ifdef CARAFE_WINE_RUNTIME
+ static void *allocate_shared_vm_metadata( size_t size )
+ {
+-    void *connection = carafe_wine_bind_shared_vm();
+-    void *address = anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
+-    carafe_wine_restore_guest_vm( connection );
++    size_t rounded_size = ROUND_SIZE( 0, size, host_page_mask );
++    void *address;
++
++    if (!rounded_size || rounded_size < size) return MAP_FAILED;
++    if (!(address = aligned_alloc( host_page_size, rounded_size ))) return MAP_FAILED;
++    memset( address, 0, rounded_size );
+     return address;
+ }
+ #endif
+@@ -4428,6 +4431,9 @@
+ /* allocate some space for the virtual heap, if possible from a reserved area */
+ static void *alloc_virtual_heap( SIZE_T size )
+ {
++#ifdef CARAFE_WINE_RUNTIME
++    return allocate_shared_vm_metadata( size );
++#else
+     struct reserved_area *area;
+     void *ret;
+ 
+@@ -4459,6 +4465,7 @@
+         return ret;
+     }
+     return anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
++#endif
+ }
+ 
+ #ifdef __SWITCH__
