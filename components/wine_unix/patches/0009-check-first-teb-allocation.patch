@@ -1,0 +1,93 @@
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4965,7 +4965,11 @@
+         /* reserve the DOS area, and make it accessible (except the low 64K)
+          * to hide bugs in broken apps like Excel 2003 */
+         char *end, *start = address_space_start;  /* low 64K */
++#ifdef CARAFE_WINE_RUNTIME
++        address_space_start = max( start, (char *)0x110000 );
++#else
+         address_space_start = (void *)0x110000;
++#endif
+         end = min( address_space_start, main_module );
+         if (end > start && mmap_is_in_reserved_area( start, end - start ) == 1)
+             anon_mmap_fixed( start, end - start, PROT_READ | PROT_WRITE, 0 );
+@@ -5069,12 +5073,13 @@
+ /***********************************************************************
+  *           virtual_alloc_first_teb
+  */
+-void virtual_alloc_first_teb(void)
++static NTSTATUS allocate_first_teb(void)
+ {
+     void *ptr;
+     unsigned int status;
+     struct file_view *view;
+     struct thread_data *data = get_thread_data();
++    unsigned int alloc_type = 0;
+     ULONG_PTR limit_low = 0, limit_high = 0;
+ 
+     set_large_address_space();
+@@ -5084,14 +5089,26 @@
+     teb_block_size += page_size;  /* for debug info */
+ 
+     if (user_space_wow_limit) limit_high = user_space_wow_limit & ~granularity_mask;
+-    else if (use_aslr()) limit_low = limit_4g;
+-
+-    status = map_view( &view, NULL, 16 * teb_block_size, 0,
++    else if (use_aslr())
++    {
++#ifdef __SWITCH__
++        if ((ULONG_PTR)host_addr_space_limit > limit_4g)
++#endif
++            limit_low = limit_4g;
++    }
++
++#ifdef CARAFE_WINE_RUNTIME
++    if (user_space_wow_limit) alloc_type = MEM_TOP_DOWN;
++#endif
++    status = map_view( &view, NULL, 16 * teb_block_size, alloc_type,
+                        VPROT_READ | VPROT_WRITE, limit_low, limit_high, 0 );
+     if (status)
+     {
++#ifdef CARAFE_WINE_RUNTIME
++        horizon_trace( "[BOOT] reserve TEB block below %lx: %08x", limit_high, status );
++#endif
+         ERR( "wine: failed to allocate the first TEB block: %08x\n", status );
+-        exit(1);
++        return status;
+     }
+     teb_block = view->base;
+     teb_block_pos = 14;
+@@ -5108,8 +5125,11 @@
+     }
+     if ((status = set_protection( view, ptr, 2 * teb_block_size, PAGE_READWRITE )))
+     {
++#ifdef CARAFE_WINE_RUNTIME
++        horizon_trace( "[BOOT] commit initial TEB block at %p: %08x", ptr, status );
++#endif
+         ERR( "wine: failed to commit the first TEB block: %08x\n", status );
+-        exit(1);
++        return status;
+     }
+ #if defined(__SWITCH__) && defined(WINE_NX_SWAP_POC)
+     horizon_swap_exclude( teb_block, 16 * teb_block_size );
+@@ -5119,6 +5139,19 @@
+     if (arm64ec_view) peb->EcCodeBitMap = arm64ec_view->base;
+     init_teb( data, ptr );
+     VIRTUAL_DEBUG_DUMP_VIEW( view );
++    return STATUS_SUCCESS;
++}
++
++#ifdef CARAFE_WINE_RUNTIME
++NTSTATUS wine_nx_virtual_alloc_first_teb(void)
++{
++    return allocate_first_teb();
++}
++#endif
++
++void virtual_alloc_first_teb(void)
++{
++    if (allocate_first_teb()) exit(1);
+ }
+ 
+ 

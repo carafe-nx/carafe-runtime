@@ -1,0 +1,40 @@
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -213,7 +213,14 @@
+ 
+     C_ASSERT( offsetof(typeof(frame), rec) == 0x3b0 );
+     C_ASSERT( sizeof(frame) == 0x470 );
+-    if (!data || !data->teb || !rec || !context || !pKiUserExceptionDispatcher ||
++    void *dispatcher = pKiUserExceptionDispatcher;
++#ifdef CARAFE_WINE_RUNTIME
++    extern void *wine_nx_runtime_child_exception_dispatcher(void);
++    void *child_dispatcher = wine_nx_runtime_child_exception_dispatcher();
++
++    if (child_dispatcher) dispatcher = child_dispatcher;
++#endif
++    if (!data || !data->teb || !rec || !context || !dispatcher ||
+         (context->ContextFlags & CONTEXT_ARM64_FULL) != CONTEXT_ARM64_FULL)
+         return STATUS_INVALID_PARAMETER;
+     if (context->Sp < sizeof(frame) + 16) return STATUS_INVALID_ADDRESS;
+@@ -240,7 +247,7 @@
+         if (written != sizeof(frame)) return STATUS_PARTIAL_COPY;
+     }
+     resume.Sp = stack;
+-    resume.Pc = (ULONG_PTR)pKiUserExceptionDispatcher;
++    resume.Pc = (ULONG_PTR)dispatcher;
+     resume.X18 = (ULONG_PTR)data->teb;
+     return signal_set_full_context( &resume );
+ }
+@@ -574,6 +581,12 @@
+     BOOL trace_syscall = &wine_nx_runtime_verbose && wine_nx_runtime_verbose &&
+                          !(table_idx == 1 && func_idx == 1051); /* NtUserGetMessage idle polling */
+ 
++#ifdef CARAFE_WINE_RUNTIME
++    {
++        extern void wine_nx_runtime_child_checkpoint(void);
++        wine_nx_runtime_child_checkpoint();
++    }
++#endif
+     if (func_idx >= table->ServiceLimit)
+         return STATUS_INVALID_SYSTEM_SERVICE;
+ 

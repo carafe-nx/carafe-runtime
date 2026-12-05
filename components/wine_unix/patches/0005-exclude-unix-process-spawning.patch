@@ -1,22 +1,21 @@
 --- a/dlls/ntdll/unix/process.c
 +++ b/dlls/ntdll/unix/process.c
-@@ -371,6 +371,7 @@
- /***********************************************************************
-  *           set_stdio_fd
-  */
-+#ifndef CARAFE_WINE_RUNTIME
- static void set_stdio_fd( int stdin_fd, int stdout_fd )
- {
-     int fd = -1;
-@@ -463,6 +464,7 @@
-     if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
-     return status;
+@@ -312,6 +312,7 @@
  }
-+#endif
  
  
++#ifndef CARAFE_WINE_RUNTIME
  /***********************************************************************
-@@ -470,6 +472,11 @@
+  *           get_env_size
+  */
+@@ -465,11 +466,18 @@
+ }
+ 
+ 
++#endif
++
+ /***********************************************************************
+  *           __wine_unix_spawnvp
   */
  NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
  {
@@ -28,7 +27,7 @@
      pid_t pid, wret;
      int fd[2], status, err;
  
-@@ -515,6 +522,7 @@
+@@ -515,6 +523,7 @@
  
      close( fd[0] );
      return err;
@@ -36,7 +35,7 @@
  }
  
  
-@@ -561,6 +569,7 @@
+@@ -561,6 +570,7 @@
   *
   * Fork and exec a new Unix binary, checking for errors.
   */
@@ -44,16 +43,70 @@
  static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, int unixdir,
                                 const RTL_USER_PROCESS_PARAMETERS *params )
  {
-@@ -654,6 +663,8 @@
-     if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
+@@ -655,6 +665,8 @@
      return status;
  }
-+
-+#endif
  
++#endif
++
  static NTSTATUS alloc_handle_list( const PS_ATTRIBUTE *handles_attr, obj_handle_t **handles, data_size_t *handles_len )
  {
-@@ -762,6 +773,7 @@
+     SIZE_T count, i;
+@@ -689,25 +701,33 @@
+                                      PS_ATTRIBUTE_LIST *ps_attr )
+ {
+     unsigned int status;
++    HANDLE file_handle = 0, process_handle = 0, thread_handle = 0;
++    char *unix_name = NULL;
++#ifndef CARAFE_WINE_RUNTIME
+     BOOL success = FALSE;
+-    HANDLE file_handle, process_info = 0, process_handle = 0, thread_handle = 0;
++    HANDLE process_info = 0;
+     struct object_attributes *objattr;
+     data_size_t attr_len;
+     char *winedebug = NULL;
+-    char *unix_name = NULL;
+     struct startup_info_data *startup_info = NULL;
+     ULONG startup_info_size, env_size;
+     int unixdir, socketfd[2] = { -1, -1 };
++#endif
+     struct pe_image_info pe_info;
+     ULONG process_id, thread_id;
+     USHORT machine = 0;
+     HANDLE parent = 0, debug = 0, token = 0;
+-    UNICODE_STRING nt_name, path = {0};
+-    OBJECT_ATTRIBUTES attr, empty_attr = { sizeof(empty_attr) };
++    UNICODE_STRING nt_name = {0}, path = {0};
++    OBJECT_ATTRIBUTES attr;
++#ifndef CARAFE_WINE_RUNTIME
++    OBJECT_ATTRIBUTES empty_attr = { sizeof(empty_attr) };
++    data_size_t jobs_size;
++    obj_handle_t *jobs;
++#endif
+     SIZE_T i, attr_count = (ps_attr->TotalLength - sizeof(ps_attr->TotalLength)) / sizeof(PS_ATTRIBUTE);
+     const PS_ATTRIBUTE *handles_attr = NULL, *jobs_attr = NULL;
+-    data_size_t handles_size, jobs_size;
+-    obj_handle_t *handles, *jobs;
++    data_size_t handles_size;
++    obj_handle_t *handles;
+ 
+     if (thread_flags & THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER)
+     {
+@@ -752,16 +772,21 @@
+             break;
+         }
+     }
++#ifndef CARAFE_WINE_RUNTIME
+     if (!process_attr) process_attr = &empty_attr;
++#endif
+ 
+     TRACE( "%s image %s cmdline %s parent %p machine %x\n", debugstr_us( &path ),
+            debugstr_us( &params->ImagePathName ), debugstr_us( &params->CommandLine ), parent, machine );
+ 
++#ifndef CARAFE_WINE_RUNTIME
+     unixdir = get_unix_curdir( params );
++#endif
+ 
      InitializeObjectAttributes( &attr, &path, OBJ_CASE_INSENSITIVE, 0, 0 );
      if ((status = get_pe_file_info( &attr, &nt_name, &unix_name, &file_handle, &pe_info )))
      {
@@ -61,7 +114,7 @@
          if (status == STATUS_INVALID_IMAGE_NOT_MZ && !fork_and_exec( &attr, unix_name, unixdir, params ))
          {
              *process_handle_ptr = *thread_handle_ptr = 0;
-@@ -770,6 +782,7 @@
+@@ -770,6 +795,7 @@
              free( nt_name.Buffer );
              return STATUS_SUCCESS;
          }
@@ -69,16 +122,138 @@
          goto done;
      }
      if (!machine)
-@@ -885,7 +898,12 @@
- 
-     /* create the child process */
- 
+@@ -778,6 +804,29 @@
+         if (is_arm64ec() && pe_info.is_hybrid && machine == IMAGE_FILE_MACHINE_ARM64)
+             machine = main_image_info.Machine;
+     }
 +#ifdef CARAFE_WINE_RUNTIME
-+    status = STATUS_NOT_SUPPORTED;
-+    goto done;
++    {
++        extern NTSTATUS wine_nx_runtime_spawn_guest_child(
++            const char *, const UNICODE_STRING *, USHORT, RTL_USER_PROCESS_PARAMETERS *,
++            ACCESS_MASK, ACCESS_MASK, ULONG, ULONG, const obj_handle_t *, size_t,
++            HANDLE *, HANDLE *, ULONG *, ULONG * );
++
++        if (debug || token || jobs_attr || (parent && parent != GetCurrentProcess()) ||
++            (process_attr && process_attr->ObjectName) ||
++            (thread_attr && thread_attr->ObjectName))
++        {
++            status = STATUS_NOT_SUPPORTED;
++            goto done;
++        }
++        if ((status = alloc_handle_list( handles_attr, &handles, &handles_size ))) goto done;
++        status = wine_nx_runtime_spawn_guest_child(
++            unix_name, &nt_name, machine, params, process_access, thread_access,
++            process_flags, thread_flags, handles, handles_size / sizeof(*handles),
++            &process_handle, &thread_handle, &process_id, &thread_id );
++        free( handles );
++        if (status) goto done;
++    }
 +#else
-     if ((status = spawn_process( params, socketfd[0], unixdir, winedebug, &pe_info ))) goto done;
-+#endif
+     if (!(startup_info = create_startup_info( attr.ObjectName, process_flags, params, &pe_info, &startup_info_size )))
+         goto done;
+     env_size = get_env_size( params, &winedebug );
+@@ -908,6 +957,8 @@
+         goto done;
+     }
  
-     close( socketfd[0] );
-     socketfd[0] = -1;
++#endif
++
+     TRACE( "%s pid %04x tid %04x handles %p/%p\n", debugstr_us(&path),
+            process_id, thread_id, process_handle, thread_handle );
+ 
+@@ -948,13 +999,15 @@
+ 
+ done:
+     if (file_handle) NtClose( file_handle );
+-    if (process_info) NtClose( process_info );
+     if (process_handle) NtClose( process_handle );
+     if (thread_handle) NtClose( thread_handle );
++#ifndef CARAFE_WINE_RUNTIME
++    if (process_info) NtClose( process_info );
+     if (socketfd[0] != -1) close( socketfd[0] );
+     if (unixdir != -1) close( unixdir );
+     free( startup_info );
+     free( winedebug );
++#endif
+     free( unix_name );
+     free( nt_name.Buffer );
+     return status;
+@@ -978,6 +1031,12 @@
+      * hbloader after exit() is reported as an Atmosphere user-break crash. */
+     if (handle == GetCurrentProcess() || handle == NULL)
+     {
++#ifdef CARAFE_WINE_RUNTIME
++        extern BOOL wine_nx_runtime_exit_guest_child( HANDLE, NTSTATUS, NTSTATUS * );
++        NTSTATUS status;
++
++        if (wine_nx_runtime_exit_guest_child( handle, exit_code, &status )) return status;
++#endif
+         extern int horizon_registry_flush(void);
+         extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+         extern void wine_nx_runtime_dump_std_streams(void) __attribute__((weak));
+@@ -1166,7 +1225,7 @@
+                 if (!info) ret = STATUS_ACCESS_VIOLATION;
+                 else
+                 {
+-#ifdef __SWITCH__
++#if defined(__SWITCH__) && !defined(CARAFE_WINE_RUNTIME)
+                     /* wineserver is stubbed on Horizon: synthesize the reply from
+                      * locals so DllMain doesn't get a NULL PebBaseAddress and fault. */
+                     TEB *current_teb = NtCurrentTeb();
+@@ -1180,6 +1239,18 @@
+                     pbi.InheritedFromUniqueProcessId = 0;
+                     ret = STATUS_SUCCESS;
+ #else
++#ifdef CARAFE_WINE_RUNTIME
++                    if (handle == GetCurrentProcess())
++                    {
++                        TEB *teb = NtCurrentTeb();
++
++                        pbi = (PROCESS_BASIC_INFORMATION){ .ExitStatus = STATUS_PENDING,
++                            .PebBaseAddress = teb ? teb->Peb : NULL, .AffinityMask = affinity_mask,
++                            .BasePriority = 8, .UniqueProcessId = teb ? HandleToULong( teb->ClientId.UniqueProcess ) : pid };
++                        ret = STATUS_SUCCESS;
++                    }
++                    else
++#endif
+                     SERVER_START_REQ(get_process_info)
+                     {
+                         req->handle = wine_server_obj_handle( handle );
+@@ -1203,7 +1274,7 @@
+                     SERVER_END_REQ;
+ #endif
+ 
+-                    memcpy( info, &pbi, sizeof(PROCESS_BASIC_INFORMATION) );
++                    if (!ret) memcpy( info, &pbi, sizeof(PROCESS_BASIC_INFORMATION) );
+                     len = sizeof(PROCESS_BASIC_INFORMATION);
+                 }
+                 if (size > sizeof(PROCESS_BASIC_INFORMATION)) ret = STATUS_INFO_LENGTH_MISMATCH;
+@@ -1494,7 +1565,15 @@
+         len = sizeof(ULONG_PTR);
+         if (size != len) return STATUS_INFO_LENGTH_MISMATCH;
+         if (handle == GetCurrentProcess())
++#ifdef CARAFE_WINE_RUNTIME
++        {
++            TEB *teb = NtCurrentTeb();
++            WOW_TEB *wow_teb = teb ? get_wow_teb( teb ) : NULL;
++            *(ULONG_PTR *)info = wow_teb ? (ULONG_PTR)wow_teb->Peb : 0;
++        }
++#else
+             *(ULONG_PTR *)info = is_old_wow64() ? (ULONG_PTR)peb : (ULONG_PTR)wow_peb;
++#endif
+         else
+         {
+             ULONG_PTR val = 0;
+@@ -1594,7 +1673,12 @@
+ #ifdef __SWITCH__
+                 if (handle == NtCurrentProcess())
+                 {
++#ifdef CARAFE_WINE_RUNTIME
++                    extern const SECTION_IMAGE_INFORMATION *wine_nx_runtime_image_info(void);
++                    memcpy( info, wine_nx_runtime_image_info(), sizeof(main_image_info) );
++#else
+                     memcpy( info, &main_image_info, sizeof(main_image_info) );
++#endif
+                     ret = STATUS_SUCCESS;
+                     break;
+                 }

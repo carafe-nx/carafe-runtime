@@ -1,0 +1,30 @@
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -85,7 +85,12 @@
+ 
+ static inline BOOL is_wow64(void)
+ {
+-    if (is_win64) return !is_machine_64bit( main_image_info.Machine ); /* 64-bit ntdll, 32-bit image */
++#ifdef CARAFE_WINE_RUNTIME
++    extern USHORT wine_nx_runtime_image_machine(void);
++    if (is_win64) return !is_machine_64bit( wine_nx_runtime_image_machine() );
++#else
++    if (is_win64) return !is_machine_64bit( main_image_info.Machine );
++#endif
+     else return is_machine_64bit( native_machine );  /* 32-bit ntdll, 64-bit wineserver */
+ }
+ 
+@@ -97,8 +102,13 @@
+ 
+ static inline BOOL is_arm64ec(void)
+ {
++#ifdef CARAFE_WINE_RUNTIME
++    extern USHORT wine_nx_runtime_image_machine(void);
++    return current_machine == IMAGE_FILE_MACHINE_ARM64 && wine_nx_runtime_image_machine() == IMAGE_FILE_MACHINE_AMD64;
++#else
+     return (current_machine == IMAGE_FILE_MACHINE_ARM64 &&
+             main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64);
++#endif
+ }
+ 
+ static inline ULONG_PTR get_system_affinity_mask(void)

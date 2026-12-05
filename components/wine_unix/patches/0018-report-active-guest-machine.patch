@@ -1,0 +1,19 @@
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -4303,7 +4303,15 @@
+         if (process)
+         {
+ #ifdef __SWITCH__
+-            if (process == NtCurrentProcess()) machine = main_image_info.Machine;
++            if (process == NtCurrentProcess())
++            {
++#ifdef CARAFE_WINE_RUNTIME
++                extern USHORT wine_nx_runtime_image_machine(void);
++                machine = wine_nx_runtime_image_machine();
++#else
++                machine = main_image_info.Machine;
++#endif
++            }
+             else
+ #endif
+             {

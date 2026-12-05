@@ -1,0 +1,522 @@
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -179,6 +179,9 @@
+     void         *base;          /* base address */
+     size_t        size;          /* size in bytes */
+     unsigned int  protect;       /* protection for all pages at allocation time and SEC_* flags */
++#ifdef CARAFE_WINE_RUNTIME
++    DWORD owner_pid;
++#endif
+ };
+ 
+ /* per-page protection flags */
+@@ -223,6 +226,26 @@
+ };
+ 
+ static struct wine_rb_tree views_tree;
++#ifdef CARAFE_WINE_RUNTIME
++static __thread DWORD view_owner_pid;
++static __thread ULONG_PTR guest_wow_limit;
++
++extern void *carafe_wine_bind_shared_vm(void);
++extern void carafe_wine_restore_guest_vm( void *connection );
++extern int carafe_wine_transfer_vm_reservation( void *base, size_t size, int protection, BOOL claim );
++extern int carafe_wine_reuse_reserved_vm( void *base, size_t size, int protection );
++
++void wine_nx_virtual_bind_child( DWORD child_pid, ULONG_PTR wow_limit )
++{
++    view_owner_pid = child_pid;
++    guest_wow_limit = wow_limit;
++}
++
++ULONG_PTR wine_nx_virtual_current_wow_limit(void)
++{
++    return view_owner_pid || guest_wow_limit ? guest_wow_limit : user_space_wow_limit;
++}
++#endif
+ static pthread_mutex_t virtual_mutex;
+ pthread_key_t thread_data_key = 0;
+ 
+@@ -837,7 +860,11 @@
+ static ULONG_PTR get_wow_user_space_limit(void)
+ {
+ #ifdef _WIN64
++#ifdef CARAFE_WINE_RUNTIME
++    return wine_nx_virtual_current_wow_limit() & ~granularity_mask;
++#else
+     return user_space_wow_limit & ~granularity_mask;
++#endif
+ #endif
+     return (ULONG_PTR)user_space_limit;
+ }
+@@ -1689,6 +1716,16 @@
+  *
+  * Allocate the page protection bytes for a given range.
+  */
++#ifdef CARAFE_WINE_RUNTIME
++static void *allocate_shared_vm_metadata( size_t size )
++{
++    void *connection = carafe_wine_bind_shared_vm();
++    void *address = anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
++    carafe_wine_restore_guest_vm( connection );
++    return address;
++}
++#endif
++
+ static BOOL alloc_pages_vprot( const void *addr, size_t size )
+ {
+ #ifdef _WIN64
+@@ -1701,7 +1738,12 @@
+     for (i = idx >> pages_vprot_shift; i < (end + pages_vprot_mask) >> pages_vprot_shift; i++)
+     {
+         if (pages_vprot[i]) continue;
+-        if ((ptr = anon_mmap_alloc( pages_vprot_mask + 1, PROT_READ | PROT_WRITE )) == MAP_FAILED)
++#ifdef CARAFE_WINE_RUNTIME
++        ptr = allocate_shared_vm_metadata( pages_vprot_mask + 1 );
++#else
++        ptr = anon_mmap_alloc( pages_vprot_mask + 1, PROT_READ | PROT_WRITE );
++#endif
++        if (ptr == MAP_FAILED)
+         {
+             ERR( "anon mmap error %s for vprot table, size %08lx\n", strerror(errno), pages_vprot_mask + 1 );
+             return FALSE;
+@@ -2232,10 +2274,26 @@
+         }
+         if (area_end >= end)
+         {
++#ifdef CARAFE_WINE_RUNTIME
++            if (view_owner_pid)
++            {
++                if (carafe_wine_transfer_vm_reservation( start, (char *)end - (char *)start, PROT_NONE, FALSE ))
++                    horizon_trace( "[VA] release child reservation %p-%p: %d", start, end, errno );
++                return;
++            }
++#endif
+             anon_mmap_fixed( start, (char *)end - (char *)start, PROT_NONE, MAP_NORESERVE );
+             return;
+         }
+-        anon_mmap_fixed( start, (char *)area_end - (char *)start, PROT_NONE, MAP_NORESERVE );
++#ifdef CARAFE_WINE_RUNTIME
++        if (view_owner_pid)
++        {
++            if (carafe_wine_transfer_vm_reservation( start, (char *)area_end - (char *)start, PROT_NONE, FALSE ))
++                horizon_trace( "[VA] release child reservation %p-%p: %d", start, area_end, errno );
++        }
++        else
++#endif
++            anon_mmap_fixed( start, (char *)area_end - (char *)start, PROT_NONE, MAP_NORESERVE );
+         start = area_end;
+     }
+     munmap( start, (char *)end - (char *)start );
+@@ -2257,7 +2315,11 @@
+     }
+     if (view_block_start == view_block_end)
+     {
++#ifdef CARAFE_WINE_RUNTIME
++        void *ptr = allocate_shared_vm_metadata( view_block_size );
++#else
+         void *ptr = anon_mmap_alloc( view_block_size, PROT_READ | PROT_WRITE );
++#endif
+         if (ptr == MAP_FAILED) return NULL;
+         view_block_start = ptr;
+         view_block_end = view_block_start + view_block_size / sizeof(*view_block_start);
+@@ -2356,6 +2418,9 @@
+     view->base    = base;
+     view->size    = size;
+     view->protect = vprot;
++#ifdef CARAFE_WINE_RUNTIME
++    view->owner_pid = view_owner_pid;
++#endif
+ #ifdef __SWITCH__
+     vprot = get_horizon_page_vprot( vprot );
+ #endif
+@@ -2446,7 +2511,14 @@
+         if (!(unix_prot & PROT_WRITE)) return -1;
+     }
+ 
++#ifdef CARAFE_WINE_RUNTIME
++    {
++        extern int carafe_wine_protect_virtual_range( void *base, size_t size, int protection );
++        return carafe_wine_protect_virtual_range( base, size, unix_prot );
++    }
++#else
+     return mprotect( base, size, unix_prot );
++#endif
+ }
+ 
+ 
+@@ -2545,7 +2617,15 @@
+     void *base = ROUND_ADDR( (char *)arm64ec_view->base + start, page_mask );
+ 
+     view->protect |= VPROT_ARM64EC;
++#ifdef CARAFE_WINE_RUNTIME
++    {
++        void *connection = carafe_wine_bind_shared_vm();
++        set_vprot( arm64ec_view, base, size, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED );
++        carafe_wine_restore_guest_vm( connection );
++    }
++#else
+     set_vprot( arm64ec_view, base, size, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED );
++#endif
+ }
+ 
+ #if defined(__SWITCH__) && defined(WINE_NX_FEX)
+@@ -2670,6 +2750,22 @@
+  * Try to map some space inside a reserved area.
+  * virtual_mutex must be held by caller.
+  */
++static void *map_reserved_candidate( void *ptr, size_t size, int unix_prot )
++{
++#ifdef CARAFE_WINE_RUNTIME
++    if (ptr && view_owner_pid)
++    {
++        if (carafe_wine_transfer_vm_reservation( ptr, size, unix_prot, TRUE )) return NULL;
++        mmap_remove_reserved_area( ptr, size );
++        mmap_add_reserved_area( ptr, size );
++        return ptr;
++    }
++    return ptr && (unix_prot == PROT_NONE || !carafe_wine_reuse_reserved_vm( ptr, size, unix_prot )) ? ptr : NULL;
++#else
++    return ptr && anon_mmap_fixed( ptr, size, unix_prot, 0 ) == ptr ? ptr : NULL;
++#endif
++}
++
+ static void *map_reserved_area( void *limit_low, void *limit_high, size_t size, int top_down,
+                                 int unix_prot, size_t align_mask )
+ {
+@@ -2688,7 +2784,7 @@
+             if (start < limit_low) start = (void *)ROUND_SIZE( 0, limit_low, host_page_mask );
+             if (end > limit_high) end = ROUND_ADDR( limit_high, host_page_mask );
+             ptr = find_reserved_free_area( start, end, size, top_down, align_mask );
+-            if (ptr) break;
++            if (ptr && map_reserved_candidate( ptr, size, unix_prot )) return ptr;
+         }
+     }
+     else
+@@ -2703,11 +2799,10 @@
+             if (start < limit_low) start = (void *)ROUND_SIZE( 0, limit_low, host_page_mask );
+             if (end > limit_high) end = ROUND_ADDR( limit_high, host_page_mask );
+             ptr = find_reserved_free_area( start, end, size, top_down, align_mask );
+-            if (ptr) break;
+-        }
+-    }
+-    if (ptr && anon_mmap_fixed( ptr, size, unix_prot, 0 ) != ptr) ptr = NULL;
+-    return ptr;
++            if (ptr && map_reserved_candidate( ptr, size, unix_prot )) return ptr;
++        }
++    }
++    return NULL;
+ }
+ 
+ /***********************************************************************
+@@ -2739,6 +2834,13 @@
+         }
+         if (area_end >= end)
+         {
++#ifdef CARAFE_WINE_RUNTIME
++            if (start == base)
++            {
++                if (!map_reserved_candidate( start, end - start, unix_prot )) goto failed;
++                return STATUS_SUCCESS;
++            }
++#endif
+             if (anon_mmap_fixed( start, end - start, unix_prot, 0 ) == MAP_FAILED) goto failed;
+             return STATUS_SUCCESS;
+         }
+@@ -2838,6 +2940,20 @@
+             goto done;
+         }
+ 
++#ifdef CARAFE_WINE_RUNTIME
++        if (start == address_space_start && (limit_high || top_down))
++        {
++            extern void *carafe_wine_map_bounded_vm( size_t, size_t, ULONG_PTR, int, BOOL );
++
++            ptr = carafe_wine_map_bounded_vm( host_size, align_mask + 1, (ULONG_PTR)end, unix_prot, top_down );
++            if (ptr && (ptr < start || find_view_range( ptr, host_size )))
++            {
++                munmap( ptr, host_size );
++                ptr = NULL;
++            }
++            if (ptr) goto done;
++        }
++#endif
+         if (start > address_space_start || end < host_addr_space_limit || top_down)
+         {
+             if (!(ptr = map_free_area( start, end, host_size, top_down, unix_prot, align_mask )))
+@@ -3039,6 +3155,9 @@
+         new_view->base    = base + size;
+         new_view->size    = (char *)view->base + view->size - (char *)new_view->base;
+         new_view->protect = view->protect;
++#ifdef CARAFE_WINE_RUNTIME
++        new_view->owner_pid = view->owner_pid;
++#endif
+ 
+         unregister_view( view );
+         view->size = base - (char *)view->base;
+@@ -3332,9 +3451,10 @@
+  */
+ BOOL is_emulated_code( ULONG_PTR ptr )
+ {
+-    const UINT64 *map = arm64ec_view->base;
++    const UINT64 *map;
+     ULONG_PTR page = ptr / page_size;
+-    if (!is_arm64ec() || ptr >= (ULONG_PTR)user_space_limit) return FALSE;
++    if (!arm64ec_view || !is_arm64ec() || ptr >= (ULONG_PTR)user_space_limit) return FALSE;
++    map = arm64ec_view->base;
+     return !((map[page / 64] >> (page & 63)) & 1);
+ }
+ 
+@@ -3354,7 +3474,18 @@
+     size = (limit + page_size) >> (page_shift + 3);  /* one bit per page */
+ 
+     size = ROUND_SIZE( 0, size, host_page_mask );
++#ifdef CARAFE_WINE_RUNTIME
++    {
++        DWORD previous_owner = view_owner_pid;
++        void *connection = carafe_wine_bind_shared_vm();
++        view_owner_pid = 0;
++        status = map_view( &arm64ec_view, NULL, size, MEM_TOP_DOWN, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
++        view_owner_pid = previous_owner;
++        carafe_wine_restore_guest_vm( connection );
++    }
++#else
+     status = map_view( &arm64ec_view, NULL, size, MEM_TOP_DOWN, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
++#endif
+     if (status)
+     {
+         ERR( "failed to allocate ARM64EC map: %08x\n", status );
+@@ -3787,7 +3918,11 @@
+     {
+         if (image_info->machine == IMAGE_FILE_MACHINE_ARM64 &&
+             (machine == IMAGE_FILE_MACHINE_AMD64 ||
++#ifdef CARAFE_WINE_RUNTIME
++             (!machine && is_arm64ec())))
++#else
+              (!machine && main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64)))
++#endif
+         {
+             update_arm64x_mapping( view, nt, dir, sec );
+             /* reload changed machine from NT header */
+@@ -4873,20 +5008,21 @@
+ 
+ 
+ /* set some initial values in a new TEB */
+-static void init_teb( struct thread_data *data, void *ptr )
++static void init_teb( struct thread_data *data, void *ptr, PEB *process_peb, WOW_PEB *process_wow_peb,
++                      DWORD process_id )
+ {
+     TEB *teb = ptr;
+ 
+ #ifdef _WIN64
+-    if (wow_peb)
++    if (process_wow_peb)
+     {
+         TEB32 *teb32 = (TEB32 *)((char *)ptr + teb_offset);
+ 
+-        teb32->Peb = PtrToUlong( wow_peb );
++        teb32->Peb = PtrToUlong( process_wow_peb );
+         teb32->Tib.Self = PtrToUlong( teb32 );
+         teb32->Tib.ExceptionList = ~0u;
+         teb32->Tib.FiberData = 0x1e00;
+-        teb32->ClientId.UniqueProcess = pid;
++        teb32->ClientId.UniqueProcess = process_id;
+         teb32->ClientId.UniqueThread  = data->tid;
+         teb32->ActivationContextStackPointer = PtrToUlong( &teb32->ActivationContextStack );
+         teb32->ActivationContextStack.FrameListCache.Flink =
+@@ -4901,16 +5037,16 @@
+         teb->WowTebOffset = teb_offset;
+     }
+ #else
+-    if (wow_peb)
++    if (process_wow_peb)
+     {
+         TEB64 *teb64 = ptr;
+ 
+         teb = (TEB *)((char *)ptr + teb_offset);
+-        teb64->Peb = PtrToUlong( wow_peb );
++        teb64->Peb = PtrToUlong( process_wow_peb );
+         teb64->Tib.Self = PtrToUlong( teb64 );
+         teb64->Tib.ExceptionList = PtrToUlong( teb );
+         teb64->Tib.FiberData = 0x1e00;
+-        teb64->ClientId.UniqueProcess = pid;
++        teb64->ClientId.UniqueProcess = process_id;
+         teb64->ClientId.UniqueThread  = data->tid;
+         teb64->ActivationContextStackPointer = PtrToUlong( &teb64->ActivationContextStack );
+         teb64->ActivationContextStack.FrameListCache.Flink =
+@@ -4926,11 +5062,11 @@
+     }
+     teb->Tib.ExceptionList = (void *)~0u;
+ #endif
+-    teb->Peb = peb;
++    teb->Peb = process_peb;
+     teb->Tib.Self = &teb->Tib;
+     teb->Tib.StackBase = (void *)~0ul;
+     teb->Tib.FiberData = (void *)0x1e00;
+-    teb->ClientId = make_client_id( pid, data->tid );
++    teb->ClientId = make_client_id( process_id, data->tid );
+     teb->ActivationContextStackPointer = &teb->ActivationContextStack;
+     InitializeListHead( &teb->ActivationContextStack.FrameListCache );
+     teb->StaticUnicodeString.Buffer = teb->StaticUnicodeBuffer;
+@@ -5137,7 +5273,7 @@
+ #endif
+ 
+     if (arm64ec_view) peb->EcCodeBitMap = arm64ec_view->base;
+-    init_teb( data, ptr );
++    init_teb( data, ptr, peb, wow_peb, pid );
+     VIRTUAL_DEBUG_DUMP_VIEW( view );
+     return STATUS_SUCCESS;
+ }
+@@ -5146,6 +5282,97 @@
+ NTSTATUS wine_nx_virtual_alloc_first_teb(void)
+ {
+     return allocate_first_teb();
++}
++#endif
++
++#ifdef CARAFE_WINE_RUNTIME
++static NTSTATUS allocate_guest_teb( struct thread_data *data, DWORD process_id, DWORD thread_id, BOOL wow64 )
++{
++    struct file_view *view;
++    SIZE_T block_size = ROUND_SIZE( 0, sizeof(TEB), page_mask ) + page_size;
++    ULONG_PTR limit_high = wow64 ? guest_wow_limit & ~granularity_mask : 0;
++    sigset_t sigset;
++    NTSTATUS status;
++
++    if (!process_id || !data || !thread_id) return STATUS_INVALID_PARAMETER;
++    if (wow64) block_size += ROUND_SIZE( 0, sizeof(WOW_TEB), page_mask );
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    status = map_view( &view, NULL, 2 * block_size, 0,
++                       VPROT_COMMITTED | VPROT_READ | VPROT_WRITE, 0, limit_high, 0 );
++    if (!status)
++    {
++        PEB *process_peb = (PEB *)((char *)view->base + block_size);
++        WOW_PEB *process_wow_peb = wow64 ? (WOW_PEB *)((char *)process_peb + page_size) : NULL;
++
++        process_peb->ApiSetMap = peb->ApiSetMap;
++        if (process_wow_peb)
++        {
++            const API_SET_NAMESPACE *schema = process_peb->ApiSetMap;
++            if (schema && (ULONG_PTR)schema > guest_wow_limit)
++            {
++                static const SIZE_T maximum_schema_size = 16 * 1024 * 1024;
++                struct file_view *schema_view;
++
++                if (!schema->Size || schema->Size > maximum_schema_size)
++                    status = STATUS_INVALID_IMAGE_FORMAT;
++                else
++                    status = map_view( &schema_view, NULL, ROUND_SIZE( 0, schema->Size, page_mask ), 0,
++                                       VPROT_COMMITTED | VPROT_READ | VPROT_WRITE, 0, limit_high, 0 );
++                if (status)
++                {
++                    delete_view( view );
++                    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++                    return status;
++                }
++                memcpy( schema_view->base, schema, schema->Size );
++                process_peb->ApiSetMap = schema_view->base;
++            }
++            process_wow_peb->ApiSetMap = PtrToUlong( process_peb->ApiSetMap );
++        }
++        if (arm64ec_view && !wow64) process_peb->EcCodeBitMap = arm64ec_view->base;
++        data->tid = thread_id;
++        init_teb( data, view->base, process_peb, process_wow_peb, process_id );
++    }
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return status;
++}
++
++NTSTATUS wine_nx_virtual_alloc_child_teb( struct thread_data *data, DWORD thread_id, BOOL wow64 )
++{
++    return allocate_guest_teb( data, view_owner_pid, thread_id, wow64 );
++}
++
++NTSTATUS wine_nx_virtual_alloc_shared_wow64_teb( struct thread_data *data, DWORD process_id )
++{
++    return allocate_guest_teb( data, process_id, data->tid, TRUE );
++}
++
++void *wine_nx_virtual_arm64ec_bitmap(void)
++{
++    return arm64ec_view ? arm64ec_view->base : NULL;
++}
++
++void wine_nx_virtual_release_child_views( struct thread_data *data )
++{
++    struct wine_rb_entry *entry;
++    sigset_t sigset;
++
++    if (!view_owner_pid) return;
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if (data && data->teb) list_remove( &data->entry );
++    entry = rb_head( views_tree.root );
++    while (entry)
++    {
++        struct file_view *view = WINE_RB_ENTRY_VALUE( entry, struct file_view, entry );
++        entry = rb_next( entry );
++        if (view->owner_pid == view_owner_pid)
++        {
++            if (view->protect & SEC_IMAGE) release_builtin_module( view->base );
++            delete_view( view );
++        }
++    }
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+ }
+ #endif
+ 
+@@ -5204,7 +5431,7 @@
+             return status;
+         }
+     }
+-    init_teb( data, ptr );
++    init_teb( data, ptr, peb, wow_peb, pid );
+ 
+     if ((status = signal_alloc_thread( data->teb )))
+     {
+@@ -5527,6 +5754,9 @@
+     }
+ #endif
+ 
++#ifdef CARAFE_WINE_RUNTIME
++    if (limit_high && !limit_low) alloc_type |= MEM_TOP_DOWN;
++#endif
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+ 
+ #ifdef __SWITCH__
+@@ -5536,7 +5766,14 @@
+     status = map_view( &view, NULL, size, alloc_type, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
+                        limit_low, limit_high, 0 );
+ #endif
+-    if (status != STATUS_SUCCESS) goto done;
++    if (status != STATUS_SUCCESS)
++    {
++#ifdef CARAFE_WINE_RUNTIME
++        horizon_trace( "[STACK] reserve size=%lx low=%lx high=%lx status=%08x",
++                       size, limit_low, limit_high, (unsigned int)status );
++#endif
++        goto done;
++    }
+ 
+ #if defined(__SWITCH__) && defined(WINE_NX_SWAP_POC)
+     horizon_swap_exclude( view->base, view->size );
+@@ -5555,6 +5792,9 @@
+             !set_vprot( view, commit - host_page_size, host_page_size,
+                         VPROT_READ | VPROT_WRITE | VPROT_COMMITTED | VPROT_GUARD ))
+         {
++#ifdef CARAFE_WINE_RUNTIME
++            horizon_trace( "[STACK] commit base=%p size=%lx errno=%d", commit, initial_commit, errno );
++#endif
+             delete_view( view );
+             status = STATUS_NO_MEMORY;
+             goto done;
+@@ -7853,6 +8093,9 @@
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     if (!(view = find_view( addr, 0 )) || is_view_valloc( view )) goto done;
++#ifdef CARAFE_WINE_RUNTIME
++    if (view->owner_pid != view_owner_pid) goto done;
++#endif
+ 
+     if (flags & MEM_PRESERVE_PLACEHOLDER && !(view->protect & VPROT_PLACEHOLDER))
+     {

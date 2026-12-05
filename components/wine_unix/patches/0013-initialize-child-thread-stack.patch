@@ -1,0 +1,82 @@
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1217,13 +1217,17 @@
+     WOW64_CPURESERVED *cpu;
+     ULONG align;
+ 
++#ifdef CARAFE_WINE_RUNTIME
++    if (!data || !data->teb || !get_wow_teb( data->teb )) return NULL;
++#else
+     if (!is_wow64()) return NULL;
++#endif
+ #ifdef _WIN64
+     cpu = data->teb->TlsSlots[WOW64_TLS_CPURESERVED];
+ #else
+     cpu = ULongToPtr( get_teb64(data->teb)->TlsSlots[WOW64_TLS_CPURESERVED] );
+ #endif
+-    if (cpu->Machine != machine) return NULL;
++    if (!cpu || cpu->Machine != machine) return NULL;
+     switch (cpu->Machine)
+     {
+     case IMAGE_FILE_MACHINE_I386: align = TYPE_ALIGNMENT(I386_CONTEXT); break;
+@@ -1244,17 +1248,26 @@
+     WOW_TEB *wow_teb = get_wow_teb( teb );
+     INITIAL_TEB stack;
+     NTSTATUS status;
++#ifdef CARAFE_WINE_RUNTIME
++    extern ULONG_PTR wine_nx_virtual_current_wow_limit(void);
++    extern USHORT wine_nx_runtime_image_machine(void);
++    USHORT machine = wine_nx_runtime_image_machine();
++    ULONG_PTR wow_limit = wine_nx_virtual_current_wow_limit();
++#else
++    USHORT machine = main_image_info.Machine;
++    ULONG_PTR wow_limit = user_space_wow_limit;
++#endif
+ 
+     if (wow_teb)
+     {
+         WOW64_CPURESERVED *cpu;
+         SIZE_T cpusize = sizeof(WOW64_CPURESERVED) +
+-            ((get_machine_context_size( main_image_info.Machine ) + 7) & ~7) + sizeof(ULONG64);
++            ((get_machine_context_size( machine ) + 7) & ~7) + sizeof(ULONG64);
+ 
+         /* 64-bit stack */
+         if ((status = virtual_alloc_thread_stack( &stack, limit_4g, 0, 0x40000, 0x40000, TRUE ))) return status;
+         cpu = (WOW64_CPURESERVED *)(((ULONG_PTR)stack.StackBase - cpusize) & ~15);
+-        cpu->Machine = main_image_info.Machine;
++        cpu->Machine = machine;
+ 
+ #ifdef _WIN64
+         teb->Tib.StackBase = teb->TlsSlots[WOW64_TLS_CPURESERVED] = cpu;
+@@ -1262,7 +1275,7 @@
+         teb->DeallocationStack = stack.DeallocationStack;
+ 
+         /* 32-bit stack */
+-        if (!limit || limit > user_space_wow_limit) limit = user_space_wow_limit;
++        if (!limit || limit > wow_limit) limit = wow_limit;
+         if ((status = virtual_alloc_thread_stack( &stack, 0, limit, reserve_size, commit_size, TRUE )))
+             return status;
+         wow_teb->Tib.StackBase = PtrToUlong( stack.StackBase );
+@@ -1277,7 +1290,7 @@
+     }
+ 
+ #ifdef __aarch64__
+-    if (is_arm64ec())
++    if (!wow_teb && current_machine == IMAGE_FILE_MACHINE_ARM64 && machine == IMAGE_FILE_MACHINE_AMD64)
+     {
+         CHPE_V2_CPU_AREA_INFO *cpu_area;
+         const SIZE_T chpev2_stack_size = 0x40000;
+@@ -1905,6 +1918,13 @@
+     unsigned int ret;
+     BOOL self;
+ 
++#ifdef CARAFE_WINE_RUNTIME
++    if (handle == GetCurrentThread())
++    {
++        extern BOOL wine_nx_runtime_exit_guest_thread( NTSTATUS );
++        if (wine_nx_runtime_exit_guest_thread( exit_code )) return STATUS_SUCCESS;
++    }
++#endif
+     SERVER_START_REQ( terminate_thread )
+     {
+         req->handle    = wine_server_obj_handle( handle );

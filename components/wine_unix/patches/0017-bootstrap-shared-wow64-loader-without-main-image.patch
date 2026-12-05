@@ -1,0 +1,25 @@
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4422,7 +4422,7 @@
+     unsigned int i;
+ 
+     if (wine_nx_loader_ready) return STATUS_SUCCESS;
+-    if (!peb || !peb->ProcessParameters || !peb->ImageBaseAddress || !main_nt_name)
++    if (!peb || !peb->ProcessParameters || (main_nt_name && !peb->ImageBaseAddress))
+         return STATUS_INVALID_PARAMETER;
+ 
+     peb->LdrData            = &ldr;
+@@ -4446,8 +4446,11 @@
+         InitializeListHead( &hash_table[i] );
+ 
+     default_load_path = peb->ProcessParameters->DllPath.Buffer;
+-    wine_nx_main_module = wine_nx_build_main_module( main_nt_name );
+-    if (!wine_nx_main_module) return STATUS_INVALID_IMAGE_FORMAT;
++    if (main_nt_name)
++    {
++        wine_nx_main_module = wine_nx_build_main_module( main_nt_name );
++        if (!wine_nx_main_module) return STATUS_INVALID_IMAGE_FORMAT;
++    }
+ 
+     wine_nx_loader_ready = TRUE;
+     return STATUS_SUCCESS;

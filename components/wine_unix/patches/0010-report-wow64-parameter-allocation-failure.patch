@@ -1,0 +1,11 @@
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -1827,7 +1827,7 @@
+ 
+     status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&wow64_params, limit_2g - 1, &size,
+                                       MEM_COMMIT, PAGE_READWRITE );
+-    assert( !status );
++    if (status) return NULL;
+ 
+     wow64_params->AllocationSize  = size;
+     wow64_params->Size            = size;
