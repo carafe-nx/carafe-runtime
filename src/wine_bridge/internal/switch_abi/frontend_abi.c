@@ -622,14 +622,20 @@ static RuntimeStatus build_command(const WineFrontendLaunch *launch, const WCHAR
     return RUNTIME_STATUS_OK;
 }
 
-static void set_parameter_string(WCHAR **cursor, UNICODE_STRING *output, const WCHAR *value, size_t length)
+static void set_parameter_string_capacity(WCHAR **cursor, UNICODE_STRING *output, const WCHAR *value,
+                                          size_t length, size_t capacity)
 {
     output->Buffer = *cursor;
     output->Length = (USHORT)(length * sizeof(WCHAR));
-    output->MaximumLength = output->Length + sizeof(WCHAR);
+    output->MaximumLength = (USHORT)(capacity * sizeof(WCHAR));
     memcpy(*cursor, value, output->Length);
     (*cursor)[length] = 0;
-    *cursor += length + 1;
+    *cursor += capacity;
+}
+
+static void set_parameter_string(WCHAR **cursor, UNICODE_STRING *output, const WCHAR *value, size_t length)
+{
+    set_parameter_string_capacity(cursor, output, value, length, length + 1);
 }
 
 static RuntimeStatus configure_peb(const WineFrontendLaunch *launch, TEB *teb, const WCHAR *path)
@@ -645,6 +651,7 @@ static RuntimeStatus configure_peb(const WineFrontendLaunch *launch, TEB *teb, c
     size_t path_length = wcslen(path), command_length = wcslen(command), directory_length = path_length;
     while (directory_length && path[directory_length - 1] != '\\')
         --directory_length;
+    size_t directory_capacity = directory_length + 1 > MAX_PATH ? directory_length + 1 : MAX_PATH;
     static const WCHAR environment[] =
         u"ALLUSERSPROFILE=C:\\ProgramData\0"
         u"APPDATA=C:\\users\\steamuser\\AppData\\Roaming\0"
@@ -663,7 +670,7 @@ static RuntimeStatus configure_peb(const WineFrontendLaunch *launch, TEB *teb, c
         u"windir=C:\\windows\0";
     static const WCHAR dll_path[] = u"C:\\windows\\system32;C:\\windows";
     SIZE_T size = sizeof(RTL_USER_PROCESS_PARAMETERS) + sizeof(environment) + sizeof(dll_path) +
-                  (2 * path_length + command_length + directory_length + 4) * sizeof(WCHAR);
+                  (2 * path_length + command_length + directory_capacity + 3) * sizeof(WCHAR);
     RTL_USER_PROCESS_PARAMETERS *parameters = NULL;
     NTSTATUS allocated = NtAllocateVirtualMemory(NtCurrentProcess(), (void **)&parameters, 0, &size,
                                                   MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -675,7 +682,8 @@ static RuntimeStatus configure_peb(const WineFrontendLaunch *launch, TEB *teb, c
         .Flags = PROCESS_PARAMS_FLAG_NORMALIZED, .ProcessGroupId = HandleToULong(teb->ClientId.UniqueProcess)};
     WCHAR *cursor = (WCHAR *)(parameters + 1);
     set_parameter_string(&cursor, &parameters->ImagePathName, path, path_length);
-    set_parameter_string(&cursor, &parameters->CurrentDirectory.DosPath, path, directory_length);
+    set_parameter_string_capacity(&cursor, &parameters->CurrentDirectory.DosPath, path,
+                                  directory_length, directory_capacity);
     set_parameter_string(&cursor, &parameters->WindowTitle, path, path_length);
     set_parameter_string(&cursor, &parameters->CommandLine, command, command_length);
     set_parameter_string(&cursor, &parameters->DllPath, dll_path, ARRAY_SIZE(dll_path) - 1);
@@ -1451,6 +1459,12 @@ static NTSTATUS start_child_thread(WineChildLaunch *child)
     return error == EBUSY ? STATUS_PROCESS_IS_TERMINATING : error ? STATUS_NO_MEMORY : STATUS_SUCCESS;
 }
 
+static size_t child_parameter_string_capacity(const UNICODE_STRING *string)
+{
+    size_t terminated_size = (size_t)string->Length + sizeof(WCHAR);
+    return string->MaximumLength > terminated_size ? string->MaximumLength : terminated_size;
+}
+
 static NTSTATUS clone_child_parameters(const RTL_USER_PROCESS_PARAMETERS *source,
                                        RTL_USER_PROCESS_PARAMETERS **out_parameters)
 {
@@ -1463,10 +1477,11 @@ static NTSTATUS clone_child_parameters(const RTL_USER_PROCESS_PARAMETERS *source
     size_t size = sizeof(*source);
     for (size_t index = 0; index < ARRAY_SIZE(string_offsets); ++index) {
         const UNICODE_STRING *string = (const void *)((const char *)source + string_offsets[index]);
-        if (string->Length % sizeof(WCHAR) || string->Length > string->MaximumLength ||
+        if (string->Length % sizeof(WCHAR) || string->MaximumLength % sizeof(WCHAR) ||
+            string->Length > string->MaximumLength ||
             (string->Length && !string->Buffer) || string->Length > USHRT_MAX - sizeof(WCHAR))
             return STATUS_INVALID_PARAMETER;
-        size += string->Length + sizeof(WCHAR);
+        size += child_parameter_string_capacity(string);
     }
     if ((source->EnvironmentSize && !source->Environment) || source->EnvironmentSize > UINT32_MAX - size)
         return STATUS_INVALID_PARAMETER;
@@ -1490,7 +1505,8 @@ static NTSTATUS clone_child_parameters(const RTL_USER_PROCESS_PARAMETERS *source
         if (input && !(source->Flags & PROCESS_PARAMS_FLAG_NORMALIZED))
             input = (const void *)((const char *)source + (uintptr_t)input);
         if (input)
-            set_parameter_string(&cursor, string, input, string->Length / sizeof(WCHAR));
+            set_parameter_string_capacity(&cursor, string, input, string->Length / sizeof(WCHAR),
+                                          child_parameter_string_capacity(string) / sizeof(WCHAR));
     }
     parameters->Flags |= PROCESS_PARAMS_FLAG_NORMALIZED;
     parameters->Environment = source->EnvironmentSize ? cursor : NULL;

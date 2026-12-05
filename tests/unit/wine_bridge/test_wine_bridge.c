@@ -2104,7 +2104,23 @@ static void test_wire_pipe(RuntimeContext *runtime, const TestGuest *server, sem
     expect_raw(connection, PROTOCOL_READ, read, 13, NULL, 0, output, 2, complete + WIRE_PIPE_CAPACITY,
                sizeof(complete) - WIRE_PIPE_CAPACITY, NT_SUCCESS, sizeof(complete) - WIRE_PIPE_CAPACITY);
     CHECK(!strcmp(complete, "abcdefghijklmnopqrstuvwxyz"));
+
+    TestGuest recipient = create_guest(runtime, client.object.id, GUEST_MACHINE_X64, NULL, NULL);
+    uint32_t inherited_cookies[] = {endpoint, endpoint};
+    OK(wine_bridge_protocol_inherit_handles(client.process, recipient.process, inherited_cookies, 2));
     raw_close(client.connection, endpoint);
+    memset(write, 0, sizeof(write));
+    wire_async_fields(write + 1, endpoint, NULL, 0);
+    expect_raw(recipient.connection, PROTOCOL_WRITE, write, 13, &data, 1, write_reply, 4,
+               NULL, 0, NT_SUCCESS, 0);
+    CHECK(write_reply[2] == sizeof(payload));
+    expect_raw(connection, PROTOCOL_READ, read, 13, NULL, 0, output, 2, received, sizeof(received),
+               NT_SUCCESS, sizeof(received));
+    CHECK(!memcmp(received, payload, sizeof(payload)));
+    raw_close(recipient.connection, endpoint);
+    exit_child(runtime, &client, &recipient);
+    OK(processes_handle_close(runtime, client.object.id, recipient.object.handle));
+
     exit_child(runtime, server, &client);
     CHECK(sem_destroy(&writer.complete) == 0 && sem_destroy(&writer.ready) == 0);
     OK(processes_handle_close(runtime, server->object.id, client.object.handle));

@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include "logging.h"
+#include "named_pipes.h"
 #include "protocol_internal.h"
 
 #if CARAFE_SWITCH_WINE_FRONTEND
@@ -479,7 +480,8 @@ static bool uses_process_handle(WireHandleKind kind)
 
 static bool inheritable_wire_kind(WireHandleKind kind)
 {
-    return uses_process_handle(kind) || kind == WIRE_HANDLE_MAPPING || kind == WIRE_HANDLE_OBJECT_DIRECTORY;
+    return uses_process_handle(kind) || kind == WIRE_HANDLE_MAPPING || kind == WIRE_HANDLE_OBJECT_DIRECTORY ||
+           kind == WIRE_HANDLE_PIPE;
 }
 
 static RuntimeStatus retain_wire_handle(const WireHandle *handle)
@@ -503,6 +505,16 @@ static bool same_wire_handle(const WireHandle *first, const WireHandle *second)
     return true;
 }
 
+static RuntimeStatus copy_inherited_wire_handle(const WireProcess *parent, const WireProcess *child,
+                                                 const WireHandle *source, WireHandle *destination)
+{
+    *destination = *source;
+    if (source->kind == WIRE_HANDLE_PIPE)
+        return named_pipes_inherit(parent->runtime, parent->process, source->native, child->process,
+                                   &destination->native);
+    return retain_wire_handle(source);
+}
+
 static RuntimeStatus stage_inherited_slots(WireProcess *parent, const WireProcess *child, const uint32_t *cookies,
                                             size_t cookie_count, WireSlot *slots, size_t *count, ServerHandle *native,
                                             size_t *native_count)
@@ -518,16 +530,19 @@ static RuntimeStatus stage_inherited_slots(WireProcess *parent, const WireProces
         size_t index = (size_t)(source - parent->slots);
         WireSlot *destination = &slots[index];
         if (destination->handle.kind != WIRE_HANDLE_NONE) {
+            if (index >= child->count || child->slots[index].handle.kind == WIRE_HANDLE_NONE)
+                continue;
             if (destination->generation != source->generation || !same_wire_handle(&destination->handle, &source->handle))
                 return RUNTIME_STATUS_ALREADY_EXISTS;
             continue;
         }
         if (index < child->count && destination->generation > source->generation)
             return RUNTIME_STATUS_ALREADY_EXISTS;
-        RuntimeStatus status = retain_wire_handle(&source->handle);
+        WireHandle handle;
+        RuntimeStatus status = copy_inherited_wire_handle(parent, child, &source->handle, &handle);
         if (status != RUNTIME_STATUS_OK)
             return status;
-        *destination = (WireSlot){.handle = source->handle, .generation = source->generation};
+        *destination = (WireSlot){.handle = handle, .generation = source->generation};
         if (*count <= index)
             *count = index + 1;
         if (uses_process_handle(source->handle.kind))
@@ -580,9 +595,15 @@ static RuntimeStatus inherit_wire_slots(WireProcess *parent, WireProcess *child,
     if (status == RUNTIME_STATUS_OK) {
         publish_inherited_slots(child, slots, capacity, count);
     } else {
-        for (size_t index = 0; index < count; ++index)
-            if (index >= child->count || child->slots[index].handle.kind == WIRE_HANDLE_NONE)
-                release_wire_handle(&slots[index].handle);
+        for (size_t index = 0; index < count; ++index) {
+            if (index < child->count && child->slots[index].handle.kind != WIRE_HANDLE_NONE)
+                continue;
+            WireHandle *handle = &slots[index].handle;
+            if (handle->kind == WIRE_HANDLE_PIPE &&
+                named_pipes_close(child->runtime, child->process, handle->native) != RUNTIME_STATUS_OK)
+                (void)logging_write(child->runtime, "wine_bridge: inherited pipe rollback failed");
+            release_wire_handle(handle);
+        }
         free(slots);
     }
     free(native);

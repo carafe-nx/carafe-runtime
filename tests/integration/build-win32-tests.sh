@@ -35,9 +35,11 @@ for architecture in x86 x64; do
     mkdir -p -- "$destination"
     build_test "$target_compiler" overlapped_pipe_test.c "$destination/overlapped-pipe-test.exe"
     build_test "$target_compiler" guest_process_windows_test.c "$destination/guest-process-windows-test.exe" -luser32
+    build_test "$target_compiler" child_working_directory_test.c "$destination/child-working-directory-test.exe"
     build_test "$target_compiler" section_memory_test.c "$destination/section-memory-test.exe"
     build_test "$target_compiler" directory_unicode_test.c "$destination/directory-unicode-test.exe"
     build_test "$target_compiler" copy_identity_test.c "$destination/copy-identity-test.exe"
+    build_test "$target_compiler" file_rename_test.c "$destination/file-rename-test.exe"
     build_test "$target_compiler" paint_queue_test.c "$destination/paint-queue-test.exe" -luser32
     build_test "$target_compiler" guest_process_windows_test.c "$destination/guest-window-$architecture.exe" \
         -DGUEST_PROCESS_CHILD -luser32

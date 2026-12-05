@@ -51,6 +51,7 @@ typedef struct PipeProcess {
 
 struct PipeEndpoint {
     PipeEndpoint *next;
+    PipeEndpoint *side_next;
     PipeEndpoint *notification_next;
     PipeRuntime *runtime;
     PipeInstance *instance;

@@ -653,6 +653,41 @@ static void test_namespace_and_reconnect(void)
     stop_fixture(&fixture);
 }
 
+static void test_inherited_pipe_endpoints(void)
+{
+    Fixture fixture;
+    start_fixture(&fixture);
+    ServerHandle reader = create_server(&fixture, NAMED_PIPE_READ_ACCESS);
+    ServerHandle writer = open_client(&fixture, NAMED_PIPE_WRITE_ACCESS, true);
+    ServerHandle inherited_writer;
+    CHECK(named_pipes_inherit(fixture.runtime, &fixture.client, writer, &fixture.server,
+                              &inherited_writer) == RUNTIME_STATUS_OK);
+    CHECK(named_pipes_close(fixture.runtime, &fixture.client, writer) == RUNTIME_STATUS_OK);
+    char content;
+    expect_result(named_pipes_read(fixture.runtime, &fixture.server, reader, &content, 1),
+                  ASYNC_STATUS_PENDING, 0);
+    expect_result(named_pipes_write(fixture.runtime, &fixture.server, inherited_writer, "a", 1),
+                  ASYNC_STATUS_SUCCESS, 1);
+    expect_result(named_pipes_read(fixture.runtime, &fixture.server, reader, &content, 1),
+                  ASYNC_STATUS_SUCCESS, 1);
+    CHECK(content == 'a');
+
+    ServerHandle inherited_reader;
+    CHECK(named_pipes_inherit(fixture.runtime, &fixture.server, reader, &fixture.client,
+                              &inherited_reader) == RUNTIME_STATUS_OK);
+    CHECK(named_pipes_close(fixture.runtime, &fixture.server, reader) == RUNTIME_STATUS_OK);
+    expect_result(named_pipes_write(fixture.runtime, &fixture.server, inherited_writer, "b", 1),
+                  ASYNC_STATUS_SUCCESS, 1);
+    expect_result(named_pipes_read(fixture.runtime, &fixture.client, inherited_reader, &content, 1),
+                  ASYNC_STATUS_SUCCESS, 1);
+    CHECK(content == 'b');
+    CHECK(named_pipes_close(fixture.runtime, &fixture.server, inherited_writer) == RUNTIME_STATUS_OK);
+    expect_result(named_pipes_read(fixture.runtime, &fixture.client, inherited_reader, &content, 1),
+                  NAMED_PIPE_STATUS_PIPE_BROKEN, 0);
+    CHECK(named_pipes_close(fixture.runtime, &fixture.client, inherited_reader) == RUNTIME_STATUS_OK);
+    stop_fixture(&fixture);
+}
+
 static void test_process_exit_and_read_eof(void)
 {
     Fixture fixture;
@@ -697,6 +732,7 @@ int main(void)
     test_message_framing();
     test_namespace_and_reconnect();
     test_listen_after_client_close_and_disconnect();
+    test_inherited_pipe_endpoints();
     test_process_exit_and_read_eof();
     return EXIT_SUCCESS;
 }

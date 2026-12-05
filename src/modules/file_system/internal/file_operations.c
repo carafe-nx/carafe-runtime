@@ -136,6 +136,12 @@ static FileSystemStatus open_existing(FileSystemState *state, FileSystemOpenFile
         file->directory = opendir(file->path);
         return file->directory ? FILE_SYSTEM_SUCCESS : file_system_status_from_errno(errno);
     }
+    const uint32_t data_access = FILE_SYSTEM_READ_DATA | FILE_SYSTEM_WRITE_DATA |
+                                 FILE_SYSTEM_APPEND_DATA | FILE_SYSTEM_EXECUTE;
+    if (disposition == FILE_SYSTEM_OPEN_EXISTING && (file->access & FILE_SYSTEM_DELETE_ACCESS) &&
+        !(file->access & data_access))
+        return FILE_SYSTEM_SUCCESS;
+
     bool overwrite = overwrites(disposition);
     file->descriptor = open(file->path, host_open_mode(file, overwrite));
     if (file->descriptor < 0 || fstat(file->descriptor, info))
@@ -364,7 +370,8 @@ static FileSystemStatus current_info(FileSystemState *state, FileSystemOpenFile 
     FileSystemStatus status = file_system_drain_writes(state);
     if (status != FILE_SYSTEM_SUCCESS)
         return status;
-    int result = file->directory ? file_system_cached_stat(state, file->path, output) : fstat(file->descriptor, output);
+    int result = file->descriptor < 0 ? file_system_cached_stat(state, file->path, output) :
+                                       fstat(file->descriptor, output);
     return result ? file_system_status_from_errno(errno) : FILE_SYSTEM_SUCCESS;
 }
 

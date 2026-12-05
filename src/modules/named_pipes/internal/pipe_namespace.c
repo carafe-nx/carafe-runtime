@@ -123,6 +123,17 @@ PipeEndpoint *pipe_peer(const PipeEndpoint *endpoint)
     return endpoint->server ? endpoint->instance->client : endpoint->instance->server;
 }
 
+static PipeEndpoint **endpoint_side(PipeEndpoint *endpoint)
+{
+    return endpoint->server ? &endpoint->instance->server : &endpoint->instance->client;
+}
+
+static void schedule_side_ready(PipeEndpoint *endpoint, uint32_t directions)
+{
+    for (; endpoint; endpoint = endpoint->side_next)
+        pipe_schedule_ready(endpoint, directions);
+}
+
 PipeRing *pipe_input(const PipeEndpoint *endpoint)
 {
     return endpoint->server ? &endpoint->instance->inbound : &endpoint->instance->outbound;
@@ -369,9 +380,9 @@ static NamedPipeOpenReply connect_instance(PipeRuntime *runtime, PipeProcess *pr
     publish_endpoint(process, endpoint);
     PipeEndpoint *server = instance->server;
     pthread_mutex_unlock(&runtime->state_lock);
-    if (server->readiness_id) {
-        async_poller_notify(runtime->poller, server->readiness_id, ASYNC_LISTEN);
-    }
+    for (; server; server = server->side_next)
+        if (server->readiness_id)
+            async_poller_notify(runtime->poller, server->readiness_id, ASYNC_LISTEN);
     return (NamedPipeOpenReply){ASYNC_STATUS_SUCCESS, endpoint->handle};
 }
 
@@ -427,16 +438,22 @@ static void unlink_endpoint(PipeRuntime *runtime, PipeEndpoint **link)
     PipeEndpoint *endpoint = *link;
     *link = endpoint->next;
     endpoint->closed = true;
+    if (endpoint->detached)
+        return;
     PipeInstance *instance = endpoint->instance;
-    if (endpoint->server) {
-        instance->server = NULL;
+    PipeEndpoint **side = endpoint_side(endpoint);
+    PipeEndpoint **member = side;
+    while (*member != endpoint)
+        member = &(*member)->side_next;
+    *member = endpoint->side_next;
+    endpoint->side_next = NULL;
+    if (*side)
+        return;
+    if (endpoint->server)
         remove_instance(runtime, instance);
-    } else if (endpoint == instance->client) {
-        instance->client = NULL;
-    }
-    if (!endpoint->detached && instance->state == NAMED_PIPE_CONNECTED) {
+    if (instance->state == NAMED_PIPE_CONNECTED) {
         instance->state = NAMED_PIPE_CLOSING;
-        pipe_schedule_ready(pipe_peer(endpoint), ASYNC_READ | ASYNC_WRITE);
+        schedule_side_ready(pipe_peer(endpoint), ASYNC_READ | ASYNC_WRITE);
     }
 }
 
@@ -479,6 +496,42 @@ RuntimeStatus named_pipes_close(RuntimeContext *context, GuestProcess *process, 
     return status;
 }
 
+RuntimeStatus named_pipes_inherit(RuntimeContext *context, GuestProcess *source, ServerHandle source_handle,
+                                  GuestProcess *destination, ServerHandle *out_handle)
+{
+    if (!source || !destination || source == destination || !out_handle)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *out_handle = SERVER_HANDLE_INVALID;
+    PipeRuntime *runtime = pipe_runtime_find(context);
+    if (!runtime || pthread_mutex_lock(&runtime->control_lock))
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    pthread_mutex_lock(&runtime->state_lock);
+    PipeEndpoint *original = pipe_find_endpoint(runtime, source, source_handle);
+    PipeProcess *recipient = pipe_find_process(runtime, destination);
+    pthread_mutex_unlock(&runtime->state_lock);
+
+    RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
+    PipeEndpoint *copy;
+    if (original && recipient)
+        status = create_endpoint(runtime, recipient, original->instance, original->access,
+                                 original->overlapped, original->server, &copy);
+    if (status == RUNTIME_STATUS_OK) {
+        pthread_mutex_lock(&runtime->state_lock);
+        copy->message_read = original->message_read;
+        copy->detached = original->detached;
+        if (!copy->detached) {
+            PipeEndpoint **side = endpoint_side(copy);
+            copy->side_next = *side;
+            *side = copy;
+        }
+        publish_endpoint(recipient, copy);
+        *out_handle = copy->handle;
+        pthread_mutex_unlock(&runtime->state_lock);
+    }
+    pthread_mutex_unlock(&runtime->control_lock);
+    return status;
+}
+
 void pipe_close_process(PipeRuntime *runtime, PipeProcess *process)
 {
     while (process->endpoints) {
@@ -502,16 +555,17 @@ static AsyncNtStatus disconnect_instance(PipeEndpoint *endpoint)
     if (instance->state == NAMED_PIPE_DISCONNECTED || instance->state == NAMED_PIPE_LISTENING) {
         return NAMED_PIPE_STATUS_PIPE_DISCONNECTED;
     }
-    PipeEndpoint *client = instance->client;
-    if (client) {
+    while (instance->client) {
+        PipeEndpoint *client = instance->client;
+        instance->client = client->side_next;
+        client->side_next = NULL;
         client->detached = true;
-        instance->client = NULL;
         pipe_schedule_ready(client, ASYNC_READ | ASYNC_WRITE);
     }
     instance->state = NAMED_PIPE_DISCONNECTED;
     pipe_ring_reset(&instance->inbound);
     pipe_ring_reset(&instance->outbound);
-    pipe_schedule_ready(endpoint, ASYNC_READ | ASYNC_WRITE);
+    schedule_side_ready(instance->server, ASYNC_READ | ASYNC_WRITE);
     return ASYNC_STATUS_SUCCESS;
 }
 
@@ -542,7 +596,9 @@ AsyncNtStatus named_pipes_set_info(RuntimeContext *context, GuestProcess *proces
     if (endpoint) {
         status = NAMED_PIPE_STATUS_INVALID_PARAMETER;
         if (!request->message_read || endpoint->instance->message_type) {
-            endpoint->message_read = request->message_read;
+            PipeEndpoint *side = endpoint->detached ? endpoint : *endpoint_side(endpoint);
+            for (; side; side = side->side_next)
+                side->message_read = request->message_read;
             status = ASYNC_STATUS_SUCCESS;
         }
     }
@@ -569,7 +625,7 @@ static AsyncResult read_from_endpoint(PipeEndpoint *endpoint, void *buffer, size
         }
     }
     uint32_t count = pipe_ring_read(ring, buffer, size);
-    pipe_schedule_ready(pipe_peer(endpoint), ASYNC_WRITE);
+    schedule_side_ready(pipe_peer(endpoint), ASYNC_WRITE);
     return (AsyncResult){status, count};
 }
 
@@ -591,7 +647,7 @@ static AsyncResult write_to_endpoint(PipeEndpoint *endpoint, const void *buffer,
         return (AsyncResult){.status = ASYNC_STATUS_PENDING};
     }
     uint32_t count = pipe_ring_write(ring, buffer, size);
-    pipe_schedule_ready(peer, ASYNC_READ);
+    schedule_side_ready(peer, ASYNC_READ);
     return (AsyncResult){ASYNC_STATUS_SUCCESS, count};
 }
 

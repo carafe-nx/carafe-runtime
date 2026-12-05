@@ -312,6 +312,38 @@ static void test_identity(Fixture *fixture)
     CHECK(!unlink(alias));
 }
 
+static void test_namespace_handle_without_data_access(Fixture *fixture)
+{
+    const char *source = "C:\\namespace.bin";
+    const char *destination = "C:\\renamed-namespace.bin";
+    ServerHandle writer = open_path(fixture, NULL, source, FILE_SYSTEM_WRITE_DATA, ALL_SHARING, 0,
+                                    FILE_SYSTEM_CREATE_NEW, FILE_SYSTEM_SUCCESS);
+    FileSystemRequest write = {.handle = writer, .arguments.write = {"data", 4, 0, 0}};
+    execute(fixture, NULL, FILE_SYSTEM_OP_WRITE, write, FILE_SYSTEM_SUCCESS);
+    close_file(fixture, NULL, writer);
+
+    ServerHandle operation = open_path(fixture, NULL, source, FILE_SYSTEM_DELETE_ACCESS, ALL_SHARING, 0,
+                                       FILE_SYSTEM_OPEN_EXISTING, FILE_SYSTEM_SUCCESS);
+    FileSystemDescriptor descriptor;
+    CHECK(file_system_export_descriptor(fixture->runtime, NULL, operation, 0, false, &descriptor) ==
+          FILE_SYSTEM_INVALID_DEVICE_REQUEST);
+    CHECK(descriptor.descriptor == -1);
+    FileSystemRequest object = {.handle = operation};
+    CHECK(execute(fixture, NULL, FILE_SYSTEM_OP_QUERY, object, FILE_SYSTEM_SUCCESS).value.info.size == 4);
+    char content;
+    FileSystemRequest read = {.handle = operation, .arguments.read = {&content, 1, 0, 0}};
+    execute(fixture, NULL, FILE_SYSTEM_OP_READ, read, FILE_SYSTEM_ACCESS_DENIED);
+
+    FileSystemRequest rename = {.handle = operation, .arguments.rename = {destination, false}};
+    execute(fixture, NULL, FILE_SYSTEM_OP_RENAME, rename, FILE_SYSTEM_SUCCESS);
+    CHECK(execute(fixture, NULL, FILE_SYSTEM_OP_QUERY, object, FILE_SYSTEM_SUCCESS).value.info.size == 4);
+    object.arguments.delete_pending = true;
+    execute(fixture, NULL, FILE_SYSTEM_OP_SET_DELETE, object, FILE_SYSTEM_SUCCESS);
+    close_file(fixture, NULL, operation);
+    execute(fixture, NULL, FILE_SYSTEM_OP_QUERY_PATH, (FileSystemRequest){.arguments.query_path = destination},
+            FILE_SYSTEM_NAME_NOT_FOUND);
+}
+
 static void test_cache_and_mutation(Fixture *fixture)
 {
     ServerHandle writer = open_path(fixture, NULL, "C:\\data.bin", READ_WRITE | FILE_SYSTEM_DELETE_ACCESS,
@@ -572,6 +604,7 @@ int main(void)
     test_directory_cursor(&fixture);
     test_sharing_and_locks(&fixture);
     test_identity(&fixture);
+    test_namespace_handle_without_data_access(&fixture);
     test_cache_and_mutation(&fixture);
     test_file_section(&fixture);
     test_export_descriptor(&fixture);

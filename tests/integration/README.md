@@ -32,9 +32,11 @@ times by default and accepts a repeat count from 1 to 256.
 | --- | --- | --- |
 | `overlapped-pipe-test.exe` | CARA-137. Preconnected and pending listen, isolated read cancellation, event selection, async byte delivery and peer closure. | `C:\cara137-pipe-result.txt`, or stderr if unavailable. |
 | `guest-process-windows-test.exe` | CARA-138. Repeated x86 and x64 child startup and `CreateWindowExW` in the parent and children. | `C:\guest-window-results.txt`, or stderr if unavailable. |
+| `child-working-directory-test.exe` | Process startup with an explicit working directory without a trailing separator and a subsequent relative file open. | stdout or stderr. |
 | `section-memory-test.exe` | Repeated anonymous commit and decommit, shared sections across a backing boundary, failed fixed-address mapping and reuse, surviving views, and file-backed writeback and teardown. | stdout or stderr. |
 | `directory-unicode-test.exe` | Case-insensitive UTF-16 names, supplementary characters, wildcard enumeration, independent cursors, restart, and a short native directory reply. | stdout or stderr. |
 | `copy-identity-test.exe` | Distinct-file copy and exact or case/path-aliased self-copy without data loss. | stdout or stderr. |
+| `file-rename-test.exe` | Move to a new name, reject a collision without replacement, and replace a file while preserving the source contents. | stdout or stderr. |
 | `paint-queue-test.exe` | Paint delivery for a second window while the first is pending, queue ownership, nonremoving peek, validation and show-triggered paint. | stdout or stderr. |
 
 These are short-lived console programs. Collect the result file or captured

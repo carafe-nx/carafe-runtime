@@ -116,6 +116,9 @@ NamedPipeOpenReply named_pipes_open(RuntimeContext *context, GuestProcess *proce
 
 /* Releases the handle, aborts its pending I/O and wakes its peer. */
 RuntimeStatus named_pipes_close(RuntimeContext *context, GuestProcess *process, ServerHandle handle);
+/* Duplicate an endpoint into another process without disconnecting it on source close. */
+RuntimeStatus named_pipes_inherit(RuntimeContext *context, GuestProcess *source, ServerHandle source_handle,
+                                  GuestProcess *destination, ServerHandle *out_handle);
 AsyncNtStatus named_pipes_set_info(RuntimeContext *context, GuestProcess *process,
                                   const NamedPipeSetInfoRequest *request);
 
