@@ -914,6 +914,7 @@ enum {
     PROTOCOL_CREATE_OBJECT_DIRECTORY = 240,
     PROTOCOL_OPEN_OBJECT_DIRECTORY = 241,
     PROTOCOL_ALLOCATE_LUID = 250,
+    PROTOCOL_LIST_PROCESSES = 76,
     PROTOCOL_SET_HANDLE_INFO = 22,
     PROTOCOL_GET_NEXT_THREAD = 295,
     PROTOCOL_CREATE_PORT = 264,
@@ -969,6 +970,66 @@ static void expect_raw(WineBridgeConnection *connection, uint32_t opcode,
 #define RAW(connection, opcode, input, output) \
     expect_raw(connection, opcode, input, sizeof(input) / sizeof(uint32_t), NULL, 0, \
                output, sizeof(output) / sizeof(uint32_t), NULL, 0, NT_SUCCESS, 0)
+
+static void test_wire_list_processes(RuntimeContext *runtime, const TestGuest *guest)
+{
+    const uint32_t padding[] = {0};
+    uint32_t totals[4] = {0};
+    expect_raw(guest->connection, PROTOCOL_LIST_PROCESSES, padding, 1, NULL, 0, totals, 4,
+               NULL, 0, NT_INFO_LENGTH_MISMATCH, 0);
+    CHECK(totals[0] == 80 && totals[1] == 1 && totals[2] == 1 && totals[3] == 0);
+    uint8_t entries[80];
+    expect_raw(guest->connection, PROTOCOL_LIST_PROCESSES, padding, 1, NULL, 0, totals, 4,
+               entries, sizeof(entries), NT_SUCCESS, sizeof(entries));
+    uint32_t process_id, thread_id;
+    memcpy(&process_id, entries + 20, sizeof(process_id));
+    memcpy(&thread_id, entries + 48, sizeof(thread_id));
+    CHECK(process_id == guest->object.id && thread_id == guest->thread.id);
+
+    uint16_t name[] = {'C', ':', '\\', 0x03a9, '.', 'e', 'x', 'e', '2'};
+    const GuestProcessCreateInfo creation = {
+        .image_machine = GUEST_MACHINE_ARM64, .access = GUEST_PROCESS_QUERY_LIMITED_ACCESS,
+        .image_name = name, .image_name_bytes = sizeof(name)
+    };
+    GuestObjectHandle child, user_thread, system_thread;
+    OK(wine_bridge_guest_process_create(runtime, guest->object.id, &creation, &child));
+    name[3] = 'a';
+    const GuestThreadCreateInfo user = {.environment.native_teb = 0x1234, .entry_point = 0x4567};
+    const GuestThreadCreateInfo system = {.is_system = true};
+    OK(processes_guest_thread_create(runtime, child.id, child.id, &user, &user_thread));
+    OK(processes_guest_thread_create(runtime, child.id, child.id, &system, &system_thread));
+    OK(wine_bridge_guest_process_arm(runtime, child.id));
+    enum { CHILD_NAME_START = 40, CHILD_THREAD_START = 64, ROOT_PROCESS_START = 104, CENSUS_SIZE = 184 };
+    uint8_t census[CENSUS_SIZE] = {0};
+    expect_raw(guest->connection, PROTOCOL_LIST_PROCESSES, padding, 1, NULL, 0, totals, 4,
+               census, sizeof(census) - 1, NT_INFO_LENGTH_MISMATCH, 0);
+    CHECK(totals[0] == CENSUS_SIZE && totals[1] == 2 && totals[2] == 2 && totals[3] == sizeof(name));
+    memset(census, 0xff, sizeof(census));
+    expect_raw(guest->connection, PROTOCOL_LIST_PROCESSES, padding, 1, NULL, 0, totals, 4,
+               census, sizeof(census), NT_SUCCESS, sizeof(census));
+    WireProcessInfo child_info, root_info;
+    WireThreadInfo thread;
+    memcpy(&child_info, census, sizeof(child_info));
+    memcpy(&thread, census + CHILD_THREAD_START, sizeof(thread));
+    memcpy(&root_info, census + ROOT_PROCESS_START, sizeof(root_info));
+    CHECK(child_info.pid == child.id && child_info.parent_pid == guest->object.id);
+    CHECK(child_info.name_len == sizeof(name) && child_info.thread_count == 1 && child_info.handle_count == 2);
+    CHECK(child_info.start_time > 0 && thread.start_time > 0);
+    CHECK(thread.tid == user_thread.id && thread.teb == user.environment.native_teb &&
+          thread.entry_point == user.entry_point);
+    name[3] = 0x03a9;
+    CHECK(!memcmp(census + CHILD_NAME_START, name, sizeof(name)));
+    for (size_t index = CHILD_NAME_START + sizeof(name); index < CHILD_THREAD_START; ++index)
+        CHECK(!census[index]);
+    CHECK(root_info.pid == guest->object.id && root_info.parent_pid == 0 && root_info.name_len == 0);
+
+    OK(processes_guest_thread_exit(runtime, system_thread.id, 0));
+    OK(processes_guest_thread_exit(runtime, user_thread.id, 0));
+    OK(processes_handle_close(runtime, guest->object.id, child.handle));
+    expect_raw(guest->connection, PROTOCOL_LIST_PROCESSES, padding, 1, NULL, 0, totals, 4,
+               entries, sizeof(entries), NT_SUCCESS, sizeof(entries));
+    CHECK(totals[1] == 1 && totals[2] == 1 && totals[3] == 0);
+}
 
 static uint64_t allocate_wire_luid(WineBridgeConnection *connection)
 {
@@ -2809,6 +2870,7 @@ int main(void)
     sem_t ready;
     CHECK(sem_init(&ready, 0, 0) == 0);
     TestGuest root = create_guest(runtime, 0, GUEST_MACHINE_ARM64, &delivery, &ready);
+    test_wire_list_processes(runtime, &root);
     CHECK(wine_bridge_current_process() == root.process);
 #if CARAFE_ENABLE_CONFIG
     test_config_input(runtime);

@@ -561,10 +561,12 @@ static RuntimeStatus bind_guest_io(RuntimeContext *runtime, GuestProcess *guest)
     return wine_bridge_bind_process(runtime, guest, &delivery, guest);
 }
 
-static RuntimeStatus connect_root(RuntimeContext *runtime, GuestMachine machine, GuestObjectHandle *process,
-                                  GuestObjectHandle *thread, WineBridgeConnection **connection)
+static RuntimeStatus connect_root(RuntimeContext *runtime, GuestMachine machine, const UNICODE_STRING *name,
+                                  GuestObjectHandle *process, GuestObjectHandle *thread,
+                                  WineBridgeConnection **connection)
 {
-    GuestProcessCreateInfo creation = {.image_machine = machine, .access = GUEST_PROCESS_QUERY_LIMITED_ACCESS};
+    GuestProcessCreateInfo creation = {.image_machine = machine, .access = GUEST_PROCESS_QUERY_LIMITED_ACCESS,
+                                       .image_name = name->Buffer, .image_name_bytes = name->Length};
     RuntimeStatus status = processes_guest_process_create(runtime, 0, &creation, process);
     if (status != RUNTIME_STATUS_OK)
         return status;
@@ -1881,6 +1883,7 @@ NTSTATUS wine_nx_runtime_spawn_guest_child(const char *unix_path, const UNICODE_
     const uint32_t parent_id = wire_pid(&frame);
     const ULONG_PTR wow_limit = mode == GUEST_EXECUTION_WOW64_X86 ? WOW64_USER_ADDRESS_END : 0;
     const GuestProcessCreateInfo creation = {.image_machine = actual_machine, .access = process_access,
+                                             .image_name = name->Buffer, .image_name_bytes = name->Length,
                                              .wow64_address_limit = wow_limit ? wow_limit + 1 : 0};
     GuestObjectHandle process, thread = {0};
     RuntimeStatus result = processes_guest_process_create(runtime, parent_id, &creation, &process);
@@ -1940,14 +1943,9 @@ NTSTATUS wine_nx_runtime_spawn_guest_child(const char *unix_path, const UNICODE_
     return STATUS_SUCCESS;
 }
 
-static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *path,
+static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *path, UNICODE_STRING nt_name,
                                   GuestMachine machine, GuestExecutionMode mode)
 {
-    WCHAR name[FILE_SYSTEM_PATH_CAPACITY];
-    if (!guest_nt_path(path, name, ARRAY_SIZE(name)))
-        return RUNTIME_STATUS_INVALID_ARGUMENT;
-    UNICODE_STRING nt_name;
-    init_unicode_string(&nt_name, name);
     const GuestMachine wine_machine = mode == GUEST_EXECUTION_ARM64EC_X64 ? GUEST_MACHINE_X64 : machine;
     main_image_info.Machine = wine_machine;
     if (mode != GUEST_EXECUTION_NATIVE_ARM64) {
@@ -1990,7 +1988,7 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
     horizon_trace("[BOOT] initial TEB %p PEB %p", teb, teb->Peb);
     wine_nx_set_active_pe_teb(teb);
     init_cpu_info();
-    status = configure_peb(launch, teb, name + PE_NT_PREFIX_LENGTH);
+    status = configure_peb(launch, teb, nt_name.Buffer + PE_NT_PREFIX_LENGTH);
     horizon_trace("[BOOT] configure initial PEB: %s", runtime_status_to_string(status));
     if (status != RUNTIME_STATUS_OK)
         return status;
@@ -2114,14 +2112,19 @@ static RuntimeStatus run_frontend(void *context, const WineFrontendLaunch *launc
     if (image_status != STATUS_SUCCESS)
         return report_startup_status("read guest PE header", image_status);
     horizon_trace("[BOOT] PE machine %04x", (unsigned int)machine);
+    WCHAR name[FILE_SYSTEM_PATH_CAPACITY];
+    if (!guest_nt_path(path, name, ARRAY_SIZE(name)))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    UNICODE_STRING nt_name;
+    init_unicode_string(&nt_name, name);
     status = prepare_wine_profile();
     if (status != RUNTIME_STATUS_OK)
         return status;
     GuestObjectHandle process = {0}, thread = {0};
     WineBridgeConnection *connection = NULL;
-    status = connect_root(launch->runtime, machine, &process, &thread, &connection);
+    status = connect_root(launch->runtime, machine, &nt_name, &process, &thread, &connection);
     if (status == RUNTIME_STATUS_OK)
-        status = launch_wine(launch, path, machine, mode);
+        status = launch_wine(launch, path, nt_name, machine, mode);
     stop_idle_child_reaper();
     int clock_error = carafe_wine_stop_user_shared_data_clock();
     if (clock_error) {

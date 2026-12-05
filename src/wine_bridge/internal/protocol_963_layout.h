@@ -9,6 +9,7 @@ enum {
     WIRE_TERMINATE_THREAD = 8,
     WIRE_GET_PROCESS_INFO = 9,
     WIRE_GET_PROCESS_DEBUG_INFO = 10,
+    WIRE_LIST_PROCESSES = 76,
     WIRE_GET_THREAD_INFO = 14,
     WIRE_SUSPEND_THREAD = 17,
     WIRE_RESUME_THREAD = 18,
@@ -581,6 +582,45 @@ typedef struct WireGetProcessInfoReply {
     uint16_t machine;
 } WireGetProcessInfoReply;
 _Static_assert(sizeof(WireGetProcessInfoReply) == 64, "get_process_info_reply wire size");
+
+typedef struct WireListProcessesRequest {
+    WineBridgeRequestHeader header;
+    uint32_t padding;
+} WireListProcessesRequest;
+_Static_assert(sizeof(WireListProcessesRequest) == 16, "list_processes_request wire size");
+
+typedef struct WireListProcessesReply {
+    WineBridgeReplyHeader header;
+    uint32_t info_size;
+    int32_t process_count;
+    int32_t total_thread_count;
+    uint32_t total_name_len;
+} WireListProcessesReply;
+_Static_assert(sizeof(WireListProcessesReply) == 24, "list_processes_reply wire size");
+
+typedef struct WireProcessInfo {
+    int64_t start_time;
+    uint32_t name_len;
+    int32_t thread_count;
+    int32_t priority;
+    uint32_t pid;
+    uint32_t parent_pid;
+    uint32_t session_id;
+    int32_t handle_count;
+    int32_t unix_pid;
+} WireProcessInfo;
+_Static_assert(sizeof(WireProcessInfo) == 40, "process_info wire size");
+
+typedef struct WireThreadInfo {
+    int64_t start_time;
+    uint32_t tid;
+    int32_t base_priority;
+    int32_t current_priority;
+    int32_t unix_tid;
+    uint64_t teb;
+    uint64_t entry_point;
+} WireThreadInfo;
+_Static_assert(sizeof(WireThreadInfo) == 40, "thread_info wire size");
 
 typedef struct WireGetProcessDebugInfoReply {
     WineBridgeReplyHeader header;
@@ -2395,6 +2435,7 @@ typedef union WireFixedReply {
     WireTerminateProcessReply terminate_process;
     WireTerminateThreadReply terminate_thread;
     WireGetProcessInfoReply get_process_info;
+    WireListProcessesReply list_processes;
     WireGetProcessDebugInfoReply get_process_debug_info;
     WireGetObjectInfoReply get_object_info;
     WireDuplicateHandleReply duplicate_handle;

@@ -20,12 +20,11 @@
 
 #include "logging.h"
 #include "named_pipes.h"
-#include "../protocol_963_layout.h"
-#include "../wine_bridge_internal.h"
+#include "../protocol_internal.h"
 
 enum { WINE_TRANSPORT_PIPE_CAPACITY = NAMED_PIPE_DEFAULT_CAPACITY, WINE_TRACE_CAPACITY = 1023 };
 
-enum { WINE_ROOT_SESSION_ID = 1, WINE_TICKS_PER_SECOND = 10000000, WINE_NANOSECONDS_PER_TICK = 100 };
+enum { WINE_TICKS_PER_SECOND = 10000000, WINE_NANOSECONDS_PER_TICK = 100 };
 
 static const int64_t wine_epoch_seconds = INT64_C(11644473600);
 
@@ -69,6 +68,12 @@ CHECK_USER_LAYOUT(set_user_object_info, WireSetUserObjectInfoRequest, WireSetUse
                   WIRE_SET_USER_OBJECT_INFO);
 CHECK_USER_LAYOUT(get_thread_input, WireGetThreadInputRequest, WireGetThreadInputReply, WIRE_GET_THREAD_INPUT);
 CHECK_USER_LAYOUT(get_msg_queue, WireGetMsgQueueRequest, WireGetMsgQueueReply, WIRE_GET_MSG_QUEUE);
+CHECK_USER_LAYOUT(list_processes, WireListProcessesRequest, WireListProcessesReply, WIRE_LIST_PROCESSES);
+
+_Static_assert(sizeof(struct process_info) == sizeof(WireProcessInfo) &&
+               offsetof(struct process_info, unix_pid) == offsetof(WireProcessInfo, unix_pid), "process info layout");
+_Static_assert(sizeof(struct thread_info) == sizeof(WireThreadInfo) &&
+               offsetof(struct thread_info, entry_point) == offsetof(WireThreadInfo, entry_point), "thread info layout");
 
 #undef CHECK_USER_LAYOUT
 
@@ -308,7 +313,7 @@ static WineBridgeNtStatus initialize_first_thread(WineBridgeConnection *connecti
         .__header.reply_size = (data_size_t)size,
         .pid = process_id,
         .tid = connection->thread_id,
-        .session_id = WINE_ROOT_SESSION_ID,
+        .session_id = WIRE_ROOT_SESSION_ID,
         .server_start = (now.tv_sec + wine_epoch_seconds) * WINE_TICKS_PER_SECOND +
                         now.tv_nsec / WINE_NANOSECONDS_PER_TICK
     };

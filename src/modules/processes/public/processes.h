@@ -90,6 +90,7 @@ typedef struct GuestProcessRecord {
 typedef struct GuestThreadRecord {
     GuestClientId client_id;
     GuestThreadEnvironment environment;
+    int64_t start_time;
     uint64_t entry_point;
     uint64_t affinity;
     int32_t priority;
@@ -106,7 +107,24 @@ typedef struct GuestProcessCreateInfo {
     uint64_t wow64_address_limit;
     GuestMachine image_machine;
     uint32_t access;
+    const uint16_t *image_name;
+    uint16_t image_name_bytes;
 } GuestProcessCreateInfo;
+
+typedef struct GuestProcessCensusEntry {
+    uint32_t process_id;
+    uint32_t parent_process_id;
+    uint32_t thread_count;
+    size_t handle_count;
+    int64_t start_time;
+    const uint16_t *image_name;
+    uint16_t image_name_bytes;
+} GuestProcessCensusEntry;
+
+typedef struct GuestProcessCensusVisitor {
+    RuntimeStatus (*process)(void *context, const GuestProcessCensusEntry *entry);
+    void (*thread)(void *context, const GuestThreadRecord *thread);
+} GuestProcessCensusVisitor;
 
 typedef struct GuestThreadCreateInfo {
     GuestThreadEnvironment environment;
@@ -163,9 +181,16 @@ GuestExecutionMode processes_guest_execution_mode(const GuestProcess *process);
 /* A zero parent_id selects the root, registering it if none exists. Children
  * own a memory context and the returned handle belongs to the root or parent.
  * The root and shared WoW64 engine use memory context zero.
- * Lifecycle hooks run before return and must not invoke creation or finalization. */
+ * The optional counted UTF-16 image name is copied. Lifecycle hooks run before
+ * return and must not invoke creation or finalization. */
 RuntimeStatus processes_guest_process_create(RuntimeContext *runtime, uint32_t parent_id,
                                              const GuestProcessCreateInfo *info, GuestObjectHandle *out_process);
+
+/* Visits each live process followed by its non-system threads under one lock.
+ * The callbacks borrow their records and must not reenter the processes module.
+ * A non-success process callback stops the visit and returns that status. */
+RuntimeStatus processes_guest_visit_census(RuntimeContext *runtime, const GuestProcessCensusVisitor *visitor,
+                                           void *context);
 
 /* Copies handles at identical guest values before arm. A nonempty explicit list
  * overrides the inheritable set. Missing standard handles are skipped. */

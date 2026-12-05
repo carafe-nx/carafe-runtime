@@ -51,6 +51,10 @@ static const WaitableOps thread_wait_operations = {
 static RuntimeStatus allocate_thread(ProcessesDomain *domain, GuestProcess *process,
                                       const GuestThreadCreateInfo *info, GuestThread **out_thread)
 {
+    int64_t start_time;
+    RuntimeStatus status = processes_get_start_time(&start_time);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
     GuestThread *thread = calloc(1, sizeof(*thread));
     if (!thread) {
         return RUNTIME_STATUS_OUT_OF_MEMORY;
@@ -58,6 +62,7 @@ static RuntimeStatus allocate_thread(ProcessesDomain *domain, GuestProcess *proc
     thread->record = (GuestThreadRecord){
         .client_id.process_id = process->record.process_id,
         .environment = info->environment,
+        .start_time = start_time,
         .entry_point = info->entry_point,
         .suspend_count = info->suspended ? 1u : 0u,
         .exit_code = GUEST_STILL_ACTIVE
@@ -67,7 +72,7 @@ static RuntimeStatus allocate_thread(ProcessesDomain *domain, GuestProcess *proc
     thread->request_checkpoint = info->request_checkpoint;
     thread->checkpoint_context = info->checkpoint_context;
 
-    RuntimeStatus status = processes_allocate_client_id_locked(domain, &thread->record.client_id.thread_id);
+    status = processes_allocate_client_id_locked(domain, &thread->record.client_id.thread_id);
     if (status == RUNTIME_STATUS_OK) {
         status = synchronization_thread_create(domain->synchronization, &thread->synchronization);
     }

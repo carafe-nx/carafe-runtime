@@ -51,9 +51,12 @@ struct GuestProcess {
     GuestExitCleanup *exit_cleanup;
     GuestThread *threads;
     uint32_t last_thread_exit_code;
+    int64_t start_time;
+    uint16_t image_name_bytes;
     bool armed;
     bool publishing;
     bool finalizing;
+    uint16_t image_name[];
 };
 
 struct GuestThread {
@@ -91,6 +94,7 @@ void processes_domain_lock(ProcessesDomain *domain);
 void processes_domain_unlock(ProcessesDomain *domain);
 void processes_wake_gate_locked(ProcessesDomain *domain);
 RuntimeStatus processes_allocate_client_id_locked(ProcessesDomain *domain, uint32_t *out_id);
+RuntimeStatus processes_get_start_time(int64_t *out_time);
 GuestProcess *processes_find_process_locked(const ProcessesDomain *domain, uint32_t process_id);
 GuestProcess *processes_find_process_record_locked(const ProcessesDomain *domain, uint32_t process_id);
 GuestProcess *processes_find_caller_locked(const ProcessesDomain *domain, uint32_t caller_id);

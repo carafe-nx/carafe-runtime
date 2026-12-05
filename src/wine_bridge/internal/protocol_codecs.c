@@ -63,7 +63,6 @@ enum {
 };
 
 #define WIRE_UNIX_EPOCH_OFFSET_SECONDS UINT64_C(11644473600)
-#define WIRE_STATUS_INFO_LENGTH_MISMATCH UINT32_C(0xc0000004)
 
 typedef struct WireDirectoryEntry {
     FileSystemDirectoryEntry entry;
@@ -143,6 +142,7 @@ static const WireLayout wire_layouts[] = {
     [WIRE_TERMINATE_PROCESS] = {sizeof(WireTerminateProcessRequest), sizeof(WireTerminateProcessReply), wine_wire_objects},
     [WIRE_TERMINATE_THREAD] = {sizeof(WireTerminateThreadRequest), sizeof(WireTerminateThreadReply), wine_wire_objects},
     [WIRE_GET_PROCESS_INFO] = {sizeof(WireGetProcessInfoRequest), sizeof(WireGetProcessInfoReply), wine_wire_objects},
+    [WIRE_LIST_PROCESSES] = {sizeof(WireListProcessesRequest), sizeof(WireListProcessesReply), wine_wire_objects},
     [WIRE_GET_PROCESS_DEBUG_INFO] = {sizeof(WireGetProcessInfoRequest), sizeof(WireGetProcessDebugInfoReply),
                                      wine_wire_objects},
     [WIRE_GET_OBJECT_INFO] = {sizeof(WireGetProcessInfoRequest), sizeof(WireGetObjectInfoReply), wine_wire_objects},

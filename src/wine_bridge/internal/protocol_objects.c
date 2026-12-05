@@ -401,6 +401,76 @@ static WineBridgeNtStatus process_operation(WireFrame *frame, uint32_t opcode)
     return answer;
 }
 
+enum { WIRE_PROCESS_ALIGNMENT = 8, WIRE_NORMAL_PROCESS_PRIORITY = 8, WIRE_NO_UNIX_TASK = -1 };
+
+typedef struct WireProcessCensus {
+    WireListProcessesReply *totals;
+    WineBridgeProtocolReply *reply;
+    uint8_t *next_thread;
+} WireProcessCensus;
+
+static RuntimeStatus encode_census_process(void *context, const GuestProcessCensusEntry *entry)
+{
+    WireProcessCensus *census = context;
+    WireListProcessesReply *totals = census->totals;
+    const uint64_t alignment_mask = WIRE_PROCESS_ALIGNMENT - 1;
+    const uint64_t start = (totals->info_size + alignment_mask) & ~alignment_mask;
+    const uint64_t name_end = start + sizeof(WireProcessInfo) + entry->image_name_bytes;
+    const uint64_t threads = (name_end + alignment_mask) & ~alignment_mask;
+    const uint64_t end = threads + (uint64_t)entry->thread_count * sizeof(WireThreadInfo);
+    if (end > UINT32_MAX || entry->handle_count > INT32_MAX)
+        return RUNTIME_STATUS_LIMIT_REACHED;
+
+    ++totals->process_count;
+    totals->total_thread_count += (int32_t)entry->thread_count;
+    totals->total_name_len += entry->image_name_bytes;
+    totals->info_size = (uint32_t)end;
+    census->next_thread = NULL;
+    if (end > census->reply->capacity)
+        return RUNTIME_STATUS_OK;
+
+    uint8_t *data = census->reply->data;
+    const WireProcessInfo process = {
+        .start_time = entry->start_time, .name_len = entry->image_name_bytes,
+        .thread_count = (int32_t)entry->thread_count, .priority = WIRE_NORMAL_PROCESS_PRIORITY,
+        .pid = entry->process_id, .parent_pid = entry->parent_process_id, .session_id = WIRE_ROOT_SESSION_ID,
+        .handle_count = (int32_t)entry->handle_count, .unix_pid = WIRE_NO_UNIX_TASK
+    };
+    memcpy(data + start, &process, sizeof(process));
+    if (entry->image_name_bytes)
+        memcpy(data + start + sizeof(process), entry->image_name, entry->image_name_bytes);
+    memset(data + name_end, 0, (size_t)(threads - name_end));
+    census->next_thread = data + threads;
+    return RUNTIME_STATUS_OK;
+}
+
+static void encode_census_thread(void *context, const GuestThreadRecord *entry)
+{
+    WireProcessCensus *census = context;
+    if (!census->next_thread)
+        return;
+    const WireThreadInfo thread = {
+        .start_time = entry->start_time, .tid = entry->client_id.thread_id,
+        .base_priority = entry->base_priority, .current_priority = entry->priority, .unix_tid = WIRE_NO_UNIX_TASK,
+        .teb = entry->environment.native_teb, .entry_point = entry->entry_point
+    };
+    memcpy(census->next_thread, &thread, sizeof(thread));
+    census->next_thread += sizeof(thread);
+}
+
+static WineBridgeNtStatus list_processes(WireFrame *frame)
+{
+    const GuestProcessCensusVisitor visitor = {.process = encode_census_process, .thread = encode_census_thread};
+    WireProcessCensus census = {.totals = &frame->output.list_processes, .reply = frame->reply};
+    RuntimeStatus status = processes_guest_visit_census(frame->connection->runtime, &visitor, &census);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    if (census.totals->info_size > frame->reply->capacity)
+        return WIRE_STATUS_INFO_LENGTH_MISMATCH;
+    frame->reply->size = census.totals->info_size;
+    return WINE_BRIDGE_STATUS_SUCCESS;
+}
+
 static WineBridgeNtStatus thread_handle_info(WireFrame *frame)
 {
     const uint32_t cookie = frame->input.get_process_info.handle;
@@ -1329,6 +1399,8 @@ WineBridgeNtStatus wine_wire_objects(WireFrame *frame)
         return close_wire_handle(frame, frame->input.close_handle.handle);
     case WIRE_GET_NEXT_THREAD:
         return get_next_thread(frame);
+    case WIRE_LIST_PROCESSES:
+        return list_processes(frame);
     case WIRE_SET_HANDLE_INFO: {
         const WireSetHandleInfoRequest *request = &frame->set_handle_info;
         return wire_status(wire_handle_flags(frame, request->handle, request->flags, request->mask,

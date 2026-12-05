@@ -1,6 +1,9 @@
+#define _POSIX_C_SOURCE 200809L
 #include "processes_internal.h"
 
 #include <stdlib.h>
+#include <string.h>
+#include <time.h>
 
 #include "memory.h"
 
@@ -281,6 +284,18 @@ GuestExecutionMode processes_guest_execution_mode(const GuestProcess *process)
     return process->record.execution_mode;
 }
 
+RuntimeStatus processes_get_start_time(int64_t *out_time)
+{
+    const int64_t epoch_offset = INT64_C(116444736000000000);
+    const int64_t ticks_per_second = INT64_C(10000000);
+    const int nanoseconds_per_tick = 100;
+    struct timespec time;
+    if (clock_gettime(CLOCK_REALTIME, &time) != 0)
+        return RUNTIME_STATUS_IO_ERROR;
+    *out_time = epoch_offset + (int64_t)time.tv_sec * ticks_per_second + time.tv_nsec / nanoseconds_per_tick;
+    return RUNTIME_STATUS_OK;
+}
+
 static RuntimeStatus allocate_process(ProcessesDomain *domain, uint32_t parent_id, const GuestProcessCreateInfo *info,
                                       GuestProcess **out_process)
 {
@@ -289,7 +304,11 @@ static RuntimeStatus allocate_process(ProcessesDomain *domain, uint32_t parent_i
     if (status != RUNTIME_STATUS_OK) {
         return status;
     }
-    GuestProcess *process = calloc(1, sizeof(*process));
+    int64_t start_time;
+    status = processes_get_start_time(&start_time);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    GuestProcess *process = calloc(1, sizeof(*process) + info->image_name_bytes);
     if (!process) {
         return RUNTIME_STATUS_OUT_OF_MEMORY;
     }
@@ -304,6 +323,10 @@ static RuntimeStatus allocate_process(ProcessesDomain *domain, uint32_t parent_i
         .environment = info->environment
     };
     process->runtime = domain->runtime;
+    process->start_time = start_time;
+    process->image_name_bytes = info->image_name_bytes;
+    if (info->image_name_bytes)
+        memcpy(process->image_name, info->image_name, info->image_name_bytes);
     process->publishing = true;
     status = processes_allocate_client_id_locked(domain, &process->record.process_id);
     if (status == RUNTIME_STATUS_OK) {
@@ -392,7 +415,8 @@ static RuntimeStatus prepare_process_locked(ProcessesDomain *domain, uint32_t pa
 RuntimeStatus processes_guest_process_create(RuntimeContext *runtime, uint32_t parent_id,
                                              const GuestProcessCreateInfo *info, GuestObjectHandle *out_process)
 {
-    if (!info || !out_process || info->wow64_address_limit > MEMORY_WIDE_BASE) {
+    if (!info || !out_process || info->wow64_address_limit > MEMORY_WIDE_BASE ||
+        (info->image_name_bytes && !info->image_name) || info->image_name_bytes % sizeof(*info->image_name)) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }
     *out_process = (GuestObjectHandle){0};
@@ -428,6 +452,46 @@ RuntimeStatus processes_guest_process_create(RuntimeContext *runtime, uint32_t p
         stop_process(process);
         *out_process = (GuestObjectHandle){0};
     }
+    processes_domain_unlock(domain);
+    return status;
+}
+
+static RuntimeStatus visit_process(const GuestProcess *process, const GuestProcessCensusVisitor *visitor,
+                                   void *context)
+{
+    GuestProcessCensusEntry entry = {
+        .process_id = process->record.process_id, .parent_process_id = process->record.parent_process_id,
+        .start_time = process->start_time, .image_name = process->image_name,
+        .image_name_bytes = process->image_name_bytes
+    };
+    for (const GuestHandleEntry *handle = process->handles.entries; handle; handle = handle->next)
+        ++entry.handle_count;
+    for (const GuestThread *thread = process->threads; thread; thread = thread->next)
+        if (!thread->is_system && !thread->record.exited)
+            ++entry.thread_count;
+
+    RuntimeStatus status = visitor->process(context, &entry);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    for (const GuestThread *thread = process->threads; thread; thread = thread->next)
+        if (!thread->is_system && !thread->record.exited)
+            visitor->thread(context, &thread->record);
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus processes_guest_visit_census(RuntimeContext *runtime, const GuestProcessCensusVisitor *visitor,
+                                           void *context)
+{
+    if (!visitor || !visitor->process || !visitor->thread)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    ProcessesDomain *domain;
+    RuntimeStatus status = processes_domain_acquire(runtime, &domain);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    for (const GuestProcess *process = domain->processes; process && status == RUNTIME_STATUS_OK;
+         process = process->next)
+        if (!process->publishing && process->record.live_threads)
+            status = visit_process(process, visitor, context);
     processes_domain_unlock(domain);
     return status;
 }
