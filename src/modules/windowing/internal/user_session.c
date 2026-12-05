@@ -1196,7 +1196,7 @@ RuntimeStatus windowing_user_get_window_region(RuntimeContext *context, GuestPro
     if (status == RUNTIME_STATUS_OK) {
         WindowingWindow *window = lookup_user_window(guest, handle);
         if (window) {
-            *visible = window->bounds;
+            *visible = window->visible_bounds;
             const WindowingRectangle *region = surface ? visible : window->region;
             size_t count = surface ? windowing_window_visible(window) : window->region_count;
             *total = count * sizeof(*region);

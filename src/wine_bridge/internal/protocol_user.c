@@ -11,6 +11,11 @@ enum {
     WIRE_MESSAGE_QUEUE_SHIFT = 16,
     WIRE_SWP_SHOW_WINDOW = 0x0040,
     WIRE_SWP_HIDE_WINDOW = 0x0080,
+    WIRE_SWP_RECTANGLE_COUNT = 3,
+    WIRE_DCX_WINDOW = 0x0001,
+    WIRE_DCX_CLIP_CHILDREN = 0x0008,
+    WIRE_DCX_CLIP_SIBLINGS = 0x0010,
+    WIRE_DCX_PARENT_CLIP = 0x0020,
     WIRE_USER_OBJECT_SET_FLAGS = 1,
     WIRE_REDRAW_INVALIDATE = 0x0001,
     WIRE_REDRAW_INTERNAL = 0x0002,
@@ -204,34 +209,80 @@ static WineBridgeNtStatus get_window_tree(WireFrame *frame)
     return wire_status(status);
 }
 
+static WindowingRectangle windowing_rectangle(WireRectangle rectangle)
+{
+    return (WindowingRectangle){rectangle.left, rectangle.top, rectangle.right, rectangle.bottom};
+}
+
+static WireRectangle wire_rectangle(WindowingRectangle rectangle)
+{
+    return (WireRectangle){rectangle.left, rectangle.top, rectangle.right, rectangle.bottom};
+}
+
 static WineBridgeNtStatus position_window(WireFrame *frame)
 {
     const WireSetWindowPosRequest *input = &frame->input.set_window_pos;
-    if (frame->data.size % sizeof(WireRectangle))
+    WireRectangle extra[WIRE_SWP_RECTANGLE_COUNT];
+    if (frame->data.size > sizeof(extra) || frame->data.size % sizeof(WireRectangle))
         return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
-    WindowingHandle handle;
+    if (frame->data.size)
+        memcpy(extra, frame->data.data, frame->data.size);
+    WindowingHandle handle, surface;
     RuntimeStatus status = optional_window(frame, input->handle, &handle);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
-    WindowingWindowInfo current;
-    WineBridgeNtStatus answer = wire_call(frame, false, WINDOWING_GET_WINDOW_TREE, &handle,
-                                          sizeof(handle), &current, sizeof(current), NULL);
-    if (answer != WINE_BRIDGE_STATUS_SUCCESS)
-        return answer;
-    WireRectangle bounds = input->window;
-    WindowingServerPositionRequest request = {
-        .window = handle, .bounds = {bounds.left, bounds.top, bounds.right, bounds.bottom},
-        .visible = !(input->swp_flags & WIRE_SWP_HIDE_WINDOW) &&
-                   ((input->swp_flags & WIRE_SWP_SHOW_WINDOW) || current.window.visible)
+    RuntimeContext *runtime = frame->connection->runtime;
+    GuestProcess *process = frame->connection->process;
+    WindowingRectangle visible = windowing_rectangle(frame->data.size ? extra[0] : input->window);
+    const WindowingWindowGeometry geometry = {
+        .window = windowing_rectangle(input->window),
+        .client = windowing_rectangle(input->client),
+        .visible = visible,
+        .surface = frame->data.size >= 2 * sizeof(*extra) ? windowing_rectangle(extra[1]) : visible,
+        .surface_flags = input->paint_flags
     };
-    answer = wire_call(frame, false, WINDOWING_POSITION_WINDOW, &request, sizeof(request), NULL, 0, NULL);
-    if (answer == WINE_BRIDGE_STATUS_SUCCESS) {
-        WireSetWindowPosReply *reply = &frame->output.set_window_pos;
-        answer = wire_status(windowing_user_window_styles(frame->connection->runtime, frame->connection->process,
-            handle, false, &reply->new_style, &reply->new_ex_style));
-        reply->surface_win = input->handle;
-    }
-    return answer;
+    status = windowing_position_user_window(runtime, process, handle, geometry,
+        (input->swp_flags & WIRE_SWP_SHOW_WINDOW) != 0, (input->swp_flags & WIRE_SWP_HIDE_WINDOW) != 0, &surface);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    WireSetWindowPosReply *reply = &frame->output.set_window_pos;
+    status = windowing_user_window_styles(runtime, process, handle, false, &reply->new_style, &reply->new_ex_style);
+    if (status == RUNTIME_STATUS_OK)
+        status = export_window(frame, surface, &reply->surface_win);
+    return wire_status(status);
+}
+
+static WineBridgeNtStatus get_visible_region(WireFrame *frame)
+{
+    const WireGetVisibleRegionRequest *request = &frame->input.get_visible_region;
+    WireGetVisibleRegionReply *reply = &frame->output.get_visible_region;
+    WindowingHandle window;
+    RuntimeStatus status = optional_window(frame, request->window, &window);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    uint32_t flags = (request->flags & WIRE_DCX_WINDOW ? WINDOWING_DC_WINDOW : 0) |
+                     (request->flags & WIRE_DCX_CLIP_CHILDREN ? WINDOWING_DC_CLIP_CHILDREN : 0) |
+                     (request->flags & WIRE_DCX_CLIP_SIBLINGS ? WINDOWING_DC_CLIP_SIBLINGS : 0) |
+                     (request->flags & WIRE_DCX_PARENT_CLIP ? WINDOWING_DC_PARENT_CLIP : 0);
+    WindowingWindowDc dc;
+    size_t size;
+    status = windowing_get_window_dc(frame->connection->runtime, frame->connection->process, window, flags,
+                                     &dc, frame->reply->data, frame->reply->capacity, &size);
+    if (size > UINT32_MAX)
+        return WINE_BRIDGE_STATUS_NO_MEMORY;
+    reply->total_size = (uint32_t)size;
+    if (status == RUNTIME_STATUS_LIMIT_REACHED)
+        return WIRE_STATUS_BUFFER_OVERFLOW;
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    status = export_window(frame, dc.surface_window, &reply->top_window);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    reply->top_rectangle = wire_rectangle(dc.surface);
+    reply->window_rectangle = wire_rectangle(dc.window);
+    reply->paint_flags = dc.surface_flags;
+    frame->reply->size = size;
+    return WINE_BRIDGE_STATUS_SUCCESS;
 }
 
 static WineBridgeNtStatus get_queue_handle(WireFrame *frame)
@@ -739,6 +790,7 @@ WineBridgeNtStatus wine_wire_user(WireFrame *frame)
     case WIRE_GET_THREAD_INPUT: return shared_thread_object(frame, true);
     case WIRE_GET_MSG_QUEUE: return shared_thread_object(frame, false);
     case WIRE_GET_UPDATE_REGION: return update_region(frame);
+    case WIRE_GET_VISIBLE_REGION: return get_visible_region(frame);
     case WIRE_GET_WINDOW_TEXT: return get_window_text(frame);
     case WIRE_GET_WINDOW_REGION: return get_window_region(frame);
     case WIRE_ALLOC_USER_HANDLE:

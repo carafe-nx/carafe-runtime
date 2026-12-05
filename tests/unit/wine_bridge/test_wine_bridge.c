@@ -878,6 +878,8 @@ enum {
     PROTOCOL_CREATE_WINDOW = 142,
     PROTOCOL_DESTROY_WINDOW = 143,
     PROTOCOL_WINDOW_TREE = 155,
+    PROTOCOL_POSITION_WINDOW = 156,
+    PROTOCOL_GET_VISIBLE_REGION = 161,
     PROTOCOL_CREATE_STATION = 171,
     PROTOCOL_SET_STATION = 176,
     PROTOCOL_CREATE_DESKTOP = 178,
@@ -2160,6 +2162,27 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     uint32_t tree[8];
     expect_raw(connection, PROTOCOL_WINDOW_TREE, child, 1, NULL, 0, tree, 8, NULL, 0, NT_SUCCESS, 0);
     CHECK(tree[0] == window[0]);
+
+    enum { SHOW_WINDOW = 0x0040, PAINT_SURFACE = 0x00010000 };
+    const uint32_t parent_position[] = {
+        SHOW_WINDOW | PAINT_SURFACE, window[0], 0, 32, 40, 120, 120, 40, 50, 112, 112
+    };
+    const uint32_t child_position[] = {
+        SHOW_WINDOW, child[0], 0, 4, 6, 90, 50, 4, 6, 90, 50
+    };
+    uint32_t positioned[4];
+    RAW(connection, PROTOCOL_POSITION_WINDOW, parent_position, positioned);
+    CHECK(positioned[2] == window[0]);
+    RAW(connection, PROTOCOL_POSITION_WINDOW, child_position, positioned);
+    CHECK(positioned[2] == window[0]);
+    const uint32_t query_dc[] = {child[0], 0, 0};
+    uint32_t dc_reply[12];
+    WindowingRectangle clip, expected_clip = {44, 56, 112, 100};
+    expect_raw(connection, PROTOCOL_GET_VISIBLE_REGION, query_dc, 3, NULL, 0, dc_reply, 12, &clip, sizeof(clip),
+               NT_SUCCESS, sizeof(clip));
+    CHECK(dc_reply[0] == window[0] && dc_reply[1] == 32 && dc_reply[2] == 40);
+    CHECK(dc_reply[5] == 44 && dc_reply[6] == 56 && dc_reply[7] == 130 && dc_reply[8] == 100);
+    CHECK(dc_reply[10] == sizeof(clip) && !memcmp(&clip, &expected_clip, sizeof(clip)));
 
     const uint32_t message[] = {guest.thread.id, 6, 0, child[0], 0x401, 0xabcdef, 1, 123, 2, 0, 0};
     expect_raw(connection, PROTOCOL_SEND_MESSAGE, message, 11, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);

@@ -170,6 +170,8 @@ struct WindowingWindow {
     WindowingWindow *parent, *children, *sibling, **sibling_link;
     WindowingThread *thread;
     WindowingRectangle bounds;
+    WindowingRectangle client_bounds, visible_bounds, surface_bounds;
+    uint32_t surface_flags;
     WindowingPaint paint;
     WindowingDesktopLocator locator;
     WindowingClass *window_class;

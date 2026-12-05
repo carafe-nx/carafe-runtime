@@ -178,6 +178,38 @@ RuntimeStatus windowing_position_window(RuntimeContext *, GuestProcess *, Window
                                        WindowingRectangle bounds, bool visible);
 RuntimeStatus windowing_destroy_window(RuntimeContext *, GuestProcess *, WindowingHandle);
 
+enum WindowingWindowSurfaceFlags {
+    WINDOWING_WINDOW_PAINT_SURFACE = 1u << 0,
+    WINDOWING_WINDOW_PIXEL_FORMAT = 1u << 1,
+    WINDOWING_WINDOW_LAYERED = 1u << 2
+};
+
+typedef struct WindowingWindowGeometry {
+    WindowingRectangle window, client, visible, surface;
+    uint32_t surface_flags;
+} WindowingWindowGeometry;
+
+enum WindowingWindowDcFlags {
+    WINDOWING_DC_WINDOW = 1u << 0,
+    WINDOWING_DC_PARENT_CLIP = 1u << 1,
+    WINDOWING_DC_CLIP_CHILDREN = 1u << 2,
+    WINDOWING_DC_CLIP_SIBLINGS = 1u << 3
+};
+
+typedef struct WindowingWindowDc {
+    WindowingHandle surface_window;
+    WindowingRectangle window, surface;
+    uint32_t surface_flags;
+} WindowingWindowDc;
+
+/* Applies parent-client rectangles and returns the visible backing surface, if any. */
+RuntimeStatus windowing_position_user_window(RuntimeContext *, GuestProcess *, WindowingHandle,
+                                            WindowingWindowGeometry, bool show, bool hide, WindowingHandle *surface);
+
+/* Copies screen-space clipping rectangles and the drawing origins. Capacity and size are bytes. */
+RuntimeStatus windowing_get_window_dc(RuntimeContext *, GuestProcess *, WindowingHandle, uint32_t flags,
+                                       WindowingWindowDc *, void *rectangles, size_t capacity, size_t *size);
+
 enum WindowingPaintFlags {
     WINDOWING_PAINT_ERASE = 1u << 0,
     WINDOWING_PAINT_FRAME = 1u << 1,

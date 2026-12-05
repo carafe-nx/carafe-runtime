@@ -1,3 +1,5 @@
+#include <string.h>
+
 #include "windowing_internal.h"
 
 static bool empty_rectangle(WindowingRectangle bounds)
@@ -127,6 +129,9 @@ RuntimeStatus windowing_create_window_locked(WindowingGuest *guest, const Window
     }
     window->thread = thread;
     window->bounds = request->bounds;
+    window->client_bounds = request->bounds;
+    window->visible_bounds = request->bounds;
+    window->surface_bounds = request->bounds;
     window->visible = request->visible;
     link_window(guest, window, parent);
     *out_window = window;
@@ -356,15 +361,27 @@ static void invalidate_window(WindowingWindow *root, WindowingRectangle dirty, u
     }
 }
 
-static bool can_translate_children(WindowingWindow *window, WindowingOffset offset)
+static bool translate_window_geometry(WindowingWindowGeometry *geometry, WindowingOffset offset)
 {
-    for (WindowingWindow *child = window->children; child; child = next_in_subtree(window, child, true)) {
-        WindowingRectangle translated;
-        if (!translate_bounds(child->bounds, offset, &translated)) {
-            return false;
-        }
-    }
-    return true;
+    return translate_bounds(geometry->window, offset, &geometry->window) &&
+           translate_bounds(geometry->client, offset, &geometry->client) &&
+           translate_bounds(geometry->visible, offset, &geometry->visible) &&
+           translate_bounds(geometry->surface, offset, &geometry->surface);
+}
+
+static WindowingWindowGeometry window_geometry(const WindowingWindow *window)
+{
+    return (WindowingWindowGeometry){window->bounds, window->client_bounds, window->visible_bounds,
+                                    window->surface_bounds, window->surface_flags};
+}
+
+static void set_window_geometry(WindowingWindow *window, WindowingWindowGeometry geometry)
+{
+    window->bounds = geometry.window;
+    window->client_bounds = geometry.client;
+    window->visible_bounds = geometry.visible;
+    window->surface_bounds = geometry.surface;
+    window->surface_flags = geometry.surface_flags;
 }
 
 static void reset_paint_bounds(WindowingWindow *window)
@@ -372,29 +389,34 @@ static void reset_paint_bounds(WindowingWindow *window)
     window->paint = (WindowingPaint){ .flags = window->paint.flags & WINDOWING_PAINT_INTERNAL };
 }
 
-static RuntimeStatus move_window(WindowingWindow *window, WindowingRectangle bounds, bool visible)
+static RuntimeStatus move_window(WindowingWindow *window, WindowingWindowGeometry geometry, bool visible)
 {
     WindowingRectangle old_bounds = window->bounds;
-    WindowingOffset offset = { (int64_t)bounds.left - old_bounds.left, (int64_t)bounds.top - old_bounds.top };
+    WindowingOffset offset = {(int64_t)geometry.client.left - window->client_bounds.left,
+                              (int64_t)geometry.client.top - window->client_bounds.top};
     if (offset.horizontal || offset.vertical) {
-        if (!can_translate_children(window, offset)) {
-            return RUNTIME_STATUS_LIMIT_REACHED;
+        for (WindowingWindow *child = window->children; child; child = next_in_subtree(window, child, true)) {
+            WindowingWindowGeometry translated = window_geometry(child);
+            if (!translate_window_geometry(&translated, offset))
+                return RUNTIME_STATUS_LIMIT_REACHED;
         }
         for (WindowingWindow *child = window->children; child; child = next_in_subtree(window, child, true)) {
-            if (!translate_bounds(child->bounds, offset, &child->bounds)) {
+            WindowingWindowGeometry translated = window_geometry(child);
+            if (!translate_window_geometry(&translated, offset))
                 abort();
-            }
+            set_window_geometry(child, translated);
             reset_paint_bounds(child);
         }
     }
     reset_paint_bounds(window);
-    window->bounds = bounds;
+    set_window_geometry(window, geometry);
     window->visible = visible;
     if (window->parent) {
         invalidate_window(window->parent, old_bounds, WINDOWING_PAINT_ERASE | WINDOWING_PAINT_CHILDREN);
     }
     if (visible) {
-        invalidate_window(window, bounds, WINDOWING_PAINT_FRAME | WINDOWING_PAINT_ERASE | WINDOWING_PAINT_CHILDREN);
+        invalidate_window(window, geometry.window,
+                          WINDOWING_PAINT_FRAME | WINDOWING_PAINT_ERASE | WINDOWING_PAINT_CHILDREN);
     }
     for (WindowingWindow *changed = window; changed; changed = next_in_subtree(window, changed, true)) {
         windowing_queue_refresh(changed->thread, 0);
@@ -419,7 +441,249 @@ RuntimeStatus windowing_position_window(RuntimeContext *context, GuestProcess *p
     } else if (window->visible != visible || window->bounds.left != bounds.left ||
                window->bounds.right != bounds.right || window->bounds.top != bounds.top ||
                window->bounds.bottom != bounds.bottom) {
-        status = move_window(window, bounds, visible);
+        status = move_window(window, (WindowingWindowGeometry){bounds, bounds, bounds, bounds, 0}, visible);
+    }
+    windowing_unlock_state(guest->state);
+    return status;
+}
+
+static WindowingWindow *clipping_window(WindowingWindow *window)
+{
+    while (!(window->surface_flags & WINDOWING_WINDOW_PAINT_SURFACE) &&
+           window->parent && !window->parent->system_window)
+        window = window->parent;
+    return window;
+}
+
+RuntimeStatus windowing_position_user_window(RuntimeContext *context, GuestProcess *process, WindowingHandle handle,
+                                            WindowingWindowGeometry geometry, bool show, bool hide,
+                                            WindowingHandle *surface)
+{
+    if (!surface || !valid_bounds(geometry.window) || !valid_bounds(geometry.client) ||
+        !valid_bounds(geometry.visible) || !valid_bounds(geometry.surface))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *surface = SERVER_HANDLE_INVALID;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingWindow *window = windowing_lookup_handle(guest, handle, WINDOWING_OBJECT_WINDOW);
+    if (!window) {
+        status = RUNTIME_STATUS_NOT_FOUND;
+    } else {
+        WindowingRectangle parent = window->parent ? window->parent->client_bounds : (WindowingRectangle){0};
+        if (!translate_window_geometry(&geometry, (WindowingOffset){parent.left, parent.top})) {
+            status = RUNTIME_STATUS_LIMIT_REACHED;
+        } else {
+            WindowingWindowGeometry old = window_geometry(window);
+            bool visible = !hide && (show || window->visible);
+            if (visible != window->visible || memcmp(&old, &geometry, sizeof(old)))
+                status = move_window(window, geometry, visible);
+            WindowingWindow *top = clipping_window(window);
+            if (status == RUNTIME_STATUS_OK && (top->surface_flags & WINDOWING_WINDOW_PAINT_SURFACE) &&
+                windowing_window_visible(top))
+                *surface = handle_of(top);
+        }
+    }
+    windowing_unlock_state(guest->state);
+    return status;
+}
+
+enum { WINDOWING_INLINE_CLIP_RECTANGLES = 8, WINDOWING_STYLE_CLIP_SIBLINGS = 0x04000000 };
+
+typedef struct WindowingClipRegion {
+    WindowingRectangle inline_rectangles[WINDOWING_INLINE_CLIP_RECTANGLES];
+    WindowingRectangle *rectangles;
+    size_t count, capacity;
+} WindowingClipRegion;
+
+static RuntimeStatus append_clip_rectangle(WindowingClipRegion *region, WindowingRectangle rectangle)
+{
+    if (empty_rectangle(rectangle))
+        return RUNTIME_STATUS_OK;
+    if (!region->capacity) {
+        region->rectangles = region->inline_rectangles;
+        region->capacity = WINDOWING_INLINE_CLIP_RECTANGLES;
+    } else if (region->count == region->capacity) {
+        if (region->capacity > SIZE_MAX / sizeof(rectangle) / 2)
+            return RUNTIME_STATUS_OUT_OF_MEMORY;
+        size_t capacity = region->capacity * 2;
+        WindowingRectangle *expanded = malloc(capacity * sizeof(rectangle));
+        if (!expanded)
+            return RUNTIME_STATUS_OUT_OF_MEMORY;
+        memcpy(expanded, region->rectangles, region->count * sizeof(rectangle));
+        if (region->rectangles != region->inline_rectangles)
+            free(region->rectangles);
+        region->rectangles = expanded;
+        region->capacity = capacity;
+    }
+    region->rectangles[region->count++] = rectangle;
+    return RUNTIME_STATUS_OK;
+}
+
+static void intersect_clip_rectangle(WindowingClipRegion *region, WindowingRectangle bounds)
+{
+    size_t written = 0;
+    for (size_t index = 0; index < region->count; ++index) {
+        WindowingRectangle clipped = intersect(region->rectangles[index], bounds);
+        if (!empty_rectangle(clipped))
+            region->rectangles[written++] = clipped;
+    }
+    region->count = written;
+}
+
+static void release_clip_rectangles(WindowingClipRegion *region)
+{
+    if (region->rectangles != region->inline_rectangles)
+        free(region->rectangles);
+}
+
+static bool window_shape_rectangle(const WindowingWindow *window, size_t index, WindowingRectangle *bounds)
+{
+    WindowingOffset origin = {window->bounds.left, window->bounds.top};
+    WindowingRectangle shape = window->region[index];
+    if (!valid_bounds(shape) || !translate_bounds(shape, origin, &shape))
+        return false;
+    *bounds = intersect(shape, window->visible_bounds);
+    return !empty_rectangle(*bounds);
+}
+
+static RuntimeStatus intersect_window_shape(WindowingClipRegion *region, const WindowingWindow *window)
+{
+    if (!window->region_count)
+        return RUNTIME_STATUS_OK;
+    WindowingClipRegion intersection = {0};
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+    for (size_t piece = 0; piece < window->region_count && status == RUNTIME_STATUS_OK; ++piece) {
+        WindowingRectangle shape;
+        if (!window_shape_rectangle(window, piece, &shape))
+            continue;
+        for (size_t index = 0; index < region->count && status == RUNTIME_STATUS_OK; ++index)
+            status = append_clip_rectangle(&intersection, intersect(region->rectangles[index], shape));
+    }
+    if (status == RUNTIME_STATUS_OK) {
+        release_clip_rectangles(region);
+        *region = intersection;
+        if (intersection.rectangles == intersection.inline_rectangles)
+            region->rectangles = region->inline_rectangles;
+    } else {
+        release_clip_rectangles(&intersection);
+    }
+    return status;
+}
+
+static RuntimeStatus subtract_clip_rectangle(WindowingClipRegion *region, WindowingRectangle bounds)
+{
+    size_t original_count = region->count;
+    for (size_t index = 0; index < original_count; ++index) {
+        WindowingRectangle rectangle = region->rectangles[index];
+        WindowingRectangle overlap = intersect(rectangle, bounds);
+        if (empty_rectangle(overlap))
+            continue;
+        region->rectangles[index] = (WindowingRectangle){rectangle.left, rectangle.top, rectangle.right, overlap.top};
+        WindowingRectangle remainder[] = {
+            {rectangle.left, overlap.bottom, rectangle.right, rectangle.bottom},
+            {rectangle.left, overlap.top, overlap.left, overlap.bottom},
+            {overlap.right, overlap.top, rectangle.right, overlap.bottom}
+        };
+        for (size_t piece = 0; piece < sizeof(remainder) / sizeof(*remainder); ++piece) {
+            RuntimeStatus status = append_clip_rectangle(region, remainder[piece]);
+            if (status != RUNTIME_STATUS_OK)
+                return status;
+        }
+    }
+    size_t written = 0;
+    for (size_t index = 0; index < region->count; ++index)
+        if (!empty_rectangle(region->rectangles[index]))
+            region->rectangles[written++] = region->rectangles[index];
+    region->count = written;
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus exclude_window(WindowingClipRegion *region, const WindowingWindow *window)
+{
+    if (!window->visible)
+        return RUNTIME_STATUS_OK;
+    if (!window->region_count)
+        return subtract_clip_rectangle(region, window->visible_bounds);
+    for (size_t piece = 0; piece < window->region_count && region->count; ++piece) {
+        WindowingRectangle shape;
+        if (!window_shape_rectangle(window, piece, &shape))
+            continue;
+        RuntimeStatus status = subtract_clip_rectangle(region, shape);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus exclude_siblings(WindowingClipRegion *region, const WindowingWindow *window)
+{
+    const WindowingWindow *first = window->parent ? window->parent->children : window->thread->desktop->roots;
+    for (const WindowingWindow *sibling = first; sibling && sibling != window; sibling = sibling->sibling) {
+        RuntimeStatus status = exclude_window(region, sibling);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus clip_window_dc(WindowingClipRegion *region, WindowingWindow *window, uint32_t flags)
+{
+    if (!windowing_window_visible(window))
+        return RUNTIME_STATUS_OK;
+    bool parent_clip = (flags & WINDOWING_DC_PARENT_CLIP) && window->parent && !window->parent->system_window;
+    WindowingRectangle bounds = parent_clip ? window->parent->client_bounds :
+        (flags & WINDOWING_DC_WINDOW ? window->visible_bounds : window->client_bounds);
+    RuntimeStatus status = append_clip_rectangle(region, bounds);
+    for (WindowingWindow *ancestor = window; ancestor && region->count && status == RUNTIME_STATUS_OK;
+         ancestor = ancestor->parent) {
+        if (!parent_clip || ancestor != window) {
+            intersect_clip_rectangle(region, ancestor == window ? ancestor->visible_bounds : ancestor->client_bounds);
+            status = intersect_window_shape(region, ancestor);
+        }
+        bool clip_siblings = ancestor == window ? (flags & WINDOWING_DC_CLIP_SIBLINGS) && !parent_clip :
+                                                    (ancestor->style & WINDOWING_STYLE_CLIP_SIBLINGS) != 0;
+        if (status == RUNTIME_STATUS_OK && clip_siblings)
+            status = exclude_siblings(region, ancestor);
+    }
+    if ((flags & WINDOWING_DC_CLIP_CHILDREN) && !parent_clip) {
+        for (const WindowingWindow *child = window->children; child && region->count && status == RUNTIME_STATUS_OK;
+             child = child->sibling)
+            status = exclude_window(region, child);
+    }
+    return status;
+}
+
+RuntimeStatus windowing_get_window_dc(RuntimeContext *context, GuestProcess *process, WindowingHandle handle,
+                                       uint32_t flags, WindowingWindowDc *out_dc, void *rectangles,
+                                       size_t capacity, size_t *size)
+{
+    if (!out_dc || !size || (!rectangles && capacity))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *size = 0;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingWindow *window = windowing_lookup_handle(guest, handle, WINDOWING_OBJECT_WINDOW);
+    if (window) {
+        WindowingWindow *top = clipping_window(window);
+        *out_dc = (WindowingWindowDc){handle_of(top),
+            flags & WINDOWING_DC_WINDOW ? window->bounds : window->client_bounds, top->surface_bounds,
+            window->surface_flags};
+        WindowingClipRegion region = {0};
+        status = clip_window_dc(&region, window, flags);
+        if (status == RUNTIME_STATUS_OK) {
+            *size = region.count * sizeof(*region.rectangles);
+            if (*size > capacity)
+                status = RUNTIME_STATUS_LIMIT_REACHED;
+            else if (*size)
+                memcpy(rectangles, region.rectangles, *size);
+        }
+        release_clip_rectangles(&region);
+    } else {
+        status = RUNTIME_STATUS_NOT_FOUND;
     }
     windowing_unlock_state(guest->state);
     return status;

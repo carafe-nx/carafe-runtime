@@ -74,6 +74,7 @@ enum {
     WIRE_SET_WINDOW_POS = 156,
     WIRE_GET_WINDOW_TEXT = 158,
     WIRE_SET_WINDOW_TEXT = 159,
+    WIRE_GET_VISIBLE_REGION = 161,
     WIRE_GET_WINDOW_REGION = 162,
     WIRE_SET_WINDOW_REGION = 163,
     WIRE_GET_UPDATE_REGION = 164,
@@ -1124,6 +1125,25 @@ typedef struct WireSetWindowPosReply {
 } WireSetWindowPosReply;
 _Static_assert(sizeof(WireSetWindowPosReply) == 24, "set_window_pos_reply wire size");
 
+typedef struct WireGetVisibleRegionRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+    uint32_t flags;
+    char pad_20[4];
+} WireGetVisibleRegionRequest;
+_Static_assert(sizeof(WireGetVisibleRegionRequest) == 24, "get_visible_region_request wire size");
+
+typedef struct WireGetVisibleRegionReply {
+    WineBridgeReplyHeader header;
+    uint32_t top_window;
+    WireRectangle top_rectangle;
+    WireRectangle window_rectangle;
+    uint32_t paint_flags;
+    uint32_t total_size;
+    char pad_52[4];
+} WireGetVisibleRegionReply;
+_Static_assert(sizeof(WireGetVisibleRegionReply) == 56, "get_visible_region_reply wire size");
+
 typedef struct WireCreateWinstationRequest {
     WineBridgeRequestHeader header;
     uint32_t access;
@@ -1870,6 +1890,7 @@ typedef union WireFixedRequest {
     WireDestroyWindowRequest destroy_window;
     WireGetWindowTreeRequest get_window_tree;
     WireSetWindowPosRequest set_window_pos;
+    WireGetVisibleRegionRequest get_visible_region;
     WireCreateWinstationRequest create_winstation;
     WireOpenWinstationRequest open_winstation;
     WireCloseWinstationRequest close_winstation;
@@ -1982,6 +2003,7 @@ typedef union WireFixedReply {
     WireDestroyWindowReply destroy_window;
     WireGetWindowTreeReply get_window_tree;
     WireSetWindowPosReply set_window_pos;
+    WireGetVisibleRegionReply get_visible_region;
     WireCreateWinstationReply create_winstation;
     WireOpenWinstationReply open_winstation;
     WireCloseWinstationReply close_winstation;
