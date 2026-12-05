@@ -144,24 +144,49 @@ static void generate_short_name(FileSystemDirectoryEntry *entry)
     entry->short_name_length = (uint16_t)written;
 }
 
+static FileSystemStatus restart_enumeration(FileSystemOpenFile *file)
+{
+    if (!file->directory_dots)
+        return FILE_SYSTEM_SUCCESS;
+#ifdef __SWITCH__
+    DIR *replacement = opendir(file->path);
+    if (!replacement)
+        return file_system_status_from_errno(errno);
+    DIR *previous = file->directory;
+    file->directory = replacement;
+    file->directory_dots = 0;
+    return closedir(previous) ? file_system_status_from_errno(errno) : FILE_SYSTEM_SUCCESS;
+#else
+    rewinddir(file->directory);
+    file->directory_dots = 0;
+    return FILE_SYSTEM_SUCCESS;
+#endif
+}
+
 static FileSystemStatus prepare_scan(FileSystemOpenFile *file, const FileSystemRequest *request)
 {
     size_t length = request->arguments.enumerate.mask_length;
     const uint16_t *mask = request->arguments.enumerate.mask;
     if (length >= FILE_SYSTEM_NAME_CAPACITY || (length && !mask))
         return FILE_SYSTEM_INVALID_PARAMETER;
+    uint16_t *saved = NULL;
     if (length) {
-        uint16_t *saved = malloc(length * sizeof(*saved));
+        saved = malloc(length * sizeof(*saved));
         if (!saved)
             return FILE_SYSTEM_NO_MEMORY;
         memcpy(saved, mask, length * sizeof(*saved));
+    }
+    if (request->arguments.enumerate.restart) {
+        FileSystemStatus status = restart_enumeration(file);
+        if (status != FILE_SYSTEM_SUCCESS) {
+            free(saved);
+            return status;
+        }
+    }
+    if (saved) {
         free(file->mask);
         file->mask = saved;
         file->mask_length = length;
-    }
-    if (request->arguments.enumerate.restart) {
-        rewinddir(file->directory);
-        file->directory_dots = 0;
     }
     return FILE_SYSTEM_SUCCESS;
 }
