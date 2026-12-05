@@ -13,6 +13,10 @@ extern "C" {
 
 enum { OVERLAY_PATH_CAPACITY = 1024, OVERLAY_PROGRESS_COMPLETE = 1000 };
 
+#define OVERLAY_PACKAGED_COVER "romfs:/carafe/icon.jpg"
+#define OVERLAY_PACKAGED_TITLE "romfs:/carafe/title"
+#define OVERLAY_PACKAGED_FONT "romfs:/carafe/fonts/MPLUS1p-Regular.ttf"
+
 typedef enum OverlayLayer {
     OVERLAY_LAYER_SAVES,
     OVERLAY_LAYER_SDMC,
@@ -114,6 +118,38 @@ typedef struct OverlayRect {
     int32_t height;
 } OverlayRect;
 
+typedef struct OverlayCover OverlayCover;
+typedef struct OverlayFont OverlayFont;
+
+typedef enum OverlayLoadingStep {
+    OVERLAY_LOADING_WINDOWS,
+    OVERLAY_LOADING_GAME,
+    OVERLAY_LOADING_FIRST_PICTURE,
+    OVERLAY_LOADING_COMPLETE
+} OverlayLoadingStep;
+
+/* Loads the packaged JPEG when path is NULL. The caller owns the returned cover. */
+RuntimeStatus overlay_cover_load(const char *path, OverlayCover **out_cover);
+
+/* Borrows the decoded pixels until the cover is destroyed. */
+const OverlaySurface *overlay_cover_surface(const OverlayCover *cover);
+
+/* Releases an owned cover. NULL is valid. */
+void overlay_cover_destroy(OverlayCover *cover);
+
+/* Blends an optionally scaled image into the rectangle, with clipping. Buffers must not overlap. */
+RuntimeStatus overlay_surface_blit(OverlaySurface *surface, OverlayRect rectangle, const OverlaySurface *image);
+
+/* Loads a caller-owned FreeType face. NULL path selects the packaged font. */
+RuntimeStatus overlay_font_load(const char *path, OverlayFont **out_font);
+
+/* Releases a font. NULL is valid. */
+void overlay_font_destroy(OverlayFont *font);
+
+/* Renders UTF-8 with a borrowed font, or bitmap glyphs when NULL. Serialize access to each face. */
+RuntimeStatus overlay_font_draw(OverlayFont *font, OverlaySurface *surface, OverlayRect rectangle,
+                                 const char *text, int32_t pixel_height, OverlayColor color);
+
 /* Blends color over the clipped rectangle. Invalid buffers or negative extents return INVALID_ARGUMENT. */
 RuntimeStatus overlay_surface_fill_rect(OverlaySurface *surface, OverlayRect rectangle, OverlayColor color);
 
@@ -121,9 +157,23 @@ RuntimeStatus overlay_surface_fill_rect(OverlaySurface *surface, OverlayRect rec
 RuntimeStatus overlay_surface_draw_text(OverlaySurface *surface, OverlayRect rectangle,
                                         const char *text, int32_t scale, OverlayColor color);
 
-/* Paints loading progress in thousandths. Title and status are borrowed for this call. */
+/* Paints the active runtime stage, or the supplied title, status and progress in thousandths outside a runtime. */
 RuntimeStatus overlay_render_loading(OverlaySurface *surface, const char *title, const char *status,
                                      uint32_t progress);
+
+/* Renders the active runtime loading step using the packaged title, font and cover when present. */
+RuntimeStatus overlay_render_runtime_loading(RuntimeContext *runtime, OverlaySurface *surface);
+
+/* Renders the provided step, title and optional cover and font. Resources are borrowed for the call. */
+RuntimeStatus overlay_render_loading_step(OverlaySurface *surface, OverlayLoadingStep step,
+                                          const char *title, const char *language,
+                                          const OverlaySurface *cover, OverlayFont *font);
+
+/* Returns the loading step or COMPLETE when no matching runtime is loading. */
+OverlayLoadingStep overlay_loading_step(RuntimeContext *runtime);
+
+/* Advances a runtime's loading state to a later step. Returns true if it changed. */
+bool overlay_advance_loading(RuntimeContext *runtime, OverlayLoadingStep step);
 
 /* Loading starts with the runtime. Only a published guest picture or a visible dialog ends it. */
 bool overlay_loading_active(RuntimeContext *runtime);
@@ -135,6 +185,46 @@ RuntimeStatus overlay_render_error(OverlaySurface *surface, const char *title, c
 /* Blends an in-game menu over existing pixels. Select a row by index or pass SIZE_MAX for none. */
 RuntimeStatus overlay_render_menu(OverlaySurface *surface, const char *title, const char *const *items,
                                   size_t item_count, size_t selected_index);
+
+#ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
+typedef struct CarafeConfig CarafeConfig;
+typedef struct OverlaySettingsMenu OverlaySettingsMenu;
+
+typedef enum OverlayMenuCommand {
+    OVERLAY_MENU_UP,
+    OVERLAY_MENU_DOWN,
+    OVERLAY_MENU_PREVIOUS_VALUE,
+    OVERLAY_MENU_NEXT_VALUE,
+    OVERLAY_MENU_CONFIRM,
+    OVERLAY_MENU_CANCEL
+} OverlayMenuCommand;
+
+typedef enum OverlayMenuAction {
+    OVERLAY_MENU_CONTINUE,
+    OVERLAY_MENU_APPLY,
+    OVERLAY_MENU_DISCARD
+} OverlayMenuAction;
+
+/* Copies config into a caller-owned menu. Serialize access to menu functions. */
+RuntimeStatus overlay_settings_menu_create(const CarafeConfig *config, OverlaySettingsMenu **out_menu);
+
+/* Releases an owned menu. NULL is valid. */
+void overlay_settings_menu_destroy(OverlaySettingsMenu *menu);
+
+/* Updates selection or the staged settings. Apply and discard require a caller action. */
+RuntimeStatus overlay_settings_menu_input(OverlaySettingsMenu *menu, OverlayMenuCommand command,
+                                            OverlayMenuAction *out_action);
+
+/* Borrows the staged settings until the menu is changed or destroyed. */
+const CarafeConfig *overlay_settings_menu_config(const OverlaySettingsMenu *menu);
+
+/* Blends the current menu and selected row over the game using the borrowed font. */
+RuntimeStatus overlay_settings_menu_render(const OverlaySettingsMenu *menu, OverlayFont *font,
+                                             OverlaySurface *surface);
+#endif
+
+/* Draws a translucent HUD panel containing caller-measured text with the supplied font. */
+RuntimeStatus overlay_render_hud(OverlaySurface *surface, OverlayFont *font, const char *metrics);
 
 /* Built-in overlay descriptor for explicit registration on hosts without ELF discovery. */
 extern const RuntimeModule overlay_module;

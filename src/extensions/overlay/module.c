@@ -1,29 +1,20 @@
 #include <stdio.h>
-#include <stdatomic.h>
 #include <stdlib.h>
 
+#include "overlay_loading.h"
 #include "overlay_storage.h"
 
 static Overlay *attached_overlays;
-static _Atomic(RuntimeContext *) loading_runtime;
-
-bool overlay_loading_active(RuntimeContext *runtime)
-{
-    return runtime && atomic_load_explicit(&loading_runtime, memory_order_acquire) == runtime;
-}
-
-bool overlay_finish_loading(RuntimeContext *runtime)
-{
-    return runtime && atomic_compare_exchange_strong_explicit(&loading_runtime, &runtime, NULL,
-                                                               memory_order_acq_rel, memory_order_acquire);
-}
 
 static int initialize_overlay(RuntimeContext *runtime)
 {
-    RuntimeContext *previous = NULL;
-    return atomic_compare_exchange_strong_explicit(&loading_runtime, &previous, runtime,
-                                                    memory_order_release, memory_order_relaxed)
-        ? RUNTIME_STATUS_OK : RUNTIME_STATUS_BUSY;
+    return overlay_open_loading(runtime);
+}
+
+static void advance_guest_loading(RuntimeContext *runtime, GuestProcess *process)
+{
+    if (process)
+        (void)overlay_advance_loading(runtime, OVERLAY_LOADING_GAME);
 }
 
 static bool storage_operations_valid(const OverlayStorageOps *operations)
@@ -86,7 +77,7 @@ RuntimeStatus overlay_destroy(Overlay *overlay)
 
 static void shutdown_overlay(RuntimeContext *runtime)
 {
-    (void)overlay_finish_loading(runtime);
+    overlay_close_loading(runtime);
     Overlay **link = &attached_overlays;
     while (*link) {
         Overlay *overlay = *link;
@@ -102,12 +93,19 @@ static void shutdown_overlay(RuntimeContext *runtime)
     }
 }
 
-static const char *const overlay_dependencies[] = {"file_system", "graphics", NULL};
+static const char *const overlay_dependencies[] = {
+    "file_system", "graphics",
+#ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
+    "config",
+#endif
+    NULL
+};
 
 const RuntimeModule overlay_module = {
     .name = "overlay",
     .dependencies = overlay_dependencies,
     .initialize = initialize_overlay,
+    .on_process_created = advance_guest_loading,
     .shutdown = shutdown_overlay,
 };
 

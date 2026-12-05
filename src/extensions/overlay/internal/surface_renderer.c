@@ -125,8 +125,10 @@ static ClipBounds surface_clip(const OverlaySurface *surface, OverlayRect rectan
     };
 }
 
-static void blend_pixel(uint8_t *pixel, OverlayColor color)
+void overlay_blend_pixel(uint8_t *pixel, OverlayColor color)
 {
+    if (color.alpha == 0)
+        return;
     if (color.alpha == ALPHA_OPAQUE || pixel[ALPHA_CHANNEL] == 0) {
         pixel[RED_CHANNEL] = color.red;
         pixel[GREEN_CHANNEL] = color.green;
@@ -152,10 +154,33 @@ static void fill_clipped(OverlaySurface *surface, ClipBounds clip, OverlayColor 
     for (int32_t row = clip.top; row < clip.bottom; ++row) {
         uint8_t *pixel = surface->pixels + (size_t)row * surface->stride + (size_t)clip.left * RGBA_BYTES_PER_PIXEL;
         for (int32_t column = clip.left; column < clip.right; ++column) {
-            blend_pixel(pixel, color);
+            overlay_blend_pixel(pixel, color);
             pixel += RGBA_BYTES_PER_PIXEL;
         }
     }
+}
+
+RuntimeStatus overlay_surface_blit(OverlaySurface *surface, OverlayRect rectangle, const OverlaySurface *image)
+{
+    if (!overlay_surface_valid(surface) || !overlay_surface_valid(image) ||
+        rectangle.width < 0 || rectangle.height < 0 || surface->pixels == image->pixels)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (!rectangle.width || !rectangle.height)
+        return RUNTIME_STATUS_OK;
+    ClipBounds clipped = surface_clip(surface, rectangle);
+    for (int32_t row = clipped.top; row < clipped.bottom; ++row) {
+        size_t source_y = (size_t)(((int64_t)row - rectangle.y) * image->height / rectangle.height);
+        const uint8_t *source = image->pixels + source_y * image->stride;
+        uint8_t *target = surface->pixels + (size_t)row * surface->stride;
+        for (int32_t column = clipped.left; column < clipped.right; ++column) {
+            size_t source_x = (size_t)(((int64_t)column - rectangle.x) * image->width / rectangle.width);
+            const uint8_t *pixel = source + source_x * RGBA_BYTES_PER_PIXEL;
+            overlay_blend_pixel(target + (size_t)column * RGBA_BYTES_PER_PIXEL,
+                                (OverlayColor){pixel[RED_CHANNEL], pixel[GREEN_CHANNEL],
+                                               pixel[BLUE_CHANNEL], pixel[ALPHA_CHANNEL]});
+        }
+    }
+    return RUNTIME_STATUS_OK;
 }
 
 void overlay_fill_rectangle(OverlaySurface *surface, OverlayRect rectangle, OverlayColor color)

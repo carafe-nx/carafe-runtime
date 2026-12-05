@@ -5,10 +5,19 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "overlay.h"
 #include "runtime.h"
+
+#ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
+#include "config.h"
+#endif
+
+struct GuestProcess {
+    int unused;
+};
 
 enum {
     TEST_FILE_CAPACITY = 64,
@@ -335,6 +344,10 @@ static void test_shutdown_flush(void)
     assert(runtime_create(&runtime) == RUNTIME_STATUS_OK);
     assert(runtime_register_module(runtime, &file_system) == RUNTIME_STATUS_OK);
     assert(runtime_register_module(runtime, &graphics) == RUNTIME_STATUS_OK);
+#ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
+    static const RuntimeModule logging = {.name = "logging"};
+    assert(runtime_register_module(runtime, &logging) == RUNTIME_STATUS_OK);
+#endif
 #if defined(__ELF__)
     assert(runtime_discover_modules(runtime) == RUNTIME_STATUS_OK);
     assert(runtime_register_module(runtime, &overlay_module) == RUNTIME_STATUS_ALREADY_EXISTS);
@@ -343,6 +356,14 @@ static void test_shutdown_flush(void)
 #endif
     assert(runtime_initialize(runtime) == RUNTIME_STATUS_OK);
     assert(overlay_loading_active(runtime));
+    assert(overlay_loading_step(runtime) == OVERLAY_LOADING_WINDOWS);
+    GuestProcess process = {0};
+    assert(runtime_notify_process_created(runtime, &process) == RUNTIME_STATUS_OK);
+    assert(overlay_loading_step(runtime) == OVERLAY_LOADING_GAME);
+    assert(!overlay_advance_loading(runtime, OVERLAY_LOADING_GAME));
+    assert(!overlay_advance_loading(runtime, OVERLAY_LOADING_WINDOWS));
+    assert(overlay_advance_loading(runtime, OVERLAY_LOADING_FIRST_PICTURE));
+    assert(overlay_loading_step(runtime) == OVERLAY_LOADING_FIRST_PICTURE);
     assert(!overlay_finish_loading(NULL));
     assert(overlay_finish_loading(runtime));
     assert(!overlay_loading_active(runtime) && !overlay_finish_loading(runtime));
@@ -438,6 +459,138 @@ static void test_menu_screen(void)
     assert_guards(buffer);
 }
 
+static void test_cover_blit_and_loading_steps(void)
+{
+    uint8_t buffer[TEST_SURFACE_HEIGHT * TEST_STRIDE + TEST_PADDING];
+    OverlaySurface surface = make_test_surface(buffer);
+    uint8_t pixels[] = {200, 1, 2, 255, 3, 204, 5, 255, 6, 7, 208, 255, 205, 206, 207, 0};
+    OverlaySurface cover = {pixels, 2, 2, 8, sizeof(pixels)};
+    assert(overlay_surface_blit(&surface, (OverlayRect){-1, -1, 4, 4}, &cover) == RUNTIME_STATUS_OK);
+    assert(*pixel_at(&surface, 0, 0) == 200);
+    assert(pixel_at(&surface, 2, 0)[1] == 204);
+    assert(pixel_at(&surface, 0, 2)[2] == 208);
+    assert(*pixel_at(&surface, 2, 2) == TEST_GUARD);
+    assert(*pixel_at(&surface, 3, 0) == TEST_GUARD);
+    assert(overlay_surface_blit(&surface, (OverlayRect){0, 0, 2, 2}, &surface) == RUNTIME_STATUS_INVALID_ARGUMENT);
+
+    assert(overlay_render_loading_step(&surface, OVERLAY_LOADING_WINDOWS, "Game", "en", &cover, NULL) ==
+           RUNTIME_STATUS_OK);
+    assert(*pixel_at(&surface, 5, 5) == 200);
+    assert(*pixel_at(&surface, 5, 58) == 90);
+    assert(overlay_render_loading_step(&surface, OVERLAY_LOADING_GAME, "Game", "en", &cover, NULL) ==
+           RUNTIME_STATUS_OK);
+    assert(*pixel_at(&surface, 5, 58) == 240 && *pixel_at(&surface, 60, 58) == 90);
+    assert(overlay_render_loading_step(&surface, OVERLAY_LOADING_FIRST_PICTURE, "Game", "en", &cover, NULL) ==
+           RUNTIME_STATUS_OK);
+    assert(*pixel_at(&surface, 60, 58) == 240 && *pixel_at(&surface, 90, 58) == 90);
+    assert(overlay_render_loading_step(&surface, OVERLAY_LOADING_COMPLETE, "Game", "en", &cover, NULL) ==
+           RUNTIME_STATUS_OK);
+    assert(*pixel_at(&surface, 90, 58) == 240);
+    assert_guards(buffer);
+}
+
+static void test_jpeg_loader(void)
+{
+    OverlayCover *cover = NULL;
+    assert(overlay_cover_load("", &cover) == RUNTIME_STATUS_INVALID_ARGUMENT);
+    RuntimeStatus missing = overlay_cover_load("missing-cover.jpg", &cover);
+    assert((missing == RUNTIME_STATUS_NOT_FOUND || missing == RUNTIME_STATUS_NOT_SUPPORTED) && cover == NULL);
+    const char *path = getenv("CARAFE_TEST_JPEG");
+    if (!path)
+        return;
+    assert(overlay_cover_load(path, &cover) == RUNTIME_STATUS_OK && cover != NULL);
+    const OverlaySurface *decoded = overlay_cover_surface(cover);
+    assert(decoded->width > 0 && decoded->height > 0 && decoded->pixels[3] == 255);
+    uint8_t buffer[TEST_SURFACE_HEIGHT * TEST_STRIDE + TEST_PADDING];
+    OverlaySurface surface = make_test_surface(buffer);
+    assert(overlay_render_loading_step(&surface, OVERLAY_LOADING_GAME, NULL, NULL, decoded, NULL) ==
+           RUNTIME_STATUS_OK);
+    assert(pixel_at(&surface, 5, 5)[3] == 255);
+    assert_guards(buffer);
+    overlay_cover_destroy(cover);
+}
+
+static void test_font_rendering(void)
+{
+    uint8_t buffer[TEST_SURFACE_HEIGHT * TEST_STRIDE + TEST_PADDING];
+    OverlaySurface surface = make_test_surface(buffer);
+    const OverlayColor white = {255, 255, 255, 255};
+    OverlayRect text = {0, 0, 64, 32};
+    assert(overlay_font_draw(NULL, &surface, text, "X\xff", 14, white) == RUNTIME_STATUS_OK);
+    assert(*pixel_at(&surface, 0, 0) == 255);
+    assert(*pixel_at(&surface, 64, 0) == TEST_GUARD);
+    const char *path = getenv("CARAFE_TEST_FONT");
+    if (!path) {
+        assert_guards(buffer);
+        return;
+    }
+    OverlayFont *font;
+    assert(overlay_font_load(path, &font) == RUNTIME_STATUS_OK);
+    surface = make_test_surface(buffer);
+    assert(overlay_surface_fill_rect(&surface, text, (OverlayColor){0, 0, 0, 255}) == RUNTIME_STATUS_OK);
+    assert(overlay_font_draw(font, &surface, text, "\xd0\x98\xe3\x82\xb2", 22, white) == RUNTIME_STATUS_OK);
+    size_t grayscale = 0;
+    for (int32_t row = 0; row < text.height; ++row) {
+        for (int32_t column = 0; column < text.width; ++column) {
+            uint8_t value = *pixel_at(&surface, column, row);
+            grayscale += value > 0 && value < 255;
+        }
+    }
+    assert(grayscale > 0);
+    assert(*pixel_at(&surface, 64, 0) == TEST_GUARD);
+    assert(overlay_render_hud(&surface, font, "60 FPS") == RUNTIME_STATUS_OK);
+    assert_guards(buffer);
+    overlay_font_destroy(font);
+}
+
+#ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
+static OverlayMenuAction menu_command(OverlaySettingsMenu *menu, OverlayMenuCommand command)
+{
+    OverlayMenuAction action;
+    assert(overlay_settings_menu_input(menu, command, &action) == RUNTIME_STATUS_OK);
+    return action;
+}
+
+static void test_runtime_settings_menu(void)
+{
+    CarafeConfig config;
+    assert(config_defaults(&config) == RUNTIME_STATUS_OK);
+    OverlaySettingsMenu *menu;
+    assert(overlay_settings_menu_create(&config, &menu) == RUNTIME_STATUS_OK);
+    assert(menu_command(menu, OVERLAY_MENU_CONFIRM) == OVERLAY_MENU_APPLY);
+    assert(menu_command(menu, OVERLAY_MENU_DOWN) == OVERLAY_MENU_CONTINUE);
+    assert(menu_command(menu, OVERLAY_MENU_CONFIRM) == OVERLAY_MENU_DISCARD);
+    assert(menu_command(menu, OVERLAY_MENU_DOWN) == OVERLAY_MENU_CONTINUE);
+    assert(menu_command(menu, OVERLAY_MENU_PREVIOUS_VALUE) == OVERLAY_MENU_CONTINUE);
+    assert(overlay_settings_menu_config(menu)->graphics.frame_rate_limit == 120);
+    assert(menu_command(menu, OVERLAY_MENU_NEXT_VALUE) == OVERLAY_MENU_CONTINUE);
+    assert(overlay_settings_menu_config(menu)->graphics.frame_rate_limit == 0);
+    assert(menu_command(menu, OVERLAY_MENU_NEXT_VALUE) == OVERLAY_MENU_CONTINUE);
+    assert(overlay_settings_menu_config(menu)->graphics.frame_rate_limit == 30);
+    assert(menu_command(menu, OVERLAY_MENU_DOWN) == OVERLAY_MENU_CONTINUE);
+    assert(menu_command(menu, OVERLAY_MENU_CONFIRM) == OVERLAY_MENU_CONTINUE);
+    assert(!overlay_settings_menu_config(menu)->graphics.vsync && config.graphics.vsync);
+
+    uint8_t buffer[TEST_SURFACE_HEIGHT * TEST_STRIDE + TEST_PADDING];
+    OverlaySurface surface = make_test_surface(buffer);
+    const char *path = getenv("CARAFE_TEST_FONT");
+    OverlayFont *font = NULL;
+    if (path)
+        assert(overlay_font_load(path, &font) == RUNTIME_STATUS_OK);
+    assert(overlay_settings_menu_render(menu, font, &surface) == RUNTIME_STATUS_OK);
+    assert_guards(buffer);
+    overlay_font_destroy(font);
+
+    for (size_t step = 0; step < 4; ++step)
+        assert(menu_command(menu, OVERLAY_MENU_UP) == OVERLAY_MENU_CONTINUE);
+    assert(menu_command(menu, OVERLAY_MENU_NEXT_VALUE) == OVERLAY_MENU_CONTINUE);
+    assert(strcmp(config_option(overlay_settings_menu_config(menu), "large-pages"), "1") == 0);
+    assert(menu_command(menu, OVERLAY_MENU_CANCEL) == OVERLAY_MENU_DISCARD);
+    assert(config.option_count == 0 && config.graphics.frame_rate_limit == 0);
+    overlay_settings_menu_destroy(menu);
+}
+#endif
+
 int main(void)
 {
     test_normalization();
@@ -450,6 +603,12 @@ int main(void)
     test_loading_screen();
     test_error_screen();
     test_menu_screen();
+    test_cover_blit_and_loading_steps();
+    test_jpeg_loader();
+    test_font_rendering();
+#ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
+    test_runtime_settings_menu();
+#endif
     puts("overlay tests passed");
     return 0;
 }
