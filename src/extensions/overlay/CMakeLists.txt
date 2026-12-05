@@ -9,6 +9,8 @@ carafe_add_module(
         internal/cover_art.c
         internal/overlay_font.c
         internal/overlay_loading.c
+        internal/overlay_loading_art.c
+        internal/overlay_loading_screen.c
 )
 target_link_libraries(carafe_extension_overlay PUBLIC carafe_runtime_sdk)
 
@@ -23,18 +25,33 @@ if(CARAFE_SWITCH)
     if(NOT CARAFE_OVERLAY_FREETYPE)
         message(FATAL_ERROR "The Switch overlay requires FreeType")
     endif()
-    target_include_directories(carafe_extension_overlay SYSTEM PRIVATE "${PORTLIBS}/include/freetype2")
+    target_include_directories(carafe_extension_overlay SYSTEM PRIVATE
+        "${PORTLIBS}/include/freetype2" "${PORTLIBS}/include/harfbuzz")
     target_link_libraries(carafe_extension_overlay PRIVATE
-        "-Wl,--start-group,-lfreetype,-lharfbuzz,-lpng,-lbz2,-lz,-lstdc++,-lm,--end-group" jpeg)
-    target_compile_definitions(carafe_extension_overlay PRIVATE CARAFE_OVERLAY_HAS_FREETYPE CARAFE_OVERLAY_HAS_JPEG)
+        "-Wl,--start-group,-lfreetype,-lharfbuzz,-lpng,-lbz2,-lz,-lstdc++,-lm,--end-group" jpeg nx)
+    target_compile_definitions(carafe_extension_overlay PRIVATE
+        CARAFE_OVERLAY_HAS_FREETYPE CARAFE_OVERLAY_HAS_HARFBUZZ CARAFE_OVERLAY_HAS_JPEG CARAFE_OVERLAY_HAS_PNG)
 else()
     find_package(Threads REQUIRED)
     target_link_libraries(carafe_extension_overlay PRIVATE Threads::Threads)
+    find_package(PNG QUIET)
+    if(PNG_FOUND)
+        target_link_libraries(carafe_extension_overlay PRIVATE PNG::PNG)
+        target_compile_definitions(carafe_extension_overlay PRIVATE CARAFE_OVERLAY_HAS_PNG)
+    endif()
     if(CARAFE_OVERLAY_FREETYPE)
         find_package(Freetype QUIET)
         if(Freetype_FOUND)
             target_link_libraries(carafe_extension_overlay PRIVATE Freetype::Freetype)
             target_compile_definitions(carafe_extension_overlay PRIVATE CARAFE_OVERLAY_HAS_FREETYPE)
+            find_package(PkgConfig QUIET)
+            if(PkgConfig_FOUND)
+                pkg_check_modules(OVERLAY_HARFBUZZ QUIET IMPORTED_TARGET harfbuzz)
+                if(OVERLAY_HARFBUZZ_FOUND)
+                    target_link_libraries(carafe_extension_overlay PRIVATE PkgConfig::OVERLAY_HARFBUZZ)
+                    target_compile_definitions(carafe_extension_overlay PRIVATE CARAFE_OVERLAY_HAS_HARFBUZZ)
+                endif()
+            endif()
         else()
             message(STATUS "FreeType development files not found; using bitmap overlay text")
         endif()

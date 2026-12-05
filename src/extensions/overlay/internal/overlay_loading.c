@@ -1,3 +1,7 @@
+#if !defined(_WIN32) && !defined(__SWITCH__)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "overlay_loading.h"
 #include "overlay_surface.h"
 
@@ -15,22 +19,60 @@
 static SRWLOCK loading_lock = SRWLOCK_INIT;
 #else
 #include <pthread.h>
+#ifdef __SWITCH__
+#include <switch/arm/counter.h>
+#else
+#include <time.h>
+#endif
 static pthread_mutex_t loading_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
-enum { LOADING_TITLE_CAPACITY = 1024, LOADING_LANGUAGE_CAPACITY = 64 };
+enum {
+    LOADING_TITLE_CAPACITY = 128,
+    LOADING_LANGUAGE_CAPACITY = 64,
+    MENU_TEXT_CAPACITY = 16,
+    NANOSECONDS_PER_MILLISECOND = 1000000,
+    BYTES_PER_MEBIBYTE = 1024 * 1024
+};
+
+#define PACKAGED_SPLASH "romfs:/carafe/loading/NintendoLogo.png"
+#define PACKAGED_MOVIE "romfs:/carafe/loading/StartupMovie.gif"
+#define PACKAGED_MENU "romfs:/carafe/menu.txt"
 
 typedef struct OverlayLoadingAssets {
     bool loaded;
     OverlayCover *cover;
     OverlayFont *font;
+    OverlaySurface splash;
+    OverlayMovie movie;
     char title[LOADING_TITLE_CAPACITY];
     char language[LOADING_LANGUAGE_CAPACITY];
+    bool menu_available;
 } OverlayLoadingAssets;
+
+typedef struct OverlayLoadingRevision {
+    uint64_t elapsed_seconds;
+    uint64_t stall_seconds;
+    uint64_t read_mebibytes;
+    unsigned movie_frame;
+    OverlayLoadingStep step;
+    bool menu_available;
+} OverlayLoadingRevision;
+
+typedef struct OverlayLoadingProgress {
+    uint64_t started_at;
+    uint64_t last_progress_at;
+    uint64_t bytes_read;
+    bool override_menu;
+    bool menu_available;
+    OverlayLoadingRevision visible;
+} OverlayLoadingProgress;
 
 static _Atomic(RuntimeContext *) loading_runtime;
 static atomic_uint loading_step = ATOMIC_VAR_INIT(OVERLAY_LOADING_COMPLETE);
 static OverlayLoadingAssets assets;
+static OverlayLoadingProgress progress;
+static uint64_t generation;
 
 static bool lock_loading(void)
 {
@@ -52,17 +94,37 @@ static void unlock_loading(void)
 #endif
 }
 
-static void load_title(char *title, size_t capacity)
+static uint64_t monotonic_ms(void)
 {
-    FILE *file = fopen(OVERLAY_PACKAGED_TITLE, "rb");
+#ifdef __SWITCH__
+    return armTicksToNs(armGetSystemTick()) / NANOSECONDS_PER_MILLISECOND;
+#elif defined(_WIN32)
+    return GetTickCount64();
+#else
+    struct timespec time;
+    if (clock_gettime(CLOCK_MONOTONIC, &time) != 0)
+        return 0;
+    return (uint64_t)time.tv_sec * OVERLAY_LOADING_SECOND_MS + (uint64_t)time.tv_nsec / NANOSECONDS_PER_MILLISECOND;
+#endif
+}
+
+static bool read_romfs_text(const char *path, char *text, size_t capacity)
+{
+    FILE *file = fopen(path, "rb");
     if (!file)
-        return;
-    size_t length = fread(title, 1, capacity - 1, file);
+        return false;
+    size_t length = fread(text, 1, capacity - 1, file);
     bool failed = ferror(file);
     if (fclose(file) != 0 || failed)
         length = 0;
-    title[length] = '\0';
-    title[strcspn(title, "\r\n")] = '\0';
+    text[length] = '\0';
+    return length > 0;
+}
+
+static void report_asset_status(const char *name, RuntimeStatus status)
+{
+    if (status != RUNTIME_STATUS_OK && status != RUNTIME_STATUS_NOT_FOUND && status != RUNTIME_STATUS_NOT_SUPPORTED)
+        fprintf(stderr, "carafe overlay: could not load %s (%d)\n", name, status);
 }
 
 static void load_assets(void)
@@ -70,32 +132,39 @@ static void load_assets(void)
     if (assets.loaded)
         return;
     assets.loaded = true;
-    load_title(assets.title, sizeof(assets.title));
+    char menu[MENU_TEXT_CAPACITY];
+    assets.menu_available = read_romfs_text(PACKAGED_MENU, menu, sizeof(menu));
     snprintf(assets.language, sizeof(assets.language), "%s", overlay_system_language());
 #if defined(__SWITCH__) && defined(CARAFE_OVERLAY_HAS_CONFIG_MENU)
     CarafeConfig *config = malloc(sizeof(*config));
     if (config) {
         if (config_load(NULL, config) == RUNTIME_STATUS_OK) {
             if (config->title[0])
-                snprintf(assets.title, sizeof(assets.title), "%s", config->title);
+                snprintf(assets.title, sizeof(assets.title), "%.*s", (int)sizeof(assets.title) - 1, config->title);
             if (config->language[0] && strcmp(config->language, "auto") != 0)
                 snprintf(assets.language, sizeof(assets.language), "%s", config->language);
         }
         free(config);
     }
 #endif
-    RuntimeStatus cover = overlay_cover_load(NULL, &assets.cover);
-    RuntimeStatus font = overlay_font_load(NULL, &assets.font);
-    if (cover != RUNTIME_STATUS_OK && cover != RUNTIME_STATUS_NOT_FOUND && cover != RUNTIME_STATUS_NOT_SUPPORTED)
-        fprintf(stderr, "carafe overlay: could not decode cover (%d)\n", cover);
-    if (font != RUNTIME_STATUS_OK && font != RUNTIME_STATUS_NOT_FOUND && font != RUNTIME_STATUS_NOT_SUPPORTED)
-        fprintf(stderr, "carafe overlay: could not load font (%d)\n", font);
+    char title[LOADING_TITLE_CAPACITY];
+    if (read_romfs_text(OVERLAY_PACKAGED_TITLE, title, sizeof(title))) {
+        title[strcspn(title, "\r\n")] = '\0';
+        if (*title)
+            snprintf(assets.title, sizeof(assets.title), "%s", title);
+    }
+    report_asset_status("cover", overlay_cover_load(NULL, &assets.cover));
+    report_asset_status("font", overlay_font_load(NULL, &assets.font));
+    report_asset_status("splash", overlay_load_splash(PACKAGED_SPLASH, &assets.splash));
+    report_asset_status("startup movie", overlay_load_movie(PACKAGED_MOVIE, &assets.movie));
 }
 
 static void unload_assets(void)
 {
     overlay_cover_destroy(assets.cover);
     overlay_font_destroy(assets.font);
+    free(assets.splash.pixels);
+    overlay_free_movie(&assets.movie);
     assets = (OverlayLoadingAssets){0};
 }
 
@@ -107,6 +176,9 @@ RuntimeStatus overlay_open_loading(RuntimeContext *runtime)
         return RUNTIME_STATUS_INTERNAL_ERROR;
     RuntimeStatus status = RUNTIME_STATUS_BUSY;
     if (!atomic_load_explicit(&loading_runtime, memory_order_relaxed)) {
+        uint64_t now = monotonic_ms();
+        progress = (OverlayLoadingProgress){.started_at = now, .last_progress_at = now};
+        ++generation;
         atomic_store_explicit(&loading_step, OVERLAY_LOADING_WINDOWS, memory_order_relaxed);
         atomic_store_explicit(&loading_runtime, runtime, memory_order_release);
         status = RUNTIME_STATUS_OK;
@@ -152,6 +224,8 @@ bool overlay_advance_loading(RuntimeContext *runtime, OverlayLoadingStep step)
     bool advanced = overlay_loading_step(runtime) < step;
     if (advanced) {
         atomic_store_explicit(&loading_step, (unsigned)step, memory_order_release);
+        if (step == OVERLAY_LOADING_FIRST_PICTURE)
+            progress.last_progress_at = monotonic_ms();
         if (step == OVERLAY_LOADING_COMPLETE) {
             unload_assets();
             atomic_store_explicit(&loading_runtime, NULL, memory_order_release);
@@ -166,19 +240,103 @@ bool overlay_finish_loading(RuntimeContext *runtime)
     return overlay_advance_loading(runtime, OVERLAY_LOADING_COMPLETE);
 }
 
-RuntimeStatus overlay_render_runtime_loading(RuntimeContext *runtime, OverlaySurface *surface)
+static RuntimeStatus lock_active_loading(RuntimeContext *runtime)
 {
-    if (!runtime || !surface)
+    if (!runtime)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     if (!lock_loading())
         return RUNTIME_STATUS_INTERNAL_ERROR;
-    OverlayLoadingStep step = overlay_loading_step(runtime);
-    RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
-    if (step != OVERLAY_LOADING_COMPLETE) {
-        load_assets();
-        status = overlay_render_loading_step(surface, step, assets.title, assets.language,
-                                             overlay_cover_surface(assets.cover), assets.font);
+    if (!overlay_loading_active(runtime)) {
+        unlock_loading();
+        return RUNTIME_STATUS_NOT_FOUND;
     }
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus overlay_loading_set_bytes_read(RuntimeContext *runtime, uint64_t bytes_read)
+{
+    RuntimeStatus status = lock_active_loading(runtime);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    if (bytes_read > progress.bytes_read) {
+        progress.bytes_read = bytes_read;
+        progress.last_progress_at = monotonic_ms();
+    }
+    unlock_loading();
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus overlay_loading_set_menu_available(RuntimeContext *runtime, bool available)
+{
+    RuntimeStatus status = lock_active_loading(runtime);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    progress.override_menu = true;
+    progress.menu_available = available;
+    unlock_loading();
+    return RUNTIME_STATUS_OK;
+}
+
+static uint64_t time_since(uint64_t start, uint64_t now)
+{
+    return now >= start ? now - start : 0;
+}
+
+static OverlayLoadingPicture current_picture(RuntimeContext *runtime)
+{
+    uint64_t now = monotonic_ms();
+    return (OverlayLoadingPicture){
+        .step = overlay_loading_step(runtime),
+        .title = assets.title,
+        .language = assets.language,
+        .cover = overlay_cover_surface(assets.cover),
+        .splash = &assets.splash,
+        .movie = &assets.movie,
+        .font = assets.font,
+        .elapsed_ms = time_since(progress.started_at, now),
+        .idle_ms = time_since(progress.last_progress_at, now),
+        .bytes_read = progress.bytes_read,
+        .menu_available = progress.override_menu ? progress.menu_available : assets.menu_available
+    };
+}
+
+uint64_t overlay_loading_generation(RuntimeContext *runtime)
+{
+    if (lock_active_loading(runtime) != RUNTIME_STATUS_OK)
+        return 0;
+    OverlayLoadingPicture picture = current_picture(runtime);
+    uint64_t stall_seconds = picture.idle_ms / OVERLAY_LOADING_SECOND_MS;
+    uint64_t movie_ms = picture.elapsed_ms - picture.elapsed_ms % OVERLAY_LOADING_MOVIE_STEP_MS;
+    OverlayLoadingRevision revision = {
+        .elapsed_seconds = picture.elapsed_ms / OVERLAY_LOADING_SECOND_MS,
+        .stall_seconds = stall_seconds >= OVERLAY_LOADING_STALL_SECONDS ? stall_seconds : 0,
+        .read_mebibytes = picture.bytes_read / BYTES_PER_MEBIBYTE,
+        .movie_frame = overlay_movie_frame_index(picture.movie, movie_ms),
+        .step = picture.step,
+        .menu_available = picture.menu_available
+    };
+    OverlayLoadingRevision previous = progress.visible;
+    if (revision.elapsed_seconds != previous.elapsed_seconds || revision.stall_seconds != previous.stall_seconds ||
+        revision.read_mebibytes != previous.read_mebibytes || revision.movie_frame != previous.movie_frame ||
+        revision.step != previous.step || revision.menu_available != previous.menu_available) {
+        progress.visible = revision;
+        ++generation;
+    }
+    uint64_t result = generation;
+    unlock_loading();
+    return result;
+}
+
+RuntimeStatus overlay_render_runtime_loading(RuntimeContext *runtime, OverlaySurface *surface)
+{
+    if (!overlay_surface_valid(surface))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    RuntimeStatus status = lock_active_loading(runtime);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    load_assets();
+    OverlayLoadingPicture picture = current_picture(runtime);
+    status = overlay_paint_loading(surface, &picture);
     unlock_loading();
     return status;
 }
