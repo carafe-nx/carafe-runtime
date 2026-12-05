@@ -1,0 +1,23 @@
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -5089,2 +5089,19 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
++#ifdef CARAFE_WINE_RUNTIME
++    if ((status == STATUS_NO_SUCH_FILE || status == STATUS_OBJECT_PATH_NOT_FOUND) &&
++        disposition == FILE_CREATE && (options & FILE_DIRECTORY_FILE) && !attr->RootDirectory)
++    {
++        OBJECT_ATTRIBUTES existing_attr = *attr;
++        UNICODE_STRING existing_nt_name;
++        char *existing_name;
++        NTSTATUS existing_status = get_nt_and_unix_names( &existing_attr, &existing_nt_name, &existing_name,
++                                                          FILE_OPEN, options & FILE_OPEN_REPARSE_POINT );
++        free( existing_name );
++        free( existing_nt_name.Buffer );
++        if (!existing_status) status = STATUS_OBJECT_NAME_COLLISION;
++        else if (existing_status != STATUS_OBJECT_NAME_NOT_FOUND && existing_status != STATUS_OBJECT_PATH_NOT_FOUND &&
++                 existing_status != STATUS_NO_SUCH_FILE) status = existing_status;
++    }
++#endif
++
+     if (status == STATUS_NO_SUCH_FILE && disposition != FILE_OPEN && disposition != FILE_OVERWRITE)
+     {
