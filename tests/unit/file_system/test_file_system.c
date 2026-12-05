@@ -406,6 +406,25 @@ static void test_cache_and_mutation(Fixture *fixture)
     CHECK(file_system_stat_open_file(fixture->runtime, NULL, path, &disk_info) == FILE_SYSTEM_NAME_NOT_FOUND);
 }
 
+static void test_directory_mutation_invalidates_cached_names(Fixture *fixture)
+{
+    FileSystemRequest source = {.arguments.query_path = "C:\\profile-new"};
+    FileSystemRequest target = {.arguments.query_path = "C:\\profile-moved"};
+    execute(fixture, NULL, FILE_SYSTEM_OP_QUERY_PATH, source, FILE_SYSTEM_NAME_NOT_FOUND);
+    execute(fixture, NULL, FILE_SYSTEM_OP_QUERY_PATH, target, FILE_SYSTEM_NAME_NOT_FOUND);
+    ServerHandle directory = open_path(fixture, NULL, source.arguments.query_path, FILE_SYSTEM_DELETE_ACCESS,
+        ALL_SHARING, FILE_SYSTEM_OPEN_DIRECTORY, FILE_SYSTEM_CREATE_NEW, FILE_SYSTEM_SUCCESS);
+    CHECK(execute(fixture, NULL, FILE_SYSTEM_OP_QUERY_PATH, source, FILE_SYSTEM_SUCCESS).value.info.directory);
+    FileSystemRequest rename = {.handle = directory, .arguments.rename = {target.arguments.query_path, false}};
+    execute(fixture, NULL, FILE_SYSTEM_OP_RENAME, rename, FILE_SYSTEM_SUCCESS);
+    execute(fixture, NULL, FILE_SYSTEM_OP_QUERY_PATH, source, FILE_SYSTEM_NAME_NOT_FOUND);
+    CHECK(execute(fixture, NULL, FILE_SYSTEM_OP_QUERY_PATH, target, FILE_SYSTEM_SUCCESS).value.info.directory);
+    FileSystemRequest remove = {.handle = directory, .arguments.delete_pending = true};
+    execute(fixture, NULL, FILE_SYSTEM_OP_SET_DELETE, remove, FILE_SYSTEM_SUCCESS);
+    close_file(fixture, NULL, directory);
+    execute(fixture, NULL, FILE_SYSTEM_OP_QUERY_PATH, target, FILE_SYSTEM_NAME_NOT_FOUND);
+}
+
 typedef struct TestDevice {
     const char *expected_suffix;
     unsigned opened;
@@ -606,6 +625,7 @@ int main(void)
     test_identity(&fixture);
     test_namespace_handle_without_data_access(&fixture);
     test_cache_and_mutation(&fixture);
+    test_directory_mutation_invalidates_cached_names(&fixture);
     test_file_section(&fixture);
     test_export_descriptor(&fixture);
     test_devices(&fixture);

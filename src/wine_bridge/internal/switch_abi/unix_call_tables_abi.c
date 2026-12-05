@@ -26,6 +26,7 @@
 #include "networking.h"
 #include "translation.h"
 #include "windowing.h"
+#include "display_settings_abi.h"
 #include "wine_bridge.h"
 
 extern RuntimeContext *wine_bridge_active_runtime(void);
@@ -111,6 +112,7 @@ static RuntimeStatus read_gamepad(DWORD index, WindowingGamepad *gamepad)
         RuntimeStatus status = windowing_poll_switch_pad(runtime);
         if (status != RUNTIME_STATUS_OK)
             return status;
+        wine_bridge_display_settings_poll(runtime);
     }
     return windowing_get_gamepad(runtime, index, gamepad);
 }

@@ -572,6 +572,23 @@ RuntimeStatus windowing_observe_input(RuntimeContext *, const WindowingInputObse
 RuntimeStatus windowing_submit_pad(RuntimeContext *, const WindowingSwitchPad *);
 RuntimeStatus windowing_poll_switch_pad(RuntimeContext *);
 RuntimeStatus windowing_set_keyboard_mouse_mode(RuntimeContext *, bool enabled);
+/* Called on each pad sample before guest delivery. Return true to suppress pad and touch
+ * input for this sample. The callback must not reenter windowing. */
+typedef bool (*WindowingPadCapture)(void *context, const WindowingSwitchPad *);
+RuntimeStatus windowing_capture_pad(RuntimeContext *, WindowingPadCapture, void *context);
+enum { WINDOWING_PAD_SOURCES = 24, WINDOWING_PAD_CHORD_CAPACITY = 4 };
+
+typedef struct WindowingPadProfile {
+    uint16_t keyboard[WINDOWING_PAD_SOURCES][WINDOWING_PAD_CHORD_CAPACITY];
+    uint16_t controller[WINDOWING_PAD_SOURCES][WINDOWING_PAD_CHORD_CAPACITY];
+    uint32_t left_deadzone, right_deadzone;
+    bool keyboard_mouse;
+} WindowingPadProfile;
+
+/* Translates a named Switch input source to its profile index, or returns NOT_FOUND. */
+RuntimeStatus windowing_pad_source_index(const char *name, size_t *out_index);
+/* Copies a profile. Zero codes are unbound. NULL restores the built-in mappings. */
+RuntimeStatus windowing_set_pad_profile(RuntimeContext *, const WindowingPadProfile *);
 RuntimeStatus windowing_get_gamepad(RuntimeContext *, uint32_t player_index, WindowingGamepad *);
 
 /* OSK providers use the ordinary key input path for key delivery. Showing

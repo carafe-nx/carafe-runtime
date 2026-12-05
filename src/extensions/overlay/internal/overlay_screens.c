@@ -12,6 +12,8 @@ enum {
     LOADING_BAR_HEIGHT_DIVISOR = 12,
     FONT_SCALE_DIVISOR = 128,
     SCREEN_TITLE_HEIGHT = OVERLAY_GLYPH_HEIGHT + OVERLAY_GLYPH_SPACING,
+    LOADING_TITLE_REGION_DIVISOR = 3,
+    LOADING_TITLE_FONT_DIVISOR = 12,
     MENU_ROW_HEIGHT = OVERLAY_GLYPH_HEIGHT + 3 * OVERLAY_GLYPH_SPACING,
 };
 
@@ -217,10 +219,10 @@ RuntimeStatus overlay_render_loading_step(OverlaySurface *surface, OverlayLoadin
     RuntimeStatus status = draw_loading_cover(surface, &panel, cover);
     if (status != RUNTIME_STATUS_OK)
         return status;
-    int32_t title_height = panel.height / 4;
+    int32_t title_height = panel.height / LOADING_TITLE_REGION_DIVISOR;
     OverlayRect title_box = {panel.x, panel.y, panel.width, title_height};
     status = overlay_font_draw(font, surface, title_box, title && *title ? title : strings->title,
-                               font_height(panel.height, 10), screen_text);
+                               font_height(panel.height, LOADING_TITLE_FONT_DIVISOR), screen_text);
     if (status != RUNTIME_STATUS_OK)
         return status;
     panel.y += title_height;

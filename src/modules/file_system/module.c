@@ -134,6 +134,7 @@ void file_system_stop(RuntimeContext *runtime)
         slot = &(*slot)->next;
     while (state->files)
         report_cleanup(runtime, file_system_close_file(state, &state->files, true));
+    report_cleanup(runtime, file_system_commit_mutations(state));
     *slot = state->next;
     file_system_destroy_routes(state);
     file_system_destroy_cache(state);
@@ -141,6 +142,10 @@ void file_system_stop(RuntimeContext *runtime)
     free(state->drive_z);
     free(state);
     file_system_unlock_state();
+#ifdef __SWITCH__
+    if (file_system_unmount_title_save() != RUNTIME_STATUS_OK)
+        report_cleanup(runtime, FILE_SYSTEM_IO_DEVICE_ERROR);
+#endif
 }
 
 RuntimeStatus file_system_start(RuntimeContext *runtime)

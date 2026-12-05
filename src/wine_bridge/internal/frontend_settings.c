@@ -1,0 +1,137 @@
+#include "frontend_settings.h"
+#include "graphics.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct WineDxvkSettings {
+    char *options;
+    size_t used, capacity;
+    WineFrontendEnvironmentSetting emit;
+    void *context;
+} WineDxvkSettings;
+
+static RuntimeStatus emit_dxvk_setting(void *context, GraphicsDxvkTarget target, const char *name,
+                                        const char *value)
+{
+    WineDxvkSettings *settings = context;
+    if (target == GRAPHICS_DXVK_ENVIRONMENT)
+        return settings->emit(settings->context, name, value);
+    int length = snprintf(settings->options + settings->used, settings->capacity - settings->used,
+                          "%s = %s;", name, value);
+    if (length < 0 || (size_t)length >= settings->capacity - settings->used)
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    settings->used += (size_t)length;
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus emit_catalog(const CarafeConfig *config, WineDxvkSettings *settings)
+{
+    size_t count;
+    const CarafeConfigOptionSpec *catalog = config_option_catalog(&count);
+    for (size_t index = 0; index < count; ++index) {
+        const char *key = catalog[index].runtime_key;
+        const char *value = config_option(config, catalog[index].name);
+        if (!value)
+            continue;
+        RuntimeStatus status = RUNTIME_STATUS_OK;
+        if (!strncmp(key, "FEX_", sizeof("FEX_") - 1))
+            status = settings->emit(settings->context, key, value);
+        else if (strchr(key, '.'))
+            status = emit_dxvk_setting(settings, GRAPHICS_DXVK_CONFIG, key, value);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus wine_frontend_emit_environment(const CarafeConfig *config,
+                                             WineFrontendEnvironmentSetting emit, void *context)
+{
+    if (!config || !emit || config->environment_count > CARAFE_CONFIG_MAX_ENVIRONMENT_OVERRIDES)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    enum { DXVK_OPTIONS_CAPACITY = CARAFE_CONFIG_MAX_OPTIONS * (2 * CARAFE_CONFIG_NAME_CAPACITY + 4) };
+    char *options = malloc(DXVK_OPTIONS_CAPACITY);
+    if (!options)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    WineDxvkSettings settings = {options, 0, DXVK_OPTIONS_CAPACITY, emit, context};
+    const GraphicsDxvkOptions defaults = {
+        .shader_cache = {.enabled = true},
+        .hud = config_hud_expression(config->graphics.hud),
+        .frame_rate_limit = config->graphics.frame_rate_limit,
+        .vsync = config->graphics.vsync
+    };
+    RuntimeStatus status = graphics_emit_system_dxvk_options(&defaults, emit_dxvk_setting, &settings);
+    if (status == RUNTIME_STATUS_OK)
+        status = emit_catalog(config, &settings);
+    if (status == RUNTIME_STATUS_OK && settings.used)
+        status = emit(context, "DXVK_CONFIG", options);
+    for (uint32_t index = 0; status == RUNTIME_STATUS_OK && index < config->environment_count; ++index)
+        status = emit(context, config->environment[index].name, config->environment[index].value);
+    free(options);
+    return status;
+}
+
+const char *wine_frontend_locale(const char *language)
+{
+    static const struct { const char *configured, *locale; } languages[] = {
+        {"en", "en-US"}, {"en-US", "en-US"}, {"en-GB", "en-GB"},
+        {"ru", "ru-RU"}, {"ru-RU", "ru-RU"},
+        {"zh-Hans", "zh-CN"}, {"zh-CN", "zh-CN"}, {"zh-Hant", "zh-TW"}, {"zh-TW", "zh-TW"},
+        {"ja", "ja-JP"}, {"ja-JP", "ja-JP"}, {"ko", "ko-KR"}, {"ko-KR", "ko-KR"},
+        {"fr", "fr-FR"}, {"fr-FR", "fr-FR"}, {"fr-CA", "fr-CA"}, {"de", "de-DE"}, {"de-DE", "de-DE"},
+        {"it", "it-IT"}, {"it-IT", "it-IT"}, {"es", "es-ES"}, {"es-ES", "es-ES"}, {"es-MX", "es-MX"},
+        {"nl", "nl-NL"}, {"nl-NL", "nl-NL"}, {"pt", "pt-PT"}, {"pt-PT", "pt-PT"}, {"pt-BR", "pt-BR"}
+    };
+    if (language) {
+        for (size_t index = 0; index < sizeof(languages) / sizeof(*languages); ++index)
+            if (!strcmp(language, languages[index].configured))
+                return languages[index].locale;
+    }
+    return NULL;
+}
+
+static RuntimeStatus copy_pad_bindings(const CarafeConfigControllerBinding *bindings, size_t count,
+                                       uint16_t (*destination)[WINDOWING_PAD_CHORD_CAPACITY], uint16_t maximum_code)
+{
+    if (count > CARAFE_CONFIG_MAX_CONTROLLER_BINDINGS)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    for (size_t index = 0; index < count; ++index) {
+        const CarafeConfigControllerBinding *binding = &bindings[index];
+        size_t source;
+        if (windowing_pad_source_index(binding->source, &source) != RUNTIME_STATUS_OK ||
+            binding->code_count > WINDOWING_PAD_CHORD_CAPACITY)
+            return RUNTIME_STATUS_INVALID_ARGUMENT;
+        memset(destination[source], 0, sizeof(destination[source]));
+        for (size_t code = 0; code < binding->code_count; ++code) {
+            if (!binding->codes[code] || binding->codes[code] > maximum_code)
+                return RUNTIME_STATUS_INVALID_ARGUMENT;
+            destination[source][code] = binding->codes[code];
+        }
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus wine_frontend_pad_profile(const CarafeConfigInput *input, WindowingPadProfile *out_profile)
+{
+    if (!input || !out_profile)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    enum { LAST_KEYBOARD_MOUSE_CODE = 0x10c };
+    WindowingPadProfile profile = {
+        .keyboard_mouse = input->mode == CARAFE_CONFIG_INPUT_KEYBOARD_MOUSE,
+        .left_deadzone = input->left_deadzone_percent, .right_deadzone = input->right_deadzone_percent
+    };
+    RuntimeStatus status = copy_pad_bindings(input->keyboard_mapping, input->keyboard_binding_count,
+                                             profile.keyboard, LAST_KEYBOARD_MOUSE_CODE);
+    if (status == RUNTIME_STATUS_OK)
+        status = copy_pad_bindings(input->pad_mapping, input->pad_binding_count,
+                                   profile.controller, WINDOWING_PAD_SOURCES);
+    if (status == RUNTIME_STATUS_OK && input->controller_binding_count)
+        status = copy_pad_bindings(input->controller_mapping, input->controller_binding_count,
+                                   profile.keyboard_mouse ? profile.keyboard : profile.controller,
+                                   profile.keyboard_mouse ? LAST_KEYBOARD_MOUSE_CODE : WINDOWING_PAD_SOURCES);
+    if (status == RUNTIME_STATUS_OK)
+        *out_profile = profile;
+    return status;
+}

@@ -22,6 +22,7 @@
 
 #if CARAFE_ENABLE_CONFIG
 #include "config.h"
+#include "../../../src/wine_bridge/internal/frontend_settings.h"
 #endif
 
 #define CHECK(expression) do { \
@@ -2818,6 +2819,58 @@ static void shutdown_frontend(void *context, const WineFrontendLaunch *launch)
     fixture->phase = 3;
 }
 
+#if CARAFE_ENABLE_CONFIG
+typedef struct FrontendSettingsFixture {
+    bool fex, dxvk_config, hud, environment;
+} FrontendSettingsFixture;
+
+static RuntimeStatus check_frontend_environment(void *context, const char *name, const char *value)
+{
+    FrontendSettingsFixture *fixture = context;
+    if (!strcmp(name, "FEX_MAXINST"))
+        fixture->fex = !strcmp(value, "5000");
+    else if (!strcmp(name, "DXVK_CONFIG"))
+        fixture->dxvk_config = strstr(value, "d3d9.presentInterval = 0;") &&
+            strstr(value, "d3d9.maxFrameRate = 45;") && strstr(value, "d3d9.floatEmulation = Strict;");
+    else if (!strcmp(name, "DXVK_HUD"))
+        fixture->hud = !strcmp(value, "fps");
+    else if (!strcmp(name, "WINEDEBUG"))
+        fixture->environment = !strcmp(value, "-all");
+    return RUNTIME_STATUS_OK;
+}
+
+static void test_frontend_settings(RuntimeContext *runtime)
+{
+    static const char document[] =
+        "{\"lang\":\"ru\",\"graphics\":{\"vsync\":false,\"frameLimit\":45,\"hud\":\"fps\"},"
+        "\"options\":{\"fex-maxinst\":\"5000\",\"d3d9-floatEmulation\":\"Strict\"},"
+        "\"environment\":{\"WINEDEBUG\":\"-all\"},\"input\":{\"mode\":\"keyboardMouse\","
+        "\"keys\":[{\"button\":\"PLUS\",\"codes\":[27,81]}]}}";
+    CarafeConfig config;
+    OK(config_parse(document, sizeof(document) - 1, &config));
+    FrontendSettingsFixture settings = {0};
+    OK(wine_frontend_emit_environment(&config, check_frontend_environment, &settings));
+    CHECK(settings.fex && settings.dxvk_config && settings.hud && settings.environment);
+    CHECK(!strcmp(wine_frontend_locale(config.language), "ru-RU") && !wine_frontend_locale("auto"));
+
+    WindowingPadProfile profile;
+    OK(wine_frontend_pad_profile(&config.input, &profile));
+    OK(windowing_set_pad_profile(runtime, &profile));
+    WindowingDisplaySample sample = {.pad = {.connected = true, .buttons = WINDOWING_SWITCH_PLUS}};
+    OK(windowing_submit_display_sample(runtime, &sample));
+    WindowingDisplayInput input;
+    OK(windowing_take_display_input(runtime, &input));
+    CHECK(input.key_count == 2);
+    CHECK(input.keys[0].code == 27 && input.keys[0].down);
+    CHECK(input.keys[1].code == 81 && input.keys[1].down);
+    sample.pad.buttons = 0;
+    OK(windowing_submit_display_sample(runtime, &sample));
+    OK(windowing_take_display_input(runtime, &input));
+    CHECK(input.key_count == 2 && !input.keys[0].down && !input.keys[1].down);
+    OK(windowing_set_pad_profile(runtime, NULL));
+}
+#endif
+
 static void test_frontend(RuntimeContext *runtime)
 {
     FrontendFixture fixture = {.runtime = runtime};
@@ -2833,6 +2886,7 @@ static void test_frontend(RuntimeContext *runtime)
     CHECK(fixture.phase == 1);
 
 #if CARAFE_ENABLE_CONFIG
+    test_frontend_settings(runtime);
     char directory[] = "/tmp/carafe-wire-frontend-XXXXXX";
     CHECK(mkdtemp(directory));
     int previous = open(".", O_RDONLY);

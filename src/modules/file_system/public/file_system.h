@@ -9,6 +9,17 @@
 extern "C" {
 #endif
 
+#ifdef __SWITCH__
+/* Mounts the current title's NAND save device. An existing mount is borrowed. */
+RuntimeStatus file_system_mount_title_save(bool create_if_missing);
+/* Flushes NAND save data. Returns IO_ERROR if Horizon refuses the commit. */
+RuntimeStatus file_system_commit_title_save(void);
+/* Replaces a file at a canonical save:/ path and commits it. The data is borrowed for the call. */
+RuntimeStatus file_system_replace_title_save(const char *path, const void *data, size_t size);
+/* Unmounts the title save only if mounted by the filesystem module. */
+RuntimeStatus file_system_unmount_title_save(void);
+#endif
+
 enum {
     FILE_SYSTEM_PATH_CAPACITY = 4096,
     FILE_SYSTEM_NAME_CAPACITY = 256,

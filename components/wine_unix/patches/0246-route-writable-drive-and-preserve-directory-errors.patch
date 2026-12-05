@@ -1,0 +1,72 @@
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -3369,7 +3369,7 @@
+     if (!(dir = lookup_open_directory_at( root_fd, unix_name ))) return errno_to_status( errno );
+ 
+     unix_name[pos - 1] = '/';
+-    while ((de = readdir( dir )))
++    while ((errno = 0, (de = readdir( dir ))))
+     {
+         ret = ntdll_umbstowcs( de->d_name, strlen(de->d_name), buffer, MAX_DIR_ENTRY_LEN );
+         if (ret == length && !wcsnicmp( buffer, name, ret ))
+@@ -3391,7 +3391,13 @@
+             }
+         }
+     }
++#ifdef CARAFE_WINE_RUNTIME
++    ret = errno;
++    if (closedir( dir ) && !ret) ret = errno;
++    if (ret && ret != ENOENT) return errno_to_status( ret );
++#else
+     closedir( dir );
++#endif
+ 
+ not_found:
+     unix_name[pos - 1] = 0;
+@@ -4117,10 +4123,16 @@
+         const char *drive_root = NULL;
+         char usb_root[] = "ums0:";
+ #ifdef CARAFE_WINE_RUNTIME
++        static const char writable_drive_c[] = "save:/switch/wine/drive_c";
++        static const char sd_drive_c[] = WINE_NX_RUNTIME_ROOT "/drive_c";
+         static const char bundled_drive_c[] = "romfs:/switch/wine/drive_c";
+ #endif
+ 
++#ifdef CARAFE_WINE_RUNTIME
++        if (prefix[0] == 'c') drive_root = writable_drive_c;
++#else
+         if (prefix[0] == 'c') drive_root = WINE_NX_RUNTIME_DRIVE_C;
++#endif
+         else if (prefix[0] == 'z') drive_root = "sdmc:";
+         else if (prefix[0] >= 'd' && prefix[0] <= 'h')
+         {
+@@ -4135,7 +4147,8 @@
+ #ifdef CARAFE_WINE_RUNTIME
+             const ULONG_PTR lookup_name = (ULONG_PTR)attr->ObjectName->Buffer;
+             const USHORT lookup_length = attr->ObjectName->Length;
+-            if (prefix[0] == 'c') root_length = max( root_length, sizeof(bundled_drive_c) - 1 );
++            if (prefix[0] == 'c')
++                root_length = max( root_length, max( sizeof(sd_drive_c), sizeof(bundled_drive_c) ) - 1 );
+ #endif
+             free( unix_name );
+             unix_len = name_len * 3 + root_length + MAX_DIR_ENTRY_LEN + 3;
+@@ -4156,7 +4169,17 @@
+             status = lookup_unix_name( AT_FDCWD, attr, nt_name, nt_pos, &unix_name, unix_len,
+                                        pos, disposition, open_reparse, is_unix, reparse_count );
+ #ifdef CARAFE_WINE_RUNTIME
+-            if (prefix[0] == 'c' && disposition == FILE_OPEN && !attr->RootDirectory &&
++            if (prefix[0] == 'c' && !attr->RootDirectory &&
++                (ULONG_PTR)attr->ObjectName->Buffer == lookup_name &&
++                attr->ObjectName->Length == lookup_length &&
++                (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND))
++            {
++                strcpy( unix_name, sd_drive_c );
++                status = lookup_unix_name( AT_FDCWD, attr, nt_name, nt_pos, &unix_name, unix_len,
++                                           sizeof(sd_drive_c) - 1, disposition, open_reparse,
++                                           is_unix, reparse_count );
++            }
++            if (prefix[0] == 'c' && !attr->RootDirectory &&
+                 (ULONG_PTR)attr->ObjectName->Buffer == lookup_name &&
+                 attr->ObjectName->Length == lookup_length &&
+                 (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND))

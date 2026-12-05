@@ -1,21 +1,16 @@
 #include "config_values.h"
 
+static const char *const config_dependencies[] = {
+    "logging",
 #ifdef __SWITCH__
-static void shutdown_config(RuntimeContext *runtime)
-{
-    (void)runtime;
-    config_unmount_save();
-}
+    "file_system",
 #endif
-
-static const char *const config_dependencies[] = { "logging", NULL };
+    NULL
+};
 
 const RuntimeModule carafe_config_module = {
     .name = "config",
     .dependencies = config_dependencies,
-#ifdef __SWITCH__
-    .shutdown = shutdown_config,
-#endif
 };
 
 CARAFE_REGISTER_MODULE(carafe_config_module);

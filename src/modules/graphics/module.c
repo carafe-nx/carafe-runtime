@@ -74,8 +74,9 @@ static void *present_display_frames(void *context)
             break;
         display->frame_requested = false;
         const GraphicsDisplayOverlay *overlay = display->overlay.draw ? &display->overlay : NULL;
-        RuntimeStatus status = graphics_present_display(engine, overlay);
-        if (status != RUNTIME_STATUS_OK)
+        display->present_status = graphics_present_display(engine, overlay);
+        graphics_wake_idle_waiters();
+        if (display->present_status != RUNTIME_STATUS_OK)
             (void)logging_write(engine->runtime, "graphics: display presentation failed");
     }
     graphics_unlock();
@@ -115,6 +116,41 @@ RuntimeStatus graphics_start_presenter(GraphicsEngine *engine, const GraphicsDis
         graphics_request_frame(engine);
     }
     return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus graphics_compositor_present_now(RuntimeContext *runtime)
+{
+    GraphicsEngine *engine;
+    RuntimeStatus status = graphics_lock(runtime, &engine);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    GraphicsDisplay *display = &engine->display;
+    if (!display->presenter_started || display->presenter_stopping)
+        status = RUNTIME_STATUS_NOT_SUPPORTED;
+    else {
+        graphics_request_frame(engine);
+        while (display->frame_requested && !display->presenter_stopping) {
+            if (pthread_cond_wait(&graphics_present_idle, &graphics_lock_state) != 0) {
+                graphics_unlock();
+                return RUNTIME_STATUS_INTERNAL_ERROR;
+            }
+        }
+        status = display->presenter_stopping ? RUNTIME_STATUS_BUSY : display->present_status;
+    }
+    graphics_unlock();
+    return status;
+}
+
+RuntimeStatus graphics_compositor_set_vsync(RuntimeContext *runtime, bool enabled)
+{
+    GraphicsEngine *engine;
+    RuntimeStatus status = graphics_lock(runtime, &engine);
+    if (status == RUNTIME_STATUS_OK) {
+        engine->display.vsync_disabled = !enabled;
+        graphics_request_frame(engine);
+        graphics_unlock();
+    }
+    return status;
 }
 
 RuntimeStatus graphics_next_handle(uint64_t *out_handle)
@@ -274,6 +310,7 @@ static void shutdown_graphics(RuntimeContext *runtime)
     if (engine->display.presenter_started) {
         graphics_request_frame(engine);
         engine->display.presenter_stopping = true;
+        graphics_wake_idle_waiters();
         pthread_t presenter = engine->display.presenter;
         graphics_unlock();
         if (pthread_join(presenter, NULL) != 0 || graphics_lock(runtime, &engine) != RUNTIME_STATUS_OK)

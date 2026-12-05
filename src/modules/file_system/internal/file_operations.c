@@ -156,7 +156,7 @@ static FileSystemStatus open_existing(FileSystemState *state, FileSystemOpenFile
     if (ftruncate(file->descriptor, 0))
         return file_system_status_from_errno(errno);
     file_system_invalidate_reads(state, file);
-    file_system_invalidate_stats(state);
+    file_system_note_mutation(state, file->path);
     *action = disposition == FILE_SYSTEM_SUPERSEDE ? FILE_SYSTEM_SUPERSEDED : FILE_SYSTEM_OVERWRITTEN;
     return FILE_SYSTEM_SUCCESS;
 }
@@ -167,7 +167,7 @@ static FileSystemStatus create_new(FileSystemState *state, FileSystemOpenFile *f
     if (file->options & FILE_SYSTEM_OPEN_DIRECTORY) {
         if (mkdir(file->path, FILE_SYSTEM_DIRECTORY_PERMISSIONS))
             return file_system_status_from_errno(errno);
-        file_system_invalidate_stats(state);
+        file_system_note_mutation(state, file->path);
         file->directory = opendir(file->path);
         if (!file->directory || stat(file->path, &info))
             return file_system_status_from_errno(errno);
@@ -176,7 +176,7 @@ static FileSystemStatus create_new(FileSystemState *state, FileSystemOpenFile *f
                                 FILE_SYSTEM_FILE_PERMISSIONS);
         if (file->descriptor < 0)
             return file_system_status_from_errno(errno);
-        file_system_invalidate_stats(state);
+        file_system_note_mutation(state, file->path);
         if (fstat(file->descriptor, &info))
             return file_system_status_from_errno(errno);
     }
@@ -184,6 +184,65 @@ static FileSystemStatus create_new(FileSystemState *state, FileSystemOpenFile *f
     *action = FILE_SYSTEM_CREATED;
     return FILE_SYSTEM_SUCCESS;
 }
+
+#ifdef __SWITCH__
+static FileSystemStatus copy_lower_file(const char *source, const char *destination)
+{
+    FILE *input = fopen(source, "rb");
+    if (!input)
+        return file_system_status_from_errno(errno);
+    FILE *output = fopen(destination, "wbx");
+    FileSystemStatus status = output ? FILE_SYSTEM_SUCCESS : file_system_status_from_errno(errno);
+    enum { SAVE_COPY_BUFFER_SIZE = 32 * 1024 };
+    unsigned char *buffer = output ? malloc(SAVE_COPY_BUFFER_SIZE) : NULL;
+    if (output && !buffer)
+        status = FILE_SYSTEM_NO_MEMORY;
+    while (status == FILE_SYSTEM_SUCCESS) {
+        size_t count = fread(buffer, 1, SAVE_COPY_BUFFER_SIZE, input);
+        if (fwrite(buffer, 1, count, output) != count || ferror(input))
+            status = FILE_SYSTEM_IO_DEVICE_ERROR;
+        if (count < SAVE_COPY_BUFFER_SIZE)
+            break;
+    }
+    free(buffer);
+    if (fclose(input) && status == FILE_SYSTEM_SUCCESS)
+        status = FILE_SYSTEM_IO_DEVICE_ERROR;
+    if (output) {
+        if (fclose(output) && status == FILE_SYSTEM_SUCCESS)
+            status = FILE_SYSTEM_IO_DEVICE_ERROR;
+        if (status != FILE_SYSTEM_SUCCESS && unlink(destination))
+            status = FILE_SYSTEM_IO_DEVICE_ERROR;
+    }
+    return status;
+}
+
+static FileSystemStatus open_save_shadow(FileSystemState *state, FileSystemOpenFile *file,
+                                         const FileSystemOpenRequest *request, uint64_t *action)
+{
+    char source[FILE_SYSTEM_PATH_CAPACITY];
+    FileSystemStatus status = file_system_resolve_path(state, file->process, request->path, false,
+                                                        source, sizeof(source));
+    if (status == FILE_SYSTEM_NAME_NOT_FOUND || status == FILE_SYSTEM_PATH_NOT_FOUND)
+        return may_create(request->disposition) ? create_new(state, file, action) : status;
+    if (status != FILE_SYSTEM_SUCCESS)
+        return status;
+    struct stat info;
+    if (stat(source, &info))
+        return file_system_status_from_errno(errno);
+    status = check_existing(state, file, request->disposition, &info);
+    if (status != FILE_SYSTEM_SUCCESS)
+        return status;
+    if (file->access & FILE_SYSTEM_DELETE_ACCESS || S_ISDIR(info.st_mode))
+        return FILE_SYSTEM_ACCESS_DENIED;
+    status = copy_lower_file(source, file->path);
+    file_system_note_mutation(state, file->path);
+    if (status != FILE_SYSTEM_SUCCESS)
+        return status;
+    if (stat(file->path, &info))
+        return file_system_status_from_errno(errno);
+    return open_existing(state, file, request->disposition, &info, action);
+}
+#endif
 
 static FileSystemStatus open_disk(FileSystemState *state, FileSystemOpenFile *file,
                                   const FileSystemOpenRequest *request, uint64_t *action)
@@ -195,6 +254,13 @@ static FileSystemStatus open_disk(FileSystemState *state, FileSystemOpenFile *fi
     bool modifying = writable(file->access) || (file->access & FILE_SYSTEM_DELETE_ACCESS) ||
         request->disposition != FILE_SYSTEM_OPEN_EXISTING;
     status = file_system_resolve_path(state, file->process, request->path, modifying, path, sizeof(path));
+#ifdef __SWITCH__
+    if (status == FILE_SYSTEM_PATH_NOT_FOUND && modifying) {
+        status = file_system_prepare_save_parent(state, file->process, request->path);
+        if (status == FILE_SYSTEM_SUCCESS)
+            status = file_system_resolve_path(state, file->process, request->path, true, path, sizeof(path));
+    }
+#endif
     if (status != FILE_SYSTEM_SUCCESS)
         return status;
     file->path = strdup(path);
@@ -210,6 +276,10 @@ static FileSystemStatus open_disk(FileSystemState *state, FileSystemOpenFile *fi
     struct stat info;
     if (stat(path, &info) == 0)
         return open_existing(state, file, request->disposition, &info, action);
+#ifdef __SWITCH__
+    if (errno == ENOENT && modifying && !strncmp(path, "save:/", sizeof("save:/") - 1))
+        return open_save_shadow(state, file, request, action);
+#endif
     if (errno != ENOENT || !may_create(request->disposition))
         return file_system_status_from_errno(errno);
     return create_new(state, file, action);
@@ -281,8 +351,9 @@ static FileSystemStatus directory_is_empty(const char *path)
         errno = 0;
         struct dirent *entry = readdir(directory);
         if (!entry) {
-            if (errno)
-                status = file_system_status_from_errno(errno);
+            int error = file_system_directory_error(errno);
+            if (error)
+                status = file_system_status_from_errno(error);
             break;
         }
         if (strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..")) {
@@ -337,8 +408,17 @@ static FileSystemStatus delete_on_close(FileSystemState *state, FileSystemOpenFi
         return FILE_SYSTEM_SUCCESS;
     if (S_ISDIR(info.st_mode) ? rmdir(file->pending_delete) : unlink(file->pending_delete))
         return file_system_status_from_errno(errno);
-    file_system_invalidate_stats(state);
+    file_system_note_mutation(state, file->pending_delete);
     return FILE_SYSTEM_SUCCESS;
+}
+
+static bool save_writers_open(const FileSystemState *state)
+{
+    for (const FileSystemOpenFile *file = state->files; file; file = file->next)
+        if (file->descriptor >= 0 && writable(file->access) &&
+            !strncmp(file->path, "save:/", sizeof("save:/") - 1))
+            return true;
+    return false;
 }
 
 FileSystemStatus file_system_close_file(FileSystemState *state, FileSystemOpenFile **slot, bool force)
@@ -360,6 +440,8 @@ FileSystemStatus file_system_close_file(FileSystemState *state, FileSystemOpenFi
     file_system_invalidate_reads(state, file);
     *slot = file->next;
     FileSystemStatus cleanup = destroy_file(file);
+    if (cleanup == FILE_SYSTEM_SUCCESS && state->save_dirty && !state->write_size && !save_writers_open(state))
+        cleanup = file_system_commit_mutations(state);
     if (status != FILE_SYSTEM_SUCCESS)
         return status;
     return deletion == FILE_SYSTEM_SUCCESS ? cleanup : deletion;
@@ -610,7 +692,7 @@ static FileSystemStatus truncate_file(FileSystemState *state, FileSystemOpenFile
     if (ftruncate(file->descriptor, native_size))
         return file_system_status_from_errno(errno);
     file_system_invalidate_reads(state, file);
-    file_system_invalidate_stats(state);
+    file_system_note_mutation(state, file->path);
     return FILE_SYSTEM_SUCCESS;
 }
 
@@ -728,7 +810,7 @@ static FileSystemStatus rename_checked(FileSystemState *state, const char *old_p
         }
         free(update);
     }
-    file_system_invalidate_stats(state);
+    file_system_note_mutation(state, moved ? new_path : old_path);
     return status;
 }
 
@@ -839,6 +921,8 @@ static FileSystemStatus dispatch_disk(FileSystemState *state, FileSystemOpenFile
         FileSystemStatus status = file_system_drain_writes(state);
         if (status == FILE_SYSTEM_SUCCESS && fsync(file->descriptor))
             status = file_system_status_from_errno(errno);
+        if (status == FILE_SYSTEM_SUCCESS)
+            status = file_system_commit_mutations(state);
         return status;
     }
     case FILE_SYSTEM_OP_LOCK:

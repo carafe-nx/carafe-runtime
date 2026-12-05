@@ -10,7 +10,7 @@
 #include <string.h>
 #include <switch.h>
 
-enum { COMPOSITOR_VSYNC = 1, COMPOSITOR_QUAD_VERTICES = 4 };
+enum { COMPOSITOR_SWAP_IMMEDIATE = 0, COMPOSITOR_SWAP_SYNCHRONIZED = 1, COMPOSITOR_QUAD_VERTICES = 4 };
 
 typedef struct SwitchCompositor {
     EGLDisplay display;
@@ -21,7 +21,7 @@ typedef struct SwitchCompositor {
     uint32_t *overlay_pixels;
     GraphicsDisplayBounds overlay_bounds;
     uint64_t overlay_generation;
-    bool initialized, overlay_valid;
+    bool initialized, overlay_valid, vsync_disabled;
 } SwitchCompositor;
 
 static SwitchCompositor compositor;
@@ -287,7 +287,13 @@ static RuntimeStatus draw_overlay(const GraphicsDisplayOverlay *overlay, uint64_
 
 static RuntimeStatus draw_frame(GraphicsDisplay *display, const GraphicsDisplayOverlay *overlay, uint64_t generation)
 {
-    if (!compositor.program && (!eglSwapInterval(compositor.display, COMPOSITOR_VSYNC) || !initialize_renderer()))
+    if (!compositor.program || compositor.vsync_disabled != display->vsync_disabled) {
+        EGLint interval = display->vsync_disabled ? COMPOSITOR_SWAP_IMMEDIATE : COMPOSITOR_SWAP_SYNCHRONIZED;
+        if (!eglSwapInterval(compositor.display, interval))
+            return RUNTIME_STATUS_IO_ERROR;
+        compositor.vsync_disabled = display->vsync_disabled;
+    }
+    if (!compositor.program && !initialize_renderer())
         return RUNTIME_STATUS_IO_ERROR;
     for (GraphicsLayer *layer = display->retired; layer; layer = layer->next) {
         if (layer->native_texture)

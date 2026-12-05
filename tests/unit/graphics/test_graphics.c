@@ -700,7 +700,9 @@ static void test_presenter_schedules_layer_and_fallback_frames(void)
     initialize_fixture(&fixture);
     FakeGraphics *backend = &fixture.backend;
     RuntimeContext *runtime = backend->runtime;
-    CHECK_OK(graphics_compositor_start(runtime, NULL));
+    const GraphicsDisplayOverlay overlay = {.generation = overlay_generation, .draw = draw_overlay, .context = backend};
+    CHECK_OK(graphics_compositor_start(runtime, &overlay));
+    CHECK_OK(graphics_compositor_present_now(runtime));
     unsigned int frame = wait_for_display(backend, 0, UINT32_C(0xff000000));
 
     GraphicsLayer *under, *over;

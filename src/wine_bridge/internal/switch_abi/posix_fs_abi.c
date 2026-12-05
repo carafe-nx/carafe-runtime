@@ -125,7 +125,9 @@ unsigned int horizon_registry_flush_key(unsigned int handle)
 static WineSdEntry probe_sd_entry(const char *path)
 {
     static const char sd_path_prefix[] = "sdmc:/";
-    if (strncmp(path, sd_path_prefix, sizeof(sd_path_prefix) - 1))
+    static const char save_path_prefix[] = "save:/";
+    if (strncmp(path, sd_path_prefix, sizeof(sd_path_prefix) - 1) &&
+        strncmp(path, save_path_prefix, sizeof(save_path_prefix) - 1))
         return WINE_SD_ENTRY_UNKNOWN;
 
     char native_path[FS_MAX_PATH];

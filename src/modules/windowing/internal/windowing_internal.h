@@ -74,6 +74,7 @@ typedef struct WindowingDisplayState {
     double x, y, motion_x, motion_y;
     int32_t sent_x, sent_y, wheel, horizontal_wheel;
     uint32_t buttons, pressed, released;
+    uint32_t pad_wheels;
     bool sampled, moved, placed, last_poll_moved, cursor_visible, touch_active;
 } WindowingDisplayState;
 
@@ -90,11 +91,14 @@ struct WindowingState {
     uint64_t clock_ms, next_publication, next_send;
     uint32_t next_input_id;
     WindowingInputObserver input_observer;
+    WindowingPadCapture pad_capture;
+    void *pad_capture_context;
     WindowingSwitchPad raw_pad;
+    WindowingPadProfile pad_profile;
     WindowingGamepad gamepad;
     WindowingOskState osk;
     WindowingDisplayState display;
-    bool keyboard_mouse_mode;
+    bool keyboard_mouse_mode, pad_profile_configured;
 #ifdef __SWITCH__
     PadState pad;
     bool pad_initialized;
@@ -103,6 +107,9 @@ struct WindowingState {
 
 void windowing_initialize_display(WindowingDisplayState *display);
 void windowing_update_display_locked(WindowingState *state, const WindowingDisplaySample *sample);
+void windowing_profile_map_controller(const WindowingPadProfile *profile, WindowingSwitchPad *pad);
+WindowingSwitchPad windowing_profile_map_keyboard(const WindowingPadProfile *profile, const WindowingSwitchPad *pad,
+                                                  uint64_t *keys, uint32_t *buttons, uint32_t *wheels);
 void windowing_osk_visibility_locked(WindowingState *state, bool visible);
 bool windowing_osk_sample_locked(WindowingState *state, const WindowingDisplaySample *sample, uint32_t pressed);
 void windowing_draw_osk_locked(WindowingState *state, const WindowingOskFrame *frame, void *pixels,

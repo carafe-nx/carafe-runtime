@@ -179,6 +179,10 @@ RuntimeStatus graphics_compositor_enable(RuntimeContext *);
 /* Starts the asynchronous presenter. The copied overlay callbacks are borrowed
  * until shutdown. Layer edits schedule frames without an explicit present. */
 RuntimeStatus graphics_compositor_start(RuntimeContext *, const GraphicsDisplayOverlay *);
+/* Requests presentation and waits for the compositor to process it. Call outside overlay callbacks. */
+RuntimeStatus graphics_compositor_present_now(RuntimeContext *);
+/* Selects the EGL compositor's swap interval for subsequent frames. */
+RuntimeStatus graphics_compositor_set_vsync(RuntimeContext *, bool enabled);
 
 /* The back buffer is borrowed until unlock on the same thread. Unlock marks it dirty.
  * Release the buffer and quiesce display callers before runtime shutdown.

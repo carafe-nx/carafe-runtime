@@ -10,3 +10,6 @@ carafe_add_module(
         internal/config_options.c
         internal/config_package.c
 )
+if(CARAFE_SWITCH)
+    target_link_libraries(carafe_extension_config PRIVATE carafe_module_file_system)
+endif()

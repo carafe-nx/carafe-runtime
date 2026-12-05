@@ -169,17 +169,34 @@ void windowing_update_display_locked(WindowingState *state, const WindowingDispl
     }
     display->touch_active = sample->touching && !touch_consumed;
     uint64_t keys[sizeof(display->held_keys) / sizeof(*display->held_keys)] = {0};
+    uint32_t wheels = 0;
     if (!keyboard && state->keyboard_mouse_mode && sample->pad.connected) {
-        map_keys(&sample->pad, held, keys);
-        moved |= step_pointer(display, &sample->pad, elapsed);
-        if (held & WINDOWING_SWITCH_A)
-            buttons |= WINDOWING_POINTER_LEFT;
-        if (held & WINDOWING_SWITCH_B)
-            buttons |= WINDOWING_POINTER_RIGHT;
+        if (state->pad_profile_configured) {
+            WindowingSwitchPad filtered = sample->pad;
+            filtered.buttons = held;
+            WindowingSwitchPad pointer = windowing_profile_map_keyboard(&state->pad_profile, &filtered,
+                                                                        keys, &buttons, &wheels);
+            moved |= step_pointer(display, &pointer, elapsed);
+        } else {
+            map_keys(&sample->pad, held, keys);
+            moved |= step_pointer(display, &sample->pad, elapsed);
+            if (held & WINDOWING_SWITCH_A)
+                buttons |= WINDOWING_POINTER_LEFT;
+            if (held & WINDOWING_SWITCH_B)
+                buttons |= WINDOWING_POINTER_RIGHT;
+        }
     }
+    enum { DISPLAY_WHEEL_DELTA = 120, WHEEL_UP = 1u << 0, WHEEL_DOWN = 1u << 1,
+           WHEEL_LEFT = 1u << 2, WHEEL_RIGHT = 1u << 3 };
+    uint32_t new_wheels = wheels & ~display->pad_wheels;
+    display->pad_wheels = wheels;
     if (!keyboard) {
         display->wheel = add_wheel(display->wheel, sample->wheel);
         display->horizontal_wheel = add_wheel(display->horizontal_wheel, sample->horizontal_wheel);
+        display->wheel = add_wheel(display->wheel, DISPLAY_WHEEL_DELTA *
+                                    (!!(new_wheels & WHEEL_UP) - !!(new_wheels & WHEEL_DOWN)));
+        display->horizontal_wheel = add_wheel(display->horizontal_wheel, DISPLAY_WHEEL_DELTA *
+                                               (!!(new_wheels & WHEEL_RIGHT) - !!(new_wheels & WHEEL_LEFT)));
     }
     display->last_poll_moved = moved;
     display->moved |= moved;

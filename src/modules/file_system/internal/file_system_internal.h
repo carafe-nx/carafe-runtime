@@ -2,13 +2,15 @@
 #define CARAFE_FILE_SYSTEM_INTERNAL_H
 
 #include <dirent.h>
+#include <errno.h>
 #include <pthread.h>
 #include <sys/stat.h>
 
 #include "file_system.h"
 
 #ifdef __SWITCH__
-#define FILE_SYSTEM_SWITCH_DRIVE_C "sdmc:/switch/wine/drive_c"
+#define FILE_SYSTEM_SWITCH_DRIVE_C "save:/switch/wine/drive_c"
+#define FILE_SYSTEM_SWITCH_SD_DRIVE_C "sdmc:/switch/wine/drive_c"
 #define FILE_SYSTEM_SWITCH_ROMFS_DRIVE_C "romfs:/switch/wine/drive_c"
 #define FILE_SYSTEM_SWITCH_RESOURCE_ROOT "romfs:/switch/wine/share/wine"
 #endif
@@ -92,6 +94,7 @@ typedef struct FileSystemState {
     uint64_t write_offset;
     size_t write_size;
     unsigned char *write_data;
+    bool save_dirty;
     FileSystemSectionBacking *sections;
 } FileSystemState;
 
@@ -104,8 +107,19 @@ RuntimeStatus file_system_register_handlers(ServerBus *bus);
 RuntimeStatus file_system_register_backing(RuntimeContext *runtime);
 FileSystemStatus file_system_reverse_path(FileSystemState *state, const char *path, char *output, size_t capacity);
 bool file_system_has_section(const FileSystemState *state, const FileSystemOpenFile *file);
+#ifdef __SWITCH__
+FileSystemStatus file_system_prepare_save_parent(FileSystemState *state, GuestProcess *process, const char *path);
+#endif
 
 FileSystemStatus file_system_status_from_errno(int error);
+static inline int file_system_directory_error(int error)
+{
+#ifdef __SWITCH__
+    if (error == ENOENT)
+        return 0;
+#endif
+    return error;
+}
 RuntimeStatus file_system_status_to_runtime(FileSystemStatus status);
 FileSystemStatus file_system_resolve_path(FileSystemState *state, GuestProcess *process, const char *path,
                                           bool modifying, char *out_path, size_t capacity);
@@ -144,6 +158,8 @@ FileSystemStatus file_system_dispatch(FileSystemState *state, GuestProcess *proc
 int file_system_cached_stat(FileSystemState *state, const char *path, struct stat *out_info);
 void file_system_invalidate_stats(FileSystemState *state);
 void file_system_invalidate_reads(FileSystemState *state, const FileSystemOpenFile *file);
+void file_system_note_mutation(FileSystemState *state, const char *path);
+FileSystemStatus file_system_commit_mutations(FileSystemState *state);
 void file_system_destroy_cache(FileSystemState *state);
 FileSystemStatus file_system_native_read(int descriptor, uint64_t offset, void *buffer, size_t size,
                                           size_t *out_count);

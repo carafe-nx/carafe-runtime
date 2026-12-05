@@ -22,6 +22,9 @@ if(CARAFE_SWITCH AND CARAFE_ENABLE_WINE_UNIX)
     )
 endif()
 target_compile_definitions(carafe_wine_bridge PRIVATE _POSIX_C_SOURCE=200809L)
+if(CARAFE_ENABLE_CONFIG)
+    target_sources(carafe_wine_bridge PRIVATE internal/frontend_settings.c)
+endif()
 
 target_include_directories(carafe_wine_bridge PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/public")
 target_link_libraries(carafe_wine_bridge PUBLIC

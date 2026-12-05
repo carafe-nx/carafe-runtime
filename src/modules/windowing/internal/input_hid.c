@@ -69,6 +69,11 @@ static void map_gamepad(WindowingState *state, WindowingGamepad *out_pad)
     if ((buttons & osk_chord) == osk_chord) {
         buttons &= ~osk_chord;
     }
+    WindowingSwitchPad mapped = *raw_pad;
+    mapped.buttons = buttons;
+    if (state->pad_profile_configured)
+        windowing_profile_map_controller(&state->pad_profile, &mapped);
+    buttons = mapped.buttons;
     for (size_t index = 0; index < sizeof(button_mapping) / sizeof(button_mapping[0]); ++index) {
         if (buttons & button_mapping[index].source) {
             out_pad->buttons |= button_mapping[index].target;
@@ -76,10 +81,10 @@ static void map_gamepad(WindowingState *state, WindowingGamepad *out_pad)
     }
     out_pad->left_trigger = (buttons & WINDOWING_SWITCH_ZL) ? UINT8_MAX : 0;
     out_pad->right_trigger = (buttons & WINDOWING_SWITCH_ZR) ? UINT8_MAX : 0;
-    out_pad->left_x = raw_pad->left_x;
-    out_pad->left_y = raw_pad->left_y;
-    out_pad->right_x = raw_pad->right_x;
-    out_pad->right_y = raw_pad->right_y;
+    out_pad->left_x = mapped.left_x;
+    out_pad->left_y = mapped.left_y;
+    out_pad->right_x = mapped.right_x;
+    out_pad->right_y = mapped.right_y;
 }
 
 static bool gamepad_changed(const WindowingGamepad *previous, const WindowingGamepad *current)
@@ -148,6 +153,11 @@ RuntimeStatus windowing_submit_pad(RuntimeContext *context, const WindowingSwitc
 
 static void publish_display_sample(WindowingState *state, const WindowingDisplaySample *sample)
 {
+    WindowingDisplaySample filtered;
+    if (state->pad_capture && state->pad_capture(state->pad_capture_context, &sample->pad)) {
+        filtered = (WindowingDisplaySample){.now_ns = sample->now_ns, .pad = {.connected = sample->pad.connected}};
+        sample = &filtered;
+    }
     bool previously_visible = state->osk.visible;
     state->raw_pad = sample->pad;
     windowing_update_display_locked(state, sample);
@@ -159,6 +169,18 @@ static void publish_display_sample(WindowingState *state, const WindowingDisplay
     update_gamepad(state, &notification);
     windowing_unlock_state(state);
     publish_notification(&notification);
+}
+
+RuntimeStatus windowing_capture_pad(RuntimeContext *runtime, WindowingPadCapture capture, void *context)
+{
+    WindowingState *state;
+    RuntimeStatus status = windowing_lock_state(runtime, &state);
+    if (status == RUNTIME_STATUS_OK) {
+        state->pad_capture = capture;
+        state->pad_capture_context = context;
+        windowing_unlock_state(state);
+    }
+    return status;
 }
 
 RuntimeStatus windowing_submit_display_sample(RuntimeContext *context, const WindowingDisplaySample *sample)
@@ -212,6 +234,23 @@ RuntimeStatus windowing_set_keyboard_mouse_mode(RuntimeContext *context, bool en
     RuntimeStatus status = windowing_lock_state(context, &state);
     if (status == RUNTIME_STATUS_OK) {
         state->keyboard_mouse_mode = enabled;
+        publish_gamepad(state);
+    }
+    return status;
+}
+
+RuntimeStatus windowing_set_pad_profile(RuntimeContext *runtime, const WindowingPadProfile *profile)
+{
+    WindowingState *state;
+    RuntimeStatus status = windowing_lock_state(runtime, &state);
+    if (status == RUNTIME_STATUS_OK) {
+        state->pad_profile_configured = profile != NULL;
+        if (profile) {
+            state->pad_profile = *profile;
+            state->keyboard_mouse_mode = profile->keyboard_mouse;
+        } else {
+            state->keyboard_mouse_mode = false;
+        }
         publish_gamepad(state);
     }
     return status;

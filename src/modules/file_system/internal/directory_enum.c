@@ -255,8 +255,9 @@ FileSystemStatus file_system_enumerate(FileSystemState *state, FileSystemOpenFil
     while (*out_count < request->arguments.enumerate.capacity) {
         const char *name = next_name(file);
         if (!name) {
-            if (errno)
-                return file_system_status_from_errno(errno);
+            int error = file_system_directory_error(errno);
+            if (error)
+                return file_system_status_from_errno(error);
             status = *out_count ? FILE_SYSTEM_SUCCESS
                 : file->enumeration_started ? FILE_SYSTEM_NO_MORE_FILES : FILE_SYSTEM_NO_SUCH_FILE;
             break;

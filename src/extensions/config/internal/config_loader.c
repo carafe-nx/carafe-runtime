@@ -1,4 +1,8 @@
 #include "config_values.h"
+
+#ifdef __SWITCH__
+#include "file_system.h"
+#endif
 #include "json_parser.h"
 
 #include <errno.h>
@@ -808,7 +812,7 @@ RuntimeStatus config_load(const char *path, CarafeConfig *out_config)
     if (status == RUNTIME_STATUS_NOT_FOUND)
         status = RUNTIME_STATUS_OK;
     if (status == RUNTIME_STATUS_OK && (default_path || strcmp(path, CARAFE_CONFIG_PACKAGED_PATH) == 0)) {
-        RuntimeStatus mount_status = config_mount_save(false);
+        RuntimeStatus mount_status = file_system_mount_title_save(false);
         if (mount_status == RUNTIME_STATUS_OK)
             status = load_file(CARAFE_CONFIG_SAVE_OVERRIDE_PATH, out_config, true);
         else if (mount_status != RUNTIME_STATUS_NOT_FOUND && mount_status != RUNTIME_STATUS_NOT_SUPPORTED)

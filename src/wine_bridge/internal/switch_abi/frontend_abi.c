@@ -4,6 +4,10 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "display_settings_abi.h"
+#if CARAFE_ENABLE_CONFIG
+#include "../frontend_settings.h"
+#endif
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -78,6 +82,7 @@ extern void horizon_lock_session_views(void);
 extern void horizon_unlock_session_views(void);
 extern int horizon_mprotect(void *base, size_t size, int protection);
 extern void horizon_trace(const char *format, ...);
+extern void wine_bridge_present_loading(RuntimeContext *runtime, bool start, bool wait_for_picture);
 extern __thread int horizon_suspend_pending;
 extern RuntimeStatus wine_bridge_attach_thread(uint32_t thread_id, WineBridgeConnection **out_connection)
     __attribute__((weak));
@@ -89,10 +94,13 @@ extern RuntimeStatus wine_bridge_cancel_thread(uint32_t thread_id, uint32_t exit
 extern void *wine_nx_syscall_dispatcher_ptr;
 extern NTSTATUS (WINAPI *wine_nx_unix_call_dispatcher_ptr)(unixlib_handle_t, unsigned int, void *);
 
-#define SWITCH_WINE_DRIVE_C "sdmc:/switch/wine/drive_c"
+#define SWITCH_WINE_DRIVE_C "save:/switch/wine/drive_c"
+#define SWITCH_WINE_SD_DRIVE_C "sdmc:/switch/wine/drive_c"
+#define SWITCH_WINE_SAVE_HIVES "save:/switch/wine/horizon-dlls"
 #define SWITCH_WINE_USER_HOME SWITCH_WINE_DRIVE_C "/users/steamuser"
 
-static const char sd_prefix[] = SWITCH_WINE_DRIVE_C "/";
+static const char sd_prefix[] = SWITCH_WINE_SD_DRIVE_C "/";
+static const char save_prefix[] = SWITCH_WINE_DRIVE_C "/";
 static const char romfs_prefix[] = "romfs:/switch/wine/drive_c/";
 static const char title_directory[] = "sdmc:/switch/carafe";
 static const char standalone_log_directory[] = "sdmc:/switch/wine/logs";
@@ -402,7 +410,12 @@ int carafe_wine_reuse_reserved_vm(void *base, size_t size, int protection)
 
 static const char *resolve_guest_path(const char *path, char *buffer, size_t capacity)
 {
-    if (strncmp(path, sd_prefix, sizeof(sd_prefix) - 1) != 0 || access(path, R_OK) == 0)
+    if (strncmp(path, sd_prefix, sizeof(sd_prefix) - 1) != 0)
+        return path;
+    int saved = snprintf(buffer, capacity, "%s%s", save_prefix, path + sizeof(sd_prefix) - 1);
+    if (saved >= 0 && (size_t)saved < capacity && access(buffer, R_OK) == 0)
+        return buffer;
+    if (access(path, R_OK) == 0)
         return path;
     int written = snprintf(buffer, capacity, "%s%s", romfs_prefix, path + sizeof(sd_prefix) - 1);
     if (written >= 0 && (size_t)written < capacity && access(buffer, R_OK) == 0)
@@ -435,16 +448,22 @@ static NTSTATUS read_guest_machine(const char *path, GuestMachine *machine, Gues
     return STATUS_SUCCESS;
 }
 
-static RuntimeStatus read_bundled_hive(void *context, const char *scope, const char *name,
+static RuntimeStatus read_persistent_hive(void *context, const char *scope, const char *name,
                                        const void **out_data, size_t *out_size)
 {
     (void)context;
     (void)scope;
     char path[FILE_SYSTEM_PATH_CAPACITY];
-    int length = snprintf(path, sizeof(path), "romfs:/switch/wine/horizon-dlls/%s", name);
+    int length = snprintf(path, sizeof(path), "%s/%s", SWITCH_WINE_SAVE_HIVES, name);
     if (length < 0 || (size_t)length >= sizeof(path))
         return RUNTIME_STATUS_LIMIT_REACHED;
     FILE *file = fopen(path, "rb");
+    if (!file && errno == ENOENT) {
+        length = snprintf(path, sizeof(path), "romfs:/switch/wine/horizon-dlls/%s", name);
+        if (length < 0 || (size_t)length >= sizeof(path))
+            return RUNTIME_STATUS_LIMIT_REACHED;
+        file = fopen(path, "rb");
+    }
     if (!file)
         return errno == ENOENT ? RUNTIME_STATUS_NOT_FOUND : RUNTIME_STATUS_IO_ERROR;
     struct stat information;
@@ -469,17 +488,29 @@ static RuntimeStatus read_bundled_hive(void *context, const char *scope, const c
     return RUNTIME_STATUS_OK;
 }
 
-static void release_bundled_hive(void *context, const void *data, size_t size)
+static void release_persistent_hive(void *context, const void *data, size_t size)
 {
     (void)context;
     (void)size;
     free((void *)data);
 }
 
+static RuntimeStatus write_persistent_hive(void *context, const char *scope, const char *name,
+                                            const void *data, size_t size)
+{
+    (void)context;
+    (void)scope;
+    char path[FILE_SYSTEM_PATH_CAPACITY];
+    int length = snprintf(path, sizeof(path), "%s/%s", SWITCH_WINE_SAVE_HIVES, name);
+    if (length < 0 || (size_t)length >= sizeof(path))
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    return file_system_replace_title_save(path, data, size);
+}
+
 static RuntimeStatus bind_root_registry(RuntimeContext *runtime, GuestProcess *guest)
 {
     const RegistryStoreOptions options = {.persistence = {
-        .read = read_bundled_hive, .release = release_bundled_hive
+        .read = read_persistent_hive, .release = release_persistent_hive, .write = write_persistent_hive
     }};
     RegistryStore *store;
     RuntimeStatus status = registry_store_create(&options, &store);
@@ -628,6 +659,8 @@ static bool guest_nt_path(const char *path, WCHAR *buffer, size_t capacity)
     unsigned int drive = 'C';
     if (strncmp(path, sd_prefix, sizeof(sd_prefix) - 1) == 0)
         path += sizeof(sd_prefix) - 1;
+    else if (strncmp(path, save_prefix, sizeof(save_prefix) - 1) == 0)
+        path += sizeof(save_prefix) - 1;
     else if (strncmp(path, romfs_prefix, sizeof(romfs_prefix) - 1) == 0)
         path += sizeof(romfs_prefix) - 1;
     else if (strncmp(path, "sdmc:/", sizeof("sdmc:/") - 1) == 0) {
@@ -717,6 +750,52 @@ static void set_parameter_string(WCHAR **cursor, UNICODE_STRING *output, const W
     set_parameter_string_capacity(cursor, output, value, length, length + 1);
 }
 
+#if CARAFE_ENABLE_CONFIG
+typedef struct WineGuestEnvironment {
+    WCHAR *data;
+    size_t length, capacity;
+} WineGuestEnvironment;
+
+static void remove_guest_environment_key(WineGuestEnvironment *environment, const WCHAR *name, size_t length)
+{
+    for (WCHAR *entry = environment->data; *entry; entry += wcslen(entry) + 1) {
+        WCHAR *separator = wcschr(entry, '=');
+        if (!separator || (size_t)(separator - entry) != length || wcsnicmp(entry, name, length))
+            continue;
+        size_t entry_length = wcslen(entry) + 1;
+        size_t tail = environment->length - (size_t)(entry - environment->data) - entry_length;
+        memmove(entry, entry + entry_length, tail * sizeof(*entry));
+        environment->length -= entry_length;
+        return;
+    }
+}
+
+static RuntimeStatus set_guest_environment(void *context, const char *name, const char *value)
+{
+    WineGuestEnvironment *environment = context;
+    WCHAR key[CARAFE_CONFIG_NAME_CAPACITY];
+    size_t name_bytes = strlen(name), value_bytes = strlen(value);
+    if (!name_bytes || name_bytes >= sizeof(key) / sizeof(*key))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    size_t key_length = ntdll_umbstowcs(name, name_bytes, key, sizeof(key) / sizeof(*key));
+    if (key_length > name_bytes)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    remove_guest_environment_key(environment, key, key_length);
+    if (environment->capacity - environment->length < key_length + value_bytes + 2)
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    WCHAR *entry = environment->data + environment->length - 1;
+    memcpy(entry, key, key_length * sizeof(*entry));
+    entry[key_length] = '=';
+    size_t converted = ntdll_umbstowcs(value, value_bytes, entry + key_length + 1, value_bytes);
+    if (converted > value_bytes)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    entry[key_length + 1 + converted] = 0;
+    entry[key_length + 2 + converted] = 0;
+    environment->length += key_length + 2 + converted;
+    return RUNTIME_STATUS_OK;
+}
+#endif
+
 static RuntimeStatus configure_peb(const WineFrontendLaunch *launch, TEB *teb, const WCHAR *path)
 {
     WCHAR *command = malloc(PE_COMMAND_CAPACITY * sizeof(*command));
@@ -748,13 +827,37 @@ static RuntimeStatus configure_peb(const WineFrontendLaunch *launch, TEB *teb, c
         u"USERPROFILE=C:\\users\\steamuser\0"
         u"windir=C:\\windows\0";
     static const WCHAR system_dll_path[] = u";C:\\windows\\system32;C:\\windows";
-    SIZE_T size = sizeof(RTL_USER_PROCESS_PARAMETERS) + sizeof(environment) + sizeof(system_dll_path) +
+    const WCHAR *guest_environment = environment;
+    size_t environment_bytes = sizeof(environment);
+    WCHAR *configured_environment = NULL;
+#if CARAFE_ENABLE_CONFIG
+    if (launch->config) {
+        enum { GUEST_ENVIRONMENT_CAPACITY = 64 * 1024 };
+        configured_environment = malloc(GUEST_ENVIRONMENT_CAPACITY * sizeof(*configured_environment));
+        if (!configured_environment) {
+            free(command);
+            return RUNTIME_STATUS_OUT_OF_MEMORY;
+        }
+        memcpy(configured_environment, environment, sizeof(environment));
+        WineGuestEnvironment settings = {configured_environment, ARRAY_SIZE(environment), GUEST_ENVIRONMENT_CAPACITY};
+        status = wine_frontend_emit_environment(launch->config, set_guest_environment, &settings);
+        if (status != RUNTIME_STATUS_OK) {
+            free(configured_environment);
+            free(command);
+            return status;
+        }
+        guest_environment = configured_environment;
+        environment_bytes = settings.length * sizeof(*configured_environment);
+    }
+#endif
+    SIZE_T size = sizeof(RTL_USER_PROCESS_PARAMETERS) + environment_bytes + sizeof(system_dll_path) +
                   directory_length * sizeof(WCHAR) +
                   (2 * path_length + command_length + directory_capacity + 3) * sizeof(WCHAR);
     RTL_USER_PROCESS_PARAMETERS *parameters = NULL;
     NTSTATUS allocated = NtAllocateVirtualMemory(NtCurrentProcess(), (void **)&parameters, 0, &size,
                                                   MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!NT_SUCCESS(allocated)) {
+        free(configured_environment);
         free(command);
         return RUNTIME_STATUS_OUT_OF_MEMORY;
     }
@@ -774,8 +877,9 @@ static RuntimeStatus configure_peb(const WineFrontendLaunch *launch, TEB *teb, c
     cursor += dll_path_length + 1;
     free(command);
     parameters->Environment = cursor;
-    parameters->EnvironmentSize = sizeof(environment);
-    memcpy(cursor, environment, sizeof(environment));
+    parameters->EnvironmentSize = environment_bytes;
+    memcpy(cursor, guest_environment, environment_bytes);
+    free(configured_environment);
     teb->Peb->ProcessParameters = parameters;
     teb->Peb->ImageBaseAddress = main_module;
     teb->Peb->NumberOfProcessors = cpu_count;
@@ -2027,6 +2131,7 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
     SERVER_END_REQ;
     if (nt_status != STATUS_SUCCESS)
         return report_startup_status("complete initial process", nt_status);
+    wine_bridge_present_loading(launch->runtime, false, true);
     horizon_trace("[BOOT] enter PE %p", main_image_info.TransferAddress);
     if (mode != GUEST_EXECUTION_NATIVE_ARM64)
         return wine_bridge_fex_enter(launch->runtime, wine_bridge_current_process(),
@@ -2045,6 +2150,7 @@ static bool ensure_directory(const char *path)
 static RuntimeStatus prepare_wine_profile(void)
 {
     static const char *const directories[] = {
+        "save:/switch", "save:/switch/wine", SWITCH_WINE_SAVE_HIVES, SWITCH_WINE_DRIVE_C,
         SWITCH_WINE_DRIVE_C "/windows", SWITCH_WINE_DRIVE_C "/windows/temp",
         SWITCH_WINE_DRIVE_C "/ProgramData", SWITCH_WINE_DRIVE_C "/users",
         SWITCH_WINE_DRIVE_C "/users/Public", SWITCH_WINE_DRIVE_C "/users/Public/Documents",
@@ -2060,13 +2166,13 @@ static RuntimeStatus prepare_wine_profile(void)
             return RUNTIME_STATUS_IO_ERROR;
         }
     }
-    return RUNTIME_STATUS_OK;
+    return file_system_commit_title_save();
 }
 
 static RuntimeStatus open_runtime_log(RuntimeContext *runtime)
 {
     static const char *const directories[] = {
-        "sdmc:/switch", "sdmc:/switch/wine", SWITCH_WINE_DRIVE_C
+        "sdmc:/switch", "sdmc:/switch/wine"
     };
     for (size_t index = 0; index < ARRAY_SIZE(directories); ++index)
         if (!ensure_directory(directories[index]))
@@ -2099,6 +2205,22 @@ static RuntimeStatus run_frontend(void *context, const WineFrontendLaunch *launc
     RuntimeStatus status = open_runtime_log(launch->runtime);
     if (status != RUNTIME_STATUS_OK)
         return status;
+    status = file_system_mount_title_save(true);
+    if (status != RUNTIME_STATUS_OK) {
+        horizon_trace("[FAIL] cannot mount title save: %s", runtime_status_to_string(status));
+        return status;
+    }
+    status = wine_bridge_display_settings_start(launch->runtime, launch->config);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+#if CARAFE_ENABLE_CONFIG
+    if (launch->config) {
+        const char *large_pages = config_option(launch->config, "large-pages");
+        if (large_pages && setenv("CARAFE_LARGE_GUEST_PAGES", large_pages, 1))
+            return RUNTIME_STATUS_IO_ERROR;
+    }
+#endif
+    wine_bridge_present_loading(launch->runtime, true, false);
     if (!launch->argc || !launch->argv[0][0]) {
         horizon_trace("[BOOT] no guest executable in carafe.json or loader arguments");
         return RUNTIME_STATUS_INVALID_ARGUMENT;
@@ -2123,8 +2245,10 @@ static RuntimeStatus run_frontend(void *context, const WineFrontendLaunch *launc
     GuestObjectHandle process = {0}, thread = {0};
     WineBridgeConnection *connection = NULL;
     status = connect_root(launch->runtime, machine, &nt_name, &process, &thread, &connection);
-    if (status == RUNTIME_STATUS_OK)
+    if (status == RUNTIME_STATUS_OK) {
+        wine_bridge_present_loading(launch->runtime, false, false);
         status = launch_wine(launch, path, nt_name, machine, mode);
+    }
     stop_idle_child_reaper();
     int clock_error = carafe_wine_stop_user_shared_data_clock();
     if (clock_error) {
@@ -2165,8 +2289,14 @@ static RuntimeStatus run_frontend(void *context, const WineFrontendLaunch *launc
     return status;
 }
 
+static void shutdown_frontend(void *context, const WineFrontendLaunch *launch)
+{
+    (void)context;
+    wine_bridge_display_settings_stop(launch->runtime);
+}
+
 const WineFrontendOps *wine_bridge_linked_frontend(void)
 {
-    static const WineFrontendOps operations = {.run = run_frontend};
+    static const WineFrontendOps operations = {.run = run_frontend, .shutdown = shutdown_frontend};
     return &operations;
 }

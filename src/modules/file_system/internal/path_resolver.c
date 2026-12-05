@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -107,7 +108,7 @@ static FileSystemStatus case_match_component(char *path, size_t capacity, const 
         errno = 0;
         struct dirent *entry = readdir(directory);
         if (!entry) {
-            scan_error = errno;
+            scan_error = file_system_directory_error(errno);
             break;
         }
         if (!file_system_utf8_equal(entry->d_name, name))
@@ -162,21 +163,87 @@ static FileSystemStatus resolve_components(FileSystemState *state, const char *r
 }
 
 #ifdef __SWITCH__
+static FileSystemStatus ensure_save_directory(FileSystemState *state, const char *path)
+{
+    enum { SAVE_DIRECTORY_PERMISSIONS = 0777 };
+    if (mkdir(path, SAVE_DIRECTORY_PERMISSIONS) == 0) {
+        file_system_note_mutation(state, path);
+        return FILE_SYSTEM_SUCCESS;
+    }
+    struct stat info;
+    if (errno != EEXIST || stat(path, &info))
+        return file_system_status_from_errno(errno);
+    return S_ISDIR(info.st_mode) ? FILE_SYSTEM_SUCCESS : FILE_SYSTEM_NOT_A_DIRECTORY;
+}
+
+FileSystemStatus file_system_prepare_save_parent(FileSystemState *state, GuestProcess *process, const char *path)
+{
+    if (strcmp(state->drive_c, FILE_SYSTEM_SWITCH_DRIVE_C))
+        return FILE_SYSTEM_PATH_NOT_FOUND;
+    path = file_system_nt_namespace(path);
+    if (file_system_uppercase((unsigned char)path[0]) != 'C' || path[1] != ':')
+        return FILE_SYSTEM_PATH_NOT_FOUND;
+    char relative[FILE_SYSTEM_PATH_CAPACITY];
+    FileSystemStatus status = normalize_relative(path + 2, relative, sizeof(relative));
+    if (status != FILE_SYSTEM_SUCCESS)
+        return status;
+    char *last_separator = strrchr(relative, '/');
+    if (!last_separator)
+        return FILE_SYSTEM_SUCCESS;
+    *last_separator = '\0';
+    char parent_name[FILE_SYSTEM_PATH_CAPACITY];
+    int length = snprintf(parent_name, sizeof(parent_name), "C:/%s", relative);
+    if (length < 0 || (size_t)length >= sizeof(parent_name))
+        return FILE_SYSTEM_NAME_TOO_LONG;
+    char lower[FILE_SYSTEM_PATH_CAPACITY];
+    status = file_system_resolve_path(state, process, parent_name, false, lower, sizeof(lower));
+    if (status != FILE_SYSTEM_SUCCESS)
+        return status;
+    struct stat info;
+    if (stat(lower, &info) || !S_ISDIR(info.st_mode))
+        return FILE_SYSTEM_PATH_NOT_FOUND;
+    char upper[FILE_SYSTEM_PATH_CAPACITY] = FILE_SYSTEM_SWITCH_DRIVE_C;
+    char *component = relative;
+    do {
+        char *next = strchr(component, '/');
+        if (next)
+            *next++ = '\0';
+        status = case_match_component(upper, sizeof(upper), component, true);
+        if (status == FILE_SYSTEM_SUCCESS)
+            status = ensure_save_directory(state, upper);
+        if (status != FILE_SYSTEM_SUCCESS)
+            return status;
+        component = next;
+    } while (component);
+    return FILE_SYSTEM_SUCCESS;
+}
+
 static FileSystemStatus resolve_switch_drive_c(FileSystemState *state, const char *path, char *relative,
                                                char *output, size_t capacity)
 {
-    FileSystemStatus status = resolve_components(state, state->drive_c, relative, output, capacity);
-    if (status == FILE_SYSTEM_SUCCESS) {
+    const char *roots[] = {state->drive_c, FILE_SYSTEM_SWITCH_SD_DRIVE_C, FILE_SYSTEM_SWITCH_ROMFS_DRIVE_C};
+    FileSystemStatus missing = FILE_SYSTEM_PATH_NOT_FOUND;
+    for (size_t index = 0; index < sizeof(roots) / sizeof(*roots); ++index) {
+        FileSystemStatus status = normalize_relative(path, relative, FILE_SYSTEM_PATH_CAPACITY);
+        if (status != FILE_SYSTEM_SUCCESS)
+            return status;
+        status = resolve_components(state, roots[index], relative, output, capacity);
+        if (status != FILE_SYSTEM_SUCCESS && status != FILE_SYSTEM_PATH_NOT_FOUND &&
+            status != FILE_SYSTEM_NAME_NOT_FOUND)
+            return status;
+        if (status != FILE_SYSTEM_SUCCESS) {
+            if (status == FILE_SYSTEM_NAME_NOT_FOUND)
+                missing = status;
+            continue;
+        }
         struct stat info;
         if (file_system_cached_stat(state, output, &info) == 0)
             return FILE_SYSTEM_SUCCESS;
-        status = file_system_status_from_errno(errno);
+        if (errno != ENOENT)
+            return file_system_status_from_errno(errno);
+        missing = FILE_SYSTEM_NAME_NOT_FOUND;
     }
-    if (status != FILE_SYSTEM_PATH_NOT_FOUND && status != FILE_SYSTEM_NAME_NOT_FOUND)
-        return status;
-    status = normalize_relative(path, relative, FILE_SYSTEM_PATH_CAPACITY);
-    return status == FILE_SYSTEM_SUCCESS ?
-        resolve_components(state, FILE_SYSTEM_SWITCH_ROMFS_DRIVE_C, relative, output, capacity) : status;
+    return missing;
 }
 #endif
 
@@ -222,6 +289,8 @@ FileSystemStatus file_system_resolve_path(FileSystemState *state, GuestProcess *
         }
     }
 #ifdef __SWITCH__
+    if (drive == 'Z' && modifying && !strcmp(state->drive_z, "sdmc:/"))
+        return FILE_SYSTEM_ACCESS_DENIED;
     if (drive == 'C' && !modifying && !strcmp(state->drive_c, FILE_SYSTEM_SWITCH_DRIVE_C))
         return resolve_switch_drive_c(state, path + 2, relative, out_path, capacity);
 #endif
@@ -272,7 +341,8 @@ FileSystemStatus file_system_reverse_path(FileSystemState *state, const char *pa
     bool on_c = root_suffix(path, state->drive_c, &relative_c);
 #ifdef __SWITCH__
     if (!on_c && !strcmp(state->drive_c, FILE_SYSTEM_SWITCH_DRIVE_C))
-        on_c = root_suffix(path, FILE_SYSTEM_SWITCH_ROMFS_DRIVE_C, &relative_c);
+        on_c = root_suffix(path, FILE_SYSTEM_SWITCH_SD_DRIVE_C, &relative_c) ||
+               root_suffix(path, FILE_SYSTEM_SWITCH_ROMFS_DRIVE_C, &relative_c);
 #endif
     bool on_z = root_suffix(path, state->drive_z, &relative_z);
     if (!on_c && !on_z)

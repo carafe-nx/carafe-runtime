@@ -214,7 +214,10 @@ static RuntimeStatus make_backing(FileSystemState *state, FileSystemOpenFile *fi
     backing->next = state->sections;
     state->sections = backing;
     file_system_invalidate_reads(state, file);
-    file_system_invalidate_stats(state);
+    if (size > file_size)
+        file_system_note_mutation(state, file->path);
+    else
+        file_system_invalidate_stats(state);
     *out_backing = backing;
     return RUNTIME_STATUS_OK;
 }

@@ -1,0 +1,52 @@
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -62,6 +62,6 @@
+  * sampling. sharpness is 0 to 1 of RCAS's range. Only the Switch runtime sets
+  * them (wine_nx_upscaling_configure). */
+-static int nx_upscaling_mode;
+-static float nx_upscaling_sharpness = 0.4f;
++static _Atomic int nx_upscaling_mode;
++static _Atomic float nx_upscaling_sharpness = 0.4f;
+ 
+ #if defined(__SWITCH__) && defined(WINE_NX_MESA_SWITCH)
+@@ -79,5 +79,5 @@
+-static uint64_t nx_frame_interval;
+-static VkPresentModeKHR nx_present_mode = VK_PRESENT_MODE_FIFO_KHR;
++static _Atomic uint64_t nx_frame_interval;
++static _Atomic VkPresentModeKHR nx_present_mode = VK_PRESENT_MODE_FIFO_KHR;
+ 
+ void wine_nx_graphics_configure( int frame_limit, int vsync )
+ {
+@@ -96,10 +96,11 @@
+     struct timespec now, delay;
+     uint64_t time, remaining;
++    uint64_t interval = nx_frame_interval;
+ 
+-    if (!nx_frame_interval || clock_gettime( CLOCK_MONOTONIC, &now )) return;
++    if (!interval || clock_gettime( CLOCK_MONOTONIC, &now )) return;
+     time = (uint64_t)now.tv_sec * 1000000000ull + now.tv_nsec;
+-    if (*previous && time < *previous + nx_frame_interval)
++    if (*previous && time < *previous + interval)
+     {
+-        remaining = *previous + nx_frame_interval - time;
++        remaining = *previous + interval - time;
+         delay.tv_sec = remaining / 1000000000ull;
+         delay.tv_nsec = remaining % 1000000000ull;
+@@ -3128,3 +3129,4 @@
+     create_info_host.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+-    if (nx_present_mode != VK_PRESENT_MODE_FIFO_KHR)
++    VkPresentModeKHR configured_present_mode = nx_present_mode;
++    if (configured_present_mode != VK_PRESENT_MODE_FIFO_KHR)
+     {
+@@ -3139,3 +3141,3 @@
+                 for (uint32_t i = 0; i < count; ++i)
+-                    if (modes[i] == nx_present_mode) create_info_host.presentMode = nx_present_mode;
++                    if (modes[i] == configured_present_mode) create_info_host.presentMode = configured_present_mode;
+             free( modes );
+@@ -3540,3 +3542,4 @@
+-    constants.sharpness = nx_upscaling_sharpness > 0 ? exp2f( -2.0f * (1.0f - nx_upscaling_sharpness) ) : 0;
++    float configured_sharpness = nx_upscaling_sharpness;
++    constants.sharpness = configured_sharpness > 0 ? exp2f( -2.0f * (1.0f - configured_sharpness) ) : 0;
+     device->p_vkCmdPushConstants( hack->cmd, swapchain->pipeline_layout,
+                                   VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants );
