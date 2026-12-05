@@ -12,6 +12,8 @@ extern "C" {
 #endif
 
 #define CARAFE_CONFIG_FILENAME "carafe.json"
+#define CARAFE_CONFIG_PACKAGED_PATH "romfs:/carafe/carafe.json"
+#define CARAFE_CONFIG_SAVE_OVERRIDE_PATH "save:/carafe.json"
 
 enum {
     CARAFE_CONFIG_DOCUMENT_LIMIT = 64 * 1024,
@@ -21,6 +23,7 @@ enum {
     CARAFE_CONFIG_ENVIRONMENT_VALUE_CAPACITY = 512,
     CARAFE_CONFIG_MAX_ARGUMENTS = 32,
     CARAFE_CONFIG_MAX_ENVIRONMENT_OVERRIDES = 32,
+    CARAFE_CONFIG_MAX_OPTIONS = 128,
     CARAFE_CONFIG_MAX_CONTROLLER_BINDINGS = 24,
     CARAFE_CONFIG_MAX_CHORD_CODES = 4,
     CARAFE_CONFIG_MIN_WIDTH = 320,
@@ -39,6 +42,35 @@ typedef enum CarafeConfigRenderer {
     CARAFE_CONFIG_RENDERER_DXVK,
     CARAFE_CONFIG_RENDERER_DXVK_VKD3D
 } CarafeConfigRenderer;
+
+typedef enum CarafeConfigUpscaling {
+    CARAFE_CONFIG_UPSCALING_OFF,
+    CARAFE_CONFIG_UPSCALING_FSR,
+    CARAFE_CONFIG_UPSCALING_INTEGER,
+    CARAFE_CONFIG_UPSCALING_COUNT
+} CarafeConfigUpscaling;
+
+typedef enum CarafeConfigHud {
+    CARAFE_CONFIG_HUD_OFF,
+    CARAFE_CONFIG_HUD_FPS,
+    CARAFE_CONFIG_HUD_COMPACT,
+    CARAFE_CONFIG_HUD_FULL,
+    CARAFE_CONFIG_HUD_COUNT
+} CarafeConfigHud;
+
+typedef enum CarafeConfigFlow {
+    CARAFE_CONFIG_FLOW_EIGHTH,
+    CARAFE_CONFIG_FLOW_QUARTER,
+    CARAFE_CONFIG_FLOW_HALF,
+    CARAFE_CONFIG_FLOW_COUNT
+} CarafeConfigFlow;
+
+typedef enum CarafeConfigWindowOutput {
+    CARAFE_CONFIG_WINDOW_AUTO,
+    CARAFE_CONFIG_WINDOW_FRAMEBUFFER,
+    CARAFE_CONFIG_WINDOW_COMPOSITOR,
+    CARAFE_CONFIG_WINDOW_COUNT
+} CarafeConfigWindowOutput;
 
 typedef enum CarafeConfigInputMode {
     CARAFE_CONFIG_INPUT_CONTROLLER,
@@ -60,6 +92,12 @@ typedef struct CarafeConfigGraphics {
     uint32_t frame_rate_limit;
     bool vsync;
     CarafeConfigRenderer renderer;
+    CarafeConfigUpscaling upscaling;
+    uint32_t sharpness_percent;
+    CarafeConfigHud hud;
+    bool lsfg;
+    bool lsfg_performance;
+    CarafeConfigFlow lsfg_flow;
 } CarafeConfigGraphics;
 
 typedef struct CarafeConfigControllerBinding {
@@ -73,8 +111,13 @@ typedef struct CarafeConfigInput {
     CarafeConfigInputMode mode;
     uint32_t left_deadzone_percent;
     uint32_t right_deadzone_percent;
+    bool keyboard_auto;
     uint32_t controller_binding_count;
     CarafeConfigControllerBinding controller_mapping[CARAFE_CONFIG_MAX_CONTROLLER_BINDINGS];
+    uint32_t keyboard_binding_count;
+    CarafeConfigControllerBinding keyboard_mapping[CARAFE_CONFIG_MAX_CONTROLLER_BINDINGS];
+    uint32_t pad_binding_count;
+    CarafeConfigControllerBinding pad_mapping[CARAFE_CONFIG_MAX_CONTROLLER_BINDINGS];
 } CarafeConfigInput;
 
 typedef struct CarafeConfigAudio {
@@ -92,11 +135,29 @@ typedef struct CarafeConfigEnvironmentOverride {
     char value[CARAFE_CONFIG_ENVIRONMENT_VALUE_CAPACITY];
 } CarafeConfigEnvironmentOverride;
 
+typedef struct CarafeConfigOption {
+    char name[CARAFE_CONFIG_NAME_CAPACITY];
+    char value[CARAFE_CONFIG_NAME_CAPACITY];
+} CarafeConfigOption;
+
+/* Static catalog entry; NULL values represent the default supplied by the backend. */
+typedef struct CarafeConfigOptionSpec {
+    const char *name;
+    const char *runtime_key;
+    const char *const *values;
+    size_t value_count;
+    size_t default_index;
+} CarafeConfigOptionSpec;
+
 /* Owns all values inline. Strings are NUL-terminated UTF-8. Empty paths and profile
  * select caller policy. Arguments exclude argv[0]. A zero frame rate is unlimited,
  * zero audio latency is automatic, and zero log budget disables log retention.
  */
 typedef struct CarafeConfig {
+    char title[CARAFE_CONFIG_PATH_CAPACITY];
+    char language[CARAFE_CONFIG_NAME_CAPACITY];
+    char source_folder[CARAFE_CONFIG_PATH_CAPACITY];
+    char source_executable[CARAFE_CONFIG_PATH_CAPACITY];
     char executable_path[CARAFE_CONFIG_PATH_CAPACITY];
     char working_directory[CARAFE_CONFIG_PATH_CAPACITY];
     char save_path[CARAFE_CONFIG_PATH_CAPACITY];
@@ -105,37 +166,84 @@ typedef struct CarafeConfig {
     char arguments[CARAFE_CONFIG_MAX_ARGUMENTS][CARAFE_CONFIG_ARGUMENT_CAPACITY];
     uint32_t environment_count;
     CarafeConfigEnvironmentOverride environment[CARAFE_CONFIG_MAX_ENVIRONMENT_OVERRIDES];
+    uint32_t option_count;
+    CarafeConfigOption options[CARAFE_CONFIG_MAX_OPTIONS];
     CarafeConfigGraphics graphics;
     CarafeConfigInput input;
+    CarafeConfigWindowOutput window_output;
+    bool verbose;
+    bool profile;
     CarafeConfigAudio audio;
     CarafeConfigLogging logging;
 } CarafeConfig;
 
 /* Fills caller-owned storage with defaults: 1280x720, VSync on, automatic
- * renderer, controller mode with 15% stick deadzones, full volume, automatic
+ * renderer, FSR at 40%, controller mode with 5% stick deadzones, full volume, automatic
  * audio latency, info logging and the maximum log budget. NULL is invalid.
  */
 RuntimeStatus config_defaults(CarafeConfig *out_config);
 
-/* Reads exactly length bytes from a borrowed UTF-8 JSON object. Keys match struct
- * fields except counts, which are derived. Arguments are a string array. Environment
+/* Reads exactly length bytes from a borrowed UTF-8 JSON object. Arguments are a string array. Environment
  * is an object of exact, nonempty names without '=' mapped to strings. Controller
  * mapping is an object of nonempty source names mapped to uint16 code arrays
  * (empty unbinds).
- * Renderer values are auto, wined3d, dxvk and dxvk_vkd3d. Input modes are controller
- * and keyboard_mouse. Log levels are off, error, warn, info, debug and trace.
- * Omitted fields keep defaults. Integer settings clamp to the published bounds.
- * Invalid syntax, unknown or duplicate keys, and wrong types return INVALID_ARGUMENT.
+ * Input modes are controller and keyboardMouse (also keyboard_mouse).
+ * Omitted fields keep defaults. Legacy integer settings clamp to the published bounds.
+ * The desktop build-record settings, metadata and source objects are accepted.
+ * Switch save_path, when supplied, must be on save:/.
+ * Unknown fields are ignored. Invalid syntax, duplicate known keys and wrong
+ * types return INVALID_ARGUMENT.
  * Capacity overflow returns LIMIT_REACHED. Any failure leaves defaults in out_config.
  * The input and output must not overlap.
  */
 RuntimeStatus config_parse(const char *json, size_t length, CarafeConfig *out_config);
 
-/* Opens path (NULL selects carafe.json in the current directory). A missing file
- * succeeds with defaults. Permission and other I/O failures remain errors. The
- * result and parse errors otherwise follow config_parse. Path must not alias output.
+/* Opens path or the platform default. On host, NULL selects carafe.json in the current
+ * directory. On Switch, NULL selects the packaged JSON or RomFS companion files before
+ * falling back to the current directory. The title's save override is applied over these
+ * defaults or the explicit packaged JSON path. A missing file does not fail the load.
+ * An invalid override leaves the parsed base intact and returns its error.
+ * Path must not alias output.
  */
 RuntimeStatus config_load(const char *path, CarafeConfig *out_config);
+
+/* Reads carafe/argv, carafe/title and the packaged executable's companion files.
+ * NULL root selects romfs:. An unmarked package returns NOT_FOUND with defaults.
+ */
+RuntimeStatus config_load_packaged(const char *romfs_root, CarafeConfig *out_config);
+
+/* Applies a JSON override transactionally. Omitted fields keep their values, and supplied
+ * maps and arrays replace the corresponding maps and arrays.
+ */
+RuntimeStatus config_apply_override(CarafeConfig *config, const char *json, size_t length);
+
+/* Writes the runtime settings as JSON. NULL buffer queries the length, excluding NUL. */
+RuntimeStatus config_serialize(const CarafeConfig *config, char *buffer, size_t capacity, size_t *out_length);
+
+/* Atomically replaces a settings file. On Switch path must live on save:/.
+ * NULL selects the current directory on host or the title's save device on Switch.
+ * Serialize calls targeting the same path. Success on Switch includes a device commit.
+ */
+RuntimeStatus config_save(const char *path, const CarafeConfig *config);
+
+/* Returns whether the path names a canonical location within the title's save device. */
+bool config_is_switch_save_path(const char *path);
+
+/* Returns the configured option or NULL, borrowing storage from config. */
+const char *config_option(const CarafeConfig *config, const char *name);
+
+/* Borrows the reference FEX and DXVK catalog for the lifetime of the program. */
+const CarafeConfigOptionSpec *config_option_catalog(size_t *out_count);
+
+/* Sets a catalog value or clears the override when value is NULL. */
+RuntimeStatus config_set_option(CarafeConfig *config, const char *name, const char *value);
+
+/* Returns the DXVK HUD expression for a valid HUD mode, or NULL. */
+const char *config_hud_expression(CarafeConfigHud mode);
+
+/* These are the frame rates published by the Carafe settings menu, in display order. */
+extern const uint32_t carafe_config_frame_limits[];
+extern const size_t carafe_config_frame_limit_count;
 
 /* Static descriptor for hosts that register modules explicitly. */
 extern const RuntimeModule carafe_config_module;

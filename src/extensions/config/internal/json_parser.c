@@ -4,6 +4,7 @@
 
 enum {
     JSON_CONTROL_LIMIT = 0x20,
+    JSON_MAX_NESTING = 32,
     JSON_HEX_ESCAPE_DIGITS = 4,
     HEXADECIMAL_RADIX = 16,
     DECIMAL_RADIX = 10,
@@ -108,10 +109,10 @@ static bool read_hexadecimal_escape(JsonParser *parser, uint32_t *output)
     return true;
 }
 
-static bool read_unicode_escape(JsonParser *parser, uint32_t *output)
+static bool read_unicode_escape(JsonParser *parser, uint32_t *output, bool allow_null)
 {
     uint32_t code_point;
-    if (!read_hexadecimal_escape(parser, &code_point) || code_point == 0) {
+    if (!read_hexadecimal_escape(parser, &code_point) || (!allow_null && code_point == 0)) {
         return false;
     }
     if (code_point >= UNICODE_LOW_SURROGATE && code_point <= UNICODE_SURROGATE_END) {
@@ -132,7 +133,7 @@ static bool read_unicode_escape(JsonParser *parser, uint32_t *output)
     return true;
 }
 
-static bool read_escape(JsonParser *parser, uint32_t *output)
+static bool read_escape(JsonParser *parser, uint32_t *output, bool allow_null)
 {
     if (parser->cursor == parser->end) {
         return false;
@@ -147,7 +148,7 @@ static bool read_escape(JsonParser *parser, uint32_t *output)
         case 'n': *output = '\n'; return true;
         case 'r': *output = '\r'; return true;
         case 't': *output = '\t'; return true;
-        case 'u': return read_unicode_escape(parser, output);
+        case 'u': return read_unicode_escape(parser, output, allow_null);
         default: return false;
     }
 }
@@ -219,18 +220,19 @@ RuntimeStatus json_read_string(JsonParser *parser, char *output, size_t capacity
     while (parser->cursor != parser->end) {
         unsigned char character = *parser->cursor++;
         if (character == '"') {
-            output[length] = '\0';
+            if (output)
+                output[length] = '\0';
             return RUNTIME_STATUS_OK;
         }
         if (character < JSON_CONTROL_LIMIT) {
             return RUNTIME_STATUS_INVALID_ARGUMENT;
         }
         uint32_t code_point = character;
-        if ((character == '\\' && !read_escape(parser, &code_point)) ||
+        if ((character == '\\' && !read_escape(parser, &code_point, output == NULL)) ||
             (character > UTF8_ASCII_MAX && !read_utf8(parser, character, &code_point))) {
             return RUNTIME_STATUS_INVALID_ARGUMENT;
         }
-        if (!append_utf8(code_point, output, capacity, &length)) {
+        if (output && !append_utf8(code_point, output, capacity, &length)) {
             return RUNTIME_STATUS_LIMIT_REACHED;
         }
     }
@@ -298,4 +300,83 @@ RuntimeStatus json_read_uint16(JsonParser *parser, uint16_t *output)
     }
     *output = (uint16_t)magnitude;
     return RUNTIME_STATUS_OK;
+}
+
+static bool skip_digits(JsonParser *parser)
+{
+    const unsigned char *start = parser->cursor;
+    while (parser->cursor != parser->end && is_decimal_digit(*parser->cursor))
+        ++parser->cursor;
+    return start != parser->cursor;
+}
+
+static bool skip_number(JsonParser *parser)
+{
+    if (*parser->cursor == '-')
+        ++parser->cursor;
+    if (parser->cursor != parser->end && *parser->cursor == '0')
+        ++parser->cursor;
+    else if (!skip_digits(parser))
+        return false;
+    if (parser->cursor != parser->end && *parser->cursor == '.') {
+        ++parser->cursor;
+        if (!skip_digits(parser))
+            return false;
+    }
+    if (parser->cursor == parser->end || (*parser->cursor != 'e' && *parser->cursor != 'E'))
+        return true;
+    ++parser->cursor;
+    if (parser->cursor != parser->end && (*parser->cursor == '+' || *parser->cursor == '-'))
+        ++parser->cursor;
+    return skip_digits(parser);
+}
+
+static RuntimeStatus skip_value(JsonParser *parser, unsigned depth);
+
+static RuntimeStatus skip_container(JsonParser *parser, unsigned char closing, unsigned depth)
+{
+    if (depth == JSON_MAX_NESTING)
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    for (uint32_t count = 0;; ++count) {
+        bool has_entry;
+        RuntimeStatus status = json_next_entry(parser, closing, count, &has_entry);
+        if (status != RUNTIME_STATUS_OK || !has_entry)
+            return status;
+        if (closing == '}' &&
+            (json_read_string(parser, NULL, 0) != RUNTIME_STATUS_OK || !json_take(parser, ':')))
+            return RUNTIME_STATUS_INVALID_ARGUMENT;
+        status = skip_value(parser, depth + 1);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+    }
+}
+
+static RuntimeStatus skip_value(JsonParser *parser, unsigned depth)
+{
+    skip_whitespace(parser);
+    if (parser->cursor == parser->end)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    switch (*parser->cursor) {
+    case '{':
+        ++parser->cursor;
+        return skip_container(parser, '}', depth);
+    case '[':
+        ++parser->cursor;
+        return skip_container(parser, ']', depth);
+    case '"':
+        return json_read_string(parser, NULL, 0);
+    case 't':
+        return consume_literal(parser, "true", 4) ? RUNTIME_STATUS_OK : RUNTIME_STATUS_INVALID_ARGUMENT;
+    case 'f':
+        return consume_literal(parser, "false", 5) ? RUNTIME_STATUS_OK : RUNTIME_STATUS_INVALID_ARGUMENT;
+    case 'n':
+        return consume_literal(parser, "null", 4) ? RUNTIME_STATUS_OK : RUNTIME_STATUS_INVALID_ARGUMENT;
+    default:
+        return skip_number(parser) ? RUNTIME_STATUS_OK : RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+}
+
+RuntimeStatus json_skip_value(JsonParser *parser)
+{
+    return skip_value(parser, 0);
 }

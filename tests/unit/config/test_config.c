@@ -7,6 +7,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void assert_defaults(const CarafeConfig *config)
@@ -24,8 +25,16 @@ static void assert_defaults(const CarafeConfig *config)
     assert(config->graphics.renderer == CARAFE_CONFIG_RENDERER_AUTO);
     assert(config->input.profile[0] == '\0');
     assert(config->input.mode == CARAFE_CONFIG_INPUT_CONTROLLER);
-    assert(config->input.left_deadzone_percent == 15);
-    assert(config->input.right_deadzone_percent == 15);
+    assert(config->input.left_deadzone_percent == 5);
+    assert(config->input.right_deadzone_percent == 5);
+    assert(config->input.keyboard_auto);
+    assert(config->input.keyboard_binding_count == CARAFE_CONFIG_MAX_CONTROLLER_BINDINGS);
+    assert(config->input.pad_binding_count == CARAFE_CONFIG_MAX_CONTROLLER_BINDINGS);
+    assert(config->input.keyboard_mapping[0].codes[0] == 0x100);
+    assert(config->input.pad_mapping[0].codes[0] == 2);
+    assert(config->graphics.upscaling == CARAFE_CONFIG_UPSCALING_FSR);
+    assert(config->graphics.sharpness_percent == 40);
+    assert(config->graphics.hud == CARAFE_CONFIG_HUD_OFF);
     assert(config->input.controller_binding_count == 0);
     assert(config->audio.volume_percent == 100);
     assert(config->audio.latency_ms == 0);
@@ -151,7 +160,7 @@ static void test_malformed_documents(void)
         "{\"graphics\":{\"width\":640,\"width\":720}}",
         "{\"audio\":{},\"\\u0061udio\":{}}",
         "{\"audio\":{},}",
-        "{\"logging\":{\"budget_bytes\":8,\"unknown\":0}}",
+        "{\"logging\":{\"budget_bytes\":8,\"unknown\":01}}",
         "{\"environment\":{\"NAME\":\"first\",\"N\\u0041ME\":\"second\"}}",
         "{\"environment\":{\"BAD=NAME\":\"value\"}}",
         "{\"environment\":{\"\":\"value\"}}",
@@ -289,6 +298,134 @@ static void test_module_registration(void)
     assert(runtime_destroy(context) == RUNTIME_STATUS_OK);
 }
 
+static void test_carafe_record(void)
+{
+    static const char document[] =
+        "{\"formatVersion\":1,\"metadata\":{\"title\":\"A game\",\"icon\":{\"type\":\"default\"}},"
+        "\"source\":{\"folder\":\"D:\\\\Games\\\\Test\",\"executable\":\"bin\\\\test.exe\",\"arch\":\"x64\","
+        "\"arguments\":[\"quoted \\\"test\\\"\",\"\"]},"
+        "\"settings\":{\"graphics\":{\"frameLimit\":45,\"vsync\":false,\"upscaling\":\"integer\","
+        "\"sharpness\":60,\"hud\":\"compact\",\"lsfg\":true,\"lsfgPerformance\":false,\"lsfgFlow\":\"half\"},"
+        "\"input\":{\"mode\":\"keyboardMouse\",\"leftDeadzone\":8,\"rightDeadzone\":10,\"keyboardAuto\":false,"
+        "\"keys\":[{\"button\":\"A\",\"codes\":[256,32]}],\"pad\":[{\"button\":\"A\",\"codes\":[4]}]},"
+        "\"system\":{\"windows\":\"framebuffer\"},\"debug\":{\"verbose\":true,\"profile\":true},"
+        "\"options\":{\"fex-maxinst\":\"5000\",\"dxgi-maxDeviceMemory\":\"768\",\"fex-tso\":\"invalid\","
+        "\"retired-option\":\"1\"},\"registry\":{\"future\":[null,true,-4.2e+5,{\"text\":\"\\u0000\"}]}}}";
+    CarafeConfig config;
+    assert(config_parse(document, sizeof(document) - 1, &config) == RUNTIME_STATUS_OK);
+    assert(strcmp(config.title, "A game") == 0);
+    assert(strcmp(config.source_folder, "D:\\Games\\Test") == 0);
+    assert(strcmp(config.source_executable, "bin\\test.exe") == 0);
+    assert(!config.executable_path[0]);
+    assert(config.argument_count == 2);
+    assert(strcmp(config.arguments[0], "quoted \"test\"") == 0);
+    assert(config.graphics.frame_rate_limit == 45 && !config.graphics.vsync && config.graphics.lsfg);
+    assert(config.graphics.upscaling == CARAFE_CONFIG_UPSCALING_INTEGER && config.graphics.sharpness_percent == 60);
+    assert(config.graphics.hud == CARAFE_CONFIG_HUD_COMPACT && !config.graphics.lsfg_performance);
+    assert(strcmp(config_hud_expression(config.graphics.hud), "api,fps,frametimes") == 0);
+    assert(config.graphics.lsfg_flow == CARAFE_CONFIG_FLOW_HALF);
+    assert(config.input.mode == CARAFE_CONFIG_INPUT_KEYBOARD_MOUSE && !config.input.keyboard_auto);
+    assert(config.input.left_deadzone_percent == 8 && config.input.right_deadzone_percent == 10);
+    assert(config.input.keyboard_binding_count == 1 && config.input.keyboard_mapping[0].codes[0] == 256);
+    assert(config.input.pad_binding_count == 1 && config.input.pad_mapping[0].codes[0] == 4);
+    assert(config.window_output == CARAFE_CONFIG_WINDOW_FRAMEBUFFER && config.verbose && config.profile);
+    assert(strcmp(config_option(&config, "fex-maxinst"), "5000") == 0);
+    assert(strcmp(config_option(&config, "dxgi-maxDeviceMemory"), "768") == 0);
+    assert(config_option(&config, "fex-tso") == NULL);
+    assert(config.option_count == 2);
+    assert(config_set_option(&config, "fex-tso", "2") == RUNTIME_STATUS_INVALID_ARGUMENT);
+    assert(config_set_option(&config, "fex-tso", "1") == RUNTIME_STATUS_OK);
+    assert(strcmp(config_option(&config, "fex-tso"), "1") == 0);
+    assert(config_set_option(&config, "fex-maxinst", NULL) == RUNTIME_STATUS_OK);
+    assert(config_option(&config, "fex-maxinst") == NULL && config.option_count == 2);
+}
+
+static void test_runtime_overrides_and_round_trip(void)
+{
+    static const char base[] = "{\"title\":\"Mystery\",\"exe\":\"C:\\\\Games\\\\test.exe\","
+        "\"args\":[\"two words\",\"line\\nquote\\\"\"],\"frameLimit\":60,\"fsr\":false,"
+        "\"options\":{\"d3d9-forceAspectRatio\":\"\\\"16:9\\\"\"},\"save_path\":\"save:/game\"}";
+    static const char override[] = "{\"lang\":\"pt-BR\",\"frameLimit\":40,\"vsync\":false,"
+        "\"hud\":\"full\",\"input\":{\"mode\":\"keyboardMouse\"},\"unknown\":0.125}";
+    static const char invalid_override[] = "{\"title\":\"Changed\",\"vsync\":true,\"hud\":\"invalid\"}";
+    CarafeConfig config;
+    assert(config_parse(base, sizeof(base) - 1, &config) == RUNTIME_STATUS_OK);
+    assert(config_apply_override(&config, override, sizeof(override) - 1) == RUNTIME_STATUS_OK);
+    assert(config_apply_override(&config, invalid_override, sizeof(invalid_override) - 1) ==
+           RUNTIME_STATUS_INVALID_ARGUMENT);
+    assert(strcmp(config.title, "Mystery") == 0 && !config.graphics.vsync);
+    assert(config.graphics.frame_rate_limit == 40 && config.graphics.upscaling == CARAFE_CONFIG_UPSCALING_OFF);
+    assert(config.input.mode == CARAFE_CONFIG_INPUT_KEYBOARD_MOUSE);
+    assert(config_save("", &config) == RUNTIME_STATUS_INVALID_ARGUMENT);
+
+    size_t written;
+    assert(config_serialize(&config, NULL, 0, &written) == RUNTIME_STATUS_OK);
+    char *json = malloc(written + 1);
+    assert(json != NULL);
+    assert(config_serialize(&config, json, written, &written) == RUNTIME_STATUS_LIMIT_REACHED);
+    assert(config_serialize(&config, json, written + 1, &written) == RUNTIME_STATUS_OK);
+    assert(strlen(json) == written);
+    CarafeConfig restored;
+    assert(config_parse(json, written, &restored) == RUNTIME_STATUS_OK);
+    assert(strcmp(config.arguments[1], restored.arguments[1]) == 0);
+    assert(strcmp(config_option(&restored, "d3d9-forceAspectRatio"), "\"16:9\"") == 0);
+    assert(strcmp(restored.language, "pt-BR") == 0);
+    assert(restored.graphics.hud == CARAFE_CONFIG_HUD_FULL);
+    assert(config_save(NULL, &config) == RUNTIME_STATUS_OK);
+    assert(config_load(NULL, &restored) == RUNTIME_STATUS_OK);
+    assert(strcmp(restored.executable_path, config.executable_path) == 0 && !restored.graphics.vsync);
+    config.graphics.frame_rate_limit = 0;
+    assert(config_save(NULL, &config) == RUNTIME_STATUS_OK);
+    assert(config_load(NULL, &restored) == RUNTIME_STATUS_OK && restored.graphics.frame_rate_limit == 0);
+    assert(remove(CARAFE_CONFIG_FILENAME) == 0);
+    free(json);
+}
+
+static void test_packaged_carafe_files(void)
+{
+    CarafeConfig config;
+    assert(config_load_packaged(CARAFE_TEST_PACKAGE, &config) == RUNTIME_STATUS_OK);
+    assert(strcmp(config.title, "Example Game") == 0);
+    assert(strcmp(config.executable_path, "sdmc:/switch/wine/drive_c/Games/Example Game/bin/Demo.EXE") == 0);
+    assert(config.argument_count == 5 && config.arguments[1][0] == '\0');
+    assert(strcmp(config.arguments[2], "with spaces") == 0);
+    assert(strcmp(config.arguments[3], "quoted\"text") == 0);
+    assert(strcmp(config.arguments[4], "C:\\Game path\\") == 0);
+    assert(config.graphics.frame_rate_limit == 45 && !config.graphics.vsync);
+    assert(config.graphics.upscaling == CARAFE_CONFIG_UPSCALING_INTEGER && config.graphics.sharpness_percent == 80);
+    assert(config.graphics.hud == CARAFE_CONFIG_HUD_COMPACT && config.graphics.lsfg);
+    assert(!config.graphics.lsfg_performance && config.graphics.lsfg_flow == CARAFE_CONFIG_FLOW_HALF);
+    assert(config.window_output == CARAFE_CONFIG_WINDOW_COMPOSITOR && config.verbose);
+    assert(config.input.mode == CARAFE_CONFIG_INPUT_KEYBOARD_MOUSE && !config.input.keyboard_auto);
+    assert(config.input.left_deadzone_percent == 8 && config.input.right_deadzone_percent == 10);
+    assert(config.input.keyboard_mapping[0].code_count == 2 && config.input.keyboard_mapping[0].codes[1] == 0x100);
+    assert(config.input.keyboard_mapping[1].code_count == 0 && config.input.pad_mapping[0].codes[0] == 4);
+    assert(strcmp(config_option(&config, "fex-maxinst"), "5000") == 0);
+    assert(strcmp(config_option(&config, "d3d9-forceAspectRatio"), "\"16:9\"") == 0);
+    assert(config_load_packaged("package-that-is-not-installed", &config) == RUNTIME_STATUS_NOT_FOUND);
+    assert_defaults(&config);
+}
+
+static void test_carafe_validation(void)
+{
+    const char *invalid[] = {
+        "{\"frameLimit\":50}", "{\"frameLimit\":-30}", "{\"fsr\":1}", "{\"graphics\":{\"sharpness\":99}}",
+        "{\"lang\":\"unknown\"}", "{\"input\":{\"leftDeadzone\":26}}",
+        "{\"input\":{\"keys\":[{\"button\":\"A\",\"codes\":[1,1]}]}}",
+        "{\"input\":{\"pad\":[{\"button\":\"A\",\"codes\":[25]}]}}",
+        "{\"input\":{\"pad\":[{\"button\":\"UNKNOWN\",\"codes\":[]}]}}",
+        "{\"options\":{\"fex-tso\":\"0\",\"fex-tso\":\"1\"}}"
+    };
+    CarafeConfig config;
+    for (size_t index = 0; index < sizeof(invalid) / sizeof(invalid[0]); ++index) {
+        assert(config_parse(invalid[index], strlen(invalid[index]), &config) == RUNTIME_STATUS_INVALID_ARGUMENT);
+        assert_defaults(&config);
+    }
+    assert(config_is_switch_save_path("save:/") && config_is_switch_save_path("save:/Games/demo.sav"));
+    assert(!config_is_switch_save_path("sdmc:/Games/demo.sav") && !config_is_switch_save_path("save:/../demo.sav"));
+    assert(!config_is_switch_save_path("save:/sdmc:/demo.sav") && !config_is_switch_save_path("save:/a\\b"));
+}
+
 int main(void)
 {
     test_defaults();
@@ -300,5 +437,9 @@ int main(void)
     test_argument_count_limit();
     test_invalid_arguments();
     test_module_registration();
+    test_carafe_record();
+    test_runtime_overrides_and_round_trip();
+    test_packaged_carafe_files();
+    test_carafe_validation();
     return 0;
 }

@@ -1,0 +1,1 @@
+--windowed "" "with spaces" "quoted\"text" "C:\Game path\\"

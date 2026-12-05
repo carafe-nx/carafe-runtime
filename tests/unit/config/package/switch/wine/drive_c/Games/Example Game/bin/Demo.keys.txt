@@ -1,0 +1,7 @@
+input-mode = 2
+left-deadzone = 8
+right-deadzone = 10
+keyboard-auto = 0
+key.A = 0x11+0x100
+key.B = none
+pad.A = 0x4

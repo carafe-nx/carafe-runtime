@@ -1,0 +1,12 @@
+frame-limit = 45
+vsync = 0
+upscaling = integer
+upscaling-sharpness = 80%
+dxvk-hud = api,fps,frametimes
+lsfg = 1
+lsfg-performance = 0
+lsfg-flow = 0.5
+windows = compositor
+FEX_MAXINST = 5000
+d3d9.forceAspectRatio = "16:9"
+verbose = 1

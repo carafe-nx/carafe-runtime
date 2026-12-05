@@ -1,4 +1,4 @@
-#include "config.h"
+#include "config_values.h"
 #include "json_parser.h"
 
 #include <errno.h>
@@ -65,8 +65,15 @@ static RuntimeStatus read_field_value(JsonParser *parser, const ConfigField *fie
 
 static RuntimeStatus read_object_member(JsonParser *parser, ConfigField *fields)
 {
+    JsonParser start = *parser;
     char name[CARAFE_CONFIG_NAME_CAPACITY];
     RuntimeStatus status = read_member_name(parser, name);
+    if (status == RUNTIME_STATUS_LIMIT_REACHED) {
+        *parser = start;
+        if (json_read_string(parser, NULL, 0) != RUNTIME_STATUS_OK || !json_take(parser, ':'))
+            return RUNTIME_STATUS_INVALID_ARGUMENT;
+        return json_skip_value(parser);
+    }
     if (status != RUNTIME_STATUS_OK) {
         return status;
     }
@@ -80,7 +87,7 @@ static RuntimeStatus read_object_member(JsonParser *parser, ConfigField *fields)
         field->seen = true;
         return read_field_value(parser, field);
     }
-    return RUNTIME_STATUS_INVALID_ARGUMENT;
+    return json_skip_value(parser);
 }
 
 static RuntimeStatus read_object(JsonParser *parser, ConfigField *fields)
@@ -134,6 +141,93 @@ static RuntimeStatus read_renderer(JsonParser *parser, void *destination)
     return status;
 }
 
+static RuntimeStatus read_frame_limit(JsonParser *parser, void *destination)
+{
+    uint16_t rate;
+    RuntimeStatus status = json_read_uint16(parser, &rate);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    for (size_t index = 0; index < carafe_config_frame_limit_count; ++index) {
+        if (rate == carafe_config_frame_limits[index]) {
+            *(uint32_t *)destination = rate;
+            return RUNTIME_STATUS_OK;
+        }
+    }
+    return RUNTIME_STATUS_INVALID_ARGUMENT;
+}
+
+static RuntimeStatus read_upscaling(JsonParser *parser, void *destination)
+{
+    static const ConfigChoice choices[] = {
+        {"off", CARAFE_CONFIG_UPSCALING_OFF}, {"fsr", CARAFE_CONFIG_UPSCALING_FSR},
+        {"integer", CARAFE_CONFIG_UPSCALING_INTEGER}, {0}
+    };
+    uint32_t value;
+    RuntimeStatus status = read_choice(parser, choices, &value);
+    if (status == RUNTIME_STATUS_OK)
+        *(CarafeConfigUpscaling *)destination = (CarafeConfigUpscaling)value;
+    return status;
+}
+
+static RuntimeStatus read_fsr(JsonParser *parser, void *destination)
+{
+    bool enabled;
+    RuntimeStatus status = json_read_boolean(parser, &enabled);
+    if (status == RUNTIME_STATUS_OK)
+        *(CarafeConfigUpscaling *)destination = enabled ? CARAFE_CONFIG_UPSCALING_FSR : CARAFE_CONFIG_UPSCALING_OFF;
+    return status;
+}
+
+static RuntimeStatus read_sharpness(JsonParser *parser, void *destination)
+{
+    enum { SHARPNESS_STEP = 20 };
+    uint16_t value;
+    RuntimeStatus status = json_read_uint16(parser, &value);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    if (value > CARAFE_CONFIG_MAX_PERCENT || value % SHARPNESS_STEP)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *(uint32_t *)destination = value;
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus read_hud(JsonParser *parser, void *destination)
+{
+    static const ConfigChoice choices[] = {
+        {"off", CARAFE_CONFIG_HUD_OFF}, {"fps", CARAFE_CONFIG_HUD_FPS},
+        {"compact", CARAFE_CONFIG_HUD_COMPACT}, {"full", CARAFE_CONFIG_HUD_FULL}, {0}
+    };
+    uint32_t value;
+    RuntimeStatus status = read_choice(parser, choices, &value);
+    if (status == RUNTIME_STATUS_OK)
+        *(CarafeConfigHud *)destination = (CarafeConfigHud)value;
+    return status;
+}
+
+static RuntimeStatus read_flow(JsonParser *parser, void *destination)
+{
+    static const ConfigChoice choices[] = {
+        {"eighth", CARAFE_CONFIG_FLOW_EIGHTH}, {"quarter", CARAFE_CONFIG_FLOW_QUARTER},
+        {"half", CARAFE_CONFIG_FLOW_HALF}, {0}
+    };
+    uint32_t value;
+    RuntimeStatus status = read_choice(parser, choices, &value);
+    if (status == RUNTIME_STATUS_OK)
+        *(CarafeConfigFlow *)destination = (CarafeConfigFlow)value;
+    return status;
+}
+
+#define CONFIG_GRAPHICS_SETTINGS(graphics) \
+    {"frameLimit", &(graphics)->frame_rate_limit, CONFIG_FIELD_CUSTOM, {.read_custom = read_frame_limit}, false}, \
+    {"vsync", &(graphics)->vsync, CONFIG_FIELD_BOOLEAN, {0}, false}, \
+    {"fsr", &(graphics)->upscaling, CONFIG_FIELD_CUSTOM, {.read_custom = read_fsr}, false}, \
+    {"upscaling", &(graphics)->upscaling, CONFIG_FIELD_CUSTOM, {.read_custom = read_upscaling}, false}, \
+    {"sharpness", &(graphics)->sharpness_percent, CONFIG_FIELD_CUSTOM, {.read_custom = read_sharpness}, false}, \
+    {"hud", &(graphics)->hud, CONFIG_FIELD_CUSTOM, {.read_custom = read_hud}, false}, \
+    {"lsfg", &(graphics)->lsfg, CONFIG_FIELD_BOOLEAN, {0}, false}, \
+    {"lsfgPerformance", &(graphics)->lsfg_performance, CONFIG_FIELD_BOOLEAN, {0}, false}, \
+    {"lsfgFlow", &(graphics)->lsfg_flow, CONFIG_FIELD_CUSTOM, {.read_custom = read_flow}, false}
+
 static RuntimeStatus read_graphics(JsonParser *parser, void *destination)
 {
     CarafeConfigGraphics *graphics = destination;
@@ -144,7 +238,7 @@ static RuntimeStatus read_graphics(JsonParser *parser, void *destination)
           { .integer = { CARAFE_CONFIG_MIN_HEIGHT, CARAFE_CONFIG_MAX_HEIGHT } }, false },
         { "frame_rate_limit", &graphics->frame_rate_limit, CONFIG_FIELD_INTEGER,
           { .integer = { 0, CARAFE_CONFIG_MAX_FRAME_RATE } }, false },
-        { "vsync", &graphics->vsync, CONFIG_FIELD_BOOLEAN, { 0 }, false },
+        CONFIG_GRAPHICS_SETTINGS(graphics),
         { "renderer", &graphics->renderer, CONFIG_FIELD_CUSTOM, { .read_custom = read_renderer }, false },
         { 0 }
     };
@@ -156,6 +250,7 @@ static RuntimeStatus read_input_mode(JsonParser *parser, void *destination)
     static const ConfigChoice choices[] = {
         { "controller", CARAFE_CONFIG_INPUT_CONTROLLER },
         { "keyboard_mouse", CARAFE_CONFIG_INPUT_KEYBOARD_MOUSE },
+        { "keyboardMouse", CARAFE_CONFIG_INPUT_KEYBOARD_MOUSE },
         { 0 }
     };
     uint32_t value;
@@ -191,6 +286,7 @@ static RuntimeStatus read_chord(JsonParser *parser, CarafeConfigControllerBindin
 static RuntimeStatus read_binding(JsonParser *parser, CarafeConfigInput *input)
 {
     CarafeConfigControllerBinding *binding = &input->controller_mapping[input->controller_binding_count];
+    *binding = (CarafeConfigControllerBinding){0};
     RuntimeStatus status = read_member_name(parser, binding->source);
     if (status != RUNTIME_STATUS_OK) {
         return status;
@@ -209,6 +305,7 @@ static RuntimeStatus read_controller_mapping(JsonParser *parser, void *destinati
     if (!json_take(parser, '{')) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }
+    input->controller_binding_count = 0;
     for (;;) {
         bool has_binding;
         RuntimeStatus status = json_next_entry(parser, '}', input->controller_binding_count, &has_binding);
@@ -226,6 +323,94 @@ static RuntimeStatus read_controller_mapping(JsonParser *parser, void *destinati
     }
 }
 
+static RuntimeStatus read_binding_codes(JsonParser *parser, void *destination)
+{
+    return read_chord(parser, destination);
+}
+
+static RuntimeStatus validate_layout_binding(const CarafeConfigControllerBinding *bindings, uint32_t count,
+                                             uint16_t max_code)
+{
+    const CarafeConfigControllerBinding *binding = &bindings[count];
+    size_t button = 0;
+    while (button < CARAFE_CONFIG_MAX_CONTROLLER_BINDINGS &&
+           strcmp(binding->source, config_button_names[button]) != 0)
+        ++button;
+    if (button == CARAFE_CONFIG_MAX_CONTROLLER_BINDINGS)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    for (uint32_t previous = 0; previous < count; ++previous) {
+        if (strcmp(bindings[previous].source, binding->source) == 0)
+            return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    for (uint32_t index = 0; index < binding->code_count; ++index) {
+        uint16_t code = binding->codes[index];
+        if (!code || code > max_code)
+            return RUNTIME_STATUS_INVALID_ARGUMENT;
+        for (uint32_t previous = 0; previous < index; ++previous) {
+            if (binding->codes[previous] == code)
+                return RUNTIME_STATUS_INVALID_ARGUMENT;
+        }
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus read_layout(JsonParser *parser, CarafeConfigControllerBinding *bindings,
+                                 uint32_t *count, uint16_t max_code)
+{
+    if (!json_take(parser, '['))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *count = 0;
+    memset(bindings, 0, sizeof(*bindings) * CARAFE_CONFIG_MAX_CONTROLLER_BINDINGS);
+    for (;;) {
+        bool more;
+        RuntimeStatus status = json_next_entry(parser, ']', *count, &more);
+        if (status != RUNTIME_STATUS_OK || !more)
+            return status;
+        if (*count == CARAFE_CONFIG_MAX_CONTROLLER_BINDINGS)
+            return RUNTIME_STATUS_LIMIT_REACHED;
+        CarafeConfigControllerBinding *binding = &bindings[*count];
+        ConfigField fields[] = {
+            {"button", binding->source, CONFIG_FIELD_STRING, {.string_capacity = sizeof(binding->source)}, false},
+            {"codes", binding, CONFIG_FIELD_CUSTOM, {.read_custom = read_binding_codes}, false}, {0}
+        };
+        status = read_object(parser, fields);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+        if (!fields[0].seen || !fields[1].seen)
+            return RUNTIME_STATUS_INVALID_ARGUMENT;
+        status = validate_layout_binding(bindings, *count, max_code);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+        ++*count;
+    }
+}
+
+static RuntimeStatus read_keyboard_layout(JsonParser *parser, void *destination)
+{
+    enum { LAST_KEYBOARD_MOUSE_CODE = 0x10c };
+    CarafeConfigInput *input = destination;
+    return read_layout(parser, input->keyboard_mapping, &input->keyboard_binding_count, LAST_KEYBOARD_MOUSE_CODE);
+}
+
+static RuntimeStatus read_pad_layout(JsonParser *parser, void *destination)
+{
+    CarafeConfigInput *input = destination;
+    return read_layout(parser, input->pad_mapping, &input->pad_binding_count, CARAFE_CONFIG_MAX_CONTROLLER_BINDINGS);
+}
+
+static RuntimeStatus read_deadzone(JsonParser *parser, void *destination)
+{
+    enum { MAX_SWITCH_STICK_DEADZONE = 25 };
+    uint16_t value;
+    RuntimeStatus status = json_read_uint16(parser, &value);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    if (value > MAX_SWITCH_STICK_DEADZONE)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *(uint32_t *)destination = value;
+    return RUNTIME_STATUS_OK;
+}
+
 static RuntimeStatus read_input(JsonParser *parser, void *destination)
 {
     CarafeConfigInput *input = destination;
@@ -237,6 +422,11 @@ static RuntimeStatus read_input(JsonParser *parser, void *destination)
         { "right_deadzone_percent", &input->right_deadzone_percent, CONFIG_FIELD_INTEGER,
           { .integer = { 0, CARAFE_CONFIG_MAX_PERCENT } }, false },
         { "controller_mapping", input, CONFIG_FIELD_CUSTOM, { .read_custom = read_controller_mapping }, false },
+        { "leftDeadzone", &input->left_deadzone_percent, CONFIG_FIELD_CUSTOM, { .read_custom = read_deadzone }, false },
+        { "rightDeadzone", &input->right_deadzone_percent, CONFIG_FIELD_CUSTOM, { .read_custom = read_deadzone }, false },
+        { "keyboardAuto", &input->keyboard_auto, CONFIG_FIELD_BOOLEAN, {0}, false },
+        { "keys", input, CONFIG_FIELD_CUSTOM, { .read_custom = read_keyboard_layout }, false },
+        { "pad", input, CONFIG_FIELD_CUSTOM, { .read_custom = read_pad_layout }, false },
         { 0 }
     };
     return read_object(parser, fields);
@@ -292,6 +482,8 @@ static RuntimeStatus read_arguments(JsonParser *parser, void *destination)
     if (!json_take(parser, '[')) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }
+    config->argument_count = 0;
+    memset(config->arguments, 0, sizeof(config->arguments));
     for (;;) {
         bool has_argument;
         RuntimeStatus status = json_next_entry(parser, ']', config->argument_count, &has_argument);
@@ -333,6 +525,8 @@ static RuntimeStatus read_environment(JsonParser *parser, void *destination)
     if (!json_take(parser, '{')) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }
+    config->environment_count = 0;
+    memset(config->environment, 0, sizeof(config->environment));
     for (;;) {
         bool has_override;
         RuntimeStatus status = json_next_entry(parser, '}', config->environment_count, &has_override);
@@ -350,9 +544,133 @@ static RuntimeStatus read_environment(JsonParser *parser, void *destination)
     }
 }
 
+static RuntimeStatus read_options(JsonParser *parser, void *destination)
+{
+    CarafeConfig *config = destination;
+    if (!json_take(parser, '{'))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    config->option_count = 0;
+    memset(config->options, 0, sizeof(config->options));
+    bool seen[CARAFE_CONFIG_MAX_OPTIONS] = {false};
+    const CarafeConfigOptionSpec *catalog = config_option_catalog(NULL);
+    for (uint32_t count = 0;; ++count) {
+        bool more;
+        RuntimeStatus status = json_next_entry(parser, '}', count, &more);
+        if (status != RUNTIME_STATUS_OK || !more)
+            return status;
+        CarafeConfigOption option = {0};
+        status = read_member_name(parser, option.name);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+        status = json_read_string(parser, option.value, sizeof(option.value));
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+        const CarafeConfigOptionSpec *specification = config_find_option_spec(option.name);
+        if (!specification)
+            continue;
+        size_t index = (size_t)(specification - catalog);
+        if (seen[index])
+            return RUNTIME_STATUS_INVALID_ARGUMENT;
+        seen[index] = true;
+        if (config_option_value_valid(specification, option.value))
+            config->options[config->option_count++] = option;
+    }
+}
+
+static RuntimeStatus read_language(JsonParser *parser, void *destination)
+{
+    static const char *const languages[] = {
+        "", "auto", "en", "en-US", "en-GB", "ru", "ru-RU", "zh-Hans", "zh-CN", "ja", "ja-JP", "ko",
+        "ko-KR", "zh-Hant", "zh-TW", "fr", "fr-FR", "fr-CA", "de", "de-DE", "it", "it-IT", "es",
+        "es-ES", "es-419", "es-MX", "nl", "nl-NL", "pt", "pt-PT", "pt-BR"
+    };
+    char *language = destination;
+    RuntimeStatus status = json_read_string(parser, language, CARAFE_CONFIG_NAME_CAPACITY);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    for (size_t index = 0; index < sizeof(languages) / sizeof(languages[0]); ++index) {
+        if (strcmp(language, languages[index]) == 0)
+            return RUNTIME_STATUS_OK;
+    }
+    return RUNTIME_STATUS_INVALID_ARGUMENT;
+}
+
+static RuntimeStatus read_windows(JsonParser *parser, void *destination)
+{
+    static const ConfigChoice choices[] = {
+        {"auto", CARAFE_CONFIG_WINDOW_AUTO}, {"framebuffer", CARAFE_CONFIG_WINDOW_FRAMEBUFFER},
+        {"compositor", CARAFE_CONFIG_WINDOW_COMPOSITOR}, {0}
+    };
+    uint32_t value;
+    RuntimeStatus status = read_choice(parser, choices, &value);
+    if (status == RUNTIME_STATUS_OK)
+        *(CarafeConfigWindowOutput *)destination = (CarafeConfigWindowOutput)value;
+    return status;
+}
+
+static RuntimeStatus read_system(JsonParser *parser, void *destination)
+{
+    CarafeConfig *config = destination;
+    ConfigField fields[] = {
+        {"windows", &config->window_output, CONFIG_FIELD_CUSTOM, {.read_custom = read_windows}, false}, {0}
+    };
+    return read_object(parser, fields);
+}
+
+static RuntimeStatus read_debug(JsonParser *parser, void *destination)
+{
+    CarafeConfig *config = destination;
+    ConfigField fields[] = {
+        {"verbose", &config->verbose, CONFIG_FIELD_BOOLEAN, {0}, false},
+        {"profile", &config->profile, CONFIG_FIELD_BOOLEAN, {0}, false}, {0}
+    };
+    return read_object(parser, fields);
+}
+
+static RuntimeStatus read_settings(JsonParser *parser, void *destination)
+{
+    CarafeConfig *config = destination;
+    ConfigField fields[] = {
+        CONFIG_GRAPHICS_SETTINGS(&config->graphics),
+        {"graphics", &config->graphics, CONFIG_FIELD_CUSTOM, {.read_custom = read_graphics}, false},
+        {"options", config, CONFIG_FIELD_CUSTOM, {.read_custom = read_options}, false},
+        {"input", &config->input, CONFIG_FIELD_CUSTOM, {.read_custom = read_input}, false},
+        {"system", config, CONFIG_FIELD_CUSTOM, {.read_custom = read_system}, false},
+        {"debug", config, CONFIG_FIELD_CUSTOM, {.read_custom = read_debug}, false},
+        {"lang", config->language, CONFIG_FIELD_CUSTOM, {.read_custom = read_language}, false}, {0}
+    };
+    return read_object(parser, fields);
+}
+
+static RuntimeStatus read_game_source(JsonParser *parser, void *destination)
+{
+    CarafeConfig *config = destination;
+    ConfigField fields[] = {
+        {"folder", config->source_folder, CONFIG_FIELD_STRING, {.string_capacity = sizeof(config->source_folder)}, false},
+        {"executable", config->source_executable, CONFIG_FIELD_STRING,
+         {.string_capacity = sizeof(config->source_executable)}, false},
+        {"arguments", config, CONFIG_FIELD_CUSTOM, {.read_custom = read_arguments}, false}, {0}
+    };
+    return read_object(parser, fields);
+}
+
+static RuntimeStatus read_metadata(JsonParser *parser, void *destination)
+{
+    CarafeConfig *config = destination;
+    ConfigField fields[] = {
+        {"title", config->title, CONFIG_FIELD_STRING, {.string_capacity = sizeof(config->title)}, false}, {0}
+    };
+    return read_object(parser, fields);
+}
+
 static RuntimeStatus read_config(JsonParser *parser, CarafeConfig *config)
 {
     ConfigField fields[] = {
+        CONFIG_GRAPHICS_SETTINGS(&config->graphics),
+        { "title", config->title, CONFIG_FIELD_STRING, { .string_capacity = sizeof(config->title) }, false },
+        { "lang", config->language, CONFIG_FIELD_CUSTOM, { .read_custom = read_language }, false },
+        { "exe", config->executable_path, CONFIG_FIELD_STRING,
+          { .string_capacity = sizeof(config->executable_path) }, false },
         { "executable_path", config->executable_path, CONFIG_FIELD_STRING,
           { .string_capacity = CARAFE_CONFIG_PATH_CAPACITY }, false },
         { "working_directory", config->working_directory, CONFIG_FIELD_STRING,
@@ -362,17 +680,28 @@ static RuntimeStatus read_config(JsonParser *parser, CarafeConfig *config)
         { "overlay_path", config->overlay_path, CONFIG_FIELD_STRING,
           { .string_capacity = CARAFE_CONFIG_PATH_CAPACITY }, false },
         { "arguments", config, CONFIG_FIELD_CUSTOM, { .read_custom = read_arguments }, false },
+        { "args", config, CONFIG_FIELD_CUSTOM, { .read_custom = read_arguments }, false },
         { "environment", config, CONFIG_FIELD_CUSTOM, { .read_custom = read_environment }, false },
+        { "options", config, CONFIG_FIELD_CUSTOM, { .read_custom = read_options }, false },
         { "graphics", &config->graphics, CONFIG_FIELD_CUSTOM, { .read_custom = read_graphics }, false },
         { "input", &config->input, CONFIG_FIELD_CUSTOM, { .read_custom = read_input }, false },
         { "audio", &config->audio, CONFIG_FIELD_CUSTOM, { .read_custom = read_audio }, false },
         { "logging", &config->logging, CONFIG_FIELD_CUSTOM, { .read_custom = read_logging }, false },
+        { "settings", config, CONFIG_FIELD_CUSTOM, { .read_custom = read_settings }, false },
+        { "source", config, CONFIG_FIELD_CUSTOM, { .read_custom = read_game_source }, false },
+        { "metadata", config, CONFIG_FIELD_CUSTOM, { .read_custom = read_metadata }, false },
+        { "system", config, CONFIG_FIELD_CUSTOM, { .read_custom = read_system }, false },
+        { "debug", config, CONFIG_FIELD_CUSTOM, { .read_custom = read_debug }, false },
         { 0 }
     };
     RuntimeStatus status = read_object(parser, fields);
     if (status == RUNTIME_STATUS_OK && !json_finished(parser)) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }
+#ifdef __SWITCH__
+    if (status == RUNTIME_STATUS_OK && !config_is_switch_save_path(config->save_path))
+        return RUNTIME_STATUS_PERMISSION_DENIED;
+#endif
     return status;
 }
 
@@ -389,6 +718,24 @@ RuntimeStatus config_parse(const char *json, size_t length, CarafeConfig *out_co
     if (status != RUNTIME_STATUS_OK) {
         config_defaults(out_config);
     }
+    return status;
+}
+
+RuntimeStatus config_apply_override(CarafeConfig *config, const char *json, size_t length)
+{
+    if (!config || !json)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (length > CARAFE_CONFIG_DOCUMENT_LIMIT)
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    CarafeConfig *candidate = malloc(sizeof(*candidate));
+    if (!candidate)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    *candidate = *config;
+    JsonParser parser = {(const unsigned char *)json, (const unsigned char *)json + length};
+    RuntimeStatus status = read_config(&parser, candidate);
+    if (status == RUNTIME_STATUS_OK)
+        *config = *candidate;
+    free(candidate);
     return status;
 }
 
@@ -412,7 +759,7 @@ static RuntimeStatus read_document(FILE *file, char **document, size_t *length)
 static RuntimeStatus open_failure(int error)
 {
     if (error == ENOENT) {
-        return RUNTIME_STATUS_OK;
+        return RUNTIME_STATUS_NOT_FOUND;
     }
     if (error == EACCES || error == EPERM) {
         return RUNTIME_STATUS_PERMISSION_DENIED;
@@ -420,24 +767,11 @@ static RuntimeStatus open_failure(int error)
     return RUNTIME_STATUS_IO_ERROR;
 }
 
-RuntimeStatus config_load(const char *path, CarafeConfig *out_config)
+static RuntimeStatus load_file(const char *path, CarafeConfig *out_config, bool override)
 {
-    if (out_config == NULL) {
-        return RUNTIME_STATUS_INVALID_ARGUMENT;
-    }
-    if (path == NULL) {
-        path = CARAFE_CONFIG_FILENAME;
-    }
-    if (path[0] == '\0') {
-        config_defaults(out_config);
-        return RUNTIME_STATUS_INVALID_ARGUMENT;
-    }
     FILE *file = fopen(path, "rb");
-    if (file == NULL) {
-        RuntimeStatus status = open_failure(errno);
-        config_defaults(out_config);
-        return status;
-    }
+    if (file == NULL)
+        return open_failure(errno);
 
     char *document = NULL;
     size_t length = 0;
@@ -446,10 +780,42 @@ RuntimeStatus config_load(const char *path, CarafeConfig *out_config)
         status = RUNTIME_STATUS_IO_ERROR;
     }
     if (status == RUNTIME_STATUS_OK) {
-        status = config_parse(document, length, out_config);
-    } else {
-        config_defaults(out_config);
+        status = override ? config_apply_override(out_config, document, length) :
+                            config_parse(document, length, out_config);
     }
     free(document);
     return status;
+}
+
+RuntimeStatus config_load(const char *path, CarafeConfig *out_config)
+{
+    if (config_defaults(out_config) != RUNTIME_STATUS_OK)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    bool default_path = path == NULL;
+    if (default_path)
+        path = CARAFE_CONFIG_FILENAME;
+    if (!*path)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+#ifdef __SWITCH__
+    RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
+    if (default_path) {
+        status = load_file(CARAFE_CONFIG_PACKAGED_PATH, out_config, false);
+        if (status == RUNTIME_STATUS_NOT_FOUND)
+            status = config_load_packaged(NULL, out_config);
+    }
+    if (status == RUNTIME_STATUS_NOT_FOUND)
+        status = load_file(path, out_config, false);
+    if (status == RUNTIME_STATUS_NOT_FOUND)
+        status = RUNTIME_STATUS_OK;
+    if (status == RUNTIME_STATUS_OK && (default_path || strcmp(path, CARAFE_CONFIG_PACKAGED_PATH) == 0)) {
+        RuntimeStatus mount_status = config_mount_save(false);
+        if (mount_status == RUNTIME_STATUS_OK)
+            status = load_file(CARAFE_CONFIG_SAVE_OVERRIDE_PATH, out_config, true);
+        else if (mount_status != RUNTIME_STATUS_NOT_FOUND && mount_status != RUNTIME_STATUS_NOT_SUPPORTED)
+            status = mount_status;
+    }
+#else
+    RuntimeStatus status = load_file(path, out_config, false);
+#endif
+    return status == RUNTIME_STATUS_NOT_FOUND ? RUNTIME_STATUS_OK : status;
 }
