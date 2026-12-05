@@ -16,6 +16,7 @@ typedef struct MemorySwitchSection MemorySwitchSection;
 #endif
 
 enum { MEMORY_KERNEL_RANGE_COUNT = 2 };
+enum { PE_MACHINE_ARM64 = 0xaa64 };
 
 typedef struct MemoryAddressRange {
     uint64_t start;

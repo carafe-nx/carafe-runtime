@@ -326,9 +326,12 @@ RuntimeStatus memory_mapping_server_view(MemoryMappedSection *mapping, void **ou
     return status;
 }
 
-static bool valid_view(const GuestMemoryContext *context, uint64_t base, uint64_t size)
+static bool valid_view(const GuestMemoryContext *context, const MemoryMappedSection *mapping,
+                       uint64_t base, uint64_t size)
 {
     uint64_t limit = context->wow64_address_limit;
+    if ((mapping->info.flags & MEMORY_SEC_IMAGE) && mapping->info.image.machine == PE_MACHINE_ARM64)
+        limit = 0;
     return base && size && !(base % MEMORY_PAGE_SIZE) && !(size % MEMORY_PAGE_SIZE) &&
         size <= UINT64_MAX - base && (!limit || (base < limit && size <= limit - base));
 }
@@ -337,7 +340,7 @@ RuntimeStatus memory_mapping_register(GuestMemoryContext *context, MemoryMappedS
                                       uint64_t base, uint64_t size, uint64_t offset, bool image)
 {
     uint64_t rounded;
-    if (!context || !mapping || mapping->state != context->state || !valid_view(context, base, size) ||
+    if (!context || !mapping || mapping->state != context->state || !valid_view(context, mapping, base, size) ||
         image != !!(mapping->info.flags & MEMORY_SEC_IMAGE) || offset % MEMORY_PAGE_SIZE ||
         !round_mapping_size(mapping->info.size, &rounded) || offset >= mapping->info.size ||
         size > rounded - offset)

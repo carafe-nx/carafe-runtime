@@ -1,0 +1,22 @@
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -2564,4 +2564,9 @@
+ PEB * WINAPI RtlGetCurrentPeb(void)
+ {
++#ifdef CARAFE_WINE_RUNTIME
++    const struct thread_data *thread = get_thread_data();
++
++    if (thread && thread->teb && thread->teb->Peb) return thread->teb->Peb;
++#endif
+     return peb;
+ }
+@@ -2572,4 +2577,9 @@
+ HANDLE WINAPI PsGetCurrentProcessId(void)
+ {
++#ifdef CARAFE_WINE_RUNTIME
++    const struct thread_data *thread = get_thread_data();
++
++    if (thread && thread->teb && thread->teb->ClientId.UniqueProcess) return thread->teb->ClientId.UniqueProcess;
++#endif
+     return ULongToHandle( pid );
+ }

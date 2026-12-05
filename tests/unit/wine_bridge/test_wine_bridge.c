@@ -1609,8 +1609,9 @@ static void write_pe_value(uint8_t *target, uint64_t value, size_t width)
         target[byte] = (uint8_t)(value >> (byte * 8));
 }
 
-static void write_mapping_pe(int descriptor, bool pe32)
+static void write_mapping_pe(int descriptor, GuestMachine machine)
 {
+    const bool pe32 = machine == GUEST_MACHINE_X86;
     uint8_t file[0x400] = {0};
     uint8_t *nt = file + 0x80;
     uint8_t *optional = nt + 24;
@@ -1618,7 +1619,7 @@ static void write_mapping_pe(int descriptor, bool pe32)
     write_pe_value(file, 0x5a4d, 2);
     write_pe_value(file + 60, 0x80, 4);
     write_pe_value(nt, 0x4550, 4);
-    write_pe_value(nt + 4, pe32 ? 0x14c : 0x8664, 2);
+    write_pe_value(nt + 4, machine, 2);
     write_pe_value(nt + 6, 1, 2);
     write_pe_value(nt + 20, optional_size, 2);
     write_pe_value(nt + 22, 0x2022, 2);
@@ -1645,15 +1646,17 @@ static void write_mapping_pe(int descriptor, bool pe32)
     CHECK(write(descriptor, file, sizeof(file)) == (ssize_t)sizeof(file));
 }
 
-static void test_wire_file_mapping(RuntimeContext *runtime, const TestGuest *guest, uint32_t flags, bool pe32)
+static void test_wire_file_mapping(RuntimeContext *runtime, const TestGuest *guest, uint32_t flags,
+                                   GuestMachine machine)
 {
     bool image = (flags & MEMORY_SEC_IMAGE) != 0;
+    bool pe32 = machine == GUEST_MACHINE_X86;
     WineBridgeConnection *connection = guest->connection;
     char host_path[] = "/tmp/carafe-wire-section-XXXXXX";
     int descriptor = mkstemp(host_path);
     CHECK(descriptor >= 0);
     if (image)
-        write_mapping_pe(descriptor, pe32);
+        write_mapping_pe(descriptor, machine);
     else
         CHECK(write(descriptor, "data", 4) == 4);
     CHECK(!close(descriptor));
@@ -1693,12 +1696,22 @@ static void test_wire_file_mapping(RuntimeContext *runtime, const TestGuest *gue
             pe32 ? 0x400000 : 0x40000000, pe32 ? 0 : 1, 0, 0,
             0x234000, pe32 ? 0 : 1, 0x12000, pe32 ? 0 : 1,
             0x1030, 0x2000, 0x1000, 0, 3, 0x00050002, 0x00030006, 0x01402022,
-            pe32 ? 0x0401014c : 0x04018664, 0, 0x200, 0x1000, 0x400, 0xbeef, 0, 0
+            0x04010000u | machine, 0, 0x200, 0x1000, 0x400, 0xbeef, 0, 0
         };
         CHECK(!memcmp(data, expected, sizeof(expected)));
         CHECK(!memcmp(data + sizeof(expected), expected_name.data, expected_name.size));
         uint32_t request[] = {mapping, pe32 ? base : 0x40000000, pe32 ? 0 : 1,
-                              0x2000, 0, 0, 0, 0x1030, pe32 ? 0x14c : 0x8664};
+                              0x2000, 0, 0, 0, 0x1030, machine};
+        if (pe32 && processes_guest_execution_mode(guest->process) == GUEST_EXECUTION_WOW64_X86) {
+            request[2] = 1;
+            expect_raw(connection, PROTOCOL_MAP_IMAGE_VIEW, request, 9, NULL, 0, NULL, 0, NULL, 0,
+                       NT_INVALID_PARAMETER, 0);
+            request[8] = GUEST_MACHINE_ARM64;
+            expect_raw(connection, PROTOCOL_MAP_IMAGE_VIEW, request, 9, NULL, 0, NULL, 0, NULL, 0,
+                       NT_INVALID_PARAMETER, 0);
+            request[8] = machine;
+            request[2] = 0;
+        }
         expect_raw(connection, PROTOCOL_MAP_IMAGE_VIEW, request, 9, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
         uint32_t address[2];
         const uint32_t section[] = {mapping};
@@ -2317,10 +2330,10 @@ int main(void)
     test_wire_pipe(runtime, &root, &ready);
     test_wire_anonymous_mapping(&root);
     test_wire_wow64_mapping(runtime, &root);
-    test_wire_file_mapping(runtime, &root, MEMORY_SEC_COMMIT, false);
-    test_wire_file_mapping(runtime, &root, MEMORY_SEC_RESERVE, false);
-    test_wire_file_mapping(runtime, &root, MEMORY_SEC_IMAGE, true);
-    test_wire_file_mapping(runtime, &root, MEMORY_SEC_IMAGE, false);
+    test_wire_file_mapping(runtime, &root, MEMORY_SEC_COMMIT, GUEST_MACHINE_X64);
+    test_wire_file_mapping(runtime, &root, MEMORY_SEC_RESERVE, GUEST_MACHINE_X64);
+    test_wire_file_mapping(runtime, &root, MEMORY_SEC_IMAGE, GUEST_MACHINE_X86);
+    test_wire_file_mapping(runtime, &root, MEMORY_SEC_IMAGE, GUEST_MACHINE_X64);
     test_wire_completion_wait(runtime, &root);
     test_wire_registry(runtime, &root);
     test_wire_user(runtime, &root);
@@ -2340,6 +2353,17 @@ int main(void)
     OK(runtime_initialize(runtime));
     OK(wine_bridge_start(runtime, 0, NULL));
     check_runtime_ports(runtime);
+    TestGuest wow64_root = create_guest(runtime, 0, GUEST_MACHINE_X86, NULL, NULL);
+    test_wire_file_mapping(runtime, &wow64_root, MEMORY_SEC_IMAGE, GUEST_MACHINE_ARM64);
+    test_wire_file_mapping(runtime, &wow64_root, MEMORY_SEC_IMAGE, GUEST_MACHINE_X86);
+    TestGuest wow64_child = create_guest(runtime, wow64_root.object.id, GUEST_MACHINE_X86, NULL, NULL);
+    test_wire_file_mapping(runtime, &wow64_child, MEMORY_SEC_IMAGE, GUEST_MACHINE_ARM64);
+    test_wire_file_mapping(runtime, &wow64_child, MEMORY_SEC_IMAGE, GUEST_MACHINE_X86);
+    exit_child(runtime, &wow64_root, &wow64_child);
+    OK(processes_handle_close(runtime, wow64_root.object.id, wow64_child.object.handle));
+    OK(wine_bridge_disconnect(wow64_root.connection));
+    OK(wine_bridge_guest_process_begin_exit(runtime, wow64_root.object.id, 0, TEST_EXIT_CODE));
+    OK(processes_guest_thread_exit(runtime, wow64_root.thread.id, TEST_EXIT_CODE));
     OK(runtime_destroy(runtime));
     CHECK(sem_destroy(&ready) == 0);
     return EXIT_SUCCESS;

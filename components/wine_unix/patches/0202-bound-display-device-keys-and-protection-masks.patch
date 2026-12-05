@@ -1,0 +1,75 @@
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -7372,7 +7372,7 @@
+         BYTE vprot;
+ 
+         info->AllocationBase = alloc_base;
+-        info->RegionSize = get_committed_size( view, base, ~(size_t)0, &vprot, ~VPROT_INTERNAL );
++        info->RegionSize = get_committed_size( view, base, ~(size_t)0, &vprot, (BYTE)~VPROT_INTERNAL );
+         info->State = (vprot & VPROT_COMMITTED) ? MEM_COMMIT : MEM_RESERVE;
+         info->Protect = (vprot & VPROT_COMMITTED) ? get_win32_prot( vprot, view->protect ) : 0;
+         info->AllocationProtect = get_win32_prot( view->protect, view->protect );
+@@ -7703,7 +7703,7 @@
+         while (start != (char *)view->base + view->size && r != ref + count
+                && r->addr < (char *)view->base + view->size)
+         {
+-            start += get_committed_size( view, start, end - start, &vprot, ~VPROT_INTERNAL );
++            start += get_committed_size( view, start, end - start, &vprot, (BYTE)~VPROT_INTERNAL );
+             i = 0;
+             while (r + i != ref + count && r[i].addr < start) ++i;
+             if (vprot & VPROT_COMMITTED) fill_working_set_info( &data, view, vprot, r, i, info );
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -2529,32 +2529,40 @@
+     free( infos );
+ }
+ 
++static BOOL append_device_key_name( char *path, size_t capacity, size_t offset,
++                                    const WCHAR *name, size_t units, char delimiter )
++{
++    if (offset >= capacity || units >= capacity - offset) return FALSE;
++    for (size_t index = 0; index < units; index++) path[offset + index] = name[index];
++    path[offset + units] = delimiter;
++    return TRUE;
++}
++
+ static void enum_device_keys( const char *root, const WCHAR *classW, UINT class_size, void (*callback)(const char *) )
+ {
+     char buffer[1024];
+     KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
+     KEY_BASIC_INFORMATION *key2 = (void *)buffer;
+     HKEY root_key, device_key, instance_key;
+-    DWORD size, root_len, i = 0;
++    DWORD size, i = 0;
+     char path[MAX_PATH];
+-
++    int root_len = snprintf( path, sizeof(path), "%s\\", root );
++
++    if (root_len < 0 || (size_t)root_len >= sizeof(path)) return;
+     if (!(root_key = reg_open_ascii_key( enum_key, root ))) return;
+-    root_len = snprintf( path, sizeof(path), "%s\\", root );
+-
+     while (!NtEnumerateKey( root_key, i++, KeyBasicInformation, key2, sizeof(buffer), &size ))
+     {
+-        DWORD j = 0, k, len, device_len;
+-
++        DWORD j = 0;
++        size_t device_units = key2->NameLength / sizeof(WCHAR);
++        size_t device_len = (size_t)root_len + device_units + 1;
++
++        if (!append_device_key_name( path, sizeof(path), root_len, key2->Name, device_units, '\\' )) continue;
+         if (!(device_key = reg_open_key( root_key, key2->Name, key2->NameLength ))) continue;
+-        for (k = 0, len = root_len; k < key2->NameLength / sizeof(WCHAR); k++) path[len++] = key2->Name[k];
+-        path[len++] = '\\';
+-        device_len = len;
+-
+         while (!NtEnumerateKey( device_key, j++, KeyBasicInformation, key2, sizeof(buffer), &size ))
+         {
++            if (!append_device_key_name( path, sizeof(path), device_len, key2->Name,
++                                         key2->NameLength / sizeof(WCHAR), 0 )) continue;
+             if (!(instance_key = reg_open_key( device_key, key2->Name, key2->NameLength ))) continue;
+-            for (k = 0, len = device_len; k < key2->NameLength / sizeof(WCHAR); k++) path[len++] = key2->Name[k];
+-            path[len++] = 0;
+ 
+             size = query_reg_ascii_value( instance_key, "ClassGUID", value, sizeof(buffer) );
+             if (size != class_size || wcscmp( (WCHAR *)value->Data, classW ))

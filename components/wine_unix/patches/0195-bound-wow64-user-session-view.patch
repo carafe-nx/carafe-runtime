@@ -1,0 +1,25 @@
+--- a/dlls/win32u/winstation.c
++++ b/dlls/win32u/winstation.c
+@@ -115,7 +115,12 @@
+     OBJECT_ATTRIBUTES attr;
+     unsigned int status;
+     HANDLE handle;
+-
++    ULONG_PTR zero_bits = 0;
++
++#ifdef __SWITCH__
++    extern ULONG_PTR wine_nx_virtual_current_wow_limit(void);
++    if (NtCurrentTeb()->WowTebOffset) zero_bits = wine_nx_virtual_current_wow_limit();
++#endif
+     assert( offset + size > offset );
+ 
+     if (!(block = calloc( 1, sizeof(*block) ))) return STATUS_NO_MEMORY;
+@@ -125,7 +130,7 @@
+         WARN( "Failed to open shared session section, status %#x\n", status );
+     else
+     {
+-        if ((status = NtMapViewOfSection( handle, GetCurrentProcess(), (void **)&block->data, 0, 0,
++        if ((status = NtMapViewOfSection( handle, GetCurrentProcess(), (void **)&block->data, zero_bits, 0,
+                                           &off, &block->size, ViewUnmap, 0, PAGE_READONLY )))
+             WARN( "Failed to map shared session block, status %#x\n", status );
+         else

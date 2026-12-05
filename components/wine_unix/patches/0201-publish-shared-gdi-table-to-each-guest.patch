@@ -1,0 +1,84 @@
+--- a/dlls/win32u/class.c
++++ b/dlls/win32u/class.c
+@@ -432,6 +432,9 @@
+     static pthread_once_t subsystem_once = PTHREAD_ONCE_INIT;
+ 
+     pthread_once( &subsystem_once, init_user_subsystem );
++#ifdef __SWITCH__
++    wine_nx_bind_gdi_shared();
++#endif
+     winstation_init();
+     register_desktop_class();
+ }
+--- a/dlls/win32u/gdiobj.c
++++ b/dlls/win32u/gdiobj.c
+@@ -564,10 +564,17 @@
+ static void init_gdi_shared(void)
+ {
+     SIZE_T size = sizeof(*gdi_shared);
+-
+-    if (NtAllocateVirtualMemory( GetCurrentProcess(), (void **)&gdi_shared, zero_bits,
+-                                 &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ))
+-        return;
++    ULONG_PTR limit = zero_bits;
++#ifdef __SWITCH__
++    DWORD previous_context = carafe_wine_switch_memory_context( 0 );
++    limit = UINT32_MAX;
++#endif
++    NTSTATUS status = NtAllocateVirtualMemory( GetCurrentProcess(), (void **)&gdi_shared, limit,
++                                               &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE );
++#ifdef __SWITCH__
++    carafe_wine_switch_memory_context( previous_context );
++#endif
++    if (status) return;
+     next_unused = gdi_shared->Handles + FIRST_GDI_HANDLE;
+ 
+ #ifndef _WIN64
+@@ -582,6 +589,13 @@
+     /* NOTE: Windows uses 32-bit for 32-bit kernel */
+     RtlGetCurrentPeb()->GdiSharedHandleTable = gdi_shared;
+ }
++
++#ifdef __SWITCH__
++void wine_nx_bind_gdi_shared(void)
++{
++    RtlGetCurrentPeb()->GdiSharedHandleTable = gdi_shared;
++}
++#endif
+ 
+ /***********************************************************************
+  *           GetStockObject    (win32u.so)
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -362,6 +362,10 @@
+ extern SYSTEM_BASIC_INFORMATION system_info;
+ extern void shared_session_init(void);
+ extern void gdi_init(void);
++#ifdef __SWITCH__
++extern DWORD carafe_wine_switch_memory_context( DWORD context );
++extern void wine_nx_bind_gdi_shared(void);
++#endif
+ extern void winstation_init(void);
+ extern void sysparams_init(void);
+ extern int muldiv( int a, int b, int c );
+--- a/dlls/win32u/winstation.c
++++ b/dlls/win32u/winstation.c
+@@ -130,9 +130,15 @@
+         WARN( "Failed to open shared session section, status %#x\n", status );
+     else
+     {
+-        if ((status = NtMapViewOfSection( handle, GetCurrentProcess(), (void **)&block->data, zero_bits, 0,
+-                                          &off, &block->size, ViewUnmap, 0, PAGE_READONLY )))
+-            WARN( "Failed to map shared session block, status %#x\n", status );
++#ifdef __SWITCH__
++        DWORD previous_context = carafe_wine_switch_memory_context( 0 );
++#endif
++        status = NtMapViewOfSection( handle, GetCurrentProcess(), (void **)&block->data, zero_bits, 0,
++                                     &off, &block->size, ViewUnmap, 0, PAGE_READONLY );
++#ifdef __SWITCH__
++        carafe_wine_switch_memory_context( previous_context );
++#endif
++        if (status) WARN( "Failed to map shared session block, status %#x\n", status );
+         else
+         {
+             list_add_tail( &session_blocks, &block->entry );

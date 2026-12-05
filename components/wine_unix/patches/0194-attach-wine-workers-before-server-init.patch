@@ -1,0 +1,164 @@
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -276,6 +279,12 @@
+ extern void server_init_process( struct thread_data *data );
+ extern void server_init_process_done(void);
+ extern void server_init_thread( struct thread_data *data );
++#ifdef CARAFE_WINE_RUNTIME
++extern NTSTATUS carafe_wine_attach_worker( DWORD tid );
++extern void carafe_wine_cancel_worker( DWORD tid, NTSTATUS status );
++extern void carafe_wine_finish_worker( NTSTATUS status );
++extern void DECLSPEC_NORETURN carafe_wine_fail_worker( struct thread_data *data, BOOL attached, NTSTATUS status );
++#endif
+ extern int server_pipe( int fd[2] );
+ 
+ extern void fpux_to_fpu( I386_FLOATING_SAVE_AREA *fpu, const XSAVE_FORMAT *fpux );
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1994,9 +1994,18 @@
+ {
+     int reply_pipe;
+     TEB64 *teb64 = get_teb64( data->teb );
++#ifdef CARAFE_WINE_RUNTIME
++    NTSTATUS status;
++#endif
+ 
+     data->pthread_id = pthread_self();
++#ifdef CARAFE_WINE_RUNTIME
++    if (pthread_setspecific( thread_data_key, data )) carafe_wine_fail_worker( data, FALSE, STATUS_NO_MEMORY );
++    status = carafe_wine_attach_worker( data->tid );
++    if (status) carafe_wine_fail_worker( data, FALSE, status );
++#else
+     pthread_setspecific( thread_data_key, data );
++#endif
+ 
+     reply_pipe = init_thread_pipe( data );
+     SERVER_START_REQ( init_thread )
+@@ -2006,11 +2015,18 @@
+         req->reply_fd  = reply_pipe;
+         req->wait_fd   = data->wait_fd[1];
+         if (data->teb) req->entry = wine_server_client_ptr( data->start );
++#ifdef CARAFE_WINE_RUNTIME
++        status = wine_server_call( req );
++#else
+         wine_server_call( req );
++#endif
+         data->suspend = reply->suspend;
+     }
+     SERVER_END_REQ;
+     close( reply_pipe );
++#ifdef CARAFE_WINE_RUNTIME
++    if (status) carafe_wine_fail_worker( data, TRUE, status );
++#endif
+ 
+     if (data->teb)
+     {
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1147,9 +1147,8 @@
+ /***********************************************************************
+  *           pthread_exit_wrapper
+  */
+-static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
+-{
+-    struct thread_data *data = get_thread_data();
++static DECLSPEC_NORETURN void pthread_exit_wrapper( struct thread_data *data, int status )
++{
+     close( data->alert_fd );
+     close( data->wait_fd[0] );
+     close( data->wait_fd[1] );
+@@ -1157,6 +1156,9 @@
+     close( data->request_fd );
+ #ifdef __SWITCH__
+     if (wine_nx_thread_unregister) wine_nx_thread_unregister();
++#endif
++#ifdef CARAFE_WINE_RUNTIME
++    carafe_wine_finish_worker( status );
+ #endif
+     pthread_exit( UIntToPtr(status) );
+ }
+@@ -1353,6 +1360,9 @@
+ 
+     if (!(data = virtual_alloc_thread_data()))
+     {
++#ifdef CARAFE_WINE_RUNTIME
++        carafe_wine_cancel_worker( tid, STATUS_NO_MEMORY );
++#endif
+         NtClose( *handle );
+         close( request_pipe[1] );
+         return STATUS_NO_MEMORY;
+@@ -1539,6 +1549,9 @@
+ done:
+     if (status)
+     {
++#ifdef CARAFE_WINE_RUNTIME
++        carafe_wine_cancel_worker( data->tid, status );
++#endif
+         NtClose( *handle );
+         close( data->request_fd );
+         virtual_free_thread_data( data );
+@@ -1564,6 +1577,9 @@
+ 
+     if ((status = spawn_thread( data )))
+     {
++#ifdef CARAFE_WINE_RUNTIME
++        carafe_wine_cancel_worker( data->tid, status );
++#endif
+         NtClose( *handle );
+         close( data->request_fd );
+         virtual_free_thread_data( data );
+@@ -1582,7 +1598,7 @@
+ {
+     wine_pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
+     if (InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
+-    pthread_exit_wrapper( status );
++    pthread_exit_wrapper( get_thread_data(), status );
+ }
+ 
+ 
+@@ -1601,7 +1617,7 @@
+ /***********************************************************************
+  *           exit_thread
+  */
+-static DECLSPEC_NORETURN void exit_thread( int status )
++static DECLSPEC_NORETURN void exit_thread_data( struct thread_data *current, int status )
+ {
+     struct thread_data *data;
+ 
+@@ -1609,7 +1625,7 @@
+ 
+     if (InterlockedDecrement( &nb_threads ) <= 0) exit_process( status );
+ 
+-    if ((data = InterlockedExchangePointer( &prev_data, get_thread_data() )))
++    if ((data = InterlockedExchangePointer( &prev_data, current )))
+     {
+         if (data->pthread_id)
+         {
+@@ -1622,10 +1638,23 @@
+     }
+ #ifdef __SWITCH__
+     __atomic_add_fetch( &horizon_lifecycle.thread_exits, 1, __ATOMIC_RELAXED );
+-    horizon_lifecycle_report( "exit", get_thread_data()->tid, status );
+-#endif
+-    pthread_exit_wrapper( status );
+-}
++    horizon_lifecycle_report( "exit", current->tid, status );
++#endif
++    pthread_exit_wrapper( current, status );
++}
++
++static DECLSPEC_NORETURN void exit_thread( int status )
++{
++    exit_thread_data( get_thread_data(), status );
++}
++
++#ifdef CARAFE_WINE_RUNTIME
++void DECLSPEC_NORETURN carafe_wine_fail_worker( struct thread_data *data, BOOL attached, NTSTATUS status )
++{
++    if (!attached) carafe_wine_cancel_worker( data->tid, status );
++    exit_thread_data( data, status );
++}
++#endif
+ 
+ 
+ #ifdef __SWITCH__

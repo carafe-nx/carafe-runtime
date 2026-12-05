@@ -1,0 +1,12 @@
+--- a/include/winsock2.h
++++ b/include/winsock2.h
+@@ -554,7 +554,9 @@
+ #define LITTLEENDIAN                        0x0001
+ 
+ #define SECURITY_PROTOCOL_NONE              0x0000
+ 
++struct WS(timeval);
++
+ #ifndef _TIMEVAL_DEFINED
+ #define _TIMEVAL_DEFINED
+ typedef struct WS(timeval)

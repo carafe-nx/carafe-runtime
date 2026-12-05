@@ -1,0 +1,19 @@
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4460,6 +4460,7 @@
+ /* Load only native modules here. The x86 ntdll loader owns guest imports/TLS. */
+-NTSTATUS wine_nx_loader_prepare_wow64( HMODULE *native_ntdll, void **initialize, void **initialize_process, BOOL fex )
++NTSTATUS wine_nx_loader_prepare_wow64( HMODULE *native_ntdll, HMODULE *cpu_module, void **initialize,
++                                      void **initialize_process, BOOL fex )
+ {
+     const WCHAR *names[] = { L"ntdll.dll", L"wow64.dll", L"wow64win.dll",
+                             fex ? L"libwow64fex.dll" : L"winebox64.dll" };
+     WINE_MODREF *loaded[ARRAY_SIZE(names)];
+@@ -4484,6 +4485,7 @@
+         for (i = 0; !status && i < ARRAY_SIZE(names); i++)
+             status = process_attach( loaded[i]->ldr.DdagNode, (void *)1 );
+         *native_ntdll = loaded[0]->ldr.DllBase;
++        *cpu_module = loaded[3]->ldr.DllBase;
+         *initialize = RtlFindExportedRoutineByName( loaded[1]->ldr.DllBase, "Wow64LdrpInitialize" );
+         if (!*initialize) status = STATUS_PROCEDURE_NOT_FOUND;
+         if (initialize_process)

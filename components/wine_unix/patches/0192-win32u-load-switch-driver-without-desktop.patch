@@ -1,0 +1,45 @@
+--- a/dlls/win32u/driver.c
++++ b/dlls/win32u/driver.c
+@@ -953,6 +953,7 @@ static void nulldrv_ThreadDetach( void )
+ {
+ }
+ 
++#ifndef __SWITCH__
+ static const WCHAR guid_key_prefixW[] =
+ {
+     '\\','R','e','g','i','s','t','r','y',
+@@ -1032,6 +1033,7 @@ static BOOL load_desktop_driver( HWND hwnd )
+     NtClose( hkey );
+     return ret;
+ }
++#endif
+ 
+ /**********************************************************************
+  * Lazy loading user driver
+@@ -1040,12 +1042,12 @@ static BOOL load_desktop_driver( HWND hwnd )
+ 
+ static void load_display_driver(void)
+ {
+-    USEROBJECTFLAGS flags;
+-    HWINSTA winstation;
+-
++#ifdef __SWITCH__
++    if (user_driver != &lazy_load_driver) return;
++#else
+     if (is_service_process() || !load_desktop_driver( get_desktop_window() ) || user_driver == &lazy_load_driver)
++#endif
+     {
+-        winstation = NtUserGetProcessWindowStation();
+ #ifdef __SWITCH__
+         /* No external graphics driver on the Switch: plug the software
+          * framebuffer display driver (dlls/win32u/winnx_drv.c) into the null
+@@ -1090,6 +1092,9 @@ static void load_display_driver(void)
+         __wine_set_user_driver( &null_user_driver, WINE_GDI_DRIVER_VERSION );
+         return;
+ #else
++        USEROBJECTFLAGS flags;
++        HWINSTA winstation = NtUserGetProcessWindowStation();
++
+         if (!NtUserGetObjectInformation( winstation, UOI_FLAGS, &flags, sizeof(flags), NULL )
+             || (flags.dwFlags & WSF_VISIBLE))
+             null_user_driver.pCreateWindow = nodrv_CreateWindow;

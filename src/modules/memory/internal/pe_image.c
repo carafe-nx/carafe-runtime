@@ -4,7 +4,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "memory.h"
+#include "memory_internal.h"
 
 enum {
     PE_DOS_SIZE = 64,
@@ -21,7 +21,6 @@ enum {
     PE_CHARACTERISTICS = 22,
     PE_MACHINE_I386 = 0x014c,
     PE_MACHINE_AMD64 = 0x8664,
-    PE_MACHINE_ARM64 = 0xaa64,
     PE_MAGIC_32 = 0x010b,
     PE_MAGIC_64 = 0x020b,
     PE_MAX_SECTIONS = 128,

@@ -23,6 +23,7 @@
 
 extern RuntimeContext *wine_bridge_active_runtime(void);
 extern GuestProcess *wine_bridge_current_process(void);
+extern GuestProcess *carafe_wine_current_memory_process(void);
 extern void horizon_bind_native_stack(TEB *teb);
 extern int horizon_capture_context(CONTEXT *context);
 extern void horizon_continue_context(const CONTEXT *context);
@@ -186,7 +187,7 @@ void *horizon_mmap(void *start, size_t size, int prot, int flags, int fd, off_t 
         return MAP_FAILED;
     }
     RuntimeContext *runtime = wine_bridge_active_runtime();
-    GuestProcess *process = wine_bridge_current_process();
+    GuestProcess *process = carafe_wine_current_memory_process();
     MemoryAllocationRequest request = {
         .placement = {.address = address, .alignment = address ? MEMORY_PAGE_SIZE : 0},
         .size = rounded_size,
@@ -220,7 +221,7 @@ int horizon_mprotect(void *start, size_t size, int prot)
         return vm_result(RUNTIME_STATUS_INVALID_ARGUMENT, EINVAL);
 
     RuntimeContext *runtime = wine_bridge_active_runtime();
-    const uint32_t guest_pid = processes_guest_memory_pid(wine_bridge_current_process());
+    const uint32_t guest_pid = processes_guest_memory_pid(carafe_wine_current_memory_process());
     horizon_lock_session_views();
     RuntimeStatus status = memory_protect_owned_span(runtime, guest_pid, (MemoryView){address, size}, protection, false);
     horizon_unlock_session_views();
@@ -234,7 +235,7 @@ int horizon_munmap(void *start, size_t size)
         return vm_result(RUNTIME_STATUS_INVALID_ARGUMENT, EINVAL);
 
     RuntimeContext *runtime = wine_bridge_active_runtime();
-    const uint32_t guest_pid = processes_guest_memory_pid(wine_bridge_current_process());
+    const uint32_t guest_pid = processes_guest_memory_pid(carafe_wine_current_memory_process());
     horizon_lock_session_views();
     RuntimeStatus status = memory_release_owned_span(runtime, guest_pid, (MemoryView){address, size});
     horizon_unlock_session_views();
@@ -248,7 +249,7 @@ int horizon_madvise(void *start, size_t size, int advice)
         return vm_result(RUNTIME_STATUS_INVALID_ARGUMENT, EINVAL);
 
     RuntimeContext *runtime = wine_bridge_active_runtime();
-    const uint32_t guest_pid = processes_guest_memory_pid(wine_bridge_current_process());
+    const uint32_t guest_pid = processes_guest_memory_pid(carafe_wine_current_memory_process());
     horizon_lock_session_views();
     RuntimeStatus status = memory_advise_subrange(runtime, guest_pid, address, size, (uint32_t)advice);
     horizon_unlock_session_views();

@@ -286,14 +286,18 @@ static WineBridgeNtStatus register_view(WireFrame *frame, GuestMemoryContext *co
                                                           GUEST_CURRENT_PROCESS_HANDLE, &process);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
-    uint64_t limit = process.wow64_address_limit;
-    if (limit && (base >= limit || size > limit - base))
-        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
     WireHandle handle;
     WineBridgeNtStatus answer = reference_section(frame, mapping, access, &handle);
     if (answer != WINE_BRIDGE_STATUS_SUCCESS)
         return answer;
     MemoryMappingInfo info = memory_mapping_info(handle.mapping);
+    uint64_t limit = process.wow64_address_limit;
+    bool native_image = image && info.image.machine == GUEST_MACHINE_ARM64 &&
+                        request->image.machine == GUEST_MACHINE_ARM64;
+    if (limit && !native_image && (base >= limit || size > limit - base)) {
+        memory_mapping_release(handle.mapping);
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    }
     status = memory_mapping_register(context, handle.mapping, base, size, offset, image);
     memory_mapping_release(handle.mapping);
     if (status == RUNTIME_STATUS_OK && image && (base < offset || base - offset != info.image.base))

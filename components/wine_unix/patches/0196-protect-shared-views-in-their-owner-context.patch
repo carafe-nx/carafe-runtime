@@ -1,0 +1,17 @@
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2501,5 +2501,14 @@
+         else if (use_kernel_writewatch && view->protect & VPROT_WRITEWATCH) vprot &= ~VPROT_WRITEWATCH;
+         set_page_vprot( base, size, vprot );
+     }
++#ifdef CARAFE_WINE_RUNTIME
++    if (!view->owner_pid && view_owner_pid)
++    {
++        void *connection = carafe_wine_bind_shared_vm();
++        BOOL success = !mprotect_range( base, size, 0, 0 );
++        carafe_wine_restore_guest_vm( connection );
++        return success;
++    }
++#endif
+     return !mprotect_range( base, size, 0, 0 );
+ }

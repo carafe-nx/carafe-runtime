@@ -2,6 +2,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -277,6 +278,12 @@ int horizon_server_connect(void)
 
 void horizon_trace(const char *format, ...);
 
+BOOL carafe_wine_use_fd_cache(void)
+{
+    const WineBridgeConnection *connection = wine_bridge_current_connection();
+    return connection && connection->root_guest;
+}
+
 static WineBridgeNtStatus initialize_first_thread(WineBridgeConnection *connection,
                                                   const struct __server_request_info *call,
                                                   union generic_reply *out)
@@ -289,8 +296,8 @@ static WineBridgeNtStatus initialize_first_thread(WineBridgeConnection *connecti
         return wine_bridge_runtime_to_ntstatus(status);
     if (!connection->root_guest || !connection->thread_id || process.phase != GUEST_PROCESS_CREATED)
         return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
-    const uint16_t machines[] = {GUEST_MACHINE_ARM64, process.image_machine};
-    size_t size = process.image_machine == GUEST_MACHINE_ARM64 ? sizeof(machines[0]) : sizeof(machines);
+    static const uint16_t machines[] = {GUEST_MACHINE_ARM64, GUEST_MACHINE_X64, GUEST_MACHINE_X86};
+    const size_t size = sizeof(machines);
     if (!call->reply_data || call->u.req.request_header.reply_size < size)
         return WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL;
     struct timespec now;
@@ -344,6 +351,18 @@ static WineBridgeNtStatus dispatch_server_call(WineBridgeConnection *connection,
     return result.status;
 }
 
+static void report_unsupported_request(unsigned int opcode)
+{
+    static atomic_uint occurrences[REQ_NB_REQUESTS];
+    if (opcode >= REQ_NB_REQUESTS)
+        return;
+    unsigned int count = 1 + atomic_fetch_add_explicit(&occurrences[opcode], 1, memory_order_relaxed);
+    if (count == 1)
+        horizon_trace("[FAIL] wine_bridge: unsupported server request %u", opcode);
+    else if (count && !(count & (count - 1)))
+        horizon_trace("[WINE] wine_bridge: unsupported server request %u repeated %u times", opcode, count);
+}
+
 unsigned int carafe_wine_server_call(struct __server_request_info *call)
 {
     union generic_reply reply = {0};
@@ -351,7 +370,7 @@ unsigned int carafe_wine_server_call(struct __server_request_info *call)
     reply.reply_header.error = connection ? dispatch_server_call(connection, call, &reply) :
                                           WINE_BRIDGE_STATUS_INVALID_HANDLE;
     if (reply.reply_header.error == WINE_BRIDGE_STATUS_NOT_IMPLEMENTED)
-        horizon_trace("[FAIL] wine_bridge: unsupported server request %d", call->u.req.request_header.req);
+        report_unsupported_request((unsigned int)call->u.req.request_header.req);
     call->u.reply = reply;
     return reply.reply_header.error;
 }

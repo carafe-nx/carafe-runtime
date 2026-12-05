@@ -1,0 +1,43 @@
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1222,6 +1222,10 @@
+ static union fd_cache_entry *fd_cache[FD_CACHE_ENTRIES];
+ static union fd_cache_entry fd_cache_initial_block[FD_CACHE_BLOCK_SIZE];
+ 
++#ifdef CARAFE_WINE_RUNTIME
++extern BOOL carafe_wine_use_fd_cache(void);
++#endif
++
+ static inline unsigned int handle_to_index( HANDLE handle, unsigned int *entry )
+ {
+     unsigned int idx = (wine_server_obj_handle(handle) >> 2) - 1;
+@@ -1238,6 +1242,9 @@
+     unsigned int entry, idx = handle_to_index( handle, &entry );
+     union fd_cache_entry cache;
+ 
++#ifdef CARAFE_WINE_RUNTIME
++    if (!carafe_wine_use_fd_cache()) return FALSE;
++#endif
+     if (entry >= FD_CACHE_ENTRIES)
+     {
+         FIXME( "too many allocated handles, not caching %p\n", handle );
+@@ -1276,6 +1283,9 @@
+     unsigned int entry, idx = handle_to_index( handle, &entry );
+     union fd_cache_entry cache;
+ 
++#ifdef CARAFE_WINE_RUNTIME
++    if (!carafe_wine_use_fd_cache()) return STATUS_INVALID_HANDLE;
++#endif
+     if (entry >= FD_CACHE_ENTRIES || !fd_cache[entry]) return STATUS_INVALID_HANDLE;
+ 
+     cache.data = InterlockedCompareExchange64( &fd_cache[entry][idx].data, 0, 0 );
+@@ -1300,6 +1310,9 @@
+     unsigned int entry, idx = handle_to_index( handle, &entry );
+     int fd = -1;
+ 
++#ifdef CARAFE_WINE_RUNTIME
++    if (!carafe_wine_use_fd_cache()) return -1;
++#endif
+     if (entry < FD_CACHE_ENTRIES && fd_cache[entry])
+     {
+         union fd_cache_entry cache;

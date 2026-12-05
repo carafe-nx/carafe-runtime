@@ -42,9 +42,11 @@ extern NTSTATUS wine_nx_prepare_arm64ec_ntdll(HMODULE module);
 extern NTSTATUS wine_nx_init_wow64_peb(RTL_USER_PROCESS_PARAMETERS *parameters, void *module);
 extern NTSTATUS wine_nx_virtual_alloc_first_teb(void);
 extern void wine_nx_virtual_bind_child(DWORD process_id, ULONG_PTR wow_limit);
+extern ULONG_PTR wine_nx_virtual_current_wow_limit(void);
 extern NTSTATUS wine_nx_virtual_alloc_child_teb(struct thread_data *thread, DWORD thread_id, BOOL wow64);
 extern NTSTATUS wine_nx_virtual_alloc_shared_wow64_teb(struct thread_data *thread, DWORD process_id);
 extern void wine_nx_virtual_release_child_views(struct thread_data *thread);
+extern void wine_nx_free_process_classes(PEB *peb);
 extern void *wine_nx_virtual_arm64ec_bitmap(void);
 extern NTSTATUS wine_nx_init_child_peb(TEB *teb, RTL_USER_PROCESS_PARAMETERS *parameters, void *module,
                                       const SECTION_IMAGE_INFORMATION *image_info);
@@ -55,13 +57,14 @@ extern NTSTATUS wine_nx_prepare_wow64_native_ntdll_local(HMODULE native, HMODULE
 extern RuntimeStatus wine_bridge_protocol_inherit_handles(GuestProcess *parent, GuestProcess *child,
                                                          const uint32_t *cookies, size_t count)
     __attribute__((weak));
-extern NTSTATUS wine_nx_loader_prepare_wow64(HMODULE *native_ntdll, void **initialize_thread,
+extern NTSTATUS wine_nx_loader_prepare_wow64(HMODULE *native_ntdll, HMODULE *cpu_module, void **initialize_thread,
                                              void **initialize_process, BOOL fex);
 extern NTSTATUS wine_nx_prepare_wow64_ntdll(HMODULE native_ntdll, HMODULE guest_ntdll);
 extern NTSTATUS wine_nx_loader_bootstrap(const UNICODE_STRING *name);
 extern NTSTATUS wine_nx_loader_fixup_main_imports(void);
 extern NTSTATUS wine_nx_loader_attach_main(void);
 extern void wine_nx_set_active_pe_teb(TEB *teb);
+extern void *wine_nx_current_teb(void);
 extern void wine_nx_start_arm64ec_thread(PRTL_THREAD_START_ROUTINE entry, void *argument, BOOL suspend, TEB *teb)
     __attribute__((noreturn));
 extern void (*wine_nx_wow64_thread_start)(PRTL_THREAD_START_ROUTINE entry, void *argument, BOOL suspend, TEB *teb);
@@ -76,6 +79,12 @@ extern void horizon_unlock_session_views(void);
 extern int horizon_mprotect(void *base, size_t size, int protection);
 extern void horizon_trace(const char *format, ...);
 extern __thread int horizon_suspend_pending;
+extern RuntimeStatus wine_bridge_attach_thread(uint32_t thread_id, WineBridgeConnection **out_connection)
+    __attribute__((weak));
+extern RuntimeStatus wine_bridge_finish_thread(WineBridgeConnection *connection, uint32_t exit_code)
+    __attribute__((weak));
+extern RuntimeStatus wine_bridge_cancel_thread(uint32_t thread_id, uint32_t exit_code)
+    __attribute__((weak));
 
 extern void *wine_nx_syscall_dispatcher_ptr;
 extern NTSTATUS (WINAPI *wine_nx_unix_call_dispatcher_ptr)(unixlib_handle_t, unsigned int, void *);
@@ -95,6 +104,8 @@ enum {
     WOW64_USER_ADDRESS_END = 0x7fffffff,
     WOW64_CHILD_NTDLL_TLS_SLOT = WOW64_TLS_MAX_NUMBER - 2,
     WOW64_CHILD_LOADER_TLS_SLOT = WOW64_TLS_MAX_NUMBER - 1,
+    WOW64_NATIVE_ARGUMENT_COUNT = 6,
+    WOW64_BOOTSTRAP_IMAGE_COUNT = 2,
     WOW64_STACK_ENTRY_SPACE = 16,
     WOW64_X86_CODE_SELECTOR = 0x23,
     WOW64_X86_DATA_SELECTOR = 0x2b,
@@ -111,10 +122,11 @@ int wine_nx_fex_active;
 static void *wow64_initialize_shared_process;
 static void *wow64_initialize_thread;
 static HMODULE wow64_native_ntdll;
+static HMODULE wow64_cpu_module;
 static PEB *wow64_loader_peb;
+static struct thread_data *wow64_loader_thread;
 static RegistryStore *session_registry;
 static pthread_mutex_t wow64_loader_lock = PTHREAD_MUTEX_INITIALIZER;
-static bool wow64_process_initialized;
 
 typedef struct WineChildLaunch {
     RuntimeContext *runtime;
@@ -129,11 +141,60 @@ typedef struct WineChildLaunch {
     void *native_loader;
     void *native_thread_start;
     void *exception_dispatcher;
+    MemoryView wow64_bootstrap_images[WOW64_BOOTSTRAP_IMAGE_COUNT];
+    size_t notified_wow64_images;
+    pthread_t worker;
+    struct WineChildLaunch *next_finished;
 } WineChildLaunch;
 
+typedef struct WineChildReaper {
+    pthread_mutex_t lock;
+    pthread_cond_t ready;
+    pthread_t thread;
+    WineChildLaunch *finished;
+    size_t running;
+    bool started;
+    bool stopping;
+} WineChildReaper;
+
+static WineChildReaper child_reaper = {.lock = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER};
 static _Thread_local WineChildLaunch *active_child;
 static _Thread_local GuestMachine bootstrap_machine;
 static _Thread_local bool child_executing;
+static _Thread_local bool shared_wow64_vm;
+static _Thread_local WineBridgeConnection *worker_connection;
+
+NTSTATUS carafe_wine_attach_worker(DWORD thread_id)
+{
+    if (!wine_bridge_attach_thread || !wine_bridge_finish_thread || !wine_bridge_cancel_thread)
+        return STATUS_NOT_SUPPORTED;
+    RuntimeStatus status = wine_bridge_attach_thread(thread_id, &worker_connection);
+    return (NTSTATUS)wine_bridge_runtime_to_ntstatus(status);
+}
+
+void carafe_wine_finish_worker(NTSTATUS exit_code)
+{
+    if (!worker_connection)
+        return;
+    if (wine_nx_fex_active)
+        wine_nx_fex_exception_detach();
+    if (pthread_setspecific(thread_data_key, NULL))
+        horizon_trace("[THREAD] failed to clear Wine worker TLS");
+    WineBridgeConnection *connection = worker_connection;
+    worker_connection = NULL;
+    RuntimeStatus status = wine_bridge_finish_thread(connection, (uint32_t)exit_code);
+    if (status != RUNTIME_STATUS_OK)
+        horizon_trace("[THREAD] finish worker: %s", runtime_status_to_string(status));
+}
+
+void carafe_wine_cancel_worker(DWORD thread_id, NTSTATUS exit_code)
+{
+    if (!wine_bridge_cancel_thread)
+        return;
+    RuntimeStatus status = wine_bridge_cancel_thread(thread_id, (uint32_t)exit_code);
+    if (status != RUNTIME_STATUS_OK)
+        horizon_trace("[THREAD] cancel worker %u: %s", (unsigned int)thread_id, runtime_status_to_string(status));
+}
 
 USHORT wine_nx_runtime_image_machine(void)
 {
@@ -159,10 +220,15 @@ void carafe_wine_restore_guest_vm(void *connection)
         abort();
 }
 
+GuestProcess *carafe_wine_current_memory_process(void)
+{
+    return shared_wow64_vm ? NULL : wine_bridge_current_process();
+}
+
 void *carafe_wine_map_bounded_vm(size_t size, size_t alignment, uintptr_t limit, int protection, BOOL top_down)
 {
     RuntimeContext *runtime = wine_bridge_active_runtime();
-    GuestProcess *process = wine_bridge_current_process();
+    GuestProcess *process = carafe_wine_current_memory_process();
     GuestMemoryContext *memory;
     RuntimeStatus status = memory_context_get(runtime, processes_guest_memory_pid(process) ? process : NULL, &memory);
     if (status != RUNTIME_STATUS_OK)
@@ -202,7 +268,7 @@ int carafe_wine_transfer_vm_reservation(void *base, size_t size, int protection,
                       (protection & PROT_WRITE ? MEMORY_PROTECTION_WRITE : 0)};
     MemoryView restored;
     horizon_lock_session_views();
-    status = memory_release_subrange(runtime, claim ? 0 : child_pid, address, size);
+    status = memory_release_owned_span(runtime, claim ? 0 : child_pid, (MemoryView){address, size});
     if (status == RUNTIME_STATUS_OK) {
         status = memory_allocate(claim ? child : root, &request, &restored);
         if (status != RUNTIME_STATUS_OK && claim) {
@@ -233,7 +299,7 @@ static int change_wine_virtual_range(void *base, size_t size, int protection, bo
                               (protection & PROT_WRITE ? MEMORY_PROTECTION_WRITE : 0) |
                               (protection & PROT_EXEC ? MEMORY_PROTECTION_EXECUTE : 0);
     RuntimeContext *runtime = wine_bridge_active_runtime();
-    uint32_t guest_pid = processes_guest_memory_pid(wine_bridge_current_process());
+    uint32_t guest_pid = processes_guest_memory_pid(carafe_wine_current_memory_process());
     horizon_lock_session_views();
     RuntimeStatus status = memory_protect_owned_span(runtime, guest_pid, (MemoryView){(uintptr_t)base, size},
                                                      access, discard);
@@ -686,27 +752,34 @@ static NTSTATUS prepare_arm64ec(TEB *teb)
     return init_thread_stack(teb, 0, main_image_info.MaximumStackSize, main_image_info.CommittedStackSize);
 }
 
-static NTSTATUS call_wow64_initializer(void *entry, TEB *teb)
+static NTSTATUS call_wow64_entry(void *entry, TEB *teb, const ULONG_PTR arguments[WOW64_NATIVE_ARGUMENT_COUNT])
 {
     ULONG_PTR result;
     wine_nx_set_active_pe_teb(teb);
     __asm__ volatile(
         "mov x16, %[entry]\n\t"
-        "mov x17, %[teb]\n\t"
+        "mov x17, %[arguments]\n\t"
         "mov x20, x18\n\t"
-        "mov x18, x17\n\t"
-        "mov x0, xzr\n\t"
+        "mov x18, %[teb]\n\t"
+        "ldp x0, x1, [x17]\n\t"
+        "ldp x2, x3, [x17, #16]\n\t"
+        "ldp x4, x5, [x17, #32]\n\t"
         "blr x16\n\t"
         "mov x18, x20\n\t"
         "mov %[result], x0\n\t"
         : [result] "=r"(result)
-        : [entry] "r"(entry), [teb] "r"(teb)
+        : [entry] "r"(entry), [teb] "r"(teb), [arguments] "r"(arguments)
         : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
           "x13", "x14", "x15", "x16", "x17", "x20", "x30", "v0", "v1", "v2", "v3", "v4", "v5",
           "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18",
           "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
           "memory", "cc");
     return (NTSTATUS)result;
+}
+
+static NTSTATUS call_wow64_initializer(void *entry, TEB *teb)
+{
+    return call_wow64_entry(entry, teb, (const ULONG_PTR[WOW64_NATIVE_ARGUMENT_COUNT]){0});
 }
 
 static NTSTATUS initialize_x86_context(TEB *teb, uintptr_t entry, uintptr_t argument, ULONG start)
@@ -778,7 +851,7 @@ static NTSTATUS prepare_wow64(TEB *teb, const UNICODE_STRING *name)
     status = wine_nx_loader_bootstrap(name);
     if (status != STATUS_SUCCESS)
         return status;
-    status = wine_nx_loader_prepare_wow64(&wow64_native_ntdll, &wow64_initialize_thread,
+    status = wine_nx_loader_prepare_wow64(&wow64_native_ntdll, &wow64_cpu_module, &wow64_initialize_thread,
                                           &wow64_initialize_shared_process, TRUE);
     if (status != STATUS_SUCCESS)
         return status;
@@ -847,16 +920,72 @@ static RuntimeStatus attach_fex_thread(void *bridge)
     return !error ? RUNTIME_STATUS_OK : error == ENOMEM ? RUNTIME_STATUS_OUT_OF_MEMORY : RUNTIME_STATUS_IO_ERROR;
 }
 
+static uint64_t switch_fex_memory_context(void *bridge, uint64_t context_id)
+{
+    (void)bridge;
+    const uint32_t guest_context = active_child ? active_child->client.process_id : 0;
+    const uint32_t previous_context = shared_wow64_vm ? 0 : guest_context;
+    if (context_id != previous_context) {
+        const ULONG_PTR guest_wow_limit = active_child ? active_child->wow_limit : wine_nx_virtual_current_wow_limit();
+        shared_wow64_vm = context_id == 0;
+        wine_nx_virtual_bind_child((DWORD)context_id, guest_wow_limit);
+    }
+    return previous_context;
+}
+
+DWORD carafe_wine_switch_memory_context(DWORD context_id)
+{
+    return (DWORD)switch_fex_memory_context(NULL, context_id);
+}
+
 static RuntimeStatus initialize_shared_wow64(void *bridge)
 {
     (void)bridge;
-    if (wow64_process_initialized)
-        return RUNTIME_STATUS_OK;
-    if (!wow64_initialize_shared_process || processes_guest_memory_pid(wine_bridge_current_process()))
+    if (!wow64_initialize_shared_process)
         return RUNTIME_STATUS_NOT_FOUND;
-    NTSTATUS status = call_wow64_initializer(wow64_initialize_shared_process, get_thread_data()->teb);
-    wow64_process_initialized = status == STATUS_SUCCESS;
+    struct thread_data *previous_thread = get_thread_data();
+    struct thread_data *loader_thread = wow64_loader_thread ? wow64_loader_thread : previous_thread;
+    TEB *previous_teb = wine_nx_current_teb();
+    if (loader_thread != previous_thread && pthread_setspecific(thread_data_key, loader_thread))
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    NTSTATUS status = call_wow64_initializer(wow64_initialize_shared_process, loader_thread->teb);
+    if (loader_thread != previous_thread && pthread_setspecific(thread_data_key, previous_thread))
+        abort();
+    wine_nx_set_active_pe_teb(previous_teb);
     return report_startup_status("initialize shared WoW64", status);
+}
+
+static NTSTATUS notify_wow64_bootstrap_images(WineChildLaunch *child)
+{
+    void *notify = RtlFindExportedRoutineByName(wow64_cpu_module, "BTCpuNotifyMapViewOfSection");
+    if (!notify)
+        return STATUS_PROCEDURE_NOT_FOUND;
+    for (size_t index = 0; index < WOW64_BOOTSTRAP_IMAGE_COUNT; ++index) {
+        MemoryView image = child->wow64_bootstrap_images[index];
+        const ULONG_PTR arguments[WOW64_NATIVE_ARGUMENT_COUNT] = {0, image.address, 0, image.size, 0, PAGE_EXECUTE_READ};
+        NTSTATUS status = call_wow64_entry(notify, child->thread->teb, arguments);
+        if (status)
+            return status;
+        ++child->notified_wow64_images;
+    }
+    return STATUS_SUCCESS;
+}
+
+static void invalidate_wow64_bootstrap_images(WineChildLaunch *child)
+{
+    if (!child->notified_wow64_images)
+        return;
+    void *notify = RtlFindExportedRoutineByName(wow64_cpu_module, "BTCpuNotifyUnmapViewOfSection");
+    if (!notify)
+        return;
+    TEB *previous_teb = wine_nx_current_teb();
+    for (size_t index = 0; index < child->notified_wow64_images; ++index) {
+        ULONG_PTR arguments[WOW64_NATIVE_ARGUMENT_COUNT] = {child->wow64_bootstrap_images[index].address};
+        call_wow64_entry(notify, child->thread->teb, arguments);
+        arguments[1] = TRUE;
+        call_wow64_entry(notify, child->thread->teb, arguments);
+    }
+    wine_nx_set_active_pe_teb(previous_teb);
 }
 
 static RuntimeStatus enter_fex_guest(void *bridge, const TranslationGuest *guest, uintptr_t entry)
@@ -879,6 +1008,11 @@ static RuntimeStatus enter_fex_guest(void *bridge, const TranslationGuest *guest
     if (guest->machine == TRANSLATION_MACHINE_ARM64EC)
         wine_nx_start_arm64ec_thread((PRTL_THREAD_START_ROUTINE)entry, teb->Peb, thread->suspend, teb);
 
+    if (active_child) {
+        NTSTATUS status = notify_wow64_bootstrap_images(active_child);
+        if (status)
+            return report_startup_status("register WoW64 executable views", status);
+    }
     NTSTATUS status = enter_x86_thread(thread->suspend, teb);
     horizon_trace("[WOW64] entry returned: %08x", (unsigned int)status);
     return RUNTIME_STATUS_IO_ERROR;
@@ -888,9 +1022,13 @@ static RuntimeStatus update_fex_code_range(void *bridge, const TranslationGuest 
                                           uintptr_t address, size_t size, uint32_t enable)
 {
     (void)bridge;
-    (void)guest;
-    return wine_nx_set_fex_code_range((void *)address, size, enable) == STATUS_SUCCESS ?
-        RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
+    if (guest->machine != TRANSLATION_MACHINE_ARM64EC)
+        return RUNTIME_STATUS_OK;
+    const GuestMachine previous_machine = bootstrap_machine;
+    bootstrap_machine = GUEST_MACHINE_X64;
+    NTSTATUS status = wine_nx_set_fex_code_range((void *)address, size, enable);
+    bootstrap_machine = previous_machine;
+    return status == STATUS_SUCCESS ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
 }
 
 int horizon_protect_fex_page(void *base, BOOL enable)
@@ -1028,6 +1166,10 @@ static RuntimeStatus allocate_fex_engine_view(void *bridge, TranslationFexEngine
     ULONG type = MEM_RESERVE | MEM_TOP_DOWN;
     if (view->commit)
         type |= MEM_COMMIT;
+    uint64_t previous_context = 0;
+    const bool shared_engine = wine_nx_runtime_image_machine() == GUEST_MACHINE_X86;
+    if (shared_engine)
+        previous_context = switch_fex_memory_context(bridge, 0);
     NTSTATUS status;
     if (!base && view->wide) {
         MEM_ADDRESS_REQUIREMENTS bounds = {.LowestStartingAddress = (void *)(uintptr_t)MEMORY_WIDE_BASE};
@@ -1036,6 +1178,8 @@ static RuntimeStatus allocate_fex_engine_view(void *bridge, TranslationFexEngine
     } else {
         status = NtAllocateVirtualMemory(NtCurrentProcess(), &base, 0, &size, type, PAGE_READWRITE);
     }
+    if (shared_engine)
+        switch_fex_memory_context(bridge, previous_context);
     if (status != STATUS_SUCCESS) {
         if (status == STATUS_CONFLICTING_ADDRESSES)
             return RUNTIME_STATUS_ALREADY_EXISTS;
@@ -1051,6 +1195,7 @@ static RuntimeStatus configure_fex(RuntimeContext *runtime)
 {
     static const TranslationFexBridge operations = {
         .identify_guest = identify_fex_guest, .current_guest = identify_current_fex_guest,
+        .switch_memory_context = switch_fex_memory_context,
         .initialize_wow64_process = initialize_shared_wow64, .enter = enter_fex_guest,
         .attach_thread = attach_fex_thread, .handle_exception = handle_fex_exception,
         .set_code_range = update_fex_code_range, .protect_code = protect_fex_code,
@@ -1105,10 +1250,14 @@ static void release_child_thread(WineChildLaunch *child, uint32_t exit_code, boo
     struct thread_data *previous_thread = get_thread_data();
     if (child->connection) {
         NTSTATUS status = bind_child_thread(child);
-        if (status == STATUS_SUCCESS)
+        if (status == STATUS_SUCCESS) {
+            invalidate_wow64_bootstrap_images(child);
+            if (child->thread && child->thread->teb)
+                wine_nx_free_process_classes(child->thread->teb->Peb);
             wine_nx_virtual_release_child_views(child->thread);
-        else
+        } else {
             horizon_trace("[CHILD] bind teardown context: %08x", (unsigned int)status);
+        }
         if (pthread_setspecific(thread_data_key, previous_thread))
             abort();
         active_child = previous_child;
@@ -1124,19 +1273,68 @@ static void release_child_thread(WineChildLaunch *child, uint32_t exit_code, boo
     free(child);
 }
 
+static void lock_child_reaper(void)
+{
+    if (pthread_mutex_lock(&child_reaper.lock))
+        abort();
+}
+
+static void unlock_child_reaper(void)
+{
+    if (pthread_mutex_unlock(&child_reaper.lock))
+        abort();
+}
+
+static void signal_child_reaper(void)
+{
+    if (pthread_cond_signal(&child_reaper.ready))
+        abort();
+}
+
+static void *finish_child_thread(WineChildLaunch *child, uint32_t exit_code)
+{
+    lock_child_reaper();
+    child->next_finished = child_reaper.finished;
+    child_reaper.finished = child;
+    signal_child_reaper();
+    unlock_child_reaper();
+    return UIntToPtr(exit_code);
+}
+
 BOOL wine_nx_runtime_exit_guest_thread(NTSTATUS exit_code)
 {
     if (!active_child || !child_executing)
         return FALSE;
     wine_nx_fex_exception_detach();
-    pthread_exit(UIntToPtr((ULONG)exit_code));
+    pthread_exit(finish_child_thread(active_child, (ULONG)exit_code));
+}
+
+static void stop_idle_child_reaper(void)
+{
+    lock_child_reaper();
+    if (!child_reaper.started || child_reaper.stopping || child_reaper.running) {
+        unlock_child_reaper();
+        return;
+    }
+    child_reaper.stopping = true;
+    signal_child_reaper();
+    unlock_child_reaper();
+    if (pthread_join(child_reaper.thread, NULL))
+        abort();
+    lock_child_reaper();
+    child_reaper.started = false;
+    child_reaper.stopping = false;
+    unlock_child_reaper();
 }
 
 BOOL wine_nx_runtime_exit_guest_child(HANDLE handle, NTSTATUS exit_code, NTSTATUS *out_status)
 {
     WineChildLaunch *child = active_child;
-    if (!child || !child_executing)
+    if (!child || !child_executing) {
+        if (handle == NtCurrentProcess())
+            stop_idle_child_reaper();
         return FALSE;
+    }
     if (!handle) {
         *out_status = (NTSTATUS)wine_bridge_runtime_to_ntstatus(processes_guest_process_terminate_others(
             child->runtime, child->client.process_id, child->client.thread_id, exit_code));
@@ -1170,72 +1368,71 @@ void wine_nx_runtime_child_checkpoint(void)
 static void *run_child_thread(void *argument)
 {
     WineChildLaunch *child = argument;
+    child->worker = pthread_self();
     uint32_t exit_code = 0;
     RuntimeStatus status = processes_guest_thread_wait_until_runnable(child->runtime, child->client.thread_id, &exit_code);
     if (status != RUNTIME_STATUS_OK)
-        return UIntToPtr(status == RUNTIME_STATUS_PERMISSION_DENIED ? exit_code : wine_bridge_runtime_to_ntstatus(status));
+        return finish_child_thread(child, status == RUNTIME_STATUS_PERMISSION_DENIED ?
+                                   exit_code : wine_bridge_runtime_to_ntstatus(status));
     NTSTATUS bound = bind_child_thread(child);
     if (!NT_SUCCESS(bound))
-        return UIntToPtr((ULONG)bound);
+        return finish_child_thread(child, (ULONG)bound);
     wine_nx_set_active_pe_teb(child->thread->teb);
     horizon_pin_current_thread(0);
     child_executing = true;
     horizon_trace("[CHILD] enter PE %p pid=%u", child->entry, child->client.process_id);
     status = wine_bridge_fex_enter(child->runtime, child->connection->process, (uintptr_t)child->entry);
     wine_nx_fex_exception_detach();
-    return UIntToPtr(wine_bridge_runtime_to_ntstatus(status));
+    return finish_child_thread(child, wine_bridge_runtime_to_ntstatus(status));
 }
 
-typedef struct WineChildReaper {
-    WineChildLaunch *child;
-    pthread_t worker;
-} WineChildReaper;
-
-static void *reap_child_thread(void *argument)
+static void *reap_child_threads(void *argument)
 {
-    WineChildReaper *reaper = argument;
-    WineChildLaunch *child = reaper->child;
-    void *result;
-    int error = pthread_join(reaper->worker, &result);
-    free(reaper);
-    if (error)
-        abort();
-    release_child_thread(child, PtrToUlong(result), true);
-    return NULL;
+    (void)argument;
+    for (;;) {
+        lock_child_reaper();
+        while (!child_reaper.finished && !child_reaper.stopping)
+            if (pthread_cond_wait(&child_reaper.ready, &child_reaper.lock))
+                abort();
+        WineChildLaunch *child = child_reaper.finished;
+        if (child)
+            child_reaper.finished = child->next_finished;
+        unlock_child_reaper();
+        if (!child)
+            return NULL;
+        void *result;
+        if (pthread_join(child->worker, &result))
+            abort();
+        lock_child_reaper();
+        --child_reaper.running;
+        unlock_child_reaper();
+        release_child_thread(child, PtrToUlong(result), true);
+    }
 }
 
 static NTSTATUS start_child_thread(WineChildLaunch *child)
 {
-    WineChildReaper *reaper = malloc(sizeof(*reaper));
-    if (!reaper)
-        return STATUS_NO_MEMORY;
     pthread_attr_t attributes;
     int error = pthread_attr_init(&attributes);
-    if (error) {
-        free(reaper);
+    if (error)
         return STATUS_NO_MEMORY;
-    }
-    reaper->child = child;
     error = pthread_attr_setstacksize(&attributes, kernel_stack_size);
-    if (!error)
-        error = pthread_create(&reaper->worker, &attributes, run_child_thread, child);
+    lock_child_reaper();
+    if (!error && !child_reaper.started) {
+        error = pthread_create(&child_reaper.thread, NULL, reap_child_threads, NULL);
+        child_reaper.started = !error;
+    }
+    if (!error && !child_reaper.stopping) {
+        pthread_t worker;
+        error = pthread_create(&worker, &attributes, run_child_thread, child);
+        if (!error)
+            ++child_reaper.running;
+    } else if (!error) {
+        error = EBUSY;
+    }
+    unlock_child_reaper();
     pthread_attr_destroy(&attributes);
-    if (error) {
-        free(reaper);
-        return STATUS_NO_MEMORY;
-    }
-    pthread_t reaper_thread;
-    error = pthread_create(&reaper_thread, NULL, reap_child_thread, reaper);
-    if (error) {
-        check_child_cleanup(processes_guest_thread_terminate(child->runtime, child->client.thread_id, STATUS_NO_MEMORY));
-        if (pthread_join(reaper->worker, NULL))
-            abort();
-        free(reaper);
-        return STATUS_NO_MEMORY;
-    }
-    if (pthread_detach(reaper_thread))
-        abort();
-    return STATUS_SUCCESS;
+    return error == EBUSY ? STATUS_PROCESS_IS_TERMINATING : error ? STATUS_NO_MEMORY : STATUS_SUCCESS;
 }
 
 static NTSTATUS clone_child_parameters(const RTL_USER_PROCESS_PARAMETERS *source,
@@ -1287,15 +1484,17 @@ static NTSTATUS clone_child_parameters(const RTL_USER_PROCESS_PARAMETERS *source
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS initialize_wow64_for_child(WineBridgeConnection *parent)
+static NTSTATUS prepare_shared_wow64_loader(WineBridgeConnection *parent)
 {
-    if (wow64_process_initialized)
+    if (wow64_loader_peb)
         return STATUS_SUCCESS;
     if (!parent->root_guest)
         return STATUS_NOT_SUPPORTED;
 
     struct thread_data *previous_thread = get_thread_data();
     TEB *previous_teb = previous_thread->teb;
+    TEB *previous_active_teb = wine_nx_current_teb();
+    ULONG_PTR previous_wow_limit = wine_nx_virtual_current_wow_limit();
     struct thread_data *bootstrap = virtual_alloc_thread_data();
     if (!bootstrap)
         return STATUS_NO_MEMORY;
@@ -1305,7 +1504,7 @@ static NTSTATUS initialize_wow64_for_child(WineBridgeConnection *parent)
     NTSTATUS status = wine_nx_virtual_alloc_shared_wow64_teb(bootstrap, processes_guest_process_id(parent->process));
     if (!status && pthread_setspecific(thread_data_key, bootstrap))
         status = STATUS_NO_MEMORY;
-    HMODULE native = NULL, guest = NULL;
+    HMODULE native = NULL, guest = NULL, cpu_module = NULL;
     void *initialize_thread = NULL, *initialize_process = NULL;
     SIZE_T size = 0;
     TEB *teb = bootstrap->teb;
@@ -1321,29 +1520,26 @@ static NTSTATUS initialize_wow64_for_child(WineBridgeConnection *parent)
         }
     }
     if (!status)
-        status = wine_nx_loader_prepare_wow64(&native, &initialize_thread, &initialize_process, TRUE);
+        status = wine_nx_loader_prepare_wow64(&native, &cpu_module, &initialize_thread, &initialize_process, TRUE);
     if (!status)
         status = map_system_ntdll("sdmc:/switch/wine/drive_c/windows/syswow64/ntdll.dll",
                                   WOW64_USER_ADDRESS_END, &guest, &size);
     if (!status)
         status = wine_nx_prepare_wow64_native_ntdll_local(native, guest);
-    if (!status)
-        status = init_thread_stack(teb, WOW64_USER_ADDRESS_END, 0, 0);
     if (!status) {
-        status = call_wow64_initializer(initialize_process, teb);
-        if (!status) {
-            wow64_native_ntdll = native;
-            wow64_initialize_thread = initialize_thread;
-            wow64_initialize_shared_process = initialize_process;
-            wow64_loader_peb = teb->Peb;
-            wow64_process_initialized = true;
-        }
+        wow64_native_ntdll = native;
+        wow64_cpu_module = cpu_module;
+        wow64_initialize_thread = initialize_thread;
+        wow64_initialize_shared_process = initialize_process;
+        wow64_loader_peb = teb->Peb;
+        wow64_loader_thread = bootstrap;
+        wine_nx_wow64_thread_start = start_x86_thread;
     }
     if (pthread_setspecific(thread_data_key, previous_thread))
         abort();
     bootstrap_machine = 0;
-    wine_nx_virtual_bind_child(0, 0);
-    wine_nx_set_active_pe_teb(previous_teb);
+    wine_nx_virtual_bind_child(0, previous_wow_limit);
+    wine_nx_set_active_pe_teb(previous_active_teb);
     return status;
 }
 
@@ -1351,7 +1547,7 @@ static NTSTATUS ensure_child_wow64(WineBridgeConnection *parent)
 {
     if (pthread_mutex_lock(&wow64_loader_lock))
         return STATUS_UNSUCCESSFUL;
-    NTSTATUS status = initialize_wow64_for_child(parent);
+    NTSTATUS status = prepare_shared_wow64_loader(parent);
     if (pthread_mutex_unlock(&wow64_loader_lock))
         abort();
     return status;
@@ -1381,12 +1577,17 @@ static NTSTATUS prepare_child_ntdll(WineChildLaunch *child)
         status = wine_nx_prepare_wow64_child_ntdll(wow64_native_ntdll, ntdll, &loader, &start);
     if (status)
         return status;
+    child->exception_dispatcher = RtlFindExportedRoutineByName(wow64_native_ntdll, "KiUserExceptionDispatcher");
+    if (!child->exception_dispatcher)
+        return STATUS_PROCEDURE_NOT_FOUND;
     teb->Peb->LdrData = wow64_loader_peb->LdrData;
     teb->Peb->FastPebLock = wow64_loader_peb->FastPebLock;
     teb->Peb->TlsBitmap = wow64_loader_peb->TlsBitmap;
     teb->Peb->TlsExpansionBitmap = wow64_loader_peb->TlsExpansionBitmap;
     teb->Peb->LoaderLock = wow64_loader_peb->LoaderLock;
     teb->Peb->ProcessHeap = wow64_loader_peb->ProcessHeap;
+    teb->Peb->KernelCallbackTable = wow64_loader_peb->KernelCallbackTable;
+    child->wow64_bootstrap_images[1] = (MemoryView){(uintptr_t)ntdll, size};
     teb->TlsSlots[WOW64_CHILD_NTDLL_TLS_SLOT] = ntdll;
     teb->TlsSlots[WOW64_CHILD_LOADER_TLS_SLOT] = ULongToPtr(loader);
     return initialize_x86_context(teb, (uintptr_t)child->entry, get_wow_teb(teb)->Peb, start);
@@ -1418,6 +1619,8 @@ static NTSTATUS map_child_image(WineChildLaunch *child, const char *path, const 
         (status == STATUS_IMAGE_NOT_AT_BASE && (headers->FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED)))
         return STATUS_INVALID_IMAGE_FORMAT;
     child->entry = (char *)*out_module + headers->OptionalHeader.AddressOfEntryPoint;
+    if (child->mode == GUEST_EXECUTION_WOW64_X86)
+        child->wow64_bootstrap_images[0] = (MemoryView){(uintptr_t)*out_module, size};
     image_info->TransferAddress = child->entry;
     return STATUS_SUCCESS;
 }
@@ -1760,6 +1963,7 @@ static RuntimeStatus run_frontend(void *context, const WineFrontendLaunch *launc
     status = connect_root(launch->runtime, machine, &process, &thread, &connection);
     if (status == RUNTIME_STATUS_OK)
         status = launch_wine(launch, path, machine, mode);
+    stop_idle_child_reaper();
     int clock_error = carafe_wine_stop_user_shared_data_clock();
     if (clock_error) {
         horizon_trace("[BOOT] shared data clock stop: %d", clock_error);
@@ -1774,8 +1978,9 @@ static RuntimeStatus run_frontend(void *context, const WineFrontendLaunch *launc
     wow64_initialize_thread = NULL;
     wow64_initialize_shared_process = NULL;
     wow64_native_ntdll = NULL;
+    wow64_cpu_module = NULL;
     wow64_loader_peb = NULL;
-    wow64_process_initialized = false;
+    wow64_loader_thread = NULL;
     registry_store_release(session_registry);
     session_registry = NULL;
     if (connection) {
