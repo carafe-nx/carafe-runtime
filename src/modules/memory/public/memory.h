@@ -282,8 +282,8 @@ RuntimeStatus memory_mapping_commit_range(GuestMemoryContext *context, uint64_t 
                                           uint64_t size);
 bool memory_mapping_same_file(const MemoryMappedSection *first, const MemoryMappedSection *second);
 
-/* Maps a slice of a live section descriptor. Fixed mappings may replace a
- * reservation owned by this guest. Returns NOT_FOUND for non-section FDs. */
+/* Maps a slice of a live section descriptor. Fixed mappings may replace
+ * contiguous reservations owned by this guest. Returns NOT_FOUND for non-section FDs. */
 RuntimeStatus memory_mapping_map_shared(GuestMemoryContext *context, int descriptor, uint64_t offset,
                                         const MemoryAllocationRequest *request, bool replace, MemoryView *out_view);
 

@@ -683,6 +683,48 @@ static void check_write_fault(MemoryView reader)
     CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
 }
 
+static void test_fixed_file_mapping_across_reservations(RuntimeContext *runtime, GuestMemoryContext *root)
+{
+    const size_t page = MEMORY_PAGE_SIZE;
+    const size_t span_size = 2 * page;
+    int file = memfd_create("file-backed-fixed-view", MFD_CLOEXEC);
+    CHECK(file >= 0);
+    MemoryMappingCreate create = {.descriptor = file, .flags = MEMORY_SEC_COMMIT, .size = span_size};
+    MemoryMappedSection *mapping;
+    CHECK(memory_mapping_create(runtime, &create, &mapping) == RUNTIME_STATUS_OK);
+    const unsigned char markers[] = {0x59, 0x61};
+    CHECK(pwrite(file, &markers[0], sizeof(markers[0]), 0) == sizeof(markers[0]));
+    CHECK(pwrite(file, &markers[1], sizeof(markers[1]), page) == sizeof(markers[1]));
+
+    GuestProcess process = {0};
+    GuestMemoryContext *child;
+    CHECK(memory_context_create(runtime, &process, NON_DEFAULT_WOW64_LIMIT, &child) == RUNTIME_STATUS_OK);
+    MemoryView span = allocate_view(root, 0, span_size, 0, MEMORY_PROTECTION_NONE);
+    CHECK(memory_release(root, span) == RUNTIME_STATUS_OK);
+    MemoryView first = allocate_view(root, span.address, page, 0, READ_WRITE);
+    MemoryView second = allocate_view(child, span.address + page, page, 0, READ_WRITE);
+    *(unsigned char *)view_address(first) = 0x72;
+    *(unsigned char *)view_address(second) = 0x87;
+    MemoryAllocationRequest request = {.placement.address = span.address, .size = span_size,
+                                       .protection = MEMORY_PROTECTION_READ};
+    MemoryView mapped;
+    CHECK(memory_mapping_map_shared(root, file, 0, &request, true, &mapped) == RUNTIME_STATUS_ALREADY_EXISTS);
+    CHECK(*(unsigned char *)view_address(first) == 0x72);
+    CHECK(*(unsigned char *)view_address(second) == 0x87);
+    CHECK(memory_release(child, second) == RUNTIME_STATUS_OK);
+    second = allocate_view(root, span.address + page, page, 0, MEMORY_PROTECTION_NONE);
+    CHECK(memory_mapping_map_shared(root, file, 0, &request, true, &mapped) == RUNTIME_STATUS_OK);
+    CHECK(mapped.address == span.address && mapped.size == span_size);
+    CHECK(*(const unsigned char *)view_address(first) == markers[0]);
+    CHECK(*(const unsigned char *)view_address(second) == markers[1]);
+    check_page_permissions(first.address, "r--");
+    check_page_permissions(second.address, "r--");
+    CHECK(memory_release_owned_span(runtime, 0, mapped) == RUNTIME_STATUS_OK);
+    CHECK(memory_context_destroy(runtime, &process) == RUNTIME_STATUS_OK);
+    memory_mapping_release(mapping);
+    CHECK(close(file) == 0);
+}
+
 static void test_file_mapping_coherence(RuntimeContext *runtime, GuestMemoryContext *root)
 {
     static const char original[] = "original data";
@@ -775,6 +817,7 @@ int main(void)
     test_anonymous_aliases(runtime, root);
     test_file_aliases(runtime, root, &file);
     test_mapping_lifetime(runtime, root);
+    test_fixed_file_mapping_across_reservations(runtime, root);
     test_file_mapping_coherence(runtime, root);
     test_invalid_pe_headers(runtime);
     test_address_limits(runtime, root);

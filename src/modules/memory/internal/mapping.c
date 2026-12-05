@@ -617,7 +617,8 @@ static RuntimeStatus prepare_shared_view(GuestMemoryContext *context, const Memo
             return RUNTIME_STATUS_ALREADY_EXISTS;
         if (end <= memory_region_end(last))
             break;
-        if (!memory_same_allocation(last, last->next) || memory_region_end(last) != last->next->view.address)
+        if (last->next->owner != context || !last->next->allocation_id ||
+            memory_region_end(last) != last->next->view.address)
             return RUNTIME_STATUS_ALREADY_EXISTS;
         last = last->next;
     }
