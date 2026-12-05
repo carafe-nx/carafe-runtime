@@ -242,6 +242,20 @@ int horizon_munmap(void *start, size_t size)
     return vm_result(status, ENOMEM);
 }
 
+int horizon_msync(void *start, size_t size)
+{
+    const uintptr_t address = (uintptr_t)start;
+    if (!address || !round_mapping_size(size, &size) || !valid_vm_range(address, size))
+        return vm_result(RUNTIME_STATUS_INVALID_ARGUMENT, EINVAL);
+
+    RuntimeContext *runtime = wine_bridge_active_runtime();
+    const uint32_t guest_pid = processes_guest_memory_pid(carafe_wine_current_memory_process());
+    horizon_lock_session_views();
+    RuntimeStatus status = memory_flush_owned_span(runtime, guest_pid, (MemoryView){address, size});
+    horizon_unlock_session_views();
+    return vm_result(status, ENOMEM);
+}
+
 int horizon_madvise(void *start, size_t size, int advice)
 {
     const uintptr_t address = (uintptr_t)start;

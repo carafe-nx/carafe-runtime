@@ -1741,6 +1741,85 @@ static void test_wire_file_mapping(RuntimeContext *runtime, const TestGuest *gue
     expect_raw(connection, PROTOCOL_UNMAP_VIEW, view, 3, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
 }
 
+static void check_wire_read_only(MemoryView reader)
+{
+    int probe[2];
+    CHECK(pipe(probe) == 0);
+    CHECK(write(probe[1], "!", 1) == 1);
+    CHECK(read(probe[0], (void *)(uintptr_t)reader.address, 1) == -1 && errno == EFAULT);
+    CHECK(close(probe[0]) == 0 && close(probe[1]) == 0);
+}
+
+static void test_wire_file_mapping_coherence(RuntimeContext *runtime, const TestGuest *guest)
+{
+    enum { SECTION_QUERY = 1, SECTION_MAP_WRITE = 2, SECTION_MAP_READ = 4,
+           SECTION_SIZE = 2 * MEMORY_PAGE_SIZE };
+    static const char flushed[] = "file-backed section";
+    static const char unmapped[] = "changed before unmap";
+    WineBridgeConnection *connection = guest->connection;
+    char host_path[] = "/tmp/carafe-wire-shared-XXXXXX";
+    int file = mkstemp(host_path);
+    CHECK(file >= 0);
+    char nt_path[FILE_SYSTEM_PATH_CAPACITY];
+    CHECK(file_system_host_to_nt(runtime, host_path, nt_path, sizeof(nt_path)) == FILE_SYSTEM_SUCCESS);
+    const uint32_t access = FILE_SYSTEM_READ_DATA | FILE_SYSTEM_WRITE_DATA;
+    uint32_t file_handle = raw_open_file(connection, nt_path, access, FILE_SYSTEM_OPEN_NON_DIRECTORY);
+    uint32_t create[] = {SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_WRITE, MEMORY_SEC_COMMIT,
+                         access, SECTION_SIZE, 0, file_handle, 0};
+    uint32_t section[2];
+    RAW(connection, PROTOCOL_CREATE_MAPPING, create, section);
+    CHECK(section[0] && !section[1]);
+    raw_close(connection, file_handle);
+
+    uint32_t info[] = {section[0], SECTION_MAP_WRITE, 0};
+    uint32_t reply[8];
+    RAW(connection, PROTOCOL_GET_MAPPING_INFO, info, reply);
+    CHECK(reply[0] == SECTION_SIZE && reply[2] == MEMORY_SEC_FILE);
+    int descriptor = take_mapping_fd(connection, section[0]);
+    const uint32_t guest_pid = processes_guest_memory_pid(guest->process);
+    GuestMemoryContext *context;
+    OK(memory_context_get(runtime, guest_pid ? guest->process : NULL, &context));
+    MemoryAllocationRequest request = {.size = SECTION_SIZE, .protection = MEMORY_PROTECTION_READ |
+                                                                           MEMORY_PROTECTION_WRITE};
+    MemoryView writer, reader;
+    OK(memory_mapping_map_shared(context, descriptor, 0, &request, false, &writer));
+    const uint32_t register_writer[] = {section[0], SECTION_MAP_WRITE, 0, (uint32_t)writer.address,
+                                        (uint32_t)(writer.address >> 32), SECTION_SIZE, 0, 0, 0};
+    expect_raw(connection, PROTOCOL_MAP_VIEW, register_writer, 9, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    info[1] = SECTION_MAP_READ;
+    RAW(connection, PROTOCOL_GET_MAPPING_INFO, info, reply);
+    int reader_descriptor = take_mapping_fd(connection, section[0]);
+    request.protection = MEMORY_PROTECTION_READ;
+    OK(memory_mapping_map_shared(context, reader_descriptor, 0, &request, false, &reader));
+    const uint32_t register_reader[] = {section[0], SECTION_MAP_READ, 0, (uint32_t)reader.address,
+                                        (uint32_t)(reader.address >> 32), SECTION_SIZE, 0, 0, 0};
+    expect_raw(connection, PROTOCOL_MAP_VIEW, register_reader, 9, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    CHECK(close(descriptor) == 0 && close(reader_descriptor) == 0);
+    raw_close(connection, section[0]);
+    CHECK(unlink(host_path) == 0);
+
+    char *writer_bytes = (void *)(uintptr_t)writer.address;
+    const char *reader_bytes = (const void *)(uintptr_t)reader.address;
+    memcpy(writer_bytes, flushed, sizeof(flushed));
+    OK(memory_flush_owned_span(runtime, guest_pid, (MemoryView){writer.address, MEMORY_PAGE_SIZE}));
+    CHECK(memcmp(reader_bytes, flushed, sizeof(flushed)) == 0);
+    check_wire_read_only(reader);
+
+    memcpy(writer_bytes, unmapped, sizeof(unmapped));
+    const uint32_t unmap_writer[] = {0, (uint32_t)writer.address, (uint32_t)(writer.address >> 32)};
+    expect_raw(connection, PROTOCOL_UNMAP_VIEW, unmap_writer, 3, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    OK(memory_release_owned_span(runtime, guest_pid, writer));
+    CHECK(memcmp(reader_bytes, unmapped, sizeof(unmapped)) == 0);
+    check_wire_read_only(reader);
+
+    const uint32_t unmap_reader[] = {0, (uint32_t)reader.address, (uint32_t)(reader.address >> 32)};
+    expect_raw(connection, PROTOCOL_UNMAP_VIEW, unmap_reader, 3, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    OK(memory_release_owned_span(runtime, guest_pid, reader));
+    char persisted[sizeof(unmapped)];
+    CHECK(pread(file, persisted, sizeof(persisted), 0) == (ssize_t)sizeof(persisted));
+    CHECK(memcmp(persisted, unmapped, sizeof(persisted)) == 0 && close(file) == 0);
+}
+
 static void finish_wire_async_apc(WineBridgeConnection *connection, uint32_t cookie, uint32_t information)
 {
     const uint32_t select[] = {2, 0, 0, 0, 0, 0, cookie};
@@ -2427,6 +2506,7 @@ int main(void)
     test_wire_wow64_mapping(runtime, &root);
     test_wire_file_mapping(runtime, &root, MEMORY_SEC_COMMIT, GUEST_MACHINE_X64);
     test_wire_file_mapping(runtime, &root, MEMORY_SEC_RESERVE, GUEST_MACHINE_X64);
+    test_wire_file_mapping_coherence(runtime, &root);
     test_wire_file_mapping(runtime, &root, MEMORY_SEC_IMAGE, GUEST_MACHINE_X86);
     test_wire_file_mapping(runtime, &root, MEMORY_SEC_IMAGE, GUEST_MACHINE_X64);
     test_wire_completion_wait(runtime, &root);
@@ -2454,6 +2534,7 @@ int main(void)
     TestGuest wow64_child = create_guest(runtime, wow64_root.object.id, GUEST_MACHINE_X86, NULL, NULL);
     test_wire_file_mapping(runtime, &wow64_child, MEMORY_SEC_IMAGE, GUEST_MACHINE_ARM64);
     test_wire_file_mapping(runtime, &wow64_child, MEMORY_SEC_IMAGE, GUEST_MACHINE_X86);
+    test_wire_file_mapping_coherence(runtime, &wow64_child);
     exit_child(runtime, &wow64_root, &wow64_child);
     OK(processes_handle_close(runtime, wow64_root.object.id, wow64_child.object.handle));
     OK(wine_bridge_disconnect(wow64_root.connection));

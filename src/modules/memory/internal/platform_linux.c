@@ -135,12 +135,45 @@ RuntimeStatus memory_platform_release(MemoryAllocationRegion *region)
     return RUNTIME_STATUS_OK;
 }
 
+RuntimeStatus memory_platform_map_shared(MemoryAllocationRegion *region, int descriptor, uint64_t offset,
+                                        size_t size, MemoryProtection protection)
+{
+    if (mmap(view_address(region), size, native_protection(protection), MAP_SHARED | MAP_FIXED,
+             descriptor, (off_t)offset) == MAP_FAILED)
+        return system_status(errno);
+    const uint64_t end = region->view.address + size;
+    for (; region->owner && region->view.address < end; region = region->next) {
+        if (region->backing_charged) {
+            memory_heap_uncharge(region->owner->state, region->view.size);
+            region->backing_charged = false;
+        }
+        region->protection = protection;
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus memory_platform_discard_shared(MemoryAllocationRegion *region)
+{
+    if (mmap(view_address(region), region->view.size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+             -1, 0) == MAP_FAILED)
+        return system_status(errno);
+    region->protection = MEMORY_PROTECTION_NONE;
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus memory_platform_flush(MemoryAllocationRegion *region, MemoryView range)
+{
+    if (region->shared_mapping && msync((void *)(uintptr_t)range.address, range.size, MS_SYNC))
+        return system_status(errno);
+    return RUNTIME_STATUS_OK;
+}
+
 RuntimeStatus memory_platform_protect(MemoryAllocationRegion *region, MemoryProtection protection)
 {
     if (region->protection == protection)
         return RUNTIME_STATUS_OK;
     RuntimeMemoryState *state = region->owner->state;
-    bool charge = !region->backing_charged && protection != MEMORY_PROTECTION_NONE;
+    bool charge = !region->shared_mapping && !region->backing_charged && protection != MEMORY_PROTECTION_NONE;
     if (charge && !memory_heap_can_charge(state, region->view.size))
         return RUNTIME_STATUS_LIMIT_REACHED;
     void *address = view_address(region);

@@ -555,8 +555,6 @@ RuntimeStatus memory_mapping_commit_range(GuestMemoryContext *context, uint64_t 
     return status;
 }
 
-#ifdef __SWITCH__
-
 RuntimeStatus memory_mapping_retain_locked(MemoryMappedSection *mapping)
 {
     return retain_mapping(mapping) ? RUNTIME_STATUS_OK : RUNTIME_STATUS_LIMIT_REACHED;
@@ -569,10 +567,30 @@ void memory_mapping_release_locked(MemoryMappedSection *mapping)
 
 static MemoryMappedSection *find_mapping_descriptor(RuntimeMemoryState *state, int descriptor)
 {
-    for (MemoryMappedSection *mapping = state->mappings; mapping; mapping = mapping->next)
+#ifndef __SWITCH__
+    struct stat requested;
+    if (fstat(descriptor, &requested))
+        return NULL;
+    MemoryMappedSection *matching_file = NULL;
+#endif
+    for (MemoryMappedSection *mapping = state->mappings; mapping; mapping = mapping->next) {
+#ifdef __SWITCH__
         if (memory_switch_same_descriptor(descriptor, mapping->info.descriptor))
             return mapping;
+#else
+        if (mapping->info.descriptor == descriptor)
+            return mapping;
+        struct stat candidate;
+        if (!matching_file && mapping->info.descriptor >= 0 && !fstat(mapping->info.descriptor, &candidate) &&
+            requested.st_dev == candidate.st_dev && requested.st_ino == candidate.st_ino)
+            matching_file = mapping;
+#endif
+    }
+#ifdef __SWITCH__
     return NULL;
+#else
+    return matching_file;
+#endif
 }
 
 static RuntimeStatus prepare_shared_view(GuestMemoryContext *context, const MemoryAllocationRequest *request,
@@ -619,6 +637,7 @@ static RuntimeStatus prepare_shared_view(GuestMemoryContext *context, const Memo
     return RUNTIME_STATUS_OK;
 }
 
+#ifdef __SWITCH__
 static RuntimeStatus attach_shared_view(MemoryAllocationRegion *region, MemoryMappedSection *mapping,
                                          uint64_t offset, MemoryProtection protection)
 {
@@ -645,9 +664,11 @@ static RuntimeStatus attach_shared_view(MemoryAllocationRegion *region, MemoryMa
     return status;
 }
 
-static RuntimeStatus map_shared_view(GuestMemoryContext *context, MemoryMappedSection *mapping, uint64_t offset,
+static RuntimeStatus map_shared_view(GuestMemoryContext *context, MemoryMappedSection *mapping, int descriptor,
+                                     uint64_t offset,
                                      const MemoryAllocationRequest *request, bool replace, MemoryView *out_view)
 {
+    (void)descriptor;
     RuntimeStatus status = RUNTIME_STATUS_OK;
     if (!mapping->shared)
         status = memory_switch_section_create(mapping->info.descriptor, mapping->info.size, &mapping->shared);
@@ -695,6 +716,42 @@ static RuntimeStatus map_shared_view(GuestMemoryContext *context, MemoryMappedSe
     *out_view = (MemoryView){base, request->size};
     return RUNTIME_STATUS_OK;
 }
+#else
+static RuntimeStatus map_shared_view(GuestMemoryContext *context, MemoryMappedSection *mapping, int descriptor,
+                                     uint64_t offset,
+                                     const MemoryAllocationRequest *request, bool replace, MemoryView *out_view)
+{
+    MemoryAllocationRegion *first;
+    bool new_view = false;
+    RuntimeStatus status = prepare_shared_view(context, request, replace, &first, &new_view);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    const uint64_t base = first->view.address;
+    const uint64_t end = base + request->size;
+    MemoryAllocationRegion *region = first;
+    for (; region->owner && region->view.address < end; region = region->next) {
+        if (!retain_mapping(mapping)) {
+            status = RUNTIME_STATUS_LIMIT_REACHED;
+            break;
+        }
+        region->shared_mapping = mapping;
+    }
+    if (status == RUNTIME_STATUS_OK)
+        status = memory_platform_map_shared(first, descriptor, offset, request->size, request->protection);
+    if (status != RUNTIME_STATUS_OK) {
+        for (region = first; region->owner && region->view.address < end && region->shared_mapping;
+             region = region->next) {
+            region->shared_mapping = NULL;
+            release_mapping(mapping);
+        }
+        if (new_view)
+            memory_report_cleanup(memory_drop_region(first));
+        return status;
+    }
+    *out_view = (MemoryView){base, request->size};
+    return RUNTIME_STATUS_OK;
+}
+#endif
 
 RuntimeStatus memory_mapping_map_shared(GuestMemoryContext *context, int descriptor, uint64_t offset,
                                         const MemoryAllocationRequest *request, bool replace, MemoryView *out_view)
@@ -707,16 +764,14 @@ RuntimeStatus memory_mapping_map_shared(GuestMemoryContext *context, int descrip
     MemoryMappedSection *mapping = find_mapping_descriptor(context->state, descriptor);
     RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
     if (mapping && !context->exiting &&
-        ((request->protection & MEMORY_PROTECTION_WRITE) || memory_switch_is_anonymous(descriptor))) {
+        (!(mapping->info.flags & MEMORY_SEC_IMAGE) || (request->protection & MEMORY_PROTECTION_WRITE))) {
         uint64_t rounded;
         if (!round_mapping_size(mapping->info.size, &rounded) || offset >= mapping->info.size ||
             request->size > rounded - offset)
             status = RUNTIME_STATUS_INVALID_ARGUMENT;
         else
-            status = map_shared_view(context, mapping, offset, request, replace, out_view);
+            status = map_shared_view(context, mapping, descriptor, offset, request, replace, out_view);
     }
     memory_unlock();
     return status;
 }
-
-#endif

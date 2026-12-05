@@ -1,0 +1,36 @@
+diff --git a/dlls/ntdll/unix/horizon_mman.h b/dlls/ntdll/unix/horizon_mman.h
+--- a/dlls/ntdll/unix/horizon_mman.h
++++ b/dlls/ntdll/unix/horizon_mman.h
+@@ -44,4 +44,5 @@ extern int horizon_munmap( void *start, size_t size );
+ extern int horizon_mprotect( void *start, size_t size, int prot );
+ extern int horizon_madvise( void *start, size_t size, int advice );
+-
++extern int horizon_msync( void *start, size_t size );
++
+ #endif /* __NTDLL_UNIX_HORIZON_MMAN_H */
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -8340,12 +8340,21 @@ NTSTATUS WINAPI NtFlushVirtualMemory( HANDLE process, LPCVOID *addr_ptr,
+     if (!(view = find_view( addr, *size_ptr ))) status = STATUS_INVALID_PARAMETER;
+     else
+     {
++#ifdef __SWITCH__
++        SIZE_T remaining = view->size - ((const char *)addr - (const char *)view->base);
++        SIZE_T size = *size_ptr ? ROUND_SIZE( *addr_ptr, *size_ptr, host_page_mask ) : remaining;
++        if (size > remaining) status = STATUS_INVALID_PARAMETER;
++        else if ((view->protect & SEC_FILE) && !(view->protect & SEC_IMAGE) && horizon_msync( addr, size ))
++            status = STATUS_NOT_MAPPED_DATA;
++        if (!*size_ptr) *size_ptr = remaining;
++#else
+         if (!*size_ptr) *size_ptr = view->size;
+-        *addr_ptr = addr;
+ #ifdef MS_ASYNC
+         if (msync( ROUND_ADDR( addr, host_page_mask ), ROUND_SIZE( addr, *size_ptr, host_page_mask ), MS_ASYNC ))
+             status = STATUS_NOT_MAPPED_DATA;
+ #endif
++#endif
++        *addr_ptr = addr;
+     }
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     return status;

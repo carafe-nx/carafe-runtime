@@ -156,10 +156,8 @@ RuntimeStatus memory_drop_region(MemoryAllocationRegion *region)
     RuntimeStatus status = memory_platform_release(region);
     if (status != RUNTIME_STATUS_OK)
         return status;
-#ifdef __SWITCH__
     if (region->shared_mapping)
         memory_mapping_release_locked(region->shared_mapping);
-#endif
     region->previous->next = region->next;
     region->next->previous = region->previous;
     free(region);
@@ -197,22 +195,20 @@ RuntimeStatus memory_split_region(MemoryAllocationRegion *region, uint64_t addre
         return RUNTIME_STATUS_OUT_OF_MEMORY;
     *right = *region;
     right->view = (MemoryView){address, memory_region_end(region) - address};
-#ifdef __SWITCH__
     if (right->shared_mapping) {
         RuntimeStatus status = memory_mapping_retain_locked(right->shared_mapping);
         if (status != RUNTIME_STATUS_OK) {
             free(right);
             return status;
         }
+#ifdef __SWITCH__
         right->shared_offset += address - region->view.address;
-    }
 #endif
+    }
     RuntimeStatus status = memory_platform_split(region, right);
     if (status != RUNTIME_STATUS_OK) {
-#ifdef __SWITCH__
         if (right->shared_mapping)
             memory_mapping_release_locked(right->shared_mapping);
-#endif
         free(right);
         return status;
     }
@@ -235,6 +231,7 @@ void memory_coalesce_regions(MemoryAllocationRegion *before, uint64_t end)
     while (region->next->owner && region->next->view.address <= end) {
         MemoryAllocationRegion *next = region->next;
         if (!memory_same_allocation(region, next) || region->protection != next->protection ||
+            region->shared_mapping || next->shared_mapping ||
             !memory_platform_merge(region, next)) {
             region = next;
             continue;

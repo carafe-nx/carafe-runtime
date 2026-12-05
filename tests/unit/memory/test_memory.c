@@ -2,12 +2,15 @@
 #define _GNU_SOURCE
 #endif
 
+#include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "memory.h"
@@ -666,6 +669,82 @@ static void test_mapping_lifetime(RuntimeContext *runtime, GuestMemoryContext *r
     CHECK(memory_mapping_open(runtime, lookup, true, &mapping) == RUNTIME_STATUS_NOT_FOUND);
 }
 
+static void check_write_fault(MemoryView reader)
+{
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        signal(SIGSEGV, SIG_DFL);
+        *(volatile char *)view_address(reader) = '!';
+        _exit(EXIT_FAILURE);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
+}
+
+static void test_file_mapping_coherence(RuntimeContext *runtime, GuestMemoryContext *root)
+{
+    static const char original[] = "original data";
+    static const char flushed[] = "flushed bytes";
+    static const char unmapped[] = "unmapped data";
+    const size_t page = MEMORY_PAGE_SIZE;
+    const size_t payload_offset = page + 31;
+    int file = memfd_create("file-backed-shared-views", MFD_CLOEXEC);
+    CHECK(file >= 0);
+    MemoryMappingCreate create = {.descriptor = file, .flags = MEMORY_SEC_COMMIT, .size = 2 * page + 1};
+    MemoryMappedSection *mapping;
+    CHECK(memory_mapping_create(runtime, &create, &mapping) == RUNTIME_STATUS_OK);
+    CHECK(pwrite(file, original, sizeof(original), payload_offset) == (ssize_t)sizeof(original));
+    int descriptor = memory_mapping_info(mapping).descriptor;
+    int duplicate = dup(descriptor);
+    CHECK(duplicate >= 0);
+
+    GuestProcess process = {0};
+    GuestMemoryContext *child;
+    CHECK(memory_context_create(runtime, &process, NON_DEFAULT_WOW64_LIMIT, &child) == RUNTIME_STATUS_OK);
+    MemoryView reservation = allocate_view(child, 0, page, 0, MEMORY_PROTECTION_NONE);
+    MemoryAllocationRequest request = {.placement.address = reservation.address, .size = page,
+                                       .protection = MEMORY_PROTECTION_READ};
+    MemoryView reader;
+    CHECK(memory_mapping_map_shared(child, duplicate, page, &request, true, &reader) == RUNTIME_STATUS_OK);
+    request = (MemoryAllocationRequest){.size = 3 * page, .protection = READ_WRITE};
+    MemoryView writer;
+    CHECK(memory_mapping_map_shared(root, duplicate, 0, &request, false, &writer) == RUNTIME_STATUS_OK);
+    request.protection = MEMORY_PROTECTION_READ;
+    MemoryView second_reader;
+    CHECK(memory_mapping_map_shared(root, duplicate, 0, &request, false, &second_reader) == RUNTIME_STATUS_OK);
+    memory_mapping_release(mapping);
+    CHECK(close(duplicate) == 0);
+    CHECK(memcmp((const char *)view_address(reader) + 31, original, sizeof(original)) == 0);
+    check_write_fault(reader);
+
+    char *payload = (char *)view_address(writer) + payload_offset;
+    memcpy(payload, flushed, sizeof(flushed));
+    CHECK(memory_flush_owned_span(runtime, 0, (MemoryView){writer.address + page, page}) == RUNTIME_STATUS_OK);
+    CHECK(memcmp((const char *)view_address(reader) + 31, flushed, sizeof(flushed)) == 0);
+    CHECK(memcmp((const char *)view_address(second_reader) + payload_offset, flushed, sizeof(flushed)) == 0);
+    check_page_permissions(reader.address, "r--");
+    check_write_fault(reader);
+
+    memcpy(payload, unmapped, sizeof(unmapped));
+    CHECK(memory_release_owned_span(runtime, 0, writer) == RUNTIME_STATUS_OK);
+    CHECK(memcmp((const char *)view_address(reader) + 31, unmapped, sizeof(unmapped)) == 0);
+    CHECK(memcmp((const char *)view_address(second_reader) + payload_offset, unmapped, sizeof(unmapped)) == 0);
+    check_write_fault(second_reader);
+    char persisted[sizeof(unmapped)];
+    CHECK(pread(file, persisted, sizeof(persisted), payload_offset) == (ssize_t)sizeof(persisted));
+    CHECK(memcmp(persisted, unmapped, sizeof(persisted)) == 0);
+    CHECK(lseek(file, 0, SEEK_END) == (off_t)create.size);
+    CHECK(close(file) == 0);
+
+    CHECK(memory_release(root, second_reader) == RUNTIME_STATUS_OK);
+    CHECK(fcntl(descriptor, F_GETFD) >= 0);
+    CHECK(memory_context_destroy(runtime, &process) == RUNTIME_STATUS_OK);
+    CHECK(fcntl(descriptor, F_GETFD) == -1 && errno == EBADF);
+    check_page_permissions(reader.address, NULL);
+}
+
 static void test_invalid_pe_headers(RuntimeContext *runtime)
 {
     int descriptor = memfd_create("invalid-image", MFD_CLOEXEC);
@@ -696,6 +775,7 @@ int main(void)
     test_anonymous_aliases(runtime, root);
     test_file_aliases(runtime, root, &file);
     test_mapping_lifetime(runtime, root);
+    test_file_mapping_coherence(runtime, root);
     test_invalid_pe_headers(runtime);
     test_address_limits(runtime, root);
     test_server_and_hot_path(runtime, root);

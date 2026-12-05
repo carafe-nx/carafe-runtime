@@ -132,6 +132,9 @@ RuntimeStatus memory_protect_owned_span(RuntimeContext *runtime, uint32_t guest_
                                        MemoryProtection protection, bool discard);
 RuntimeStatus memory_release_owned_span(RuntimeContext *runtime, uint32_t guest_pid, MemoryView view);
 
+/* Flushes shared file pages in a page-aligned owned span. Other pages need no flush. */
+RuntimeStatus memory_flush_owned_span(RuntimeContext *runtime, uint32_t guest_pid, MemoryView view);
+
 /* Places engine views top-down. Unhinted WIDE starts at 4 GiB. COMMIT makes the
  * view writable. Pass context 0 for shared WoW64 storage. */
 RuntimeStatus memory_allocate_engine_view(GuestMemoryContext *context, const MemoryPlacement *placement,
@@ -279,12 +282,10 @@ RuntimeStatus memory_mapping_commit_range(GuestMemoryContext *context, uint64_t 
                                           uint64_t size);
 bool memory_mapping_same_file(const MemoryMappedSection *first, const MemoryMappedSection *second);
 
-#ifdef __SWITCH__
 /* Maps a slice of a live section descriptor. Fixed mappings may replace a
  * reservation owned by this guest. Returns NOT_FOUND for non-section FDs. */
 RuntimeStatus memory_mapping_map_shared(GuestMemoryContext *context, int descriptor, uint64_t offset,
                                         const MemoryAllocationRequest *request, bool replace, MemoryView *out_view);
-#endif
 
 /* Server requests use the following native payloads. VM clients on the hot path
  * call the memory port directly. */

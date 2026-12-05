@@ -362,17 +362,18 @@ static RuntimeStatus isolate_range(MemoryAllocationRegion *first, const MemoryRa
 
 static RuntimeStatus discard_range_backing(MemoryAllocationRegion *region)
 {
-#ifdef __SWITCH__
     if (region->shared_mapping) {
+#ifdef __SWITCH__
         RuntimeStatus status = memory_switch_shared_detach(region, true);
+#else
+        RuntimeStatus status = memory_platform_discard_shared(region);
+#endif
         if (status != RUNTIME_STATUS_OK)
             return status;
         memory_mapping_release_locked(region->shared_mapping);
         region->shared_mapping = NULL;
-        region->shared_offset = 0;
         return RUNTIME_STATUS_OK;
     }
-#endif
     if (region->section_view)
         return RUNTIME_STATUS_NOT_SUPPORTED;
     return memory_platform_advise(region, MEMORY_ADVICE_DONTNEED);
@@ -531,6 +532,26 @@ RuntimeStatus memory_release_owned_span(RuntimeContext *runtime, uint32_t guest_
     const MemoryRangeRequest request = {.start = view.address, .end = view.address + view.size,
                                         .action = MEMORY_RANGE_RELEASE, .adjacent_allocations = true};
     return apply_guest_range(runtime, guest_pid, &request);
+}
+
+RuntimeStatus memory_flush_owned_span(RuntimeContext *runtime, uint32_t guest_pid, MemoryView view)
+{
+    if (!runtime || !valid_subrange(view.address, view.size))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    const MemoryRangeRequest request = {.start = view.address, .end = view.address + view.size,
+                                        .adjacent_allocations = true};
+    memory_lock();
+    MemoryAllocationRegion *region = find_range(find_guest_range_owner(runtime, guest_pid), &request);
+    RuntimeStatus status = region ? RUNTIME_STATUS_OK : RUNTIME_STATUS_NOT_FOUND;
+    for (; region && region->owner && region->view.address < request.end; region = region->next) {
+        uint64_t start = region->view.address > request.start ? region->view.address : request.start;
+        uint64_t end = memory_region_end(region) < request.end ? memory_region_end(region) : request.end;
+        status = memory_platform_flush(region, (MemoryView){start, end - start});
+        if (status != RUNTIME_STATUS_OK)
+            break;
+    }
+    memory_unlock();
+    return status;
 }
 
 RuntimeStatus memory_allocate_engine_view(GuestMemoryContext *context, const MemoryPlacement *placement,

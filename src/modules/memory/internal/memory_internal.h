@@ -58,9 +58,11 @@ struct MemoryAllocationRegion {
     bool alias_mapped;
     bool backing_charged;
     bool source_mapped;
-#ifdef __SWITCH__
     MemoryMappedSection *shared_mapping;
+#ifdef __SWITCH__
     MemorySwitchAnchor *shared_anchor;
+    MemoryAllocationRegion *shared_next;
+    MemoryCodeBacking *shared_copy;
     uint64_t shared_offset;
     bool shared_aliased;
     bool shared_writable;
@@ -104,14 +106,14 @@ RuntimeStatus memory_start(RuntimeContext *runtime);
 void memory_stop(RuntimeContext *runtime);
 void memory_report_cleanup(RuntimeStatus status);
 void memory_mapping_clear_locked(GuestMemoryContext *context);
+RuntimeStatus memory_mapping_retain_locked(MemoryMappedSection *mapping);
+void memory_mapping_release_locked(MemoryMappedSection *mapping);
 #ifdef __SWITCH__
 int memory_switch_mapping_descriptor(uint64_t size);
 void *memory_switch_anonymous_lock_source(int descriptor);
 void memory_switch_anonymous_unlock_source(int descriptor, uint64_t anchor);
 bool memory_switch_is_anonymous(int descriptor);
 bool memory_switch_same_descriptor(int first, int second);
-RuntimeStatus memory_mapping_retain_locked(MemoryMappedSection *mapping);
-void memory_mapping_release_locked(MemoryMappedSection *mapping);
 RuntimeStatus memory_switch_section_create(int descriptor, uint64_t size, MemorySwitchSection **out_section);
 RuntimeStatus memory_switch_section_server_view(RuntimeMemoryState *, MemorySwitchSection *, void **);
 void memory_switch_section_destroy(RuntimeMemoryState *state, MemorySwitchSection *section);
@@ -122,6 +124,10 @@ RuntimeStatus memory_switch_shared_detach(MemoryAllocationRegion *region, bool f
 RuntimeStatus memory_switch_suspend_private_backing(MemoryAllocationRegion *region);
 RuntimeStatus memory_switch_restore_private_backing(MemoryAllocationRegion *region);
 void memory_switch_discard_private_backing(MemoryAllocationRegion *region);
+#else
+RuntimeStatus memory_platform_map_shared(MemoryAllocationRegion *region, int descriptor, uint64_t offset,
+                                        size_t size, MemoryProtection protection);
+RuntimeStatus memory_platform_discard_shared(MemoryAllocationRegion *region);
 #endif
 RuntimeStatus memory_allocate_native(RuntimeContext *runtime, size_t size, size_t alignment, void **out_address);
 RuntimeStatus memory_release_native(RuntimeContext *runtime, void *address, size_t size);
@@ -149,6 +155,7 @@ void memory_low_window_close(RuntimeMemoryState *state);
 
 RuntimeStatus memory_platform_reserve(MemoryAllocationRegion *region, bool top_down, uint64_t *out_resume);
 RuntimeStatus memory_platform_release(MemoryAllocationRegion *region);
+RuntimeStatus memory_platform_flush(MemoryAllocationRegion *region, MemoryView range);
 RuntimeStatus memory_platform_protect(MemoryAllocationRegion *region, MemoryProtection protection);
 RuntimeStatus memory_platform_prepare_protection(MemoryAllocationRegion *region, uint64_t start, uint64_t end,
                                                  MemoryProtection protection);

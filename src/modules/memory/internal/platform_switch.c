@@ -36,7 +36,7 @@ struct MemorySwitchAnchor {
     MemoryPlatformBacking backing;
     uint64_t offset;
     size_t size;
-    size_t users;
+    MemoryAllocationRegion *views;
 };
 
 static RuntimeStatus protect_shared_region(MemoryAllocationRegion *region, MemoryProtection protection);
@@ -172,18 +172,27 @@ static void release_source(RuntimeMemoryState *state, void *source, size_t size)
     memory_heap_uncharge(state, size);
 }
 
+static void *backing_source(const MemoryAllocationRegion *region, const MemoryCodeBacking *backing)
+{
+    return (char *)backing->source + (region->view.address - backing->address);
+}
+
 static void *region_source(const MemoryAllocationRegion *region)
 {
-    return (char *)region->code_backing->source + (region->view.address - region->code_backing->address);
+    return backing_source(region, region->code_backing);
+}
+
+static void release_backing(RuntimeMemoryState *state, MemoryCodeBacking *backing)
+{
+    if (backing && !--backing->references) {
+        release_source(state, backing->source, backing->size);
+        free(backing);
+    }
 }
 
 static void release_code_backing(MemoryAllocationRegion *region)
 {
-    MemoryCodeBacking *backing = region->code_backing;
-    if (backing && !--backing->references) {
-        release_source(region->owner->state, backing->source, backing->size);
-        free(backing);
-    }
+    release_backing(region->owner->state, region->code_backing);
     region->code_backing = NULL;
 }
 
@@ -219,7 +228,7 @@ static void *allocate_source(RuntimeMemoryState *state, size_t size, uint64_t ad
     return source;
 }
 
-static RuntimeStatus create_code_backing(MemoryAllocationRegion *region)
+static RuntimeStatus create_code_backing(MemoryAllocationRegion *region, MemoryCodeBacking **out_backing)
 {
     MemoryCodeBacking *backing = malloc(sizeof(*backing));
     if (!backing)
@@ -231,7 +240,7 @@ static RuntimeStatus create_code_backing(MemoryAllocationRegion *region)
     }
     *backing = (MemoryCodeBacking){.source = source, .address = region->view.address,
                                    .size = region->view.size, .references = 1};
-    region->code_backing = backing;
+    *out_backing = backing;
     return RUNTIME_STATUS_OK;
 }
 
@@ -268,7 +277,7 @@ void memory_switch_discard_private_backing(MemoryAllocationRegion *region)
 
 static RuntimeStatus create_code_mapping(MemoryAllocationRegion *region, MemoryProtection protection)
 {
-    RuntimeStatus status = create_code_backing(region);
+    RuntimeStatus status = create_code_backing(region, &region->code_backing);
     if (status != RUNTIME_STATUS_OK)
         return status;
     status = map_region_code(region, protection);
@@ -389,8 +398,10 @@ RuntimeStatus memory_platform_split(MemoryAllocationRegion *left, MemoryAllocati
     right->reservation = right_reservation;
     if (right->code_backing)
         ++right->code_backing->references;
+    if (right->shared_copy)
+        ++right->shared_copy->references;
     if (right->shared_anchor)
-        ++right->shared_anchor->users;
+        left->shared_next = right;
     return RUNTIME_STATUS_OK;
 }
 
@@ -526,14 +537,11 @@ size_t memory_switch_section_slice(const MemorySwitchSection *section, uint64_t 
     return size;
 }
 
-static RuntimeStatus read_anchor_file(const MemorySwitchAnchor *anchor)
+static RuntimeStatus read_shared_file(const MemorySwitchSection *section, uint64_t position,
+                                     char *data, size_t size)
 {
-    const MemorySwitchSection *section = anchor->section;
-    uint64_t position = anchor->offset;
-    size_t size = anchor->size;
     if (size > section->size - position)
         size = (size_t)(section->size - position);
-    char *data = anchor->backing.source;
     while (size) {
         ssize_t transferred = pread(section->descriptor, data, size, (off_t)position);
         if (transferred < 0 && errno == EINTR)
@@ -563,10 +571,41 @@ static RuntimeStatus allocate_anchor_source(RuntimeMemoryState *state, MemorySwi
     anchor->backing.source = allocate_source(state, anchor->size, anchor->backing.anchor);
     if (!anchor->backing.source)
         return RUNTIME_STATUS_OUT_OF_MEMORY;
-    RuntimeStatus status = read_anchor_file(anchor);
+    RuntimeStatus status = read_shared_file(anchor->section, anchor->offset, anchor->backing.source, anchor->size);
     if (status != RUNTIME_STATUS_OK) {
         release_source(state, anchor->backing.source, anchor->size);
         anchor->backing.source = NULL;
+    }
+    return status;
+}
+
+static RuntimeStatus activate_anchor(RuntimeMemoryState *state, MemorySwitchAnchor *anchor)
+{
+    MemoryPlatformBacking *backing = &anchor->backing;
+    if (backing->anchor)
+        return RUNTIME_STATUS_OK;
+    backing->anchor = (uintptr_t)reserve_anchor(anchor->size, &backing->reservation);
+    if (!backing->anchor)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    MemorySwitchSection *section = anchor->section;
+    RuntimeStatus status = allocate_anchor_source(state, anchor);
+    bool mapped = false;
+    if (status == RUNTIME_STATUS_OK) {
+        status = map_code(backing->anchor, backing->source, anchor->size,
+                          MEMORY_PROTECTION_READ | MEMORY_PROTECTION_WRITE, &mapped);
+        if (section->anonymous)
+            memory_switch_anonymous_unlock_source(section->descriptor, mapped ? backing->anchor : 0);
+    }
+    if (status != RUNTIME_STATUS_OK) {
+        if (mapped)
+            abort();
+        if (backing->source) {
+            if (!section->anonymous)
+                free(backing->source);
+            memory_heap_uncharge(state, anchor->size);
+        }
+        release_reservation(backing->reservation);
+        *backing = (MemoryPlatformBacking){0};
     }
     return status;
 }
@@ -580,27 +619,8 @@ static RuntimeStatus create_anchor(RuntimeMemoryState *state, MemorySwitchSectio
     anchor->section = section;
     anchor->offset = section->anonymous ? 0 : offset;
     anchor->size = section->anonymous ? (size_t)section->size : size;
-    MemoryPlatformBacking *backing = &anchor->backing;
-    backing->anchor = (uintptr_t)reserve_anchor(anchor->size, &backing->reservation);
-    if (!backing->anchor) {
-        free(anchor);
-        return RUNTIME_STATUS_OUT_OF_MEMORY;
-    }
-    RuntimeStatus status = allocate_anchor_source(state, anchor);
-    bool mapped = false;
-    if (status == RUNTIME_STATUS_OK) {
-        status = map_code(backing->anchor, backing->source, anchor->size,
-                          MEMORY_PROTECTION_READ | MEMORY_PROTECTION_WRITE, &mapped);
-        if (section->anonymous)
-            memory_switch_anonymous_unlock_source(section->descriptor, mapped ? backing->anchor : 0);
-    }
-    if (status != RUNTIME_STATUS_OK && !mapped) {
-        if (backing->source) {
-            if (!section->anonymous)
-                free(backing->source);
-            memory_heap_uncharge(state, anchor->size);
-        }
-        release_reservation(backing->reservation);
+    RuntimeStatus status = section->anonymous ? activate_anchor(state, anchor) : RUNTIME_STATUS_OK;
+    if (status != RUNTIME_STATUS_OK) {
         free(anchor);
         return status;
     }
@@ -622,9 +642,10 @@ RuntimeStatus memory_switch_section_server_view(RuntimeMemoryState *state, Memor
     return status;
 }
 
-static RuntimeStatus destroy_anchor(RuntimeMemoryState *state, MemorySwitchAnchor **slot)
+static RuntimeStatus deactivate_anchor(RuntimeMemoryState *state, MemorySwitchAnchor *anchor)
 {
-    MemorySwitchAnchor *anchor = *slot;
+    if (!anchor->backing.anchor)
+        return RUNTIME_STATUS_OK;
     MemorySwitchSection *section = anchor->section;
     if (section->anonymous)
         (void)memory_switch_anonymous_lock_source(section->descriptor);
@@ -634,11 +655,21 @@ static RuntimeStatus destroy_anchor(RuntimeMemoryState *state, MemorySwitchAncho
                                                anchor->backing.anchor);
     if (status != RUNTIME_STATUS_OK)
         return status;
-    *slot = anchor->next;
     if (!section->anonymous)
         free(anchor->backing.source);
     memory_heap_uncharge(state, anchor->size);
     release_reservation(anchor->backing.reservation);
+    anchor->backing = (MemoryPlatformBacking){0};
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus destroy_anchor(RuntimeMemoryState *state, MemorySwitchAnchor **slot)
+{
+    MemorySwitchAnchor *anchor = *slot;
+    RuntimeStatus status = deactivate_anchor(state, anchor);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    *slot = anchor->next;
     free(anchor);
     return RUNTIME_STATUS_OK;
 }
@@ -663,22 +694,101 @@ static uint64_t shared_source(const MemoryAllocationRegion *region)
     return anchor->backing.anchor + (region->shared_offset - anchor->offset);
 }
 
+static RuntimeStatus set_shared_alias(MemoryAllocationRegion *region, bool map)
+{
+    if (map == region->shared_aliased)
+        return RUNTIME_STATUS_OK;
+    if (map) {
+        RuntimeStatus status = activate_anchor(region->owner->state, region->shared_anchor);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+    }
+    void *address = (void *)(uintptr_t)region->view.address;
+    Handle process = envGetOwnProcessHandle();
+    uint64_t source = shared_source(region);
+    RuntimeStatus status = kernel_status(map ? svcMapProcessMemory(address, process, source, region->view.size) :
+        svcUnmapProcessMemory(address, process, source, region->view.size));
+    if (status == RUNTIME_STATUS_OK)
+        region->shared_aliased = map;
+    return status;
+}
+
+static RuntimeStatus map_shared_copy(MemoryAllocationRegion *region, MemoryCodeBacking *backing,
+                                     MemoryProtection protection)
+{
+    bool mapped = false;
+    RuntimeStatus status = map_code(region->view.address, backing_source(region, backing), region->view.size,
+                                    protection, &mapped);
+    if (status != RUNTIME_STATUS_OK && mapped)
+        abort();
+    return status;
+}
+
+static RuntimeStatus create_shared_copy(MemoryAllocationRegion *region, MemoryProtection protection)
+{
+    MemoryCodeBacking *backing;
+    RuntimeStatus status = create_code_backing(region, &backing);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    MemorySwitchAnchor *anchor = region->shared_anchor;
+    if (anchor->backing.anchor)
+        memcpy(backing->source, (const void *)(uintptr_t)shared_source(region), region->view.size);
+    else
+        status = read_shared_file(anchor->section, region->shared_offset, backing->source, region->view.size);
+    bool had_alias = region->shared_aliased;
+    if (status == RUNTIME_STATUS_OK)
+        status = set_shared_alias(region, false);
+    if (status == RUNTIME_STATUS_OK)
+        status = map_shared_copy(region, backing, protection);
+    if (status == RUNTIME_STATUS_OK) {
+        region->shared_copy = backing;
+    } else {
+        release_backing(region->owner->state, backing);
+        RuntimeStatus restored = set_shared_alias(region, had_alias);
+        if (restored != RUNTIME_STATUS_OK)
+            region->protection = MEMORY_PROTECTION_NONE;
+        memory_report_cleanup(restored);
+    }
+    return status;
+}
+
+static RuntimeStatus remove_shared_copy(MemoryAllocationRegion *region, bool map_alias)
+{
+    MemoryCodeBacking *backing = region->shared_copy;
+    RuntimeStatus status = unmap_code(region->view.address, backing_source(region, backing), region->view.size);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    status = set_shared_alias(region, map_alias);
+    if (status == RUNTIME_STATUS_OK) {
+        release_backing(region->owner->state, backing);
+        region->shared_copy = NULL;
+    } else {
+        RuntimeStatus restored = map_shared_copy(region, backing, region->protection);
+        if (restored != RUNTIME_STATUS_OK) {
+            release_backing(region->owner->state, backing);
+            region->shared_copy = NULL;
+            region->protection = MEMORY_PROTECTION_NONE;
+        }
+        memory_report_cleanup(restored);
+    }
+    return status;
+}
+
 static RuntimeStatus protect_shared_region(MemoryAllocationRegion *region, MemoryProtection protection)
 {
-    if (protection & MEMORY_PROTECTION_EXECUTE)
+    bool anonymous = region->shared_anchor->section->anonymous;
+    bool writable = (protection & MEMORY_PROTECTION_WRITE) != 0;
+    if ((anonymous || writable) && (protection & MEMORY_PROTECTION_EXECUTE))
         return RUNTIME_STATUS_NOT_SUPPORTED;
-    bool map = protection != MEMORY_PROTECTION_NONE;
-    RuntimeStatus status = RUNTIME_STATUS_OK;
-    if (map != region->shared_aliased) {
-        void *address = (void *)(uintptr_t)region->view.address;
-        Result result = map ? svcMapProcessMemory(address, envGetOwnProcessHandle(), shared_source(region),
-                                                  region->view.size) :
-                              svcUnmapProcessMemory(address, envGetOwnProcessHandle(), shared_source(region),
-                                                    region->view.size);
-        status = kernel_status(result);
-    }
+    RuntimeStatus status;
+    if (region->shared_copy)
+        status = writable ? remove_shared_copy(region, true) :
+            set_code_protection(region->view.address, region->view.size, protection);
+    else if (!anonymous && !writable && protection != MEMORY_PROTECTION_NONE)
+        status = create_shared_copy(region, protection);
+    else
+        status = set_shared_alias(region, protection != MEMORY_PROTECTION_NONE);
     if (status == RUNTIME_STATUS_OK) {
-        region->shared_aliased = map;
         region->shared_writable |= (protection & MEMORY_PROTECTION_WRITE) != 0;
         region->protection = protection;
     }
@@ -697,20 +807,23 @@ RuntimeStatus memory_switch_shared_attach(MemoryAllocationRegion *region, Memory
     region->shared_anchor = *slot;
     region->shared_offset = offset;
     RuntimeStatus status = protect_shared_region(region, protection);
-    if (status == RUNTIME_STATUS_OK)
-        ++region->shared_anchor->users;
-    else
+    if (status == RUNTIME_STATUS_OK) {
+        region->shared_next = (*slot)->views;
+        (*slot)->views = region;
+    } else {
         region->shared_anchor = NULL;
+        if (!(*slot)->views && !section->anonymous)
+            memory_report_cleanup(destroy_anchor(region->owner->state, slot));
+    }
     return status;
 }
 
-static RuntimeStatus flush_shared_region(const MemoryAllocationRegion *region)
+static RuntimeStatus write_shared_file(const MemorySwitchSection *section, uint64_t position,
+                                      const char *data, size_t size)
 {
-    const MemorySwitchSection *section = region->shared_anchor->section;
-    const char *data = (const char *)(uintptr_t)shared_source(region);
-    uint64_t position = region->shared_offset;
     uint64_t available = section->size - position;
-    size_t size = region->view.size < available ? region->view.size : (size_t)available;
+    if (size > available)
+        size = (size_t)available;
     while (size) {
         ssize_t transferred = pwrite(section->descriptor, data, size, (off_t)position);
         if (transferred < 0 && errno == EINTR)
@@ -724,21 +837,98 @@ static RuntimeStatus flush_shared_region(const MemoryAllocationRegion *region)
     return RUNTIME_STATUS_OK;
 }
 
+static RuntimeStatus refresh_shared_copy(MemoryAllocationRegion *region, uint64_t start, uint64_t end)
+{
+    const uint64_t view_end = region->shared_offset + region->view.size;
+    if (start < region->shared_offset)
+        start = region->shared_offset;
+    if (end > view_end)
+        end = view_end;
+    if (start >= end)
+        return RUNTIME_STATUS_OK;
+    const uint64_t offset = start - region->shared_offset;
+    const uint64_t guest_address = region->view.address + offset;
+    const size_t size = (size_t)(end - start);
+    void *reservation;
+    void *alias = reserve_anchor(size, &reservation);
+    if (!alias)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    Handle process = envGetOwnProcessHandle();
+    RuntimeStatus status = kernel_status(svcMapProcessMemory(alias, process, guest_address, size));
+    if (status == RUNTIME_STATUS_OK) {
+        memcpy(alias, (const void *)(uintptr_t)(shared_source(region) + offset), size);
+        if (region->protection & MEMORY_PROTECTION_EXECUTE) {
+            armDCacheFlush(alias, size);
+            armICacheInvalidate((void *)(uintptr_t)guest_address, size);
+        }
+        RuntimeStatus cleanup = kernel_status(svcUnmapProcessMemory(alias, process, guest_address, size));
+        if (cleanup != RUNTIME_STATUS_OK) {
+            memory_report_cleanup(cleanup);
+            abort();
+        }
+    }
+    release_reservation(reservation);
+    return status;
+}
+
+RuntimeStatus memory_platform_flush(MemoryAllocationRegion *region, MemoryView range)
+{
+    MemorySwitchAnchor *anchor = region->shared_anchor;
+    if (!anchor || anchor->section->anonymous || !region->shared_writable)
+        return RUNTIME_STATUS_OK;
+    const uint64_t offset = range.address - region->view.address;
+    const uint64_t start = region->shared_offset + offset;
+    if (start >= anchor->section->size)
+        return RUNTIME_STATUS_OK;
+    const char *data = (const char *)(uintptr_t)(shared_source(region) + offset);
+    RuntimeStatus status = write_shared_file(anchor->section, start, data, range.size);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    const uint64_t end = start + range.size;
+    for (MemoryAllocationRegion *view = anchor->views; view; view = view->shared_next) {
+        if (!view->shared_copy)
+            continue;
+        status = refresh_shared_copy(view, start, end);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+static void release_unused_file_backing(RuntimeMemoryState *state, MemorySwitchAnchor *anchor)
+{
+    if (anchor->section->anonymous)
+        return;
+    if (!anchor->views) {
+        MemorySwitchAnchor **slot = anchor_slot(anchor->section, anchor->offset);
+        memory_report_cleanup(destroy_anchor(state, slot));
+        return;
+    }
+    for (MemoryAllocationRegion *view = anchor->views; view; view = view->shared_next)
+        if (view->shared_writable)
+            return;
+    memory_report_cleanup(deactivate_anchor(state, anchor));
+}
+
 RuntimeStatus memory_switch_shared_detach(MemoryAllocationRegion *region, bool flush)
 {
-    RuntimeStatus status = RUNTIME_STATUS_OK;
-    if (flush && region->shared_writable && !region->shared_anchor->section->anonymous)
-        status = flush_shared_region(region);
-    if (status == RUNTIME_STATUS_OK)
-        status = protect_shared_region(region, MEMORY_PROTECTION_NONE);
-    if (status == RUNTIME_STATUS_OK) {
-        MemorySwitchAnchor *anchor = region->shared_anchor;
-        if (!--anchor->users && !anchor->section->anonymous) {
-            MemorySwitchAnchor **slot = anchor_slot(anchor->section, anchor->offset);
-            memory_report_cleanup(destroy_anchor(region->owner->state, slot));
-        }
-        region->shared_anchor = NULL;
-        region->shared_writable = false;
-    }
-    return status;
+    RuntimeStatus status = flush ? memory_platform_flush(region, region->view) : RUNTIME_STATUS_OK;
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    status = region->shared_copy ? remove_shared_copy(region, false) : set_shared_alias(region, false);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    MemorySwitchAnchor *anchor = region->shared_anchor;
+    MemoryAllocationRegion **view = &anchor->views;
+    while (*view != region)
+        view = &(*view)->shared_next;
+    *view = region->shared_next;
+    if (!anchor->views || region->shared_writable)
+        release_unused_file_backing(region->owner->state, anchor);
+    region->shared_anchor = NULL;
+    region->shared_next = NULL;
+    region->shared_offset = 0;
+    region->shared_writable = false;
+    region->protection = MEMORY_PROTECTION_NONE;
+    return RUNTIME_STATUS_OK;
 }
