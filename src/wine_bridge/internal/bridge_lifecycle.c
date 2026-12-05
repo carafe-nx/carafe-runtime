@@ -164,6 +164,8 @@ WineBridgeNtStatus wine_bridge_file_descriptor(WineBridgeConnection *connection,
     FileSystemDescriptor file;
     FileSystemStatus status = file_system_export_descriptor(connection->runtime, connection->process,
                                                             handle->native, 0, false, &file);
+    if (status == FILE_SYSTEM_FILE_IS_A_DIRECTORY)
+        return WIRE_STATUS_BAD_DEVICE_TYPE;
     if (status != FILE_SYSTEM_SUCCESS)
         return status;
     RuntimeStatus queued = wine_bridge_queue_fd(connection, cookie, file.descriptor);

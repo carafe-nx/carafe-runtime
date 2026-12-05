@@ -258,6 +258,11 @@ FileSystemStatus file_system_export_descriptor(RuntimeContext *runtime, GuestPro
                                                uint32_t required_access, bool include_name,
                                                FileSystemDescriptor *out_descriptor);
 
+/* Copies an open disk object's host path without a terminator. Reports the required byte length
+ * on success and FILE_SYSTEM_BUFFER_TOO_SMALL. Routed devices do not expose a path. */
+FileSystemStatus file_system_copy_host_path(RuntimeContext *runtime, GuestProcess *process, ServerHandle handle,
+                                            void *out_path, size_t capacity, size_t *out_length);
+
 /* Both the direct API and the matching ServerBus opcode borrow native buffers for this call.
  * NULL process selects the runtime namespace. Handles are scoped to their opening process.
  * Offset sentinels select the handle cursor or EOF. Explicit offsets leave the cursor unchanged.

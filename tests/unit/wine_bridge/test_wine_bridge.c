@@ -848,6 +848,7 @@ enum {
     PROTOCOL_QUERY_SEMAPHORE = 42,
     PROTOCOL_CREATE_FILE = 44,
     PROTOCOL_OPEN_FILE = 45,
+    PROTOCOL_GET_UNIX_NAME = 47,
     PROTOCOL_GET_FD = 48,
     PROTOCOL_CREATE_MAPPING = 63,
     PROTOCOL_OPEN_MAPPING = 64,
@@ -874,6 +875,8 @@ enum {
     PROTOCOL_READ = 136,
     PROTOCOL_WRITE = 137,
     PROTOCOL_IOCTL = 138,
+    PROTOCOL_SET_FILE_DISPOSITION = 273,
+    PROTOCOL_SET_FILE_NAME = 274,
     PROTOCOL_CREATE_PIPE = 140,
     PROTOCOL_CREATE_WINDOW = 142,
     PROTOCOL_DESTROY_WINDOW = 143,
@@ -1827,6 +1830,16 @@ static void test_wire_file_and_fd(RuntimeContext *runtime, const TestGuest *gues
     char nt_path[FILE_SYSTEM_PATH_CAPACITY];
     CHECK(file_system_host_to_nt(runtime, directory, nt_path, sizeof(nt_path)) == FILE_SYSTEM_SUCCESS);
     uint32_t folder = raw_open_file(connection, nt_path, FILE_SYSTEM_READ_DATA, FILE_SYSTEM_OPEN_DIRECTORY);
+    uint32_t unix_name_reply[2];
+    char host_directory[FILE_SYSTEM_PATH_CAPACITY];
+    expect_raw(connection, PROTOCOL_GET_FD, &folder, 1, NULL, 0, fd_metadata, 4, NULL, 0,
+               UINT32_C(0xc00000cb), 0);
+    expect_raw(connection, PROTOCOL_GET_UNIX_NAME, &folder, 1, NULL, 0, unix_name_reply, 2, NULL, 0,
+               UINT32_C(0x80000005), 0);
+    CHECK(unix_name_reply[0] == strlen(directory));
+    expect_raw(connection, PROTOCOL_GET_UNIX_NAME, &folder, 1, NULL, 0, unix_name_reply, 2, host_directory,
+               sizeof(host_directory), NT_SUCCESS, strlen(directory));
+    CHECK(!memcmp(host_directory, directory, unix_name_reply[0]));
     const uint16_t mask[] = {'a', '*'};
     const WineBridgeBytes mask_data = {mask, sizeof(mask)};
     const uint32_t directory_request[] = {folder, 1, 0};
@@ -1843,7 +1856,28 @@ static void test_wire_file_and_fd(RuntimeContext *runtime, const TestGuest *gues
     memcpy(&name_size, entry, sizeof(name_size));
     CHECK(name_size == sizeof(filename) && !memcmp(entry + sizeof(name_size), filename, sizeof(filename)));
     raw_close(connection, folder);
-    CHECK(close(descriptor) == 0 && unlink(host_path) == 0 && rmdir(directory) == 0);
+    char source_path[FILE_SYSTEM_PATH_CAPACITY], renamed_host[128], renamed_path[FILE_SYSTEM_PATH_CAPACITY];
+    CHECK(file_system_host_to_nt(runtime, host_path, source_path, sizeof(source_path)) == FILE_SYSTEM_SUCCESS);
+    CHECK(snprintf(renamed_host, sizeof(renamed_host), "%s/renamed.dat", directory) > 0);
+    CHECK(file_system_host_to_nt(runtime, renamed_host, renamed_path, sizeof(renamed_path)) == FILE_SYSTEM_SUCCESS);
+    uint32_t source = raw_open_file(connection, source_path, FILE_SYSTEM_DELETE_ACCESS, FILE_SYSTEM_OPEN_NON_DIRECTORY);
+    uint16_t rename_buffer[FILE_SYSTEM_NAME_CAPACITY * 2];
+    const WineBridgeBytes rename_name = path_data(renamed_path, rename_buffer,
+                                                 sizeof(rename_buffer) / sizeof(*rename_buffer));
+    const uint32_t rename[] = {source, 0, (uint32_t)rename_name.size, 0, 0};
+    expect_raw(connection, PROTOCOL_SET_FILE_NAME, rename, 5, &rename_name, 1, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    CHECK(access(host_path, F_OK) == -1 && errno == ENOENT && access(renamed_host, F_OK) == 0);
+    raw_close(connection, source);
+    folder = raw_open_file(connection, nt_path, FILE_SYSTEM_DELETE_ACCESS, FILE_SYSTEM_OPEN_DIRECTORY);
+    enum { DISPOSITION_DELETE = 1 };
+    const uint32_t disposition[] = {folder, DISPOSITION_DELETE, 0};
+    expect_raw(connection, PROTOCOL_SET_FILE_DISPOSITION, disposition, 3, NULL, 0, NULL, 0, NULL, 0,
+               FILE_SYSTEM_DIRECTORY_NOT_EMPTY, 0);
+    CHECK(close(descriptor) == 0 && unlink(renamed_host) == 0);
+    expect_raw(connection, PROTOCOL_SET_FILE_DISPOSITION, disposition, 3, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    CHECK(access(directory, F_OK) == 0);
+    raw_close(connection, folder);
+    CHECK(access(directory, F_OK) == -1 && errno == ENOENT);
 }
 
 typedef struct PipeWriterDelivery {

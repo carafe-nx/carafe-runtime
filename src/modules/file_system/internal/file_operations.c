@@ -401,7 +401,9 @@ FileSystemStatus file_system_export_descriptor(RuntimeContext *runtime, GuestPro
     FileSystemStatus status = FILE_SYSTEM_SUCCESS;
     if (!file)
         status = FILE_SYSTEM_INVALID_HANDLE;
-    else if (file->descriptor < 0 || file->route || file->directory)
+    else if (file->directory)
+        status = FILE_SYSTEM_FILE_IS_A_DIRECTORY;
+    else if (file->descriptor < 0 || file->route)
         status = FILE_SYSTEM_INVALID_DEVICE_REQUEST;
     else if (required_access & ~file->access)
         status = FILE_SYSTEM_ACCESS_DENIED;
@@ -422,6 +424,32 @@ FileSystemStatus file_system_export_descriptor(RuntimeContext *runtime, GuestPro
         } else {
             out_descriptor->access = file->access;
             out_descriptor->options = file->options;
+        }
+    }
+    file_system_unlock_state();
+    return status;
+}
+
+FileSystemStatus file_system_copy_host_path(RuntimeContext *runtime, GuestProcess *process, ServerHandle handle,
+                                            void *out_path, size_t capacity, size_t *out_length)
+{
+    if (!runtime || !out_length || (capacity && !out_path))
+        return FILE_SYSTEM_INVALID_PARAMETER;
+    *out_length = 0;
+    FileSystemState *state = file_system_lock_state(runtime);
+    if (!state)
+        return FILE_SYSTEM_INVALID_PARAMETER;
+    FileSystemOpenFile *file = file_system_find_open(state, process, handle);
+    FileSystemStatus status = FILE_SYSTEM_INVALID_HANDLE;
+    if (file && file->route)
+        status = FILE_SYSTEM_NOT_SUPPORTED;
+    else if (file) {
+        *out_length = strlen(file->path);
+        status = FILE_SYSTEM_BUFFER_TOO_SMALL;
+        if (*out_length <= capacity) {
+            if (*out_length)
+                memcpy(out_path, file->path, *out_length);
+            status = FILE_SYSTEM_SUCCESS;
         }
     }
     file_system_unlock_state();

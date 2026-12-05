@@ -34,6 +34,7 @@ enum {
     WIRE_OPEN_SEMAPHORE = 43,
     WIRE_CREATE_FILE = 44,
     WIRE_OPEN_FILE_OBJECT = 45,
+    WIRE_GET_HANDLE_UNIX_NAME = 47,
     WIRE_GET_HANDLE_FD = 48,
     WIRE_RECV_SOCKET = 55,
     WIRE_SEND_SOCKET = 56,
@@ -109,6 +110,8 @@ enum {
     WIRE_ADD_COMPLETION = 266,
     WIRE_REMOVE_COMPLETION = 267,
     WIRE_GET_THREAD_COMPLETION = 268,
+    WIRE_SET_FD_DISPOSITION = 273,
+    WIRE_SET_FD_NAME = 274,
     WIRE_QUERY_COMPLETION = 269,
     WIRE_SET_COMPLETION_INFO = 270,
     WIRE_ADD_FD_COMPLETION = 271,
@@ -623,6 +626,19 @@ typedef struct WireOpenFileObjectReply {
 } WireOpenFileObjectReply;
 _Static_assert(sizeof(WireOpenFileObjectReply) == 16, "open_file_object_reply wire size");
 
+typedef struct WireGetHandleUnixNameRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+} WireGetHandleUnixNameRequest;
+_Static_assert(sizeof(WireGetHandleUnixNameRequest) == 16, "get_handle_unix_name_request wire size");
+
+typedef struct WireGetHandleUnixNameReply {
+    WineBridgeReplyHeader header;
+    uint32_t name_length;
+    uint32_t reserved;
+} WireGetHandleUnixNameReply;
+_Static_assert(sizeof(WireGetHandleUnixNameReply) == 16, "get_handle_unix_name_reply wire size");
+
 typedef struct WireGetHandleFdRequest {
     WineBridgeRequestHeader header;
     uint32_t handle;
@@ -1015,6 +1031,24 @@ typedef struct WireIoctlReply {
     uint32_t options;
 } WireIoctlReply;
 _Static_assert(sizeof(WireIoctlReply) == 16, "ioctl_reply wire size");
+
+typedef struct WireSetFdDispositionRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint32_t flags;
+    char pad_20[4];
+} WireSetFdDispositionRequest;
+_Static_assert(sizeof(WireSetFdDispositionRequest) == 24, "set_fd_disp_info_request wire size");
+
+typedef struct WireSetFdNameRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint32_t root;
+    uint32_t name_length;
+    int32_t link;
+    uint32_t flags;
+} WireSetFdNameRequest;
+_Static_assert(sizeof(WireSetFdNameRequest) == 32, "set_fd_name_info_request wire size");
 
 typedef struct WireCreateNamedPipeRequest {
     WineBridgeRequestHeader header;
@@ -1859,6 +1893,7 @@ typedef union WireFixedRequest {
     WireGetTimerInfoRequest get_timer_info;
     WireCreateFileRequest create_file;
     WireOpenFileObjectRequest open_file_object;
+    WireGetHandleUnixNameRequest get_handle_unix_name;
     WireGetHandleFdRequest get_handle_fd;
     WireRecvSocketRequest recv_socket;
     WireSendSocketRequest send_socket;
@@ -1869,6 +1904,8 @@ typedef union WireFixedRequest {
     WireGetAsyncResultRequest get_async_result;
     WireWriteRequest write;
     WireIoctlRequest ioctl;
+    WireSetFdDispositionRequest set_fd_disposition;
+    WireSetFdNameRequest set_fd_name;
     WireCreateNamedPipeRequest create_named_pipe;
     WireSetNamedPipeInfoRequest set_named_pipe_info;
     WireCreateCompletionRequest create_completion;
@@ -1973,6 +2010,7 @@ typedef union WireFixedReply {
     WireGetTimerInfoReply get_timer_info;
     WireCreateFileReply create_file;
     WireOpenFileObjectReply open_file_object;
+    WireGetHandleUnixNameReply get_handle_unix_name;
     WireGetHandleFdReply get_handle_fd;
     WireRecvSocketReply recv_socket;
     WireSendSocketReply send_socket;
