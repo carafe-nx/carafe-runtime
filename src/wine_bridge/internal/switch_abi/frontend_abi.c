@@ -668,8 +668,9 @@ static RuntimeStatus configure_peb(const WineFrontendLaunch *launch, TEB *teb, c
         u"USERNAME=steamuser\0"
         u"USERPROFILE=C:\\users\\steamuser\0"
         u"windir=C:\\windows\0";
-    static const WCHAR dll_path[] = u"C:\\windows\\system32;C:\\windows";
-    SIZE_T size = sizeof(RTL_USER_PROCESS_PARAMETERS) + sizeof(environment) + sizeof(dll_path) +
+    static const WCHAR system_dll_path[] = u";C:\\windows\\system32;C:\\windows";
+    SIZE_T size = sizeof(RTL_USER_PROCESS_PARAMETERS) + sizeof(environment) + sizeof(system_dll_path) +
+                  directory_length * sizeof(WCHAR) +
                   (2 * path_length + command_length + directory_capacity + 3) * sizeof(WCHAR);
     RTL_USER_PROCESS_PARAMETERS *parameters = NULL;
     NTSTATUS allocated = NtAllocateVirtualMemory(NtCurrentProcess(), (void **)&parameters, 0, &size,
@@ -686,7 +687,12 @@ static RuntimeStatus configure_peb(const WineFrontendLaunch *launch, TEB *teb, c
                                   directory_length, directory_capacity);
     set_parameter_string(&cursor, &parameters->WindowTitle, path, path_length);
     set_parameter_string(&cursor, &parameters->CommandLine, command, command_length);
-    set_parameter_string(&cursor, &parameters->DllPath, dll_path, ARRAY_SIZE(dll_path) - 1);
+    size_t dll_path_length = directory_length + ARRAY_SIZE(system_dll_path) - 1;
+    parameters->DllPath = (UNICODE_STRING){.Buffer = cursor, .Length = (USHORT)(dll_path_length * sizeof(WCHAR)),
+        .MaximumLength = (USHORT)((dll_path_length + 1) * sizeof(WCHAR))};
+    memcpy(cursor, path, directory_length * sizeof(WCHAR));
+    memcpy(cursor + directory_length, system_dll_path, sizeof(system_dll_path));
+    cursor += dll_path_length + 1;
     free(command);
     parameters->Environment = cursor;
     parameters->EnvironmentSize = sizeof(environment);
