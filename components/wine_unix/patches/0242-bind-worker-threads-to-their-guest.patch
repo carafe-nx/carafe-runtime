@@ -1,0 +1,214 @@
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -5413,6 +5413,31 @@
+ /***********************************************************************
+  *           virtual_alloc_teb
+  */
++#ifdef CARAFE_WINE_RUNTIME
++static NTSTATUS allocate_child_worker_teb( struct thread_data *data )
++{
++    TEB *parent = get_thread_data()->teb;
++    WOW_TEB *wow_parent = get_wow_teb( parent );
++    SIZE_T size = ROUND_SIZE( 0, sizeof(TEB), page_mask ) + page_size;
++    ULONG_PTR limit_high = wow_parent ? guest_wow_limit & ~granularity_mask : 0;
++    struct file_view *view;
++    NTSTATUS status;
++
++    if (wow_parent) size += ROUND_SIZE( 0, sizeof(WOW_TEB), page_mask );
++    status = map_view( &view, NULL, size, 0, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE, 0, limit_high, 0 );
++    if (status) return status;
++    init_teb( data, view->base, parent->Peb, wow_parent ? ULongToPtr( wow_parent->Peb ) : NULL, view_owner_pid );
++    if ((status = signal_alloc_thread( data->teb )))
++    {
++        list_remove( &data->entry );
++        data->teb = NULL;
++        delete_view( view );
++    }
++    else __atomic_add_fetch( &horizon_lifecycle.tebs, 1, __ATOMIC_RELAXED );
++    return status;
++}
++#endif
++
+ NTSTATUS virtual_alloc_teb( struct thread_data *data )
+ {
+     sigset_t sigset;
+@@ -5421,6 +5446,14 @@
+     NTSTATUS status = STATUS_SUCCESS;
+
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++#ifdef CARAFE_WINE_RUNTIME
++    if (view_owner_pid)
++    {
++        status = allocate_child_worker_teb( data );
++        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++        return status;
++    }
++#endif
+     if (next_free_teb)
+     {
+         ptr = next_free_teb;
+@@ -5539,10 +5572,20 @@
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     signal_free_thread( teb );
+     list_remove( &data->entry );
+-    ptr = teb;
+-    if (is_old_wow64()) ptr = (char *)ptr - teb_offset;
+-    *(void **)ptr = next_free_teb;
+-    next_free_teb = ptr;
++#ifdef CARAFE_WINE_RUNTIME
++    if (view_owner_pid)
++    {
++        struct file_view *view = find_view( teb, 0 );
++        if (view && view->owner_pid == view_owner_pid) delete_view( view );
++    }
++    else
++#endif
++    {
++        ptr = teb;
++        if (is_old_wow64()) ptr = (char *)ptr - teb_offset;
++        *(void **)ptr = next_free_teb;
++        next_free_teb = ptr;
++    }
+ #ifdef __SWITCH__
+     __atomic_sub_fetch( &horizon_lifecycle.tebs, 1, __ATOMIC_RELAXED );
+ #endif
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1389,6 +1389,49 @@
+ /***********************************************************************
+  *           spawn_thread
+  */
++#ifdef CARAFE_WINE_RUNTIME
++struct carafe_worker_start
++{
++    struct thread_data *data;
++    void *owner;
++};
++
++static void *start_child_worker( void *argument )
++{
++    extern void carafe_wine_enter_worker_owner( void *owner );
++    struct carafe_worker_start start = *(struct carafe_worker_start *)argument;
++
++    free( argument );
++    carafe_wine_enter_worker_owner( start.owner );
++    server_init_thread( start.data );
++    return NULL;
++}
++
++static int spawn_wine_worker( pthread_t *thread, pthread_attr_t *attr, struct thread_data *data )
++{
++    extern void *carafe_wine_hold_worker_owner(void);
++    extern void carafe_wine_drop_worker_owner( void *owner );
++    void *owner = carafe_wine_hold_worker_owner();
++    struct carafe_worker_start *start;
++    int status;
++
++    if (!owner) return pthread_create( thread, attr, (void * (*)(void *))server_init_thread, data );
++    if (!(start = malloc( sizeof(*start) )))
++    {
++        carafe_wine_drop_worker_owner( owner );
++        return ENOMEM;
++    }
++    start->data = data;
++    start->owner = owner;
++    if ((status = pthread_create( thread, attr, start_child_worker, start )))
++    {
++        free( start );
++        carafe_wine_drop_worker_owner( owner );
++    }
++    return status;
++}
++#endif
++
+ static NTSTATUS spawn_thread( struct thread_data *data )
+ {
+     sigset_t sigset;
+@@ -1411,7 +1454,11 @@
+ #ifdef __SWITCH__
+     __atomic_add_fetch( &horizon_lifecycle.worker_pthreads, 1, __ATOMIC_RELAXED );
+ #endif
++#ifdef CARAFE_WINE_RUNTIME
++    if (spawn_wine_worker( &pthread_id, &attr, data ))
++#else
+     if (pthread_create( &pthread_id, &attr, (void * (*)(void *))server_init_thread, data ))
++#endif
+     {
+         InterlockedDecrement( &nb_threads );
+ #ifdef __SWITCH__
+@@ -1633,7 +1680,16 @@
+
+     if (InterlockedDecrement( &nb_threads ) <= 0) exit_process( status );
+
+-    if ((data = InterlockedExchangePointer( &prev_data, current )))
++#ifdef CARAFE_WINE_RUNTIME
++    {
++        extern BOOL carafe_wine_exchange_child_worker( struct thread_data *current, struct thread_data **previous );
++        if (!carafe_wine_exchange_child_worker( current, &data ))
++            data = InterlockedExchangePointer( &prev_data, current );
++    }
++#else
++    data = InterlockedExchangePointer( &prev_data, current );
++#endif
++    if (data)
+     {
+         if (data->pthread_id)
+         {
+@@ -1674,15 +1730,18 @@
+  * Called by the runtime once the program's threads are gone, on its way back to
+  * the launcher: the loader cannot reset a heap that still lends pages out.
+  */
+-unsigned int horizon_join_last_exited_thread(void)
+-{
+-    struct thread_data *data = InterlockedExchangePointer( &prev_data, NULL );
+-
++unsigned int wine_nx_join_exited_thread( struct thread_data *data )
++{
+     if (!data || !data->pthread_id) return 0;
+     pthread_join( data->pthread_id, NULL );
+     virtual_free_thread_data( data );
+     __atomic_sub_fetch( &horizon_lifecycle.worker_pthreads, 1, __ATOMIC_RELAXED );
+     return 1;
++}
++
++unsigned int horizon_join_last_exited_thread(void)
++{
++    return wine_nx_join_exited_thread( InterlockedExchangePointer( &prev_data, NULL ) );
+ }
+ #endif
+
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -446,14 +446,21 @@
+ {
+     extern void horizon_continue_context( const CONTEXT *context );
+     CONTEXT initial = {0}, *saved;
+-
++    void *loader = pLdrInitializeThunk, *start = pRtlUserThreadStart;
++
++#ifdef CARAFE_WINE_RUNTIME
++    {
++        extern void wine_nx_runtime_worker_entry_points( void **loader, void **start );
++        wine_nx_runtime_worker_entry_points( &loader, &start );
++    }
++#endif
+     wine_nx_set_active_pe_teb( teb );
+     initial.ContextFlags = CONTEXT_ARM64_FULL;
+     initial.X0 = (ULONG_PTR)entry;
+     initial.X1 = (ULONG_PTR)arg;
+     initial.X18 = (ULONG_PTR)teb;
+     initial.Sp = (ULONG_PTR)teb->Tib.StackBase & ~(ULONG_PTR)15;
+-    initial.Pc = (ULONG_PTR)pRtlUserThreadStart;
++    initial.Pc = (ULONG_PTR)start;
+     if (suspend)
+     {
+         initial.ContextFlags |= CONTEXT_EXCEPTION_REPORTING | CONTEXT_EXCEPTION_ACTIVE;
+@@ -464,7 +471,7 @@
+     *saved = initial;
+     initial.Sp = (ULONG_PTR)saved;
+     initial.X0 = (ULONG_PTR)saved;
+-    initial.Pc = (ULONG_PTR)pLdrInitializeThunk;
++    initial.Pc = (ULONG_PTR)loader;
+     horizon_continue_context( &initial );
+     for (;;) sleep( 3600 );
+ }
