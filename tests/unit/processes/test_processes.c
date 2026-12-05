@@ -609,11 +609,35 @@ static void test_last_thread_exits_before_arm(const Fixture *fixture)
     server_object_release(waitable);
 }
 
+static void test_next_thread(const Fixture *fixture)
+{
+    RuntimeContext *runtime = fixture->runtime;
+    const uint32_t process_id = fixture->root.id;
+    const GuestThreadCreateInfo creation = {.access = THREAD_ACCESS};
+    GuestObjectHandle second, third;
+    uint32_t next;
+    OK(processes_guest_thread_create(runtime, process_id, process_id, &creation, &second));
+    OK(processes_guest_thread_create(runtime, process_id, process_id, &creation, &third));
+    OK(processes_get_next_thread(runtime, process_id, 0, &next));
+    CHECK(next == fixture->root_thread.id);
+    OK(processes_get_next_thread(runtime, process_id, next, &next));
+    CHECK(next == second.id);
+    OK(processes_guest_thread_exit(runtime, second.id, 0));
+    OK(processes_get_next_thread(runtime, process_id, second.id, &next));
+    CHECK(next == third.id);
+    CHECK(processes_get_next_thread(runtime, process_id, next, &next) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(!next);
+    OK(processes_guest_thread_exit(runtime, third.id, 0));
+    OK(processes_handle_close(runtime, process_id, second.handle));
+    OK(processes_handle_close(runtime, process_id, third.handle));
+}
+
 int main(void)
 {
     test_pe_execution_mode();
     Fixture fixture = start_runtime();
     test_active_teb(&fixture);
+    test_next_thread(&fixture);
     test_inheritance_and_rollback(&fixture);
     test_threads_and_process_exit(&fixture);
     test_duplicate_open_and_terminate(&fixture);

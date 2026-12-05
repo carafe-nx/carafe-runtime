@@ -206,6 +206,9 @@ RuntimeStatus processes_guest_thread_create(RuntimeContext *runtime, uint32_t ca
                                             GuestObjectHandle *out_thread);
 RuntimeStatus processes_guest_thread_open(RuntimeContext *runtime, uint32_t caller_id, uint32_t thread_id,
                                           uint32_t access, ServerHandle *out_handle);
+/* Returns the lowest live thread ID greater than previous_tid in guest_pid. */
+RuntimeStatus processes_get_next_thread(RuntimeContext *runtime, uint32_t guest_pid, uint32_t previous_tid,
+                                       uint32_t *out_next_tid);
 RuntimeStatus processes_guest_thread_query(RuntimeContext *runtime, uint32_t caller_id, ServerHandle handle,
                                            GuestThreadRecord *out_record);
 RuntimeStatus processes_guest_thread_suspend(RuntimeContext *runtime, uint32_t thread_id, uint32_t *out_previous);

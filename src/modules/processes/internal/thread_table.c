@@ -165,6 +165,28 @@ RuntimeStatus processes_guest_thread_open(RuntimeContext *runtime, uint32_t call
     return status;
 }
 
+RuntimeStatus processes_get_next_thread(RuntimeContext *runtime, uint32_t guest_pid, uint32_t previous_tid,
+                                       uint32_t *out_next_tid)
+{
+    if (!guest_pid || !out_next_tid)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *out_next_tid = 0;
+    ProcessesDomain *domain;
+    RuntimeStatus status = processes_domain_acquire(runtime, &domain);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+
+    GuestProcess *process = processes_find_process_locked(domain, guest_pid);
+    for (GuestThread *thread = process ? process->threads : NULL; thread; thread = thread->next) {
+        uint32_t thread_id = thread->record.client_id.thread_id;
+        if (!thread->record.exited && thread_id > previous_tid &&
+            (!*out_next_tid || thread_id < *out_next_tid))
+            *out_next_tid = thread_id;
+    }
+    processes_domain_unlock(domain);
+    return *out_next_tid ? RUNTIME_STATUS_OK : RUNTIME_STATUS_NOT_FOUND;
+}
+
 RuntimeStatus processes_thread_query_for_handle(RuntimeContext *runtime, uint32_t caller_id,
                                                 const GuestThreadHandleRequest *request, GuestThreadRecord *out_thread)
 {
