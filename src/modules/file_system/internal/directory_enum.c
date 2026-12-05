@@ -148,16 +148,21 @@ static FileSystemStatus restart_enumeration(FileSystemOpenFile *file)
 {
     if (!file->directory_dots)
         return FILE_SYSTEM_SUCCESS;
+    FileSystemStatus status = file_system_close_lower_directory(file);
+    if (status != FILE_SYSTEM_SUCCESS)
+        return status;
 #ifdef __SWITCH__
     DIR *replacement = opendir(file->path);
     if (!replacement)
         return file_system_status_from_errno(errno);
     DIR *previous = file->directory;
     file->directory = replacement;
+    file->directory_exhausted = false;
     file->directory_dots = 0;
     return closedir(previous) ? file_system_status_from_errno(errno) : FILE_SYSTEM_SUCCESS;
 #else
     rewinddir(file->directory);
+    file->directory_exhausted = false;
     file->directory_dots = 0;
     return FILE_SYSTEM_SUCCESS;
 #endif
@@ -191,31 +196,113 @@ static FileSystemStatus prepare_scan(FileSystemOpenFile *file, const FileSystemR
     return FILE_SYSTEM_SUCCESS;
 }
 
-static const char *next_name(FileSystemOpenFile *file)
+FileSystemStatus file_system_close_lower_directory(FileSystemOpenFile *file)
 {
-    if (file->directory_dots < 2)
-        return file->directory_dots++ == 0 ? "." : "..";
-    for (;;) {
-        errno = 0;
-        struct dirent *entry = readdir(file->directory);
-        if (!entry || (strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..")))
-            return entry ? entry->d_name : NULL;
+    FileSystemStatus status = FILE_SYSTEM_SUCCESS;
+    if (file->lower_directory && closedir(file->lower_directory))
+        status = file_system_status_from_errno(errno);
+    free(file->lower_directory_path);
+    file->lower_directory = NULL;
+    file->lower_directory_path = NULL;
+    return status;
+}
+
+static FileSystemStatus advance_directory_layer(FileSystemState *state, FileSystemOpenFile *file)
+{
+    if (!file->layered_directory) {
+        file->directory_exhausted = true;
+        return FILE_SYSTEM_NO_MORE_FILES;
     }
+    const char *current = file->lower_directory_path ? file->lower_directory_path : file->path;
+    char next[FILE_SYSTEM_PATH_CAPACITY];
+    FileSystemStatus status = file_system_lower_directory(state, current, next, sizeof(next));
+    if (status != FILE_SYSTEM_SUCCESS) {
+        if (status == FILE_SYSTEM_NO_MORE_FILES) {
+            file->directory_exhausted = true;
+            FileSystemStatus cleanup = file_system_close_lower_directory(file);
+            if (cleanup != FILE_SYSTEM_SUCCESS)
+                return cleanup;
+        }
+        return status;
+    }
+    char *path = strdup(next);
+    if (!path)
+        return FILE_SYSTEM_NO_MEMORY;
+    DIR *directory = opendir(path);
+    if (!directory) {
+        int error = errno;
+        free(path);
+        return file_system_status_from_errno(error);
+    }
+    status = file_system_close_lower_directory(file);
+    if (status != FILE_SYSTEM_SUCCESS) {
+        closedir(directory);
+        free(path);
+        return status;
+    }
+    file->lower_directory = directory;
+    file->lower_directory_path = path;
+    return FILE_SYSTEM_SUCCESS;
+}
+
+static FileSystemStatus next_name(FileSystemState *state, FileSystemOpenFile *file, const char **name)
+{
+    if (file->directory_dots < 2) {
+        *name = file->directory_dots++ == 0 ? "." : "..";
+        return FILE_SYSTEM_SUCCESS;
+    }
+    if (file->directory_exhausted)
+        return FILE_SYSTEM_NO_MORE_FILES;
+    for (;;) {
+        DIR *directory = file->lower_directory ? file->lower_directory : file->directory;
+        errno = 0;
+        struct dirent *entry = readdir(directory);
+        if (entry) {
+            if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+                continue;
+            *name = entry->d_name;
+            return FILE_SYSTEM_SUCCESS;
+        }
+        int error = file_system_directory_error(errno);
+        if (error)
+            return file_system_status_from_errno(error);
+        FileSystemStatus status = advance_directory_layer(state, file);
+        if (status != FILE_SYSTEM_SUCCESS)
+            return status;
+    }
+}
+
+static FileSystemStatus check_layer_visibility(FileSystemState *state, const FileSystemOpenFile *file,
+                                                const char *path)
+{
+    char windows_path[FILE_SYSTEM_PATH_CAPACITY], visible_path[FILE_SYSTEM_PATH_CAPACITY];
+    FileSystemStatus status = file_system_reverse_path(state, path, windows_path, sizeof(windows_path));
+    if (status == FILE_SYSTEM_SUCCESS)
+        status = file_system_resolve_path(state, file->process, windows_path, false, visible_path, sizeof(visible_path));
+    if (status == FILE_SYSTEM_SUCCESS && strcmp(path, visible_path))
+        return FILE_SYSTEM_NAME_NOT_FOUND;
+    return status;
 }
 
 static FileSystemStatus entry_info(FileSystemState *state, const FileSystemOpenFile *file, const char *name,
                                     FileSystemInfo *output)
 {
     char path[FILE_SYSTEM_PATH_CAPACITY];
-    size_t length = strlen(file->path);
+    const char *directory = file->lower_directory_path ? file->lower_directory_path : file->path;
+    size_t length = strlen(directory);
     size_t name_length = strlen(name);
-    bool add_slash = file->path[length - 1] != '/';
+    bool add_slash = directory[length - 1] != '/';
     if (length + add_slash + name_length >= sizeof(path))
         return FILE_SYSTEM_NAME_TOO_LONG;
-    memcpy(path, file->path, length);
+    memcpy(path, directory, length);
     if (add_slash)
         path[length++] = '/';
     memcpy(path + length, name, name_length + 1);
+    if (file->lower_directory_path) {
+        FileSystemStatus status = check_layer_visibility(state, file, path);
+        if (status != FILE_SYSTEM_SUCCESS)
+            return status;
+    }
     const char *lookup = path;
     if (!strcmp(name, ".") || (!strcmp(name, "..") &&
         (!strcmp(file->path, state->drive_c) || !strcmp(file->path, state->drive_z)))) {
@@ -253,15 +340,17 @@ FileSystemStatus file_system_enumerate(FileSystemState *state, FileSystemOpenFil
     if (status != FILE_SYSTEM_SUCCESS)
         return status;
     while (*out_count < request->arguments.enumerate.capacity) {
-        const char *name = next_name(file);
-        if (!name) {
-            int error = file_system_directory_error(errno);
-            if (error)
-                return file_system_status_from_errno(error);
+        const char *name = NULL;
+        status = next_name(state, file, &name);
+        if (status == FILE_SYSTEM_NO_MORE_FILES) {
             status = *out_count ? FILE_SYSTEM_SUCCESS
                 : file->enumeration_started ? FILE_SYSTEM_NO_MORE_FILES : FILE_SYSTEM_NO_SUCH_FILE;
             break;
         }
+        if (status != FILE_SYSTEM_SUCCESS)
+            return status;
+        if (!name)
+            return FILE_SYSTEM_UNSUCCESSFUL;
         FileSystemDirectoryEntry entry = {0};
         size_t length;
         if (!file_system_utf8_to_utf16(name, entry.name, FILE_SYSTEM_NAME_CAPACITY, &length))
@@ -273,7 +362,7 @@ FileSystemStatus file_system_enumerate(FileSystemState *state, FileSystemOpenFil
              !wildcard_matches(entry.short_name, entry.short_name_length, file->mask, file->mask_length)))
             continue;
         status = entry_info(state, file, name, &entry.info);
-        if (status == FILE_SYSTEM_NAME_NOT_FOUND)
+        if (status == FILE_SYSTEM_NAME_NOT_FOUND || status == FILE_SYSTEM_PATH_NOT_FOUND)
             continue;
         if (status != FILE_SYSTEM_SUCCESS)
             return status;

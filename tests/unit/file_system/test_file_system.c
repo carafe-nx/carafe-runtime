@@ -614,6 +614,80 @@ static void remove_fixture(Fixture *fixture)
     CHECK(!rmdir(fixture->root));
 }
 
+static void test_directory_read_layers(Fixture *fixture)
+{
+    char host_root[FILE_SYSTEM_PATH_CAPACITY], packaged_root[FILE_SYSTEM_PATH_CAPACITY];
+    char host_directory[FILE_SYSTEM_PATH_CAPACITY], packaged_directory[FILE_SYSTEM_PATH_CAPACITY];
+    char host_copy[FILE_SYSTEM_PATH_CAPACITY], packaged_copy[FILE_SYSTEM_PATH_CAPACITY];
+    char packaged_only[FILE_SYSTEM_PATH_CAPACITY];
+    join_path(host_root, fixture->root, "Host");
+    join_path(packaged_root, fixture->root, "Packaged");
+    join_path(host_directory, host_root, "game");
+    join_path(packaged_directory, packaged_root, "GAME");
+    join_path(host_copy, host_directory, "shared.dat");
+    join_path(packaged_copy, packaged_directory, "SHARED.DAT");
+    join_path(packaged_only, packaged_directory, "asset.dat");
+    CHECK(!mkdir(host_root, 0700) && !mkdir(packaged_root, 0700));
+    CHECK(!mkdir(host_directory, 0700) && !mkdir(packaged_directory, 0700));
+    FILE *stream = fopen(host_copy, "wb");
+    CHECK(stream && fputs("host", stream) >= 0 && !fclose(stream));
+    stream = fopen(packaged_copy, "wb");
+    CHECK(stream && fputs("packaged", stream) >= 0 && !fclose(stream));
+    stream = fopen(packaged_only, "wb");
+    CHECK(stream && fputs("asset", stream) >= 0 && !fclose(stream));
+
+    FileSystemState *state = file_system_lock_state(fixture->runtime);
+    CHECK(state);
+    state->drive_c_read_layers[0] = host_root;
+    state->drive_c_read_layers[1] = packaged_root;
+    file_system_unlock_state();
+
+    ServerHandle directory = open_path(fixture, NULL, "C:\\Game", FILE_SYSTEM_READ_DATA, ALL_SHARING,
+        FILE_SYSTEM_OPEN_DIRECTORY, FILE_SYSTEM_OPEN_EXISTING, FILE_SYSTEM_SUCCESS);
+    static const uint16_t shared_mask[] = u"shared.dat", asset_mask[] = u"asset.dat";
+    FileSystemDirectoryEntry entries[2];
+    FileSystemRequest request = {.handle = directory, .arguments.enumerate = {
+        .mask = shared_mask, .mask_length = sizeof(shared_mask) / sizeof(*shared_mask) - 1,
+        .entries = entries, .capacity = 2, .restart = true
+    }};
+    FileSystemReply reply = execute(fixture, NULL, FILE_SYSTEM_OP_ENUMERATE, request, FILE_SYSTEM_SUCCESS);
+    CHECK(reply.io.information == 1 && entries[0].info.size == sizeof("host") - 1);
+    request.arguments.enumerate.mask = asset_mask;
+    request.arguments.enumerate.mask_length = sizeof(asset_mask) / sizeof(*asset_mask) - 1;
+    reply = execute(fixture, NULL, FILE_SYSTEM_OP_ENUMERATE, request, FILE_SYSTEM_SUCCESS);
+    CHECK(reply.io.information == 1 && entries[0].info.size == sizeof("asset") - 1);
+    close_file(fixture, NULL, directory);
+    request.handle = open_path(fixture, NULL, "Z:\\Host\\game", FILE_SYSTEM_READ_DATA, ALL_SHARING,
+        FILE_SYSTEM_OPEN_DIRECTORY, FILE_SYSTEM_OPEN_EXISTING, FILE_SYSTEM_SUCCESS);
+    execute(fixture, NULL, FILE_SYSTEM_OP_ENUMERATE, request, FILE_SYSTEM_NO_SUCH_FILE);
+    close_file(fixture, NULL, request.handle);
+
+    char resolved[FILE_SYSTEM_PATH_CAPACITY];
+    CHECK(file_system_nt_to_host(fixture->runtime, NULL, "C:\\Game\\asset.dat", false, resolved,
+                                 sizeof(resolved)) == FILE_SYSTEM_SUCCESS);
+    CHECK(!strcmp(resolved, packaged_only));
+    CHECK(file_system_nt_to_host(fixture->runtime, NULL, "C:\\Game\\asset.dat", true, resolved,
+                                 sizeof(resolved)) == FILE_SYSTEM_SUCCESS);
+    CHECK(!strncmp(resolved, fixture->drive_c, strlen(fixture->drive_c)));
+    make_file(fixture, "C:\\Game\\new.dat");
+    join_path(resolved, host_directory, "new.dat");
+    CHECK(access(resolved, F_OK) == -1 && errno == ENOENT);
+    join_path(resolved, packaged_directory, "new.dat");
+    CHECK(access(resolved, F_OK) == -1 && errno == ENOENT);
+    join_path(resolved, fixture->drive_c, "Game/new.dat");
+    CHECK(!unlink(resolved));
+
+    state = file_system_lock_state(fixture->runtime);
+    CHECK(state);
+    state->drive_c_read_layers[0] = NULL;
+    state->drive_c_read_layers[1] = NULL;
+    file_system_invalidate_stats(state);
+    file_system_unlock_state();
+    CHECK(!unlink(host_copy) && !unlink(packaged_copy) && !unlink(packaged_only));
+    CHECK(!rmdir(host_directory) && !rmdir(packaged_directory));
+    CHECK(!rmdir(host_root) && !rmdir(packaged_root));
+}
+
 int main(void)
 {
     Fixture fixture = {0};
@@ -621,6 +695,7 @@ int main(void)
     test_paths(&fixture);
     test_bundled_resources(&fixture);
     test_directory_cursor(&fixture);
+    test_directory_read_layers(&fixture);
     test_sharing_and_locks(&fixture);
     test_identity(&fixture);
     test_namespace_handle_without_data_access(&fixture);

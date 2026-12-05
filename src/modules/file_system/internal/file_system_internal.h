@@ -16,6 +16,7 @@
 #endif
 
 enum {
+    FILE_SYSTEM_DRIVE_C_READ_LAYER_COUNT = 2,
     FILE_SYSTEM_STAT_SLOTS = 64,
     FILE_SYSTEM_READ_SLOTS = 8,
     FILE_SYSTEM_READ_BLOCK = 128 * 1024,
@@ -52,6 +53,10 @@ typedef struct FileSystemOpenFile {
     FileSystemIdentity identity;
     uint64_t position;
     DIR *directory;
+    DIR *lower_directory;
+    char *lower_directory_path;
+    bool layered_directory;
+    bool directory_exhausted;
     uint16_t *mask;
     size_t mask_length;
     unsigned directory_dots;
@@ -81,6 +86,7 @@ typedef struct FileSystemState {
     RuntimeContext *runtime;
     char *drive_c;
     char *drive_z;
+    const char *drive_c_read_layers[FILE_SYSTEM_DRIVE_C_READ_LAYER_COUNT];
     const char *resource_root;
     FileSystemOverlayProvider overlay;
     void *overlay_context;
@@ -123,6 +129,8 @@ static inline int file_system_directory_error(int error)
 RuntimeStatus file_system_status_to_runtime(FileSystemStatus status);
 FileSystemStatus file_system_resolve_path(FileSystemState *state, GuestProcess *process, const char *path,
                                           bool modifying, char *out_path, size_t capacity);
+FileSystemStatus file_system_lower_directory(FileSystemState *state, const char *path, char *output, size_t capacity);
+FileSystemStatus file_system_close_lower_directory(FileSystemOpenFile *file);
 const char *file_system_nt_namespace(const char *path);
 bool file_system_path_absolute(const char *path);
 bool file_system_utf8_equal(const char *first, const char *second);

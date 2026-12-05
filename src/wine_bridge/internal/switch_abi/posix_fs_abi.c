@@ -71,6 +71,20 @@ int horizon_stat_open_file(const char *path, struct stat *info)
     return status == FILE_SYSTEM_SUCCESS ? 0 : -1;
 }
 
+char *horizon_resolve_directory_entry(const char *path)
+{
+    RuntimeContext *runtime = wine_bridge_active_runtime();
+    GuestProcess *process = wine_bridge_current_process();
+    if (!runtime || !process)
+        return NULL;
+    char windows_path[FILE_SYSTEM_PATH_CAPACITY], visible_path[FILE_SYSTEM_PATH_CAPACITY];
+    if (file_system_host_to_nt(runtime, path, windows_path, sizeof(windows_path)) != FILE_SYSTEM_SUCCESS ||
+        file_system_nt_to_host(runtime, process, windows_path, false, visible_path, sizeof(visible_path)) !=
+            FILE_SYSTEM_SUCCESS || !strcmp(path, visible_path))
+        return NULL;
+    return strdup(visible_path);
+}
+
 unsigned int horizon_server_sock_family(unsigned int handle)
 {
     WineBridgeConnection *connection = wine_bridge_current_connection();
