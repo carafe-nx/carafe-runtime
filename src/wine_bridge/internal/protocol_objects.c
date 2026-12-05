@@ -35,11 +35,13 @@ enum {
 #define WIRE_STATUS_ALERTED UINT32_C(0x00000101)
 #define WIRE_STATUS_KERNEL_APC UINT32_C(0x00000100)
 #define WIRE_STATUS_THREAD_TERMINATING UINT32_C(0xc000004b)
-#define WIRE_STATUS_OBJECT_NAME_NOT_FOUND UINT32_C(0xc0000034)
 #define WIRE_CURRENT_PROCESS_TOKEN (UINT32_MAX - UINT32_C(3))
 #define WIRE_CURRENT_EFFECTIVE_TOKEN (UINT32_MAX - UINT32_C(5))
 
 enum { WIRE_TOKEN_USER = 1 };
+
+extern RuntimeStatus processes_get_next_thread(RuntimeContext *runtime, uint32_t guest_pid, uint32_t previous_tid,
+                                               uint32_t *out_next_tid) __attribute__((weak));
 
 typedef struct WireAsyncApcCall {
     uint32_t type;
@@ -58,10 +60,11 @@ typedef struct WireAsyncApcResult {
 } WireAsyncApcResult;
 
 static WineBridgeNtStatus publish_process_handle(WireFrame *frame, WireHandleKind kind, ServerHandle native, uint32_t id,
-                                               uint32_t *out_handle)
+                                               uint32_t attributes, uint32_t *out_handle)
 {
-    RuntimeStatus status = wire_publish(frame, (WireHandle){.kind = kind, .native = native, .identity = id},
-                                        false, out_handle);
+    WireHandle handle = {.kind = kind, .native = native, .identity = id,
+                         .flags = wire_flags_from_attributes(attributes)};
+    RuntimeStatus status = wire_publish(frame, handle, false, out_handle);
     if (status != RUNTIME_STATUS_OK) {
         RuntimeStatus cleanup = processes_handle_close(frame->connection->runtime, wire_pid(frame), native);
         if (cleanup != RUNTIME_STATUS_OK)
@@ -78,7 +81,7 @@ static WineBridgeNtStatus close_wire_handle(WireFrame *frame, uint32_t cookie)
         return WINE_BRIDGE_STATUS_INVALID_HANDLE;
     status = wire_remove(frame, cookie, handle.kind, &handle);
     if (status != RUNTIME_STATUS_OK)
-        return wire_status(status);
+        return status == RUNTIME_STATUS_PERMISSION_DENIED ? WIRE_STATUS_HANDLE_NOT_CLOSABLE : wire_status(status);
     if (cookie == frame->connection->completion_wait_cookie)
         frame->connection->completion_wait_cookie = 0;
     switch (handle.kind) {
@@ -103,6 +106,24 @@ static WineBridgeNtStatus close_wire_handle(WireFrame *frame, uint32_t cookie)
     }
 }
 
+static WineBridgeNtStatus object_directory(WireFrame *frame)
+{
+    uint32_t *handle = &frame->directory_output.handle;
+    if (frame->header->opcode == WIRE_OPEN_DIRECTORY) {
+        const WireOpenDirectoryRequest *request = &frame->open_directory;
+        return wire_object_directory(frame, false, request->rootdir, request->access, request->attributes,
+                                     frame->data, handle);
+    }
+    WireAttributes attributes;
+    RuntimeStatus status = wire_attributes(frame->data, &attributes);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    if (attributes.remaining.size)
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    return wire_object_directory(frame, true, attributes.value.rootdir, frame->create_directory.access,
+                                 attributes.value.attributes, attributes.name, handle);
+}
+
 static WineBridgeNtStatus open_process_object(WireFrame *frame, bool thread)
 {
     GuestOpenRequest request = thread ?
@@ -122,7 +143,7 @@ static WineBridgeNtStatus open_process_object(WireFrame *frame, bool thread)
             return wire_status(cleanup == RUNTIME_STATUS_OK ? native_status : cleanup);
         }
     }
-    return publish_process_handle(frame, thread ? WIRE_HANDLE_THREAD : WIRE_HANDLE_PROCESS, native, request.id,
+    return publish_process_handle(frame, thread ? WIRE_HANDLE_THREAD : WIRE_HANDLE_PROCESS, native, request.id, attributes,
                                   thread ? &frame->output.open_thread.handle : &frame->output.open_process.handle);
 }
 
@@ -150,7 +171,8 @@ static WineBridgeNtStatus new_thread(WireFrame *frame)
                                          &thread, sizeof(thread), NULL);
     if (result != WINE_BRIDGE_STATUS_SUCCESS)
         return result;
-    result = publish_process_handle(frame, WIRE_HANDLE_THREAD, thread.handle, thread.id, &frame->output.new_thread.handle);
+    result = publish_process_handle(frame, WIRE_HANDLE_THREAD, thread.handle, thread.id, 0,
+                                    &frame->output.new_thread.handle);
     if (result == WINE_BRIDGE_STATUS_SUCCESS) {
         frame->output.new_thread.tid = thread.id;
     } else {
@@ -232,6 +254,78 @@ static WineBridgeNtStatus thread_operation(WireFrame *frame, uint32_t opcode, ui
     return answer;
 }
 
+static RuntimeStatus find_next_thread(const WireFrame *frame, const GuestProcessRecord *process,
+                                      uint32_t previous, bool reverse, uint32_t *out_thread)
+{
+    uint32_t bound = previous ? previous : UINT32_MAX;
+    if (!processes_get_next_thread) {
+        if (!process->live_threads)
+            return RUNTIME_STATUS_NOT_FOUND;
+        if (process->live_threads != 1 || process->process_id != wire_pid(frame))
+            return RUNTIME_STATUS_NOT_SUPPORTED;
+        uint32_t thread = frame->connection->thread_id;
+        if (reverse ? thread >= bound : thread <= previous)
+            return RUNTIME_STATUS_NOT_FOUND;
+        *out_thread = thread;
+        return RUNTIME_STATUS_OK;
+    }
+    RuntimeContext *runtime = frame->connection->runtime;
+    if (!reverse)
+        return processes_get_next_thread(runtime, process->process_id, previous, out_thread);
+    uint32_t candidate = 0;
+    RuntimeStatus status;
+    while ((status = processes_get_next_thread(runtime, process->process_id, candidate, out_thread)) == RUNTIME_STATUS_OK &&
+           *out_thread < bound)
+        candidate = *out_thread;
+    if (status != RUNTIME_STATUS_OK && status != RUNTIME_STATUS_NOT_FOUND)
+        return status;
+    *out_thread = candidate;
+    return candidate ? RUNTIME_STATUS_OK : RUNTIME_STATUS_NOT_FOUND;
+}
+
+static WineBridgeNtStatus get_next_thread(WireFrame *frame)
+{
+    const WireGetNextThreadRequest *request = &frame->get_next_thread;
+    if (request->flags > 1)
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    WireHandle process;
+    RuntimeStatus status = wire_lookup(frame, request->process, WIRE_HANDLE_PROCESS, &process);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    RuntimeContext *runtime = frame->connection->runtime;
+    GuestProcessRecord process_record;
+    status = processes_guest_process_query(runtime, wire_pid(frame), process.native, &process_record);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    uint32_t previous = 0;
+    if (request->last) {
+        WireHandle thread;
+        status = wire_lookup(frame, request->last, WIRE_HANDLE_THREAD, &thread);
+        if (status != RUNTIME_STATUS_OK)
+            return wire_status(status);
+        previous = request->last == WIRE_CURRENT_THREAD ? frame->connection->thread_id : thread.identity;
+    }
+    uint32_t thread_id;
+    status = find_next_thread(frame, &process_record, previous, request->flags != 0, &thread_id);
+    if (status == RUNTIME_STATUS_NOT_FOUND)
+        return WIRE_STATUS_NO_MORE_ENTRIES;
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    ServerHandle native;
+    status = processes_guest_thread_open(runtime, wire_pid(frame), thread_id, request->access, &native);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    if (request->attributes & WIRE_OBJ_INHERIT) {
+        status = processes_handle_set_inheritable(runtime, wire_pid(frame), native, true);
+        if (status != RUNTIME_STATUS_OK) {
+            RuntimeStatus cleanup = processes_handle_close(runtime, wire_pid(frame), native);
+            return wire_status(cleanup == RUNTIME_STATUS_OK ? status : cleanup);
+        }
+    }
+    return publish_process_handle(frame, WIRE_HANDLE_THREAD, native, thread_id, request->attributes,
+                                  &frame->output.open_thread.handle);
+}
+
 static RuntimeStatus current_sync_thread(WireFrame *frame, SynchronizationThread **out_thread)
 {
     return processes_guest_thread_synchronization(frame->connection->runtime, frame->connection->thread_id, out_thread);
@@ -254,8 +348,21 @@ static WineBridgeNtStatus publish_waitable(WireFrame *frame, ServerObject *objec
                                                      synchronization_access(access), (flags & WIRE_OBJ_INHERIT) != 0,
                                                      &native);
     server_object_release(object);
-    return status == RUNTIME_STATUS_OK ? publish_process_handle(frame, WIRE_HANDLE_WAITABLE, native, 0, out_handle) :
+    return status == RUNTIME_STATUS_OK ? publish_process_handle(frame, WIRE_HANDLE_WAITABLE, native, 0, flags, out_handle) :
                                         wire_status(status);
+}
+
+static WineBridgeNtStatus waitable_name(WireFrame *frame, uint32_t root, uint32_t attributes, WineBridgeBytes input,
+                                        char **out_name)
+{
+    uint16_t *name;
+    size_t units;
+    WineBridgeNtStatus status = wire_scoped_name(frame, root, attributes, input, &name, &units);
+    if (status != WINE_BRIDGE_STATUS_SUCCESS)
+        return status;
+    RuntimeStatus converted = wire_utf8((WineBridgeBytes){name, units * sizeof(*name)}, out_name);
+    free(name);
+    return wire_status(converted);
 }
 
 static WineBridgeNtStatus create_waitable(WireFrame *frame, uint32_t opcode, uint32_t access,
@@ -267,15 +374,14 @@ static WineBridgeNtStatus create_waitable(WireFrame *frame, uint32_t opcode, uin
         return wire_status(status);
     if (attributes.remaining.size)
         return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
-    if (attributes.value.rootdir)
-        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
     char *name;
-    status = wire_utf8(attributes.name, &name);
-    if (status != RUNTIME_STATUS_OK)
-        return wire_status(status);
+    WineBridgeNtStatus result = waitable_name(frame, attributes.value.rootdir, attributes.value.attributes,
+                                              attributes.name, &name);
+    if (result != WINE_BRIDGE_STATUS_SUCCESS)
+        return result;
     request.name = name;
     SynchronizationCreateReply reply;
-    WineBridgeNtStatus result = wire_call(frame, false, opcode, &request, sizeof(request), &reply, sizeof(reply), NULL);
+    result = wire_call(frame, false, opcode, &request, sizeof(request), &reply, sizeof(reply), NULL);
     free(name);
     if (result != WINE_BRIDGE_STATUS_SUCCESS)
         return result;
@@ -290,15 +396,13 @@ static WineBridgeNtStatus create_waitable(WireFrame *frame, uint32_t opcode, uin
 static WineBridgeNtStatus open_waitable(WireFrame *frame, uint32_t opcode, uint32_t access, uint32_t attributes,
                                        uint32_t root, uint32_t *out_handle)
 {
-    if (root)
-        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
     char *name;
-    RuntimeStatus status = wire_utf8(frame->data, &name);
-    if (status != RUNTIME_STATUS_OK || !name)
-        return status == RUNTIME_STATUS_OK ? WINE_BRIDGE_STATUS_INVALID_PARAMETER : wire_status(status);
+    WineBridgeNtStatus result = waitable_name(frame, root, attributes, frame->data, &name);
+    if (result != WINE_BRIDGE_STATUS_SUCCESS || !name)
+        return result == WINE_BRIDGE_STATUS_SUCCESS ? WINE_BRIDGE_STATUS_INVALID_PARAMETER : result;
     SynchronizationOpenRequest request = {.name = name};
     ServerObject *object;
-    WineBridgeNtStatus result = wire_call(frame, false, opcode, &request, sizeof(request), &object, sizeof(object), NULL);
+    result = wire_call(frame, false, opcode, &request, sizeof(request), &object, sizeof(object), NULL);
     free(name);
     if (result != WINE_BRIDGE_STATUS_SUCCESS)
         return result == WINE_BRIDGE_STATUS_INVALID_HANDLE ? WIRE_STATUS_OBJECT_NAME_NOT_FOUND : result;
@@ -807,6 +911,8 @@ static WineBridgeNtStatus registry_request(WireFrame *frame)
 
 WineBridgeNtStatus wine_wire_objects(WireFrame *frame)
 {
+    if (frame->header->opcode == WIRE_CREATE_DIRECTORY || frame->header->opcode == WIRE_OPEN_DIRECTORY)
+        return object_directory(frame);
     uint32_t opcode = frame->header->opcode;
     switch (opcode) {
     case WIRE_GET_TOKEN_SID:
@@ -872,6 +978,13 @@ WineBridgeNtStatus wine_wire_objects(WireFrame *frame)
     switch (opcode) {
     case WIRE_CLOSE_HANDLE:
         return close_wire_handle(frame, frame->input.close_handle.handle);
+    case WIRE_GET_NEXT_THREAD:
+        return get_next_thread(frame);
+    case WIRE_SET_HANDLE_INFO: {
+        const WireSetHandleInfoRequest *request = &frame->set_handle_info;
+        return wire_status(wire_handle_flags(frame, request->handle, request->flags, request->mask,
+                                             &frame->handle_info_output.old_flags));
+    }
     case WIRE_OPEN_PROCESS:
     case WIRE_OPEN_THREAD:
         return open_process_object(frame, opcode == WIRE_OPEN_THREAD);

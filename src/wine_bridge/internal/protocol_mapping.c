@@ -22,7 +22,6 @@ _Static_assert(sizeof(MemoryImageInfo) == 96 && offsetof(MemoryImageInfo, featur
                offsetof(MemoryImageInfo, loader_flags) == 68, "pe_image_info payload");
 
 enum {
-    WIRE_OBJ_CASE_INSENSITIVE = 0x40,
     WIRE_SECTION_QUERY = 0x01,
     WIRE_SECTION_MAP_WRITE = 0x02,
     WIRE_SECTION_MAP_READ = 0x04,
@@ -82,11 +81,12 @@ static WineBridgeNtStatus reference_section(WireFrame *frame, uint32_t handle, u
 }
 
 static WineBridgeNtStatus publish_mapping(WireFrame *frame, MemoryMappedSection *mapping, uint32_t access,
-                                           RuntimeStatus result)
+                                           uint32_t attributes, RuntimeStatus result)
 {
     if (!mapping)
         return wire_status(result);
-    WireHandle handle = {.kind = WIRE_HANDLE_MAPPING, .access = section_access(access), .mapping = mapping};
+    WireHandle handle = {.kind = WIRE_HANDLE_MAPPING, .access = section_access(access), .mapping = mapping,
+                         .flags = wire_flags_from_attributes(attributes)};
     RuntimeStatus status = wire_publish(frame, handle, false, &frame->mapping_output.handle.handle);
     if (status != RUNTIME_STATUS_OK) {
         memory_mapping_release(mapping);
@@ -114,19 +114,17 @@ static WineBridgeNtStatus create_mapping(WireFrame *frame)
     RuntimeStatus status = wire_attributes(frame->data, &attributes);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
-    if (attributes.value.rootdir)
-        return WINE_BRIDGE_STATUS_INVALID_HANDLE;
     if (attributes.remaining.size)
         return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
     if ((input->flags & MEMORY_SEC_IMAGE) && !input->file_handle)
         return WIRE_STATUS_INVALID_FILE_FOR_SECTION;
     uint16_t *name;
     size_t units;
-    status = wire_utf16(attributes.name, &name, &units);
-    if (status != RUNTIME_STATUS_OK)
-        return wire_status(status);
+    WineBridgeNtStatus answer = wire_scoped_name(frame, attributes.value.rootdir, attributes.value.attributes,
+                                                 attributes.name, &name, &units);
+    if (answer != WINE_BRIDGE_STATUS_SUCCESS)
+        return answer;
     FileSystemDescriptor file = {.descriptor = -1, .access = FILE_SYSTEM_READ_DATA | FILE_SYSTEM_WRITE_DATA};
-    WineBridgeNtStatus answer = WINE_BRIDGE_STATUS_SUCCESS;
     if (input->file_handle)
         answer = export_mapping_file(frame, input, &file);
     if (answer == WINE_BRIDGE_STATUS_SUCCESS) {
@@ -144,7 +142,7 @@ static WineBridgeNtStatus create_mapping(WireFrame *frame)
         } else if (status == RUNTIME_STATUS_INVALID_ARGUMENT && (input->flags & MEMORY_SEC_IMAGE)) {
             answer = WIRE_STATUS_INVALID_IMAGE_FORMAT;
         } else {
-            answer = publish_mapping(frame, mapping, input->access, status);
+            answer = publish_mapping(frame, mapping, input->access, attributes.value.attributes, status);
         }
     }
     free(file.name);
@@ -155,20 +153,18 @@ static WineBridgeNtStatus create_mapping(WireFrame *frame)
 static WineBridgeNtStatus open_mapping(WireFrame *frame)
 {
     const WireOpenMappingRequest *input = &frame->mapping_input.open;
-    if (input->rootdir)
-        return WINE_BRIDGE_STATUS_INVALID_HANDLE;
     uint16_t *name;
     size_t units;
-    RuntimeStatus status = wire_utf16(frame->data, &name, &units);
-    if (status != RUNTIME_STATUS_OK)
-        return wire_status(status);
+    WineBridgeNtStatus answer = wire_scoped_name(frame, input->rootdir, input->attributes, frame->data, &name, &units);
+    if (answer != WINE_BRIDGE_STATUS_SUCCESS)
+        return answer;
     MemoryMappedSection *mapping;
-    status = memory_mapping_open(frame->connection->runtime, (MemoryMappingName){name, units},
+    RuntimeStatus status = memory_mapping_open(frame->connection->runtime, (MemoryMappingName){name, units},
                                   input->attributes & WIRE_OBJ_CASE_INSENSITIVE, &mapping);
     free(name);
     if (status != RUNTIME_STATUS_OK)
         return status == RUNTIME_STATUS_NOT_FOUND ? WIRE_STATUS_NAME_NOT_FOUND : wire_status(status);
-    return publish_mapping(frame, mapping, input->access, status);
+    return publish_mapping(frame, mapping, input->access, input->attributes, status);
 }
 
 static RuntimeStatus mapping_context(WireFrame *frame, GuestProcess *process, GuestMemoryContext **out_context)

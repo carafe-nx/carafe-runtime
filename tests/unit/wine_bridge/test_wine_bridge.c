@@ -15,7 +15,7 @@
 #include "synchronization.h"
 #include "windowing.h"
 #include "wine_bridge.h"
-#include "../../../src/wine_bridge/internal/wine_bridge_internal.h"
+#include "../../../src/wine_bridge/internal/protocol_internal.h"
 
 #if CARAFE_ENABLE_CONFIG
 #include "config.h"
@@ -885,6 +885,10 @@ enum {
     PROTOCOL_EMPTY_CLIPBOARD = 210,
     PROTOCOL_SET_CLIPBOARD = 211,
     PROTOCOL_GET_CLIPBOARD = 212,
+    PROTOCOL_CREATE_OBJECT_DIRECTORY = 240,
+    PROTOCOL_OPEN_OBJECT_DIRECTORY = 241,
+    PROTOCOL_SET_HANDLE_INFO = 22,
+    PROTOCOL_GET_NEXT_THREAD = 295,
     PROTOCOL_CREATE_PORT = 264,
     PROTOCOL_ADD_PACKET = 266,
     PROTOCOL_REMOVE_PACKET = 267,
@@ -963,6 +967,96 @@ static WineBridgeBytes path_data(const char *text, uint16_t *buffer, size_t capa
     for (size_t index = 0; index < length; ++index)
         buffer[index] = (uint8_t)text[index];
     return (WineBridgeBytes){buffer, length * sizeof(*buffer)};
+}
+
+static uint32_t open_object_directory(WineBridgeConnection *connection, uint32_t root, const char *path,
+                                      WineBridgeNtStatus expected)
+{
+    const uint32_t input[] = {1, 0x40, root};
+    uint32_t output[2];
+    uint16_t name[64];
+    WineBridgeBytes data = path_data(path, name, 64);
+    expect_raw(connection, PROTOCOL_OPEN_OBJECT_DIRECTORY, input, 3, &data, 1, output, 2, NULL, 0, expected, 0);
+    CHECK((output[0] != 0) == (expected == NT_SUCCESS));
+    return output[0];
+}
+
+static uint32_t create_object_directory(WineBridgeConnection *connection, uint32_t root, uint32_t flags,
+                                        const char *path, WineBridgeNtStatus expected)
+{
+    const uint32_t input[] = {0xf000f};
+    uint32_t output[2];
+    uint8_t attributes[160];
+    WineBridgeBytes data = make_attributes(attributes, sizeof(attributes), root, flags, path);
+    expect_raw(connection, PROTOCOL_CREATE_OBJECT_DIRECTORY, input, 1, &data, 1, output, 2, NULL, 0, expected, 0);
+    CHECK((output[0] != 0) == (expected == NT_SUCCESS || expected == UINT32_C(0x40000000)));
+    return output[0];
+}
+
+static void test_wire_object_directories(RuntimeContext *runtime, const TestGuest *guest)
+{
+    WineBridgeConnection *connection = guest->connection;
+    const WineBridgeNtStatus name_not_found = UINT32_C(0xc0000034);
+    const WineBridgeNtStatus path_not_found = UINT32_C(0xc000003a);
+    const WineBridgeNtStatus name_collision = UINT32_C(0xc0000035);
+    uint32_t named = open_object_directory(connection, 0, "\\basenamedobjects", NT_SUCCESS);
+    uint32_t known = open_object_directory(connection, 0, "\\KnownDlls", NT_SUCCESS);
+    uint32_t flags[] = {known, WIRE_HANDLE_PROTECT_FROM_CLOSE, WIRE_HANDLE_PROTECT_FROM_CLOSE};
+    uint32_t old_flags[2];
+    RAW(connection, PROTOCOL_SET_HANDLE_INFO, flags, old_flags);
+    CHECK(old_flags[0] == 0);
+    expect_raw(connection, PROTOCOL_CLOSE, &known, 1, NULL, 0, NULL, 0, NULL, 0, WIRE_STATUS_HANDLE_NOT_CLOSABLE, 0);
+    flags[1] = 0;
+    RAW(connection, PROTOCOL_SET_HANDLE_INFO, flags, old_flags);
+    CHECK(old_flags[0] == WIRE_HANDLE_PROTECT_FROM_CLOSE);
+    open_object_directory(connection, known, "missing", name_not_found);
+    create_object_directory(connection, known, 0, "missing\\nested", path_not_found);
+    uint32_t parent = create_object_directory(connection, named, 0, "Wire Directory", NT_SUCCESS);
+    create_object_directory(connection, named, 0x40, "wire directory", name_collision);
+    uint32_t reopened = create_object_directory(connection, named, 0xc0, "wire directory", UINT32_C(0x40000000));
+    raw_close(connection, reopened);
+    uint32_t nested = create_object_directory(connection, parent, 0, "Nested", NT_SUCCESS);
+    CHECK((uint16_t)nested == (uint16_t)reopened && nested != reopened);
+    raw_close(connection, parent);
+    TestGuest child = create_guest(runtime, guest->object.id, GUEST_MACHINE_X64, NULL, NULL);
+    flags[1] = flags[2] = WIRE_HANDLE_INHERIT;
+    RAW(connection, PROTOCOL_SET_HANDLE_INFO, flags, old_flags);
+    OK(wine_bridge_protocol_inherit_handles(guest->process, child.process, &known, 0));
+    expect_raw(child.connection, PROTOCOL_CLOSE, &known, 1, NULL, 0, NULL, 0, NULL, 0, NT_INVALID_HANDLE, 0);
+    OK(wine_bridge_protocol_inherit_handles(guest->process, child.process, NULL, 0));
+    raw_close(child.connection, known);
+    expect_raw(child.connection, PROTOCOL_CLOSE, &nested, 1, NULL, 0, NULL, 0, NULL, 0, NT_INVALID_HANDLE, 0);
+    uint32_t inherited[] = {reopened, nested, nested, UINT32_MAX};
+    OK(wine_bridge_protocol_inherit_handles(guest->process, child.process, inherited, 4));
+    uint32_t other = open_object_directory(child.connection, 0, "\\BaseNamedObjects\\Wire Directory\\Nested",
+                                          NT_SUCCESS);
+    raw_close(child.connection, other);
+    raw_close(connection, nested);
+    uint32_t persistent = open_object_directory(child.connection, 0, "\\BaseNamedObjects\\Wire Directory",
+                                               NT_SUCCESS);
+    raw_close(child.connection, nested);
+    raw_close(child.connection, persistent);
+    open_object_directory(connection, named, "Wire Directory", name_not_found);
+    raw_close(connection, named);
+    open_object_directory(connection, named, "missing", NT_INVALID_HANDLE);
+    raw_close(connection, known);
+    exit_child(runtime, guest, &child);
+    OK(processes_handle_close(runtime, guest->object.id, child.object.handle));
+}
+
+static void test_wire_next_thread(const TestGuest *guest)
+{
+    WineBridgeConnection *connection = guest->connection;
+    uint32_t request[] = {WIRE_CURRENT_PROCESS, 0, GUEST_THREAD_QUERY_LIMITED_ACCESS, 0, 0};
+    uint32_t thread[2];
+    RAW(connection, PROTOCOL_GET_NEXT_THREAD, request, thread);
+    CHECK(thread[0]);
+    uint32_t first = thread[0];
+    request[1] = first;
+    expect_raw(connection, PROTOCOL_GET_NEXT_THREAD, request, 5, NULL, 0, thread, 2, NULL, 0,
+               WIRE_STATUS_NO_MORE_ENTRIES, 0);
+    CHECK(!thread[0]);
+    raw_close(connection, first);
 }
 
 static void test_wire_sync(const TestGuest *guest)
@@ -1925,6 +2019,8 @@ int main(void)
     test_file_backing(runtime, &root);
     test_device_routes(runtime, &root);
     test_wire_sync(&root);
+    test_wire_object_directories(runtime, &root);
+    test_wire_next_thread(&root);
     test_wire_processes(runtime, &root);
     test_wire_file_and_fd(runtime, &root);
     test_wire_pipe(runtime, &root, &ready);

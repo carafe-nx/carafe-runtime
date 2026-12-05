@@ -7,7 +7,10 @@
 
 enum {
     WIRE_OBJ_INHERIT = 0x02,
+    WIRE_OBJ_CASE_INSENSITIVE = 0x40,
     WIRE_OBJ_OPENIF = 0x80,
+    WIRE_HANDLE_INHERIT = 0x01,
+    WIRE_HANDLE_PROTECT_FROM_CLOSE = 0x02,
     WIRE_GENERIC_ALL = 0x10000000,
     WIRE_GENERIC_WRITE = 0x40000000,
     WIRE_SYNCHRONIZE = 0x00100000,
@@ -21,9 +24,16 @@ enum {
 #define WIRE_STATUS_PENDING UINT32_C(0x00000103)
 #define WIRE_STATUS_TIMEOUT UINT32_C(0x00000102)
 #define WIRE_STATUS_OBJECT_NAME_EXISTS UINT32_C(0x40000000)
+#define WIRE_STATUS_OBJECT_TYPE_MISMATCH UINT32_C(0xc0000024)
+#define WIRE_STATUS_OBJECT_NAME_NOT_FOUND UINT32_C(0xc0000034)
+#define WIRE_STATUS_OBJECT_PATH_NOT_FOUND UINT32_C(0xc000003a)
+#define WIRE_STATUS_OBJECT_PATH_SYNTAX_BAD UINT32_C(0xc000003b)
 #define WIRE_STATUS_INVALID_DEVICE_REQUEST UINT32_C(0xc0000010)
+#define WIRE_STATUS_HANDLE_NOT_CLOSABLE UINT32_C(0xc0000235)
+#define WIRE_STATUS_NO_MORE_ENTRIES UINT32_C(0x8000001a)
 
 enum {
+    WIRE_SET_HANDLE_INFO = 22,
     WIRE_CREATE_MAPPING = 63,
     WIRE_OPEN_MAPPING = 64,
     WIRE_GET_MAPPING_INFO = 65,
@@ -36,8 +46,51 @@ enum {
     WIRE_GET_MAPPING_COMMITTED_RANGE = 72,
     WIRE_ADD_MAPPING_COMMITTED_RANGE = 73,
     WIRE_IS_SAME_MAPPING = 74,
-    WIRE_GET_MAPPING_FILENAME = 75
+    WIRE_GET_MAPPING_FILENAME = 75,
+    WIRE_CREATE_DIRECTORY = 240,
+    WIRE_OPEN_DIRECTORY = 241,
+    WIRE_GET_NEXT_THREAD = 295
 };
+
+typedef struct WireSetHandleInfoRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint32_t flags;
+    uint32_t mask;
+} WireSetHandleInfoRequest;
+
+typedef struct WireSetHandleInfoReply {
+    WineBridgeReplyHeader header;
+    uint32_t old_flags;
+    uint32_t padding;
+} WireSetHandleInfoReply;
+
+typedef struct WireGetNextThreadRequest {
+    WineBridgeRequestHeader header;
+    uint32_t process;
+    uint32_t last;
+    uint32_t access;
+    uint32_t attributes;
+    uint32_t flags;
+} WireGetNextThreadRequest;
+
+typedef struct WireCreateDirectoryRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+} WireCreateDirectoryRequest;
+
+typedef struct WireOpenDirectoryRequest {
+    WineBridgeRequestHeader header;
+    uint32_t access;
+    uint32_t attributes;
+    uint32_t rootdir;
+} WireOpenDirectoryRequest;
+
+typedef struct WireDirectoryHandleReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    uint32_t padding;
+} WireDirectoryHandleReply;
 
 typedef struct WireCreateMappingRequest {
     WineBridgeRequestHeader header;
@@ -179,8 +232,11 @@ typedef enum WireHandleKind {
     WIRE_HANDLE_KEY,
     WIRE_HANDLE_STATION,
     WIRE_HANDLE_DESKTOP,
-    WIRE_HANDLE_WINDOW
+    WIRE_HANDLE_WINDOW,
+    WIRE_HANDLE_OBJECT_DIRECTORY
 } WireHandleKind;
+
+typedef struct WireObjectDirectory WireObjectDirectory;
 
 typedef struct WireHandle {
     ServerHandle native;
@@ -188,14 +244,30 @@ typedef struct WireHandle {
     uint32_t access;
     uint32_t options;
     uint32_t identity;
-    MemoryMappedSection *mapping;
+    uint32_t flags;
+    union {
+        MemoryMappedSection *mapping;
+        WireObjectDirectory *object_directory;
+    };
 } WireHandle;
 
 typedef struct WireFrame {
     WineBridgeConnection *connection;
     const WineBridgeRequestHeader *header;
-    union { WireFixedRequest input; WireMappingRequest mapping_input; };
-    union { WireFixedReply output; WireMappingReply mapping_output; };
+    union {
+        WireFixedRequest input;
+        WireMappingRequest mapping_input;
+        WireSetHandleInfoRequest set_handle_info;
+        WireGetNextThreadRequest get_next_thread;
+        WireCreateDirectoryRequest create_directory;
+        WireOpenDirectoryRequest open_directory;
+    };
+    union {
+        WireFixedReply output;
+        WireMappingReply mapping_output;
+        WireDirectoryHandleReply directory_output;
+        WireSetHandleInfoReply handle_info_output;
+    };
     WineBridgeBytes data;
     WineBridgeProtocolReply *reply;
     bool mapping_fd_staged;
@@ -230,10 +302,17 @@ RuntimeStatus wire_lookup(WireFrame *frame, uint32_t handle, WireHandleKind kind
 RuntimeStatus wire_reference_mapping(WireFrame *frame, uint32_t handle, WireHandle *out_handle);
 RuntimeStatus wire_stage_mapping_fd(WireFrame *frame, uint32_t handle, int descriptor);
 RuntimeStatus wire_remove(WireFrame *frame, uint32_t handle, WireHandleKind kind, WireHandle *out_handle);
+RuntimeStatus wire_handle_flags(WireFrame *frame, uint32_t cookie, uint32_t flags, uint32_t mask, uint32_t *out_flags);
+RuntimeStatus wine_bridge_protocol_inherit_handles(GuestProcess *parent, GuestProcess *child,
+                                                   const uint32_t *cookies, size_t cookie_count);
 RuntimeStatus wire_export_existing(WireFrame *frame, WireHandleKind kind, ServerHandle native, uint32_t *out_handle);
 RuntimeStatus wire_attributes(WineBridgeBytes data, WireAttributes *out_attributes);
 RuntimeStatus wire_utf16(WineBridgeBytes input, uint16_t **out_name, size_t *out_units);
 RuntimeStatus wire_utf8(WineBridgeBytes input, char **out_name);
+WineBridgeNtStatus wire_object_directory(WireFrame *frame, bool create, uint32_t root, uint32_t access,
+                                           uint32_t attributes, WineBridgeBytes name, uint32_t *out_handle);
+WineBridgeNtStatus wire_scoped_name(WireFrame *frame, uint32_t root, uint32_t attributes, WineBridgeBytes name,
+                                    uint16_t **out_name, size_t *out_units);
 RuntimeStatus wire_timeout(int64_t ticks, bool absolute, uint64_t *out_nanoseconds);
 RuntimeStatus wire_registration(WireFrame *frame, WireAsyncData data, WireHandleKind kind, AsyncRegistration *out);
 RuntimeStatus wire_submit_async(WireFrame *frame, const AsyncRegistration *registration, AsyncSubmission *out);
@@ -245,6 +324,11 @@ WineBridgeNtStatus wire_directory_entry(WireFrame *frame, uint32_t cookie, const
 static inline uint32_t wire_pid(const WireFrame *frame)
 {
     return processes_guest_process_id(frame->connection->process);
+}
+
+static inline uint32_t wire_flags_from_attributes(uint32_t attributes)
+{
+    return attributes & WIRE_OBJ_INHERIT ? WIRE_HANDLE_INHERIT : 0;
 }
 
 #endif

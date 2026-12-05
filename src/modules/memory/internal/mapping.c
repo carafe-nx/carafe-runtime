@@ -556,15 +556,28 @@ static RuntimeStatus prepare_shared_view(GuestMemoryContext *context, const Memo
         }
         return status;
     }
-    if (!region->allocation_id || region->section_view || region->shared_mapping || region->source_mapped ||
-        region->code_backing || request->size > memory_region_end(region) - address)
+    if (!region->allocation_id || request->size > UINT64_MAX - address)
         return RUNTIME_STATUS_ALREADY_EXISTS;
+    uint64_t end = address + request->size;
+    MemoryAllocationRegion *last = region;
+    for (;;) {
+        if (last->section_view || last->shared_mapping)
+            return RUNTIME_STATUS_ALREADY_EXISTS;
+        if (end <= memory_region_end(last))
+            break;
+        if (!memory_same_allocation(last, last->next) || memory_region_end(last) != last->next->view.address)
+            return RUNTIME_STATUS_ALREADY_EXISTS;
+        last = last->next;
+    }
+    bool single_region = last == region;
     RuntimeStatus status = memory_split_region(region, address, &region);
     if (status != RUNTIME_STATUS_OK)
         return status;
-    if (request->size < region->view.size) {
+    if (single_region)
+        last = region;
+    if (end < memory_region_end(last)) {
         MemoryAllocationRegion *after;
-        status = memory_split_region(region, address + request->size, &after);
+        status = memory_split_region(last, end, &after);
         if (status != RUNTIME_STATUS_OK)
             return status;
     }
@@ -584,11 +597,17 @@ static RuntimeStatus attach_shared_view(MemoryAllocationRegion *region, MemoryMa
     }
     if (!retain_mapping(mapping))
         return RUNTIME_STATUS_LIMIT_REACHED;
-    RuntimeStatus status = memory_switch_shared_attach(region, mapping->shared, offset, protection);
+    MemoryProtection previous = region->protection;
+    RuntimeStatus status = memory_switch_suspend_private_backing(region);
     if (status == RUNTIME_STATUS_OK)
+        status = memory_switch_shared_attach(region, mapping->shared, offset, protection);
+    if (status == RUNTIME_STATUS_OK) {
         region->shared_mapping = mapping;
-    else
+        region->protection = previous;
+    } else {
+        memory_report_cleanup(memory_switch_restore_private_backing(region));
         release_mapping(mapping);
+    }
     return status;
 }
 
@@ -618,17 +637,26 @@ static RuntimeStatus map_shared_view(GuestMemoryContext *context, MemoryMappedSe
             if (new_view)
                 memory_report_cleanup(memory_drop_region(region));
             else if (region->shared_mapping) {
+                MemoryProtection previous = region->protection;
                 RuntimeStatus cleanup = memory_switch_shared_detach(region, false);
                 if (cleanup == RUNTIME_STATUS_OK) {
                     release_mapping(region->shared_mapping);
                     region->shared_mapping = NULL;
-                    region->protection = MEMORY_PROTECTION_NONE;
+                    region->protection = previous;
+                    cleanup = memory_switch_restore_private_backing(region);
+                } else {
+                    region->protection = request->protection;
+                    memory_switch_discard_private_backing(region);
                 }
                 memory_report_cleanup(cleanup);
             }
             region = next;
         }
         return status;
+    }
+    for (MemoryAllocationRegion *region = first; region->owner && region->view.address < end; region = region->next) {
+        region->protection = request->protection;
+        memory_switch_discard_private_backing(region);
     }
     *out_view = (MemoryView){base, request->size};
     return RUNTIME_STATUS_OK;

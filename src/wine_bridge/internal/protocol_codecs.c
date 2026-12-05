@@ -14,6 +14,7 @@ enum {
     WIRE_INDEX_MASK = 0xffff,
     WIRE_GENERATION_SHIFT = 16,
     WIRE_GENERATION_MAXIMUM = 0x7fff,
+    WIRE_GENERATION_RETIRED = WIRE_GENERATION_MAXIMUM + 1,
     WIRE_INITIAL_HANDLE_CAPACITY = 16,
     WIRE_MAXIMUM_HANDLES = (0xffef - WIRE_FIRST_HANDLE) / WIRE_HANDLE_STEP + 1,
     WIRE_OBJECT_NAME_LIMIT = 65534,
@@ -29,6 +30,37 @@ typedef struct WireDirectoryEntry {
     size_t mask_length;
     uint16_t mask[];
 } WireDirectoryEntry;
+
+struct WireObjectDirectory {
+    WireObjectDirectory *next;
+    WireObjectDirectory *parent;
+    RuntimeContext *runtime;
+    size_t references;
+    const uint16_t *path;
+    size_t units;
+    bool named_objects_root;
+};
+
+#define OBJECT_DIRECTORY(path, named_objects_root) {NULL, NULL, NULL, 0, path, sizeof(path) / sizeof(uint16_t) - 1, named_objects_root}
+
+static WireObjectDirectory builtin_object_directories[] = {
+    OBJECT_DIRECTORY(u"\\", false),
+    OBJECT_DIRECTORY(u"\\??", false),
+    OBJECT_DIRECTORY(u"\\DosDevices", false),
+    OBJECT_DIRECTORY(u"\\GLOBAL??", false),
+    OBJECT_DIRECTORY(u"\\BaseNamedObjects", true),
+    OBJECT_DIRECTORY(u"\\Sessions", false),
+    OBJECT_DIRECTORY(u"\\Sessions\\0", false),
+    OBJECT_DIRECTORY(u"\\Sessions\\0\\BaseNamedObjects", true),
+    OBJECT_DIRECTORY(u"\\Sessions\\1", false),
+    OBJECT_DIRECTORY(u"\\Sessions\\1\\BaseNamedObjects", true),
+    OBJECT_DIRECTORY(u"\\KnownDlls", false),
+    OBJECT_DIRECTORY(u"\\KnownDlls32", false),
+    OBJECT_DIRECTORY(u"\\KnownDllsArm32", false),
+    OBJECT_DIRECTORY(u"\\NLS", false),
+};
+
+#undef OBJECT_DIRECTORY
 
 typedef struct WireSlot {
     WireHandle handle;
@@ -73,6 +105,7 @@ static const WireLayout wire_layouts[] = {
     [WIRE_SUSPEND_THREAD] = {sizeof(WireSuspendThreadRequest), sizeof(WireSuspendThreadReply), wine_wire_objects},
     [WIRE_RESUME_THREAD] = {sizeof(WireResumeThreadRequest), sizeof(WireResumeThreadReply), wine_wire_objects},
     [WIRE_CLOSE_HANDLE] = {sizeof(WireCloseHandleRequest), sizeof(WireCloseHandleReply), wine_wire_objects},
+    [WIRE_SET_HANDLE_INFO] = {sizeof(WireSetHandleInfoRequest), sizeof(WireSetHandleInfoReply), wine_wire_objects},
     [WIRE_OPEN_PROCESS] = {sizeof(WireOpenProcessRequest), sizeof(WireOpenProcessReply), wine_wire_objects},
     [WIRE_OPEN_THREAD] = {sizeof(WireOpenThreadRequest), sizeof(WireOpenThreadReply), wine_wire_objects},
     [WIRE_SELECT] = {sizeof(WireSelectRequest), sizeof(WireSelectReply), wine_wire_objects},
@@ -97,6 +130,9 @@ static const WireLayout wire_layouts[] = {
     [WIRE_GET_KEY_VALUE] = {sizeof(WireGetKeyValueRequest), sizeof(WireGetKeyValueReply), wine_wire_objects},
     [WIRE_DELETE_KEY_VALUE] = {sizeof(WireDeleteKeyValueRequest), sizeof(WireDeleteKeyValueReply), wine_wire_objects},
     [WIRE_GET_TOKEN_SID] = {sizeof(WireGetTokenSidRequest), sizeof(WireGetTokenSidReply), wine_wire_objects},
+    [WIRE_CREATE_DIRECTORY] = {sizeof(WireCreateDirectoryRequest), sizeof(WireDirectoryHandleReply), wine_wire_objects},
+    [WIRE_OPEN_DIRECTORY] = {sizeof(WireOpenDirectoryRequest), sizeof(WireDirectoryHandleReply), wine_wire_objects},
+    [WIRE_GET_NEXT_THREAD] = {sizeof(WireGetNextThreadRequest), sizeof(WireOpenThreadReply), wine_wire_objects},
     [WIRE_CREATE_TIMER] = {sizeof(WireCreateTimerRequest), sizeof(WireCreateTimerReply), wine_wire_objects},
     [WIRE_OPEN_TIMER] = {sizeof(WireOpenTimerRequest), sizeof(WireOpenTimerReply), wine_wire_objects},
     [WIRE_SET_TIMER] = {sizeof(WireSetTimerRequest), sizeof(WireSetTimerReply), wine_wire_objects},
@@ -172,6 +208,7 @@ static const WireLayout wire_layouts[] = {
 
 static pthread_mutex_t handle_lock = PTHREAD_MUTEX_INITIALIZER;
 static WireProcess *wire_processes;
+static WireObjectDirectory *object_directories;
 static atomic_size_t staged_mapping_fds;
 
 size_t wine_bridge_protocol_request_size(uint32_t opcode)
@@ -199,6 +236,27 @@ static WireProcess **process_slot(GuestProcess *process)
     return slot;
 }
 
+static void release_object_directory(WireObjectDirectory *directory)
+{
+    while (directory && directory->runtime && !--directory->references) {
+        WireObjectDirectory **slot = &object_directories;
+        while (*slot != directory)
+            slot = &(*slot)->next;
+        *slot = directory->next;
+        WireObjectDirectory *parent = directory->parent;
+        free(directory);
+        directory = parent;
+    }
+}
+
+static void release_wire_handle(WireHandle *handle)
+{
+    if (handle->kind == WIRE_HANDLE_MAPPING)
+        memory_mapping_release(handle->mapping);
+    else if (handle->kind == WIRE_HANDLE_OBJECT_DIRECTORY)
+        release_object_directory(handle->object_directory);
+}
+
 static void release_wire_process(WireProcess *state)
 {
     while (state->pipe_writes) {
@@ -214,7 +272,7 @@ static void release_wire_process(WireProcess *state)
     }
     for (size_t index = 0; index < state->count; ++index) {
         free(state->slots[index].directory_entry);
-        memory_mapping_release(state->slots[index].handle.mapping);
+        release_wire_handle(&state->slots[index].handle);
     }
     free(state->slots);
     free(state);
@@ -227,9 +285,9 @@ void wine_bridge_protocol_process_exit(GuestProcess *process)
     WireProcess *state = *slot;
     if (state)
         *slot = state->next;
-    unlock_handles();
     if (state)
         release_wire_process(state);
+    unlock_handles();
 }
 
 void wine_bridge_protocol_shutdown(RuntimeContext *runtime)
@@ -342,18 +400,362 @@ RuntimeStatus wire_export_existing(WireFrame *frame, WireHandleKind kind, Server
     return !native || *out_handle ? RUNTIME_STATUS_OK : RUNTIME_STATUS_NOT_FOUND;
 }
 
-static WireSlot *lookup_wire_slot(WireFrame *frame, uint32_t handle, WireHandleKind kind)
+static WireSlot *find_wire_slot(WireProcess *state, uint32_t handle, WireHandleKind kind)
 {
     uint32_t low = handle & WIRE_INDEX_MASK;
     if (low < WIRE_FIRST_HANDLE || low % WIRE_HANDLE_STEP)
         return NULL;
     size_t index = (low - WIRE_FIRST_HANDLE) / WIRE_HANDLE_STEP;
-    WireProcess *state = *process_slot(frame->connection->process);
     WireSlot *slot = state && index < state->count ? &state->slots[index] : NULL;
     if (!slot || slot->generation != handle >> WIRE_GENERATION_SHIFT || slot->handle.kind == WIRE_HANDLE_NONE ||
         (kind != WIRE_HANDLE_ANY && slot->handle.kind != kind))
         return NULL;
     return slot;
+}
+
+static WireSlot *lookup_wire_slot(WireFrame *frame, uint32_t handle, WireHandleKind kind)
+{
+    return find_wire_slot(*process_slot(frame->connection->process), handle, kind);
+}
+
+static bool uses_process_handle(WireHandleKind kind)
+{
+    return kind == WIRE_HANDLE_PROCESS || kind == WIRE_HANDLE_THREAD || kind == WIRE_HANDLE_WAITABLE;
+}
+
+static bool inheritable_wire_kind(WireHandleKind kind)
+{
+    return uses_process_handle(kind) || kind == WIRE_HANDLE_MAPPING || kind == WIRE_HANDLE_OBJECT_DIRECTORY;
+}
+
+static RuntimeStatus retain_wire_handle(const WireHandle *handle)
+{
+    if (handle->kind == WIRE_HANDLE_MAPPING)
+        return memory_mapping_retain(handle->mapping);
+    if (handle->kind == WIRE_HANDLE_OBJECT_DIRECTORY && handle->object_directory->runtime)
+        ++handle->object_directory->references;
+    return RUNTIME_STATUS_OK;
+}
+
+static bool same_wire_handle(const WireHandle *first, const WireHandle *second)
+{
+    if (first->kind != second->kind || first->native != second->native || first->access != second->access ||
+        first->options != second->options || first->flags != second->flags)
+        return false;
+    if (first->kind == WIRE_HANDLE_MAPPING)
+        return first->mapping == second->mapping;
+    if (first->kind == WIRE_HANDLE_OBJECT_DIRECTORY)
+        return first->object_directory == second->object_directory;
+    return true;
+}
+
+static RuntimeStatus stage_inherited_slots(WireProcess *parent, const WireProcess *child, const uint32_t *cookies,
+                                            size_t cookie_count, WireSlot *slots, size_t *count, ServerHandle *native,
+                                            size_t *native_count)
+{
+    size_t requested_count = cookies ? cookie_count : parent->count;
+    for (size_t cookie_index = 0; cookie_index < requested_count; ++cookie_index) {
+        WireSlot *source = cookies ? find_wire_slot(parent, cookies[cookie_index], WIRE_HANDLE_ANY) :
+                                    &parent->slots[cookie_index];
+        if (!source || !inheritable_wire_kind(source->handle.kind))
+            continue;
+        if (!cookies && !(source->handle.flags & WIRE_HANDLE_INHERIT))
+            continue;
+        size_t index = (size_t)(source - parent->slots);
+        WireSlot *destination = &slots[index];
+        if (destination->handle.kind != WIRE_HANDLE_NONE) {
+            if (destination->generation != source->generation || !same_wire_handle(&destination->handle, &source->handle))
+                return RUNTIME_STATUS_ALREADY_EXISTS;
+            continue;
+        }
+        if (index < child->count && destination->generation > source->generation)
+            return RUNTIME_STATUS_ALREADY_EXISTS;
+        RuntimeStatus status = retain_wire_handle(&source->handle);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+        *destination = (WireSlot){.handle = source->handle, .generation = source->generation};
+        if (*count <= index)
+            *count = index + 1;
+        if (uses_process_handle(source->handle.kind))
+            native[(*native_count)++] = source->handle.native;
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+static void publish_inherited_slots(WireProcess *child, WireSlot *slots, size_t capacity, size_t count)
+{
+    uint16_t free_slot = 0;
+    for (size_t index = count; index-- > 0;) {
+        WireSlot *slot = &slots[index];
+        if (!slot->generation)
+            slot->generation = 1;
+        if (slot->handle.kind == WIRE_HANDLE_NONE && slot->generation != WIRE_GENERATION_RETIRED) {
+            slot->next_free = free_slot;
+            free_slot = (uint16_t)(index + 1);
+        }
+    }
+    free(child->slots);
+    child->slots = slots;
+    child->capacity = capacity;
+    child->count = count;
+    child->free_slot = free_slot;
+}
+
+static RuntimeStatus inherit_wire_slots(WireProcess *parent, WireProcess *child, const uint32_t *cookies,
+                                         size_t cookie_count)
+{
+    size_t capacity = parent->count > child->capacity ? parent->count : child->capacity;
+    size_t native_capacity = !cookies || parent->count < cookie_count ? parent->count : cookie_count;
+    WireSlot *slots = calloc(capacity, sizeof(*slots));
+    ServerHandle *native = malloc(native_capacity * sizeof(*native));
+    if (!slots || !native) {
+        free(native);
+        free(slots);
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    }
+    size_t count = child->count, native_count = 0;
+    if (count)
+        memcpy(slots, child->slots, count * sizeof(*slots));
+    RuntimeStatus status = stage_inherited_slots(parent, child, cookies, cookie_count, slots, &count,
+                                                  native, &native_count);
+    if (status == RUNTIME_STATUS_OK && native_count) {
+        const GuestInheritedHandles handles = {.process_flags = GUEST_PROCESS_INHERIT_HANDLES,
+                                                .handles = native, .handle_count = native_count};
+        status = processes_guest_process_inherit_handles(parent->runtime, parent->process_id, child->process_id, &handles);
+    }
+    if (status == RUNTIME_STATUS_OK) {
+        publish_inherited_slots(child, slots, capacity, count);
+    } else {
+        for (size_t index = 0; index < count; ++index)
+            if (index >= child->count || child->slots[index].handle.kind == WIRE_HANDLE_NONE)
+                release_wire_handle(&slots[index].handle);
+        free(slots);
+    }
+    free(native);
+    return status;
+}
+
+RuntimeStatus wine_bridge_protocol_inherit_handles(GuestProcess *parent, GuestProcess *child,
+                                                   const uint32_t *cookies, size_t cookie_count)
+{
+    if (!parent || !child || parent == child || (cookie_count && !cookies))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (cookies && !cookie_count)
+        return RUNTIME_STATUS_OK;
+    lock_handles();
+    WireProcess *source = *process_slot(parent);
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+    if (source && source->count) {
+        WireProcess *destination = ensure_wire_process(source->runtime, child);
+        status = destination && destination->runtime == source->runtime ?
+            inherit_wire_slots(source, destination, cookies, cookie_count) :
+            destination ? RUNTIME_STATUS_INVALID_ARGUMENT : RUNTIME_STATUS_OUT_OF_MEMORY;
+    }
+    unlock_handles();
+    return status;
+}
+
+static uint16_t fold_object_character(uint16_t character, uint32_t attributes)
+{
+    return (attributes & WIRE_OBJ_CASE_INSENSITIVE) && character >= 'a' && character <= 'z' ?
+           (uint16_t)(character - 'a' + 'A') : character;
+}
+
+static bool matches_directory(const WireObjectDirectory *directory, const uint16_t *path, size_t units,
+                              uint32_t attributes)
+{
+    if (directory->units != units)
+        return false;
+    for (size_t index = 0; index < units; ++index)
+        if (fold_object_character(path[index], attributes) != fold_object_character(directory->path[index], attributes))
+            return false;
+    return true;
+}
+
+static WireObjectDirectory *find_object_directory(RuntimeContext *runtime, const uint16_t *path, size_t units,
+                                                  uint32_t attributes)
+{
+    for (size_t index = 0; index < sizeof(builtin_object_directories) / sizeof(*builtin_object_directories); ++index)
+        if (matches_directory(&builtin_object_directories[index], path, units, attributes))
+            return &builtin_object_directories[index];
+    for (WireObjectDirectory *directory = object_directories; directory; directory = directory->next)
+        if (directory->runtime == runtime && directory->units && matches_directory(directory, path, units, attributes))
+            return directory;
+    return NULL;
+}
+
+static WineBridgeNtStatus root_object_directory(WireFrame *frame, uint32_t cookie, WireObjectDirectory **out_directory)
+{
+    *out_directory = NULL;
+    if (!cookie)
+        return WINE_BRIDGE_STATUS_SUCCESS;
+    WireSlot *slot = lookup_wire_slot(frame, cookie, WIRE_HANDLE_ANY);
+    if (!slot)
+        return WINE_BRIDGE_STATUS_INVALID_HANDLE;
+    if (slot->handle.kind != WIRE_HANDLE_OBJECT_DIRECTORY)
+        return WIRE_STATUS_OBJECT_TYPE_MISMATCH;
+    *out_directory = slot->handle.object_directory;
+    return WINE_BRIDGE_STATUS_SUCCESS;
+}
+
+static bool valid_object_path(const uint16_t *path, size_t units)
+{
+    for (size_t index = 0; index < units; ++index)
+        if (!path[index] || (path[index] == '\\' && index && (index + 1 == units || path[index - 1] == '\\')))
+            return false;
+    return true;
+}
+
+static WineBridgeNtStatus prepend_directory(const WireObjectDirectory *directory, uint16_t **path, size_t *units)
+{
+    if (!directory->units || *units >= WIRE_OBJECT_NAME_LIMIT / sizeof(**path) - directory->units)
+        return WIRE_STATUS_OBJECT_PATH_SYNTAX_BAD;
+    const size_t prefix = directory->units + (directory->units > 1);
+    uint16_t *qualified = malloc((prefix + *units) * sizeof(*qualified));
+    if (!qualified)
+        return WINE_BRIDGE_STATUS_NO_MEMORY;
+    memcpy(qualified, directory->path, directory->units * sizeof(*qualified));
+    qualified[prefix - 1] = '\\';
+    memcpy(qualified + prefix, *path, *units * sizeof(*qualified));
+    free(*path);
+    *path = qualified;
+    *units += prefix;
+    return WINE_BRIDGE_STATUS_SUCCESS;
+}
+
+static size_t object_parent_units(const uint16_t *path, size_t units)
+{
+    while (units > 1 && path[--units] != '\\')
+        ;
+    return units ? units : 1;
+}
+
+static WineBridgeNtStatus publish_directory(WireFrame *frame, WireObjectDirectory *directory, uint32_t access,
+                                            uint32_t attributes, uint32_t *out_handle)
+{
+    WireProcess *state = ensure_wire_process(frame->connection->runtime, frame->connection->process);
+    if (!state)
+        return WINE_BRIDGE_STATUS_NO_MEMORY;
+    WireHandle handle = {.kind = WIRE_HANDLE_OBJECT_DIRECTORY, .access = access,
+                         .flags = wire_flags_from_attributes(attributes),
+                         .object_directory = directory};
+    RuntimeStatus status = allocate_wire_slot(state, handle, out_handle);
+    if (status == RUNTIME_STATUS_OK && directory->runtime)
+        ++directory->references;
+    return wire_status(status);
+}
+
+static WineBridgeNtStatus create_object_directory(WireFrame *frame, WireObjectDirectory *parent,
+                                                  const uint16_t *path, size_t units, uint32_t access,
+                                                  uint32_t attributes, uint32_t *out_handle)
+{
+    WireObjectDirectory *directory = malloc(sizeof(*directory) + units * sizeof(*path));
+    if (!directory)
+        return WINE_BRIDGE_STATUS_NO_MEMORY;
+    uint16_t *stored_path = (uint16_t *)(directory + 1);
+    if (units)
+        memcpy(stored_path, path, units * sizeof(*path));
+    *directory = (WireObjectDirectory){.next = object_directories, .parent = parent, .path = stored_path,
+                                       .units = units, .runtime = frame->connection->runtime};
+    WineBridgeNtStatus status = publish_directory(frame, directory, access, attributes, out_handle);
+    if (status != WINE_BRIDGE_STATUS_SUCCESS) {
+        free(directory);
+        return status;
+    }
+    object_directories = directory;
+    if (parent && parent->runtime)
+        ++parent->references;
+    return status;
+}
+
+static WineBridgeNtStatus resolve_object_directory(WireFrame *frame, bool create, WireObjectDirectory *root,
+                                                   uint16_t **path, size_t *units, uint32_t access,
+                                                   uint32_t attributes, uint32_t *out_handle)
+{
+    if (!*units) {
+        if (create && !root)
+            return create_object_directory(frame, NULL, NULL, 0, access, attributes, out_handle);
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    }
+    if (!valid_object_path(*path, *units) || (((*path)[0] == '\\') == (root != NULL)))
+        return WIRE_STATUS_OBJECT_PATH_SYNTAX_BAD;
+    WineBridgeNtStatus status = root ? prepend_directory(root, path, units) : WINE_BRIDGE_STATUS_SUCCESS;
+    if (status != WINE_BRIDGE_STATUS_SUCCESS)
+        return status;
+    RuntimeContext *runtime = frame->connection->runtime;
+    WireObjectDirectory *directory = find_object_directory(runtime, *path, *units, attributes);
+    if (directory) {
+        if (create && !(attributes & WIRE_OBJ_OPENIF))
+            return WINE_BRIDGE_STATUS_NAME_COLLISION;
+        status = publish_directory(frame, directory, access, attributes, out_handle);
+        return create && status == WINE_BRIDGE_STATUS_SUCCESS ? WIRE_STATUS_OBJECT_NAME_EXISTS : status;
+    }
+    WireObjectDirectory *parent = find_object_directory(runtime, *path, object_parent_units(*path, *units), attributes);
+    if (!parent)
+        return WIRE_STATUS_OBJECT_PATH_NOT_FOUND;
+    if (!create)
+        return WIRE_STATUS_OBJECT_NAME_NOT_FOUND;
+    return create_object_directory(frame, parent, *path, *units, access, attributes, out_handle);
+}
+
+WineBridgeNtStatus wire_object_directory(WireFrame *frame, bool create, uint32_t root, uint32_t access,
+                                         uint32_t attributes, WineBridgeBytes name, uint32_t *out_handle)
+{
+    if (name.size >= WIRE_OBJECT_NAME_LIMIT)
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    uint16_t *path;
+    size_t units;
+    RuntimeStatus parsed = wire_utf16(name, &path, &units);
+    if (parsed != RUNTIME_STATUS_OK)
+        return wire_status(parsed);
+    lock_handles();
+    WireObjectDirectory *root_directory;
+    WineBridgeNtStatus status = root_object_directory(frame, root, &root_directory);
+    if (status == WINE_BRIDGE_STATUS_SUCCESS)
+        status = resolve_object_directory(frame, create, root_directory, &path, &units, access, attributes, out_handle);
+    unlock_handles();
+    free(path);
+    return status;
+}
+
+WineBridgeNtStatus wire_scoped_name(WireFrame *frame, uint32_t root, uint32_t attributes, WineBridgeBytes name,
+                                    uint16_t **out_name, size_t *out_units)
+{
+    if (name.size >= WIRE_OBJECT_NAME_LIMIT)
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    RuntimeStatus parsed = wire_utf16(name, out_name, out_units);
+    if (parsed != RUNTIME_STATUS_OK)
+        return wire_status(parsed);
+    lock_handles();
+    WireObjectDirectory *directory;
+    WineBridgeNtStatus status = root_object_directory(frame, root, &directory);
+    uint16_t *path = *out_name;
+    size_t units = *out_units;
+    if (status == WINE_BRIDGE_STATUS_SUCCESS && directory) {
+        if (!units || path[0] == '\\' || !valid_object_path(path, units))
+            status = WIRE_STATUS_OBJECT_PATH_SYNTAX_BAD;
+        else
+            status = prepend_directory(directory, out_name, out_units);
+    }
+    path = *out_name;
+    units = *out_units;
+    if (status == WINE_BRIDGE_STATUS_SUCCESS && units > 1 && path[0] == '\\') {
+        size_t parent_units = object_parent_units(path, units);
+        directory = find_object_directory(frame->connection->runtime, path, parent_units, attributes);
+        if (!directory) {
+            status = WIRE_STATUS_OBJECT_PATH_NOT_FOUND;
+        } else if (directory->named_objects_root) {
+            *out_units -= parent_units + 1;
+            memmove(path, path + parent_units + 1, *out_units * sizeof(*path));
+        }
+    }
+    unlock_handles();
+    if (status != WINE_BRIDGE_STATUS_SUCCESS) {
+        free(*out_name);
+        *out_name = NULL;
+        *out_units = 0;
+    }
+    return status;
 }
 
 static RuntimeStatus resolve_wire_slot(WireFrame *frame, uint32_t handle, WireHandleKind kind,
@@ -362,21 +764,49 @@ static RuntimeStatus resolve_wire_slot(WireFrame *frame, uint32_t handle, WireHa
     lock_handles();
     WireSlot *slot = lookup_wire_slot(frame, handle, kind);
     RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
-    if (slot) {
+    if (slot && remove && (slot->handle.flags & WIRE_HANDLE_PROTECT_FROM_CLOSE)) {
+        status = RUNTIME_STATUS_PERMISSION_DENIED;
+    } else if (slot) {
         *out_handle = slot->handle;
         status = RUNTIME_STATUS_OK;
         if (remove) {
             WireProcess *state = *process_slot(frame->connection->process);
             free(slot->directory_entry);
             slot->directory_entry = NULL;
-            memory_mapping_release(slot->handle.mapping);
+            release_wire_handle(&slot->handle);
             out_handle->mapping = NULL;
             slot->handle = (WireHandle){0};
             if (slot->generation < WIRE_GENERATION_MAXIMUM) {
                 ++slot->generation;
                 slot->next_free = state->free_slot;
                 state->free_slot = (uint16_t)(slot - state->slots + 1);
+            } else {
+                slot->generation = WIRE_GENERATION_RETIRED;
             }
+        }
+    }
+    unlock_handles();
+    return status;
+}
+
+RuntimeStatus wire_handle_flags(WireFrame *frame, uint32_t cookie, uint32_t flags, uint32_t mask, uint32_t *out_flags)
+{
+    const uint32_t supported = WIRE_HANDLE_INHERIT | WIRE_HANDLE_PROTECT_FROM_CLOSE;
+    if (mask & ~supported)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    lock_handles();
+    WireSlot *slot = lookup_wire_slot(frame, cookie, WIRE_HANDLE_ANY);
+    RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
+    if (slot && slot->handle.kind != WIRE_HANDLE_WINDOW) {
+        uint32_t previous = slot->handle.flags;
+        uint32_t updated = (previous & ~mask) | (flags & mask);
+        status = RUNTIME_STATUS_OK;
+        if (((previous ^ updated) & WIRE_HANDLE_INHERIT) && uses_process_handle(slot->handle.kind))
+            status = processes_handle_set_inheritable(frame->connection->runtime, wire_pid(frame), slot->handle.native,
+                                                      (updated & WIRE_HANDLE_INHERIT) != 0);
+        if (status == RUNTIME_STATUS_OK) {
+            *out_flags = previous;
+            slot->handle.flags = updated;
         }
     }
     unlock_handles();

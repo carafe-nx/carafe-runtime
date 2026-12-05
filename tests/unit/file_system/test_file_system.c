@@ -10,6 +10,7 @@
 #include "logging.h"
 #include "memory.h"
 #include "runtime.h"
+#include "../../../src/modules/file_system/internal/file_system_internal.h"
 
 #define CHECK(condition) do { \
     if (!(condition)) { \
@@ -130,6 +131,47 @@ static void test_paths(Fixture *fixture)
     CHECK(!strcmp(translated, fixture->drive_c));
     CHECK(file_system_nt_to_host(fixture->runtime, NULL, "C:\\\xff", false, translated,
                                  sizeof(translated)) == FILE_SYSTEM_NAME_INVALID);
+}
+
+static void test_bundled_resources(Fixture *fixture)
+{
+    char resources[FILE_SYSTEM_PATH_CAPACITY], host_path[FILE_SYSTEM_PATH_CAPACITY];
+    join_path(resources, fixture->root, "resources");
+    CHECK(mkdir(resources, 0700) == 0);
+    join_path(host_path, resources, "table.bin");
+    int descriptor = open(host_path, O_CREAT | O_WRONLY, 0600);
+    CHECK(descriptor >= 0);
+    CHECK(write(descriptor, "data", 4) == 4);
+    CHECK(close(descriptor) == 0);
+
+    FileSystemState *state = file_system_lock_state(fixture->runtime);
+    CHECK(state);
+    state->resource_root = resources;
+    file_system_unlock_state();
+    char nt_path[FILE_SYSTEM_PATH_CAPACITY];
+    CHECK(file_system_host_to_nt(fixture->runtime, host_path, nt_path, sizeof(nt_path)) == FILE_SYSTEM_SUCCESS);
+    CHECK(!strcmp(nt_path, "\\Device\\CarafeResources\\table.bin"));
+    ServerHandle handle = open_path(fixture, &fixture->first, nt_path, FILE_SYSTEM_READ_DATA, ALL_SHARING, 0,
+                                    FILE_SYSTEM_OPEN_EXISTING, FILE_SYSTEM_SUCCESS);
+    FileSystemDescriptor exported;
+    CHECK(file_system_export_descriptor(fixture->runtime, &fixture->first, handle, FILE_SYSTEM_READ_DATA,
+                                        false, &exported) == FILE_SYSTEM_SUCCESS);
+    char data[4];
+    CHECK(read(exported.descriptor, data, sizeof(data)) == sizeof(data));
+    CHECK(!memcmp(data, "data", sizeof(data)));
+    CHECK(close(exported.descriptor) == 0);
+    free(exported.name);
+    close_file(fixture, &fixture->first, handle);
+    open_path(fixture, &fixture->first, nt_path, READ_WRITE, ALL_SHARING, 0,
+              FILE_SYSTEM_OPEN_EXISTING, FILE_SYSTEM_ACCESS_DENIED);
+    open_path(fixture, &fixture->first, "\\Device\\CarafeResources\\..\\outside", FILE_SYSTEM_READ_DATA,
+              ALL_SHARING, 0, FILE_SYSTEM_OPEN_EXISTING, FILE_SYSTEM_NAME_INVALID);
+    state = file_system_lock_state(fixture->runtime);
+    CHECK(state);
+    state->resource_root = NULL;
+    file_system_unlock_state();
+    CHECK(unlink(host_path) == 0);
+    CHECK(rmdir(resources) == 0);
 }
 
 static bool equal_name(const FileSystemDirectoryEntry *entry, const uint16_t *name, size_t length)
@@ -520,6 +562,7 @@ int main(void)
     Fixture fixture = {0};
     start_fixture(&fixture);
     test_paths(&fixture);
+    test_bundled_resources(&fixture);
     test_directory_cursor(&fixture);
     test_sharing_and_locks(&fixture);
     test_identity(&fixture);

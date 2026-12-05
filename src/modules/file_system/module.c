@@ -157,6 +157,9 @@ RuntimeStatus file_system_start(RuntimeContext *runtime)
         return RUNTIME_STATUS_OUT_OF_MEMORY;
     state->drive_c = copy_root(default_c);
     state->drive_z = copy_root(default_z);
+#ifdef __SWITCH__
+    state->resource_root = FILE_SYSTEM_SWITCH_RESOURCE_ROOT;
+#endif
     if (!state->drive_c || !state->drive_z || pthread_mutex_lock(&state_mutex)) {
         RuntimeStatus status = state->drive_c && state->drive_z
             ? RUNTIME_STATUS_INTERNAL_ERROR : RUNTIME_STATUS_OUT_OF_MEMORY;

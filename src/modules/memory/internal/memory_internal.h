@@ -117,6 +117,9 @@ size_t memory_switch_section_slice(const MemorySwitchSection *section, uint64_t 
 RuntimeStatus memory_switch_shared_attach(MemoryAllocationRegion *region, MemorySwitchSection *section,
                                           uint64_t offset, MemoryProtection protection);
 RuntimeStatus memory_switch_shared_detach(MemoryAllocationRegion *region, bool flush);
+RuntimeStatus memory_switch_suspend_private_backing(MemoryAllocationRegion *region);
+RuntimeStatus memory_switch_restore_private_backing(MemoryAllocationRegion *region);
+void memory_switch_discard_private_backing(MemoryAllocationRegion *region);
 #endif
 RuntimeStatus memory_allocate_native(RuntimeContext *runtime, size_t size, size_t alignment, void **out_address);
 RuntimeStatus memory_release_native(RuntimeContext *runtime, void *address, size_t size);

@@ -138,7 +138,8 @@ static bool path_prefix(const char *path, const char *prefix)
 }
 
 static WineBridgeNtStatus open_wire_path(WireFrame *frame, const char *path, uint32_t access, uint32_t sharing,
-                                        uint32_t options, FileSystemDisposition disposition, uint32_t *out_handle)
+                                        uint32_t options, FileSystemDisposition disposition, uint32_t attributes,
+                                        uint32_t *out_handle)
 {
     const char *native_path = path;
     WireHandleKind kind = WIRE_HANDLE_FILE;
@@ -157,12 +158,12 @@ static WineBridgeNtStatus open_wire_path(WireFrame *frame, const char *path, uin
     if (status != FILE_SYSTEM_SUCCESS)
         return status;
     WireHandle handle = {.native = reply.value.handle, .kind = kind, .access = request.arguments.open.access,
-                         .options = options};
+                         .options = options, .flags = wire_flags_from_attributes(attributes)};
     return publish_io_handle(frame, handle, out_handle);
 }
 
 static WineBridgeNtStatus open_pipe_client(WireFrame *frame, WineBridgeBytes name, uint32_t access, uint32_t options,
-                                           uint32_t *out_handle)
+                                           uint32_t attributes, uint32_t *out_handle)
 {
     uint16_t *characters;
     size_t length;
@@ -177,7 +178,7 @@ static WineBridgeNtStatus open_pipe_client(WireFrame *frame, WineBridgeBytes nam
     if (result.status)
         return result.status;
     WireHandle handle = {.native = result.handle, .kind = WIRE_HANDLE_PIPE, .access = file_access(access),
-                         .options = options};
+                         .options = options, .flags = wire_flags_from_attributes(attributes)};
     return publish_io_handle(frame, handle, out_handle);
 }
 
@@ -192,8 +193,9 @@ static WineBridgeNtStatus open_file_object(WireFrame *frame)
         return status == RUNTIME_STATUS_OK ? WINE_BRIDGE_STATUS_INVALID_PARAMETER : wire_status(status);
     uint32_t *handle = &frame->output.open_file_object.handle;
     WineBridgeNtStatus answer = path_prefix(path, "\\Device\\NamedPipe") || path_prefix(path, "\\??\\PIPE") ?
-        open_pipe_client(frame, frame->data, input->access, input->options, handle) :
-        open_wire_path(frame, path, input->access, input->sharing, input->options, FILE_SYSTEM_OPEN_EXISTING, handle);
+        open_pipe_client(frame, frame->data, input->access, input->options, input->attributes, handle) :
+        open_wire_path(frame, path, input->access, input->sharing, input->options, FILE_SYSTEM_OPEN_EXISTING,
+                       input->attributes, handle);
     free(path);
     return answer;
 }
@@ -241,7 +243,7 @@ static WineBridgeNtStatus create_file(WireFrame *frame)
     }
     const char *resolved = host_path && attributes.remaining.size ? nt_path : path;
     WineBridgeNtStatus answer = open_wire_path(frame, resolved, input->access, input->sharing, input->options,
-                                              (FileSystemDisposition)input->create, handle);
+                                              (FileSystemDisposition)input->create, attributes.value.attributes, handle);
     free(path);
     return answer;
 }
@@ -279,7 +281,7 @@ static WineBridgeNtStatus create_pipe(WireFrame *frame)
     if (reply.status)
         return reply.status;
     WireHandle handle = {.native = reply.handle, .kind = WIRE_HANDLE_PIPE, .access = file_access(input->access),
-                         .options = input->options};
+                         .options = input->options, .flags = wire_flags_from_attributes(attributes.value.attributes)};
     answer = publish_io_handle(frame, handle, &frame->output.create_named_pipe.handle);
     frame->output.create_named_pipe.created = answer == WINE_BRIDGE_STATUS_SUCCESS;
     return answer;

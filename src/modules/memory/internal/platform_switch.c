@@ -241,6 +241,31 @@ static RuntimeStatus map_region_code(MemoryAllocationRegion *region, MemoryProte
                     &region->source_mapped);
 }
 
+RuntimeStatus memory_switch_suspend_private_backing(MemoryAllocationRegion *region)
+{
+    if (!region->source_mapped)
+        return RUNTIME_STATUS_OK;
+    RuntimeStatus status = unmap_code(region->view.address, region_source(region), region->view.size);
+    if (status == RUNTIME_STATUS_OK)
+        region->source_mapped = false;
+    return status;
+}
+
+RuntimeStatus memory_switch_restore_private_backing(MemoryAllocationRegion *region)
+{
+    if (!region->code_backing || region->source_mapped)
+        return RUNTIME_STATUS_OK;
+    RuntimeStatus status = map_region_code(region, region->protection);
+    if (status != RUNTIME_STATUS_OK && !region->source_mapped)
+        region->protection = MEMORY_PROTECTION_NONE;
+    return status;
+}
+
+void memory_switch_discard_private_backing(MemoryAllocationRegion *region)
+{
+    release_code_backing(region);
+}
+
 static RuntimeStatus create_code_mapping(MemoryAllocationRegion *region, MemoryProtection protection)
 {
     RuntimeStatus status = create_code_backing(region);

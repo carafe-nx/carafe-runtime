@@ -4,6 +4,8 @@
 
 #include "file_system_internal.h"
 
+static const char resource_device[] = "\\Device\\CarafeResources";
+
 static bool separator(char character)
 {
     return character == '/' || character == '\\';
@@ -186,6 +188,18 @@ FileSystemStatus file_system_resolve_path(FileSystemState *state, GuestProcess *
     path = file_system_nt_namespace(path);
     if (!*path)
         return FILE_SYSTEM_PATH_NOT_FOUND;
+    const char *resource;
+    if (state->resource_root && file_system_utf8_prefix(path, resource_device, &resource) &&
+        (!*resource || separator(*resource))) {
+        if (modifying)
+            return FILE_SYSTEM_ACCESS_DENIED;
+        if (!file_system_valid_utf8(resource))
+            return FILE_SYSTEM_NAME_INVALID;
+        char relative[FILE_SYSTEM_PATH_CAPACITY];
+        FileSystemStatus status = normalize_relative(resource, relative, sizeof(relative));
+        return status == FILE_SYSTEM_SUCCESS ?
+            resolve_components(state, state->resource_root, relative, out_path, capacity) : status;
+    }
     char drive = (char)file_system_uppercase((unsigned char)path[0]);
     if ((drive != 'C' && drive != 'Z') || path[1] != ':' || (path[2] && !separator(path[2])))
         return FILE_SYSTEM_PATH_NOT_FOUND;
@@ -238,6 +252,21 @@ static bool root_suffix(const char *path, const char *root, const char **out_suf
 
 FileSystemStatus file_system_reverse_path(FileSystemState *state, const char *path, char *output, size_t capacity)
 {
+    const char *resource;
+    if (state->resource_root && root_suffix(path, state->resource_root, &resource)) {
+        const size_t prefix_size = sizeof(resource_device);
+        if (prefix_size >= capacity)
+            return FILE_SYSTEM_NAME_TOO_LONG;
+        FileSystemStatus status = normalize_relative(resource, output + prefix_size, capacity - prefix_size);
+        if (status != FILE_SYSTEM_SUCCESS)
+            return status;
+        memcpy(output, resource_device, prefix_size - 1);
+        output[prefix_size - 1] = '\\';
+        for (char *character = output + prefix_size; *character; ++character)
+            if (*character == '/')
+                *character = '\\';
+        return FILE_SYSTEM_SUCCESS;
+    }
     const char *relative_c;
     const char *relative_z;
     bool on_c = root_suffix(path, state->drive_c, &relative_c);

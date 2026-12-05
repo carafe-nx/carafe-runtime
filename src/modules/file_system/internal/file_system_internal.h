@@ -10,6 +10,7 @@
 #ifdef __SWITCH__
 #define FILE_SYSTEM_SWITCH_DRIVE_C "sdmc:/switch/wine/drive_c"
 #define FILE_SYSTEM_SWITCH_ROMFS_DRIVE_C "romfs:/switch/wine/drive_c"
+#define FILE_SYSTEM_SWITCH_RESOURCE_ROOT "romfs:/switch/wine/share/wine"
 #endif
 
 enum {
@@ -78,6 +79,7 @@ typedef struct FileSystemState {
     RuntimeContext *runtime;
     char *drive_c;
     char *drive_z;
+    const char *resource_root;
     FileSystemOverlayProvider overlay;
     void *overlay_context;
     FileSystemDeviceRoute *routes;
