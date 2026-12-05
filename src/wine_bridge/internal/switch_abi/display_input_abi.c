@@ -24,11 +24,6 @@ static void report_display_error(RuntimeContext *runtime, RuntimeStatus status, 
         (void)logging_write(runtime, operation);
 }
 
-int wine_nx_compositor_enabled(void)
-{
-    return graphics_compositor_enable(wine_bridge_active_runtime()) == RUNTIME_STATUS_OK;
-}
-
 void wine_nx_compositor_restack(struct wine_nx_layer **layers, int count)
 {
     if (count < 0 || count > WINE_NX_RESTACK_CAPACITY || (count && !layers))
@@ -67,17 +62,35 @@ static uint64_t overlay_generation(void *context)
     return generation;
 }
 
-static void draw_overlay(void *context, const GraphicsFramebuffer *frame)
+static void draw_overlay(void *context, const GraphicsFramebuffer *frame, GraphicsDisplayBounds *out_bounds)
 {
+    WindowingRectangle bounds = {0};
     RuntimeStatus status = windowing_draw_display(context, frame->pixels, frame->width, frame->height,
-                                                  frame->stride_pixels);
+                                                  frame->stride_pixels, out_bounds ? &bounds : NULL);
     report_display_error(context, status, "wine_bridge: display overlay draw failed");
+    if (out_bounds)
+        *out_bounds = (GraphicsDisplayBounds){(uint32_t)bounds.left, (uint32_t)bounds.top,
+                                             (uint32_t)bounds.right, (uint32_t)bounds.bottom};
+}
+
+static GraphicsDisplayOverlay display_overlay(RuntimeContext *runtime)
+{
+    return (GraphicsDisplayOverlay){.generation = overlay_generation, .draw = draw_overlay, .context = runtime};
+}
+
+int wine_nx_compositor_enabled(void)
+{
+    RuntimeContext *runtime = wine_bridge_active_runtime();
+    const GraphicsDisplayOverlay overlay = display_overlay(runtime);
+    RuntimeStatus status = graphics_compositor_start(runtime, &overlay);
+    report_display_error(runtime, status, "wine_bridge: compositor startup failed");
+    return status == RUNTIME_STATUS_OK;
 }
 
 void wine_nx_fb_present(void)
 {
     RuntimeContext *runtime = wine_bridge_active_runtime();
-    const GraphicsDisplayOverlay overlay = {overlay_generation, draw_overlay, runtime};
+    const GraphicsDisplayOverlay overlay = display_overlay(runtime);
     report_display_error(runtime, graphics_framebuffer_present(runtime, &overlay),
                          "wine_bridge: framebuffer present failed");
 }
@@ -144,13 +157,17 @@ void wine_nx_gl_release_window(void)
     RuntimeContext *runtime = wine_bridge_active_runtime();
     RuntimeStatus status = graphics_gl_release_display(runtime, wine_bridge_current_process());
     report_display_error(runtime, status, "wine_bridge: OpenGL display release failed");
+    if (status == RUNTIME_STATUS_OK)
+        wine_nx_fb_present();
 }
 
 void wine_nx_cursor_show(int visible)
 {
     RuntimeContext *runtime = wine_bridge_active_runtime();
-    report_display_error(runtime, windowing_set_cursor_visible(runtime, visible != 0),
-                         "wine_bridge: cursor visibility update failed");
+    RuntimeStatus status = windowing_set_cursor_visible(runtime, visible != 0);
+    report_display_error(runtime, status, "wine_bridge: cursor visibility update failed");
+    if (status == RUNTIME_STATUS_OK)
+        wine_nx_fb_present();
 }
 
 void wine_nx_input_take(struct input_snapshot *out)
@@ -236,7 +253,10 @@ int wine_nx_pointer_poll(int *x, int *y, unsigned int *buttons)
 void wine_nx_pointer_set_pos(int x, int y)
 {
     RuntimeContext *runtime = wine_bridge_active_runtime();
-    report_display_error(runtime, windowing_pointer_set_position(runtime, x, y), "wine_bridge: pointer warp failed");
+    RuntimeStatus status = windowing_pointer_set_position(runtime, x, y);
+    report_display_error(runtime, status, "wine_bridge: pointer warp failed");
+    if (status == RUNTIME_STATUS_OK)
+        wine_nx_fb_present();
 }
 
 unsigned int wine_nx_thread_pipeline_begin(void)

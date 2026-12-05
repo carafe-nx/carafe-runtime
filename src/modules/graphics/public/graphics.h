@@ -38,9 +38,14 @@ typedef struct GraphicsFramebuffer {
     uint32_t width, height, stride_pixels;
 } GraphicsFramebuffer;
 
+typedef struct GraphicsDisplayBounds {
+    uint32_t left, top, right, bottom;
+} GraphicsDisplayBounds;
+
+/* A non-NULL out_bounds receives the painted extent in a transparent frame. */
 typedef struct GraphicsDisplayOverlay {
     uint64_t (*generation)(void *context);
-    void (*draw)(void *context, const GraphicsFramebuffer *frame);
+    void (*draw)(void *context, const GraphicsFramebuffer *frame, GraphicsDisplayBounds *out_bounds);
     void *context;
 } GraphicsDisplayOverlay;
 
@@ -170,6 +175,9 @@ typedef struct GraphicsBackendOps {
 } GraphicsBackendOps;
 
 RuntimeStatus graphics_compositor_enable(RuntimeContext *);
+/* Starts the asynchronous presenter. The copied overlay callbacks are borrowed
+ * until shutdown. Layer edits schedule frames without an explicit present. */
+RuntimeStatus graphics_compositor_start(RuntimeContext *, const GraphicsDisplayOverlay *);
 
 /* The back buffer is borrowed until unlock on the same thread. Unlock marks it dirty.
  * Release the buffer and quiesce display callers before runtime shutdown.

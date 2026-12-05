@@ -41,6 +41,8 @@ RuntimeStatus graphics_claim_screen(GraphicsEngine *engine, const GraphicsWindow
     if (status != RUNTIME_STATUS_OK) {
         if (observer->resume_compositor)
             observer->resume_compositor(observer->context);
+        engine->display.dirty = true;
+        graphics_request_frame(engine);
         return status;
     }
     engine->screen = *request;
@@ -58,6 +60,7 @@ void graphics_yield_screen(GraphicsEngine *engine)
     engine->screen = (GraphicsWindowRequest){0};
     engine->screen_source = GRAPHICS_SURFACE_NONE;
     engine->display.dirty = true;
+    graphics_request_frame(engine);
     if (engine->surface_observer.resume_compositor)
         engine->surface_observer.resume_compositor(engine->surface_observer.context);
 }

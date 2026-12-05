@@ -1,4 +1,5 @@
 #include "graphics_internal.h"
+#include "logging.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -12,14 +13,6 @@ enum {
 };
 
 #define GRAPHICS_OPAQUE_BLACK UINT32_C(0xff000000)
-
-struct GraphicsLayer {
-    GraphicsLayer *previous, *next;
-    GraphicsDisplay *display;
-    uint32_t width, height, visible_width, visible_height;
-    int32_t x, y;
-    uint32_t pixels[];
-};
 
 static void unlink_layer(GraphicsDisplay *display, GraphicsLayer *layer)
 {
@@ -46,6 +39,9 @@ static void append_layer(GraphicsDisplay *display, GraphicsLayer *layer)
 
 void graphics_display_detach(GraphicsEngine *engine)
 {
+#if defined(__SWITCH__)
+    graphics_switch_compositor_detach(&engine->display);
+#endif
     if (engine->display.framebuffer_open) {
         engine->backend.close_framebuffer(engine->backend_context);
         engine->display.framebuffer_open = false;
@@ -53,9 +49,22 @@ void graphics_display_detach(GraphicsEngine *engine)
     }
 }
 
+static void release_retired_layers(GraphicsDisplay *display)
+{
+    while (display->retired) {
+        GraphicsLayer *layer = display->retired;
+        if (layer->native_texture)
+            break;
+        display->retired = layer->next;
+        display->layer_bytes -= sizeof(*layer) + (size_t)layer->width * layer->height * sizeof(uint32_t);
+        free(layer);
+    }
+}
+
 void graphics_display_cleanup(GraphicsEngine *engine)
 {
     graphics_display_detach(engine);
+    release_retired_layers(&engine->display);
     GraphicsLayer *layer = engine->display.bottom;
     while (layer) {
         GraphicsLayer *next = layer->next;
@@ -96,6 +105,19 @@ RuntimeStatus graphics_compositor_enable(RuntimeContext *runtime)
     return status;
 }
 
+RuntimeStatus graphics_compositor_start(RuntimeContext *runtime, const GraphicsDisplayOverlay *overlay)
+{
+    if (overlay && (!overlay->generation || !overlay->draw))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    GraphicsEngine *engine;
+    RuntimeStatus status = graphics_lock(runtime, &engine);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    status = graphics_start_presenter(engine, overlay);
+    graphics_unlock();
+    return status;
+}
+
 RuntimeStatus graphics_framebuffer_lock(RuntimeContext *runtime, GraphicsFramebuffer *out_frame)
 {
     if (!out_frame)
@@ -106,8 +128,12 @@ RuntimeStatus graphics_framebuffer_lock(RuntimeContext *runtime, GraphicsFramebu
         return status;
     GraphicsDisplay *display = &engine->display;
     status = graphics_wait_for_framebuffer(engine);
-    if (status == RUNTIME_STATUS_OK)
-        status = open_framebuffer(engine);
+    if (status == RUNTIME_STATUS_OK) {
+        if (engine->screen_source != GRAPHICS_SURFACE_NONE)
+            status = RUNTIME_STATUS_BUSY;
+        else if (!display->presenter_started)
+            status = open_framebuffer(engine);
+    }
     if (status == RUNTIME_STATUS_OK && !display->fallback.pixels) {
         size_t count = (size_t)GRAPHICS_DISPLAY_WIDTH * GRAPHICS_DISPLAY_HEIGHT;
         uint32_t *pixels = malloc(count * sizeof(*pixels));
@@ -140,6 +166,8 @@ RuntimeStatus graphics_framebuffer_unlock(RuntimeContext *runtime)
     if (display->editing && pthread_equal(display->editor, pthread_self())) {
         display->editing = false;
         display->dirty = true;
+        display->fallback_dirty = true;
+        graphics_request_frame(engine);
         graphics_wake_idle_waiters();
     } else {
         status = RUNTIME_STATUS_INVALID_ARGUMENT;
@@ -190,7 +218,7 @@ static void draw_layer(const GraphicsLayer *layer, const GraphicsFramebuffer *fr
     }
 }
 
-static RuntimeStatus present_frame(GraphicsEngine *engine, const GraphicsDisplayOverlay *overlay)
+RuntimeStatus graphics_present_display(GraphicsEngine *engine, const GraphicsDisplayOverlay *overlay)
 {
     GraphicsDisplay *display = &engine->display;
     if (display->editing || engine->screen_source != GRAPHICS_SURFACE_NONE ||
@@ -199,6 +227,22 @@ static RuntimeStatus present_frame(GraphicsEngine *engine, const GraphicsDisplay
     uint64_t generation = overlay ? overlay->generation(overlay->context) : 0;
     if (!display->dirty && generation == display->overlay_generation)
         return RUNTIME_STATUS_OK;
+#if defined(__SWITCH__)
+    if (display->presenter_started && !display->framebuffer_open && !display->compositor_failed &&
+        engine->backend.open_framebuffer == graphics_platform_backend.open_framebuffer) {
+        RuntimeStatus status = graphics_switch_composite(display, overlay, generation);
+        if (status == RUNTIME_STATUS_OK) {
+            release_retired_layers(display);
+            display->dirty = false;
+            display->overlay_generation = generation;
+            return RUNTIME_STATUS_OK;
+        }
+        graphics_switch_compositor_detach(display);
+        release_retired_layers(display);
+        display->compositor_failed = true;
+        (void)logging_write(engine->runtime, "graphics: EGL compositor failed, using the VI framebuffer");
+    }
+#endif
     RuntimeStatus status = open_framebuffer(engine);
     if (status != RUNTIME_STATUS_OK)
         return status;
@@ -215,7 +259,7 @@ static RuntimeStatus present_frame(GraphicsEngine *engine, const GraphicsDisplay
     for (GraphicsLayer *layer = display->bottom; layer; layer = layer->next)
         draw_layer(layer, &frame);
     if (overlay)
-        overlay->draw(overlay->context, &frame);
+        overlay->draw(overlay->context, &frame, NULL);
     engine->backend.end_framebuffer(engine->backend_context);
     display->dirty = false;
     display->overlay_generation = generation;
@@ -230,7 +274,10 @@ RuntimeStatus graphics_framebuffer_present(RuntimeContext *runtime, const Graphi
     RuntimeStatus status = graphics_lock(runtime, &engine);
     if (status != RUNTIME_STATUS_OK)
         return status;
-    status = present_frame(engine, overlay);
+    if (engine->display.presenter_started)
+        graphics_request_frame(engine);
+    else
+        status = graphics_present_display(engine, overlay);
     graphics_unlock();
     return status;
 }
@@ -259,6 +306,7 @@ RuntimeStatus graphics_layer_create(RuntimeContext *runtime, uint32_t width, uin
             layer->display = display;
             layer->width = width;
             layer->height = height;
+            layer->damage = (GraphicsDisplayBounds){0, 0, width, height};
             append_layer(display, layer);
             display->layer_bytes += bytes;
             *out_layer = layer;
@@ -281,9 +329,14 @@ RuntimeStatus graphics_layer_destroy(RuntimeContext *runtime, GraphicsLayer *lay
         status = RUNTIME_STATUS_INVALID_ARGUMENT;
     } else {
         unlink_layer(display, layer);
-        display->layer_bytes -= sizeof(*layer) + (size_t)layer->width * layer->height * sizeof(uint32_t);
-        display->dirty |= layer->visible_width && layer->visible_height;
-        free(layer);
+        bool repaint = (layer->visible_width && layer->visible_height) || layer->native_texture;
+        layer->next = display->retired;
+        display->retired = layer;
+        release_retired_layers(display);
+        if (repaint) {
+            display->dirty = true;
+            graphics_request_frame(engine);
+        }
     }
     graphics_unlock();
     return status;
@@ -309,6 +362,7 @@ RuntimeStatus graphics_layer_place(RuntimeContext *runtime, GraphicsLayer *layer
             layer->y = y;
             layer->visible_width = width;
             layer->visible_height = height;
+            graphics_request_frame(engine);
         }
     }
     graphics_unlock();
@@ -338,7 +392,23 @@ RuntimeStatus graphics_layer_update(RuntimeContext *runtime, GraphicsLayer *laye
             for (int32_t row = top; row < bottom; ++row)
                 memcpy(layer->pixels + (size_t)row * layer->width + left,
                        pixels + (size_t)row * stride + left, row_bytes);
-            engine->display.dirty |= layer->visible_width && layer->visible_height;
+            GraphicsDisplayBounds *damage = &layer->damage;
+            if (damage->left == damage->right) {
+                *damage = (GraphicsDisplayBounds){(uint32_t)left, (uint32_t)top, (uint32_t)right, (uint32_t)bottom};
+            } else {
+                if ((uint32_t)left < damage->left)
+                    damage->left = (uint32_t)left;
+                if ((uint32_t)top < damage->top)
+                    damage->top = (uint32_t)top;
+                if ((uint32_t)right > damage->right)
+                    damage->right = (uint32_t)right;
+                if ((uint32_t)bottom > damage->bottom)
+                    damage->bottom = (uint32_t)bottom;
+            }
+            if (layer->visible_width && layer->visible_height) {
+                engine->display.dirty = true;
+                graphics_request_frame(engine);
+            }
         }
     }
     graphics_unlock();
@@ -374,6 +444,7 @@ RuntimeStatus graphics_compositor_restack(RuntimeContext *runtime, GraphicsLayer
             unlink_layer(display, layer);
             append_layer(display, layer);
             display->dirty = true;
+            graphics_request_frame(engine);
         }
     }
     graphics_unlock();

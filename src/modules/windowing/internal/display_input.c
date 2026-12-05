@@ -320,9 +320,10 @@ RuntimeStatus windowing_display_generation(RuntimeContext *runtime, uint64_t *ou
     return status;
 }
 
-static void draw_cursor(const WindowingDisplayState *display, uint32_t *pixels, uint32_t width, uint32_t height,
-                        size_t stride)
+static WindowingRectangle draw_cursor(const WindowingDisplayState *display, uint32_t *pixels, uint32_t width,
+                                      uint32_t height, size_t stride)
 {
+    enum { CURSOR_WIDTH = 12 };
     static const char *const arrow[] = {
         "B", "BB", "BWB", "BWWB", "BWWWB", "BWWWWB", "BWWWWWB", "BWWWWWWB", "BWWWWWWWB",
         "BWWWWWWWWB", "BWWWWWWWWWB", "BWWWWWWBBBBB", "BWWWBWWB", "BWWBBWWB", "BWB  BWWB",
@@ -330,31 +331,49 @@ static void draw_cursor(const WindowingDisplayState *display, uint32_t *pixels, 
     };
     uint32_t x = (uint32_t)(display->x * width / WINDOWING_TOUCH_WIDTH);
     uint32_t y = (uint32_t)(display->y * height / WINDOWING_TOUCH_HEIGHT);
-    for (size_t row = 0; row < sizeof(arrow) / sizeof(*arrow) && row < height - y; ++row) {
+    uint32_t cursor_height = sizeof(arrow) / sizeof(*arrow);
+    uint32_t drawn_width = width - x < CURSOR_WIDTH ? width - x : CURSOR_WIDTH;
+    uint32_t drawn_height = height - y < cursor_height ? height - y : cursor_height;
+    for (uint32_t row = 0; row < drawn_height; ++row) {
         uint32_t *destination = pixels + (y + row) * stride + x;
-        for (size_t column = 0; column < width - x && arrow[row][column]; ++column) {
+        for (uint32_t column = 0; column < drawn_width && arrow[row][column]; ++column) {
             if (arrow[row][column] == 'B')
                 destination[column] = UINT32_C(0xff000000);
             if (arrow[row][column] == 'W')
                 destination[column] = UINT32_C(0xffffffff);
         }
     }
+    return (WindowingRectangle){(int32_t)x, (int32_t)y, (int32_t)(x + drawn_width), (int32_t)(y + drawn_height)};
 }
 
 RuntimeStatus windowing_draw_display(RuntimeContext *runtime, uint32_t *pixels, uint32_t width, uint32_t height,
-                                     size_t stride)
+                                     size_t stride, WindowingRectangle *out_bounds)
 {
-    if (!pixels || !width || !height || stride < width || stride > SIZE_MAX / sizeof(*pixels) / height)
+    if (!pixels || !width || !height || width > INT32_MAX || height > INT32_MAX ||
+        stride < width || stride > SIZE_MAX / sizeof(*pixels) / height)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     WindowingState *state;
     RuntimeStatus status = windowing_lock_state(runtime, &state);
     if (status == RUNTIME_STATUS_OK) {
         WindowingOskFrame frame;
-        if (windowing_osk_layout(state, width, height, &frame))
+        WindowingRectangle bounds = {0};
+        if (windowing_osk_layout(state, width, height, &frame)) {
             windowing_draw_osk_locked(state, &frame, pixels + (size_t)frame.y * stride + frame.x,
                                       stride * sizeof(*pixels), true);
-        if (state->display.cursor_visible)
-            draw_cursor(&state->display, pixels, width, height, stride);
+            bounds = (WindowingRectangle){frame.x, frame.y, frame.x + (int32_t)frame.width,
+                                          frame.y + (int32_t)frame.height};
+        }
+        if (state->display.cursor_visible) {
+            WindowingRectangle cursor = draw_cursor(&state->display, pixels, width, height, stride);
+            bounds = bounds.right ? (WindowingRectangle){
+                cursor.left < bounds.left ? cursor.left : bounds.left,
+                cursor.top < bounds.top ? cursor.top : bounds.top,
+                cursor.right > bounds.right ? cursor.right : bounds.right,
+                cursor.bottom > bounds.bottom ? cursor.bottom : bounds.bottom
+            } : cursor;
+        }
+        if (out_bounds)
+            *out_bounds = bounds;
         windowing_unlock_state(state);
     }
     return status;

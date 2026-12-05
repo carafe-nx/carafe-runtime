@@ -10,7 +10,7 @@
 extern bool nvk_switch_export_memory(VkDeviceMemory memory, uint32_t *out_nvmap_id, void **out_reference);
 extern void nvk_switch_release_memory_reference(void *reference);
 
-enum { SWITCH_FRAMEBUFFER_BUFFERS = 2 };
+enum { SWITCH_FRAMEBUFFER_BUFFERS = 3 };
 
 static Framebuffer switch_framebuffer;
 

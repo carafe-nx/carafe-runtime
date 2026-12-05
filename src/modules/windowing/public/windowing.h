@@ -189,6 +189,15 @@ typedef struct WindowingWindowGeometry {
     uint32_t surface_flags;
 } WindowingWindowGeometry;
 
+typedef enum WindowingStackOrder {
+    WINDOWING_STACK_UNCHANGED,
+    WINDOWING_STACK_TOP,
+    WINDOWING_STACK_BOTTOM,
+    WINDOWING_STACK_TOPMOST,
+    WINDOWING_STACK_NOT_TOPMOST,
+    WINDOWING_STACK_AFTER
+} WindowingStackOrder;
+
 enum WindowingWindowDcFlags {
     WINDOWING_DC_WINDOW = 1u << 0,
     WINDOWING_DC_PARENT_CLIP = 1u << 1,
@@ -204,7 +213,8 @@ typedef struct WindowingWindowDc {
 
 /* Applies parent-client rectangles and returns the visible backing surface, if any. */
 RuntimeStatus windowing_position_user_window(RuntimeContext *, GuestProcess *, WindowingHandle,
-                                            WindowingWindowGeometry, bool show, bool hide, WindowingHandle *surface);
+                                            WindowingWindowGeometry, bool show, bool hide, WindowingStackOrder,
+                                            WindowingHandle after, WindowingHandle *surface);
 
 /* Copies screen-space clipping rectangles and the drawing origins. Capacity and size are bytes. */
 RuntimeStatus windowing_get_window_dc(RuntimeContext *, GuestProcess *, WindowingHandle, uint32_t flags,
@@ -221,7 +231,10 @@ enum WindowingPaintFlags {
     WINDOWING_PAINT_FRAME = 1u << 1,
     WINDOWING_PAINT_INTERNAL = 1u << 2,
     WINDOWING_PAINT_CHILDREN = 1u << 3,
-    WINDOWING_PAINT_BOUNDS = 1u << 4
+    WINDOWING_PAINT_BOUNDS = 1u << 4,
+    WINDOWING_PAINT_DELAYED_ERASE = 1u << 5,
+    WINDOWING_PAINT_CLIP_CHILDREN = 1u << 6,
+    WINDOWING_PAINT_NO_CHILDREN = 1u << 7
 };
 
 typedef struct WindowingInvalidation {
@@ -237,13 +250,16 @@ typedef struct WindowingPaint {
     bool has_bounds;
 } WindowingPaint;
 
-/* Invalidates a clipped desktop rectangle and coalesces the update bounds.
+/* Invalidates a clipped desktop rectangle and accumulates the update region.
  * Taking the update validates it. Removing WM_PAINT alone does not validate it. */
 RuntimeStatus windowing_invalidate(RuntimeContext *, GuestProcess *, const WindowingInvalidation *);
 RuntimeStatus windowing_take_paint(RuntimeContext *, GuestProcess *, WindowingHandle, WindowingPaint *);
+/* Returns screen-coordinate rectangles when read_region is set. Capacity is in bytes.
+ * Insufficient capacity reports the required bytes without validating the region. */
 RuntimeStatus windowing_query_paint(RuntimeContext *, GuestProcess *, WindowingHandle, WindowingHandle after,
-                                    uint32_t requested, bool children, bool consume, bool can_return_bounds,
-                                    WindowingHandle *out_window, WindowingPaint *out_paint);
+                                    uint32_t requested, bool children, bool read_region, void *rectangles,
+                                    size_t capacity, size_t *out_bytes, WindowingHandle *out_window,
+                                    WindowingPaint *out_paint);
 RuntimeStatus windowing_redraw_client(RuntimeContext *, GuestProcess *, WindowingHandle, uint32_t paint_flags,
                                       bool invalidate, bool validate, bool clear_internal, bool clear_erase,
                                       bool clear_frame, const WindowingRectangle *rectangles, size_t count);
@@ -512,10 +528,11 @@ RuntimeStatus windowing_osk_frame(RuntimeContext *, uint32_t width, uint32_t hei
 RuntimeStatus windowing_osk_copy(RuntimeContext *, uint32_t width, uint32_t height, void *pixels,
                                  size_t stride_bytes, bool rgba, uint32_t *out_generation);
 
-/* Read a change counter and paint the current pointer and keyboard into an RGBA screen. */
+/* Read a change counter and paint the current pointer and keyboard into an RGBA screen.
+ * The optional bounds receive the union of the pixels touched by both overlays. */
 RuntimeStatus windowing_display_generation(RuntimeContext *, uint64_t *out_generation);
 RuntimeStatus windowing_draw_display(RuntimeContext *, uint32_t *pixels, uint32_t width, uint32_t height,
-                                     size_t stride_pixels);
+                                     size_t stride_pixels, WindowingRectangle *out_bounds);
 
 typedef struct WindowingKeyInput {
     uint8_t virtual_key, scan_code;

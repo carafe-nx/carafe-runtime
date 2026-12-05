@@ -222,6 +222,86 @@ static WindowingMessage take_message(RuntimeContext *context, GuestProcess *gues
     return message;
 }
 
+static void test_show_update_region(RuntimeContext *context)
+{
+    enum { VISIBLE_STYLE = 0x10000000 };
+    GuestProcess guest = {202};
+    bind_guest(context, &guest);
+    WindowingRectangle bounds = {128, 0, 192, 64};
+    WindowingHandle window = create_window(context, &guest, FIRST_THREAD, 0, bounds);
+    WindowingHandle sibling = create_window(context, &guest, FIRST_THREAD, 0, full_bounds);
+    WindowingWindowGeometry geometry = {bounds, bounds, bounds, bounds, WINDOWING_WINDOW_PAINT_SURFACE};
+    WindowingHandle surface, target;
+    WindowingRectangle rectangles[4];
+    size_t region_bytes;
+    WindowingPaint paint;
+    SynchronizationThread *waiter;
+    ServerObject *owner_queue, *foreign_queue;
+    OK(synchronization_thread_create(synchronization_get_domain(context), &waiter));
+    OK(windowing_get_queue_waitable(context, &guest, FIRST_THREAD, &owner_queue));
+    OK(windowing_get_queue_waitable(context, &guest, SECOND_THREAD, &foreign_queue));
+    OK(windowing_set_queue_mask(context, &guest, FIRST_THREAD, 0, WINDOWING_QUEUE_PAINT));
+    OK(windowing_set_queue_mask(context, &guest, SECOND_THREAD, 0, WINDOWING_QUEUE_PAINT));
+    OK(windowing_position_user_window(context, &guest, window, geometry, false, true, WINDOWING_STACK_UNCHANGED,
+                                      0, &surface));
+    expect_wait(owner_queue, waiter, SYNCHRONIZATION_TIMED_OUT);
+    uint32_t style, extended_style;
+    OK(windowing_user_window_styles(context, &guest, window, false, &style, &extended_style));
+    CHECK(!(style & VISIBLE_STYLE));
+    OK(windowing_position_user_window(context, &guest, window, geometry, true, false, WINDOWING_STACK_TOP,
+                                      0, &surface));
+    CHECK(surface == window);
+    WindowingWindowInfo window_info;
+    OK(windowing_get_window(context, &guest, window, &window_info));
+    CHECK(window_info.next_sibling == sibling);
+    OK(windowing_user_window_styles(context, &guest, window, false, &style, &extended_style));
+    CHECK(style & VISIBLE_STYLE);
+    expect_wait(owner_queue, waiter, SYNCHRONIZATION_SIGNALED);
+    expect_wait(foreign_queue, waiter, SYNCHRONIZATION_TIMED_OUT);
+    OK(windowing_query_paint(context, &guest, window, 0, 0, false, true,
+                             rectangles, sizeof(rectangles), &region_bytes, &target, &paint));
+    CHECK(target == window && paint.has_bounds && !paint.flags && region_bytes == sizeof(bounds));
+    CHECK(!memcmp(&rectangles[0], &bounds, sizeof(bounds)));
+    OK(windowing_query_paint(context, &guest, window, 0, WINDOWING_PAINT_BOUNDS, false, false, NULL, 0, &region_bytes,
+                             &target, &paint));
+    CHECK(target == window && paint.has_bounds && paint.flags == WINDOWING_PAINT_BOUNDS && !region_bytes);
+    WindowingQueueStatus queue;
+    OK(windowing_get_queue_status(context, &guest, SECOND_THREAD, 0, &queue));
+    CHECK(!(queue.wake_bits & WINDOWING_QUEUE_PAINT));
+    WindowingMessageFilter filter = {.thread_id = FIRST_THREAD, .window = window,
+        .categories = WINDOWING_QUEUE_PAINT, .first_code = WINDOWING_WM_PAINT, .last_code = WINDOWING_WM_PAINT};
+    WindowingMessage message;
+    OK(windowing_get_message(context, &guest, &filter, &message));
+    CHECK(message.window == window && message.code == WINDOWING_WM_PAINT);
+    expect_wait(owner_queue, waiter, SYNCHRONIZATION_TIMED_OUT);
+    filter.remove = true;
+    OK(windowing_get_message(context, &guest, &filter, &message));
+    CHECK(message.window == window && message.code == WINDOWING_WM_PAINT);
+    WindowingRectangle partial = {16, 0, 48, 64};
+    OK(windowing_redraw_client(context, &guest, window, 0, false, true, false, false, false, &partial, 1));
+    CHECK(windowing_query_paint(context, &guest, window, 0, WINDOWING_PAINT_BOUNDS, false, true,
+         rectangles, sizeof(rectangles[0]), &region_bytes, &target, &paint) == RUNTIME_STATUS_LIMIT_REACHED);
+    CHECK(region_bytes == 2 * sizeof(rectangles[0]));
+    OK(windowing_query_paint(context, &guest, window, 0, WINDOWING_PAINT_BOUNDS, false, true,
+                             rectangles, sizeof(rectangles), &region_bytes, &target, &paint));
+    CHECK(target == window && paint.has_bounds && paint.flags == WINDOWING_PAINT_BOUNDS);
+    CHECK(region_bytes == 2 * sizeof(rectangles[0]));
+    CHECK(rectangles[0].left == bounds.left && rectangles[0].right == bounds.left + partial.left);
+    CHECK(rectangles[1].left == bounds.left + partial.right && rectangles[1].right == bounds.right);
+    CHECK(windowing_get_message(context, &guest, &filter, &message) == RUNTIME_STATUS_NOT_FOUND);
+    OK(windowing_get_queue_status(context, &guest, FIRST_THREAD, 0, &queue));
+    CHECK(!(queue.wake_bits & WINDOWING_QUEUE_PAINT));
+
+    OK(windowing_redraw_client(context, &guest, window, WINDOWING_PAINT_INTERNAL, false, false,
+                               false, false, false, NULL, 0));
+    OK(windowing_get_message(context, &guest, &filter, &message));
+    CHECK(windowing_get_message(context, &guest, &filter, &message) == RUNTIME_STATUS_NOT_FOUND);
+    OK(synchronization_thread_destroy(waiter));
+    server_object_release(owner_queue);
+    server_object_release(foreign_queue);
+    OK(runtime_notify_process_exited(context, &guest));
+}
+
 static void test_queue_and_paint(RuntimeContext *context)
 {
     GuestProcess guest = { 201 };
@@ -631,6 +711,7 @@ int main(void)
     test_desktop_locator(context);
     test_guest_isolation(context);
     test_queue_and_paint(context);
+    test_show_update_region(context);
     test_clipboard_and_hooks(context);
     test_surface_selection(context);
     test_input(context);

@@ -20,7 +20,6 @@ enum {
     USER_BUILTIN_DIALOG = 10,
     USER_BUILTIN_MDICLIENT = 13,
     USER_PER_MONITOR_DPI_CONTEXT = 0x12,
-    USER_STYLE_VISIBLE = 0x10000000,
     USER_TOP_WINDOW = 1,
     USER_MESSAGE_WINDOW = 2,
     USER_GWL_STYLE = -16,
@@ -735,7 +734,7 @@ static RuntimeStatus create_user_window_locked(WindowingGuest *guest, const Wind
 {
     WindowingCreateWindow create = {
         .thread_id = request->thread_id, .parent = parent ? parent->object.handle : 0,
-        .visible = (request->style & USER_STYLE_VISIBLE) != 0,
+        .visible = (request->style & WINDOWING_STYLE_VISIBLE) != 0,
         .bounds = system_window == USER_TOP_WINDOW ?
                   (WindowingRectangle){0, 0, WINDOWING_TOUCH_WIDTH, WINDOWING_TOUCH_HEIGHT} :
                   (WindowingRectangle){0}
@@ -801,7 +800,7 @@ static RuntimeStatus ensure_desktop_windows(WindowingGuest *guest, WindowingThre
     *out_top = top ? top->user_handle : 0;
     *out_message = message ? message->user_handle : 0;
     WindowingClass *window_class;
-    WindowingUserWindowRequest request = {.thread_id = thread->thread_id, .style = USER_STYLE_VISIBLE};
+    WindowingUserWindowRequest request = {.thread_id = thread->thread_id, .style = WINDOWING_STYLE_VISIBLE};
     if (!top && (window_class = find_class(guest, USER_DESKTOP_ATOM, NULL, 0, 0))) {
         RuntimeStatus status = create_user_window_locked(guest, &request, window_class, NULL, NULL, USER_TOP_WINDOW,
                                                           &result);
@@ -989,10 +988,8 @@ static RuntimeStatus exchange_window_value(WindowingWindow *window, SharedWindow
     switch (request->offset) {
     case USER_GWL_STYLE:
         exchange_word(&window->style, request, old_value);
-        if (request->set && window->visible != ((window->style & USER_STYLE_VISIBLE) != 0)) {
-            window->visible = (window->style & USER_STYLE_VISIBLE) != 0;
-            windowing_queue_refresh(window->thread, 0);
-        }
+        if (request->set)
+            return windowing_change_visibility(window, (window->style & WINDOWING_STYLE_VISIBLE) != 0);
         break;
     case USER_GWL_EXTENDED_STYLE: exchange_word(&window->extended_style, request, old_value); break;
     case USER_GWLP_ID: exchange_long(&shared->id, request, old_value); break;
@@ -1047,10 +1044,9 @@ RuntimeStatus windowing_user_window_styles(RuntimeContext *context, GuestProcess
     } else if (set) {
         window->style = *style;
         window->extended_style = *extended_style;
-        window->visible = (window->style & USER_STYLE_VISIBLE) != 0;
-        windowing_queue_refresh(window->thread, 0);
+        status = windowing_change_visibility(window, (window->style & WINDOWING_STYLE_VISIBLE) != 0);
     } else {
-        *style = (window->style & ~USER_STYLE_VISIBLE) | (window->visible ? USER_STYLE_VISIBLE : 0);
+        *style = (window->style & ~WINDOWING_STYLE_VISIBLE) | (window->visible ? WINDOWING_STYLE_VISIBLE : 0);
         *extended_style = window->extended_style;
     }
     windowing_unlock_state(guest->state);

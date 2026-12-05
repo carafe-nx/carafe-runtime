@@ -50,6 +50,7 @@ typedef struct WindowingMessageList {
 } WindowingMessageList;
 
 enum { WINDOWING_TOUCH_WIDTH = 1280, WINDOWING_TOUCH_HEIGHT = 720, WINDOWING_OSK_EVENT_CAPACITY = 128 };
+enum { WINDOWING_STYLE_VISIBLE = 0x10000000 };
 
 typedef struct WindowingTimedKey {
     WindowingDisplayKeyEvent event;
@@ -175,6 +176,8 @@ struct WindowingWindow {
     WindowingRectangle client_bounds, visible_bounds, surface_bounds;
     uint32_t surface_flags;
     WindowingPaint paint;
+    WindowingRectangle *paint_rectangles;
+    size_t paint_rectangle_count;
     WindowingDesktopLocator locator;
     WindowingClass *window_class;
     WindowingProperty *properties;
@@ -220,6 +223,7 @@ void windowing_queue_drop_window(WindowingWindow *);
 RuntimeStatus windowing_queue_input(WindowingWindow *, const WindowingMessage *, size_t);
 
 bool windowing_window_visible(const WindowingWindow *);
+RuntimeStatus windowing_change_visibility(WindowingWindow *, bool visible);
 bool windowing_is_descendant(const WindowingWindow *, const WindowingWindow *);
 bool windowing_paint_pending(const WindowingWindow *);
 WindowingWindow *windowing_find_paint(const WindowingThread *, WindowingHandle);

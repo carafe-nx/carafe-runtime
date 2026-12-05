@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define CHECK(condition) do { if (!(condition)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); exit(EXIT_FAILURE); } } while (0)
 #define CHECK_OK(operation) CHECK((operation) == RUNTIME_STATUS_OK)
@@ -49,6 +50,7 @@ typedef struct FakeGraphics {
     bool block_present;
     bool entered_present;
     uint32_t *framebuffer;
+    uint32_t last_pixel;
     unsigned int framebuffer_frames, framebuffer_opens, framebuffer_closes;
     uint64_t overlay_generation;
 } FakeGraphics;
@@ -205,7 +207,11 @@ static RuntimeStatus begin_framebuffer(void *context, GraphicsFramebuffer *frame
 static void end_framebuffer(void *context)
 {
     FakeGraphics *backend = context;
+    CHECK(pthread_mutex_lock(&backend->present_lock) == 0);
+    backend->last_pixel = backend->framebuffer[0];
     ++backend->framebuffer_frames;
+    CHECK(pthread_cond_broadcast(&backend->present_condition) == 0);
+    CHECK(pthread_mutex_unlock(&backend->present_lock) == 0);
 }
 
 static void close_framebuffer(void *context)
@@ -562,10 +568,13 @@ static uint64_t overlay_generation(void *context)
     return ((FakeGraphics *)context)->overlay_generation;
 }
 
-static void draw_overlay(void *context, const GraphicsFramebuffer *frame)
+static void draw_overlay(void *context, const GraphicsFramebuffer *frame, GraphicsDisplayBounds *out_bounds)
 {
-    if (((FakeGraphics *)context)->overlay_generation)
+    if (((FakeGraphics *)context)->overlay_generation) {
         frame->pixels[frame->stride_pixels + 1] = UINT32_MAX;
+        if (out_bounds)
+            *out_bounds = (GraphicsDisplayBounds){1, 1, 2, 2};
+    }
 }
 
 static void test_display_layers_framebuffer_and_exclusive_gl(void)
@@ -574,7 +583,7 @@ static void test_display_layers_framebuffer_and_exclusive_gl(void)
     initialize_fixture(&fixture);
     FakeGraphics *backend = &fixture.backend;
     RuntimeContext *runtime = backend->runtime;
-    const GraphicsDisplayOverlay overlay = {overlay_generation, draw_overlay, backend};
+    const GraphicsDisplayOverlay overlay = {.generation = overlay_generation, .draw = draw_overlay, .context = backend};
     CHECK_OK(graphics_compositor_enable(runtime));
     GraphicsLayer *under, *over;
     CHECK_OK(graphics_layer_create(runtime, 2, 2, &under));
@@ -619,6 +628,68 @@ static void test_display_layers_framebuffer_and_exclusive_gl(void)
     CHECK(backend->framebuffer_closes == 2);
 }
 
+static unsigned int wait_for_display(FakeGraphics *backend, unsigned int previous_frame, uint32_t pixel)
+{
+    enum { DISPLAY_TEST_TIMEOUT_SECONDS = 5 };
+    struct timespec deadline;
+    CHECK(timespec_get(&deadline, TIME_UTC) == TIME_UTC);
+    deadline.tv_sec += DISPLAY_TEST_TIMEOUT_SECONDS;
+    CHECK(pthread_mutex_lock(&backend->present_lock) == 0);
+    while (backend->framebuffer_frames <= previous_frame || backend->last_pixel != pixel)
+        CHECK(pthread_cond_timedwait(&backend->present_condition, &backend->present_lock, &deadline) == 0);
+    unsigned int observed = backend->framebuffer_frames;
+    CHECK(pthread_mutex_unlock(&backend->present_lock) == 0);
+    return observed;
+}
+
+static void test_presenter_schedules_layer_and_fallback_frames(void)
+{
+    Fixture fixture;
+    initialize_fixture(&fixture);
+    FakeGraphics *backend = &fixture.backend;
+    RuntimeContext *runtime = backend->runtime;
+    CHECK_OK(graphics_compositor_start(runtime, NULL));
+    unsigned int frame = wait_for_display(backend, 0, UINT32_C(0xff000000));
+
+    GraphicsLayer *under, *over;
+    CHECK_OK(graphics_layer_create(runtime, 1, 1, &under));
+    CHECK_OK(graphics_layer_create(runtime, 1, 1, &over));
+    CHECK_OK(graphics_layer_place(runtime, under, 0, 0, 1, 1));
+    const uint32_t red = UINT32_C(0x00ff0000), green = UINT32_C(0x0000ff00);
+    CHECK_OK(graphics_layer_update(runtime, under, &red, 1, 0, 0, 1, 1));
+    frame = wait_for_display(backend, frame, UINT32_C(0xff0000ff));
+    CHECK_OK(graphics_layer_update(runtime, over, &green, 1, 0, 0, 1, 1));
+    CHECK_OK(graphics_layer_place(runtime, over, 0, 0, 1, 1));
+    frame = wait_for_display(backend, frame, UINT32_C(0xff00ff00));
+    CHECK_OK(graphics_compositor_restack(runtime, (GraphicsLayer *[]){under, over}, 2));
+    frame = wait_for_display(backend, frame, UINT32_C(0xff0000ff));
+
+    void *native_window;
+    CHECK_OK(graphics_gl_acquire_display(runtime, &fixture.first_process, &native_window));
+    CHECK(native_window == backend && backend->framebuffer_closes == 1);
+    CHECK_OK(graphics_layer_destroy(runtime, under));
+    CHECK_OK(graphics_gl_release_display(runtime, &fixture.first_process));
+    frame = wait_for_display(backend, frame, UINT32_C(0xff00ff00));
+    CHECK_OK(graphics_layer_destroy(runtime, over));
+    frame = wait_for_display(backend, frame, UINT32_C(0xff000000));
+
+    GraphicsFramebuffer fallback;
+    CHECK_OK(graphics_framebuffer_lock(runtime, &fallback));
+    fallback.pixels[0] = UINT32_C(0xffaabbcc);
+    CHECK_OK(graphics_framebuffer_unlock(runtime));
+    frame = wait_for_display(backend, frame, UINT32_C(0xffaabbcc));
+
+    GraphicsWindowRequest request = window_request(&fixture.first_process, 1);
+    CHECK_OK(graphics_reserve_window(runtime, &request, &native_window));
+    GraphicsSwapchainResult swapchain = make_swapchain(backend, request.window);
+    CHECK(backend->framebuffer_closes == 2 && backend->framebuffer_frames == frame);
+    CHECK_OK(graphics_swapchain_destroy(runtime, request.window, swapchain.swapchain));
+    CHECK_OK(graphics_release_window(runtime, request.window));
+    (void)wait_for_display(backend, frame, UINT32_C(0xffaabbcc));
+    finish_fixture(&fixture);
+    CHECK(backend->framebuffer_opens == 3 && backend->framebuffer_closes == 3);
+}
+
 int main(void)
 {
     test_reservation_and_swapchain_lifecycle();
@@ -627,5 +698,6 @@ int main(void)
     test_shared_memory_and_guest_exit();
     test_direct_submission_mesa_observer_and_config();
     test_display_layers_framebuffer_and_exclusive_gl();
+    test_presenter_schedules_layer_and_fallback_frames();
     return EXIT_SUCCESS;
 }

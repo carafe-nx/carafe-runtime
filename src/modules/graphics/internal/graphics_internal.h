@@ -4,13 +4,27 @@
 #include "graphics.h"
 #include <pthread.h>
 
+struct GraphicsLayer {
+    GraphicsLayer *previous, *next;
+    struct GraphicsDisplay *display;
+    uint32_t width, height, visible_width, visible_height;
+    int32_t x, y;
+    uint32_t native_texture;
+    GraphicsDisplayBounds damage;
+    uint32_t pixels[];
+};
+
 typedef struct GraphicsDisplay {
     GraphicsLayer *bottom, *top;
+    GraphicsLayer *retired;
     GraphicsFramebuffer fallback;
+    GraphicsDisplayOverlay overlay;
     pthread_t editor;
+    pthread_t presenter;
     size_t layer_bytes;
     uint64_t overlay_generation;
-    bool compositor_enabled, framebuffer_open, editing, dirty;
+    bool compositor_enabled, framebuffer_open, editing, dirty, fallback_dirty;
+    bool presenter_started, frame_requested, presenter_stopping, compositor_failed;
 } GraphicsDisplay;
 
 typedef struct GraphicsWindowReservation {
@@ -58,9 +72,17 @@ GraphicsEngine *graphics_engine(RuntimeContext *runtime);
 RuntimeStatus graphics_lock(RuntimeContext *runtime, GraphicsEngine **out_engine);
 void graphics_unlock(void);
 RuntimeStatus graphics_wait_for_framebuffer(GraphicsEngine *engine);
+RuntimeStatus graphics_start_presenter(GraphicsEngine *engine, const GraphicsDisplayOverlay *overlay);
+void graphics_request_frame(GraphicsEngine *engine);
+RuntimeStatus graphics_present_display(GraphicsEngine *engine, const GraphicsDisplayOverlay *overlay);
 void graphics_display_detach(GraphicsEngine *engine);
 void graphics_display_cleanup(GraphicsEngine *engine);
 void graphics_wake_idle_waiters(void);
+#if defined(__SWITCH__)
+RuntimeStatus graphics_switch_composite(GraphicsDisplay *display, const GraphicsDisplayOverlay *overlay,
+                                        uint64_t generation);
+void graphics_switch_compositor_detach(GraphicsDisplay *display);
+#endif
 RuntimeStatus graphics_next_handle(uint64_t *out_handle);
 RuntimeStatus graphics_submit_hot(RuntimeContext *runtime, const void *commands, size_t command_size);
 RuntimeStatus graphics_present_hot(RuntimeContext *runtime, void *request);

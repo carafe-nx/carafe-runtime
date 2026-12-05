@@ -9,6 +9,7 @@ enum {
     WIRE_MESSAGE_HARDWARE = 7,
     WIRE_MESSAGE_REMOVE = 1,
     WIRE_MESSAGE_QUEUE_SHIFT = 16,
+    WIRE_SWP_NO_ZORDER = 0x0004,
     WIRE_SWP_SHOW_WINDOW = 0x0040,
     WIRE_SWP_HIDE_WINDOW = 0x0080,
     WIRE_SWP_RECTANGLE_COUNT = 3,
@@ -31,7 +32,10 @@ enum {
     WIRE_UPDATE_PAINT = 0x004,
     WIRE_UPDATE_INTERNAL = 0x008,
     WIRE_UPDATE_ALL_CHILDREN = 0x010,
-    WIRE_UPDATE_NO_REGION = 0x040
+    WIRE_UPDATE_NO_CHILDREN = 0x020,
+    WIRE_UPDATE_NO_REGION = 0x040,
+    WIRE_UPDATE_DELAYED_ERASE = 0x080,
+    WIRE_UPDATE_CLIP_CHILDREN = 0x100
 };
 
 #define WIRE_STATUS_BUFFER_OVERFLOW UINT32_C(0x80000005)
@@ -39,6 +43,8 @@ enum {
 #define WIRE_STATUS_CLASS_ALREADY_EXISTS UINT32_C(0xc0010582)
 #define WIRE_STATUS_CLASS_DOES_NOT_EXIST UINT32_C(0xc0010583)
 #define WIRE_STATUS_CLASS_HAS_WINDOWS UINT32_C(0xc0010584)
+#define WIRE_WINDOW_TOPMOST UINT32_MAX
+#define WIRE_WINDOW_NOT_TOPMOST (UINT32_MAX - 1)
 
 static RuntimeStatus optional_window(WireFrame *frame, uint32_t cookie, WindowingHandle *out_window)
 {
@@ -241,6 +247,24 @@ static WireRectangle wire_rectangle(WindowingRectangle rectangle)
     return (WireRectangle){rectangle.left, rectangle.top, rectangle.right, rectangle.bottom};
 }
 
+static RuntimeStatus window_stack_order(WireFrame *frame, const WireSetWindowPosRequest *request,
+                                       WindowingStackOrder *out_order, WindowingHandle *out_after)
+{
+    *out_after = 0;
+    if (request->swp_flags & WIRE_SWP_NO_ZORDER)
+        *out_order = WINDOWING_STACK_UNCHANGED;
+    else switch (request->previous) {
+    case 0: *out_order = WINDOWING_STACK_TOP; break;
+    case 1: *out_order = WINDOWING_STACK_BOTTOM; break;
+    case WIRE_WINDOW_TOPMOST: *out_order = WINDOWING_STACK_TOPMOST; break;
+    case WIRE_WINDOW_NOT_TOPMOST: *out_order = WINDOWING_STACK_NOT_TOPMOST; break;
+    default:
+        *out_order = WINDOWING_STACK_AFTER;
+        return optional_window(frame, request->previous, out_after);
+    }
+    return RUNTIME_STATUS_OK;
+}
+
 static WineBridgeNtStatus position_window(WireFrame *frame)
 {
     const WireSetWindowPosRequest *input = &frame->input.set_window_pos;
@@ -249,8 +273,11 @@ static WineBridgeNtStatus position_window(WireFrame *frame)
         return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
     if (frame->data.size)
         memcpy(extra, frame->data.data, frame->data.size);
-    WindowingHandle handle, surface;
+    WindowingHandle handle, surface, after;
+    WindowingStackOrder order;
     RuntimeStatus status = optional_window(frame, input->handle, &handle);
+    if (status == RUNTIME_STATUS_OK)
+        status = window_stack_order(frame, input, &order, &after);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
     RuntimeContext *runtime = frame->connection->runtime;
@@ -264,7 +291,8 @@ static WineBridgeNtStatus position_window(WireFrame *frame)
         .surface_flags = input->paint_flags
     };
     status = windowing_position_user_window(runtime, process, handle, geometry,
-        (input->swp_flags & WIRE_SWP_SHOW_WINDOW) != 0, (input->swp_flags & WIRE_SWP_HIDE_WINDOW) != 0, &surface);
+        (input->swp_flags & WIRE_SWP_SHOW_WINDOW) != 0, (input->swp_flags & WIRE_SWP_HIDE_WINDOW) != 0, order, after,
+        &surface);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
     WireSetWindowPosReply *reply = &frame->output.set_window_pos;
@@ -740,13 +768,19 @@ static WineBridgeNtStatus update_region(WireFrame *frame)
     uint32_t requested = (flags & WIRE_UPDATE_NONCLIENT ? WINDOWING_PAINT_FRAME : 0) |
                          (flags & WIRE_UPDATE_ERASE ? WINDOWING_PAINT_ERASE : 0) |
                          (flags & WIRE_UPDATE_PAINT ? WINDOWING_PAINT_BOUNDS : 0) |
-                         (flags & WIRE_UPDATE_INTERNAL ? WINDOWING_PAINT_INTERNAL : 0);
+                         (flags & WIRE_UPDATE_INTERNAL ? WINDOWING_PAINT_INTERNAL : 0) |
+                         (flags & WIRE_UPDATE_NO_CHILDREN ? WINDOWING_PAINT_NO_CHILDREN : 0) |
+                         (flags & WIRE_UPDATE_DELAYED_ERASE ? WINDOWING_PAINT_DELAYED_ERASE : 0) |
+                         (flags & WIRE_UPDATE_CLIP_CHILDREN ? WINDOWING_PAINT_CLIP_CHILDREN : 0);
     bool region = !(flags & WIRE_UPDATE_NO_REGION);
     WindowingPaint paint;
+    size_t region_bytes;
+    _Static_assert(sizeof(WindowingRectangle) == sizeof(WireRectangle), "update region rectangle");
     status = windowing_query_paint(frame->connection->runtime, frame->connection->process, window, after, requested,
-        flags & WIRE_UPDATE_ALL_CHILDREN, region, frame->reply->capacity >= sizeof(WireRectangle), &updated, &paint);
-    if (status == RUNTIME_STATUS_LIMIT_REACHED) {
-        reply->total_size = sizeof(WireRectangle);
+        flags & WIRE_UPDATE_ALL_CHILDREN, region, frame->reply->data, frame->reply->capacity,
+        &region_bytes, &updated, &paint);
+    if (status == RUNTIME_STATUS_LIMIT_REACHED && region_bytes) {
+        reply->total_size = (uint32_t)region_bytes;
         return WIRE_STATUS_BUFFER_OVERFLOW;
     }
     if (status != RUNTIME_STATUS_OK)
@@ -754,16 +788,13 @@ static WineBridgeNtStatus update_region(WireFrame *frame)
     status = export_window(frame, updated, &reply->child);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
-    reply->flags = flags & ((paint.flags & WINDOWING_PAINT_FRAME ? WIRE_UPDATE_NONCLIENT : 0) |
-                           (paint.flags & WINDOWING_PAINT_ERASE ? WIRE_UPDATE_ERASE : 0) |
-                           (paint.flags & WINDOWING_PAINT_INTERNAL ? WIRE_UPDATE_INTERNAL : 0) |
-                           (paint.has_bounds ? WIRE_UPDATE_PAINT : 0));
-    if (region && paint.has_bounds) {
-        WireRectangle rectangle = {paint.bounds.left, paint.bounds.top, paint.bounds.right, paint.bounds.bottom};
-        memcpy(frame->reply->data, &rectangle, sizeof(rectangle));
-        reply->total_size = sizeof(rectangle);
-        frame->reply->size = sizeof(rectangle);
-    }
+    reply->flags = (paint.flags & WINDOWING_PAINT_FRAME ? WIRE_UPDATE_NONCLIENT : 0) |
+                   (paint.flags & WINDOWING_PAINT_ERASE ? WIRE_UPDATE_ERASE : 0) |
+                   (paint.flags & WINDOWING_PAINT_INTERNAL ? WIRE_UPDATE_INTERNAL : 0) |
+                   (paint.flags & WINDOWING_PAINT_BOUNDS ? WIRE_UPDATE_PAINT : 0) |
+                   (paint.flags & WINDOWING_PAINT_DELAYED_ERASE ? WIRE_UPDATE_DELAYED_ERASE : 0);
+    reply->total_size = (uint32_t)region_bytes;
+    frame->reply->size = region_bytes;
     return WINE_BRIDGE_STATUS_SUCCESS;
 }
 

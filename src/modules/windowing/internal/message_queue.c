@@ -645,6 +645,8 @@ static bool read_message(WindowingThread *thread, const WindowingMessageFilter *
     if ((filter->categories & WINDOWING_QUEUE_PAINT) && code_matches(filter, WINDOWING_WM_PAINT)) {
         WindowingWindow *paint = windowing_find_paint(thread, filter->window);
         if (paint) {
+            if (filter->remove)
+                paint->paint.flags &= ~WINDOWING_PAINT_INTERNAL;
             *out_message = (WindowingMessage){ .window = paint->object.handle, .time_ms = now,
                 .code = WINDOWING_WM_PAINT, .category = WINDOWING_QUEUE_PAINT };
             return true;

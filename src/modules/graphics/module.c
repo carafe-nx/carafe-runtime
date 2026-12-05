@@ -8,7 +8,9 @@ static GraphicsEngine active_graphics;
 static pthread_mutex_t graphics_lock_state = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t queue_observer_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t graphics_present_idle = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t graphics_frame_requested = PTHREAD_COND_INITIALIZER;
 static uint64_t next_graphics_handle = 1;
+enum { GRAPHICS_PRESENTER_STACK_SIZE = 1024 * 1024 };
 
 GraphicsEngine *graphics_engine(RuntimeContext *runtime)
 {
@@ -53,6 +55,64 @@ RuntimeStatus graphics_wait_for_framebuffer(GraphicsEngine *engine)
             return RUNTIME_STATUS_BUSY;
         if (pthread_cond_wait(&graphics_present_idle, &graphics_lock_state) != 0)
             return RUNTIME_STATUS_INTERNAL_ERROR;
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+static void *present_display_frames(void *context)
+{
+    GraphicsEngine *engine = context;
+    GraphicsDisplay *display = &engine->display;
+    if (pthread_mutex_lock(&graphics_lock_state) != 0)
+        abort();
+    while (!display->presenter_stopping) {
+        while (!display->frame_requested && !display->presenter_stopping) {
+            if (pthread_cond_wait(&graphics_frame_requested, &graphics_lock_state) != 0)
+                abort();
+        }
+        if (display->presenter_stopping)
+            break;
+        display->frame_requested = false;
+        const GraphicsDisplayOverlay *overlay = display->overlay.draw ? &display->overlay : NULL;
+        RuntimeStatus status = graphics_present_display(engine, overlay);
+        if (status != RUNTIME_STATUS_OK)
+            (void)logging_write(engine->runtime, "graphics: display presentation failed");
+    }
+    graphics_unlock();
+    return NULL;
+}
+
+void graphics_request_frame(GraphicsEngine *engine)
+{
+    GraphicsDisplay *display = &engine->display;
+    if (!display->presenter_started || display->presenter_stopping)
+        return;
+    display->frame_requested = true;
+    if (pthread_cond_signal(&graphics_frame_requested) != 0)
+        abort();
+}
+
+RuntimeStatus graphics_start_presenter(GraphicsEngine *engine, const GraphicsDisplayOverlay *overlay)
+{
+    GraphicsDisplay *display = &engine->display;
+    if (!engine->backend.open_framebuffer)
+        return RUNTIME_STATUS_NOT_SUPPORTED;
+    if (!display->presenter_started) {
+        pthread_attr_t attributes;
+        if (pthread_attr_init(&attributes) != 0)
+            return RUNTIME_STATUS_INTERNAL_ERROR;
+        int error = pthread_attr_setstacksize(&attributes, GRAPHICS_PRESENTER_STACK_SIZE);
+        if (!error)
+            error = pthread_create(&display->presenter, &attributes, present_display_frames, engine);
+        if (pthread_attr_destroy(&attributes) != 0)
+            abort();
+        if (error)
+            return RUNTIME_STATUS_INTERNAL_ERROR;
+        display->overlay = overlay ? *overlay : (GraphicsDisplayOverlay){0};
+        display->presenter_started = true;
+        display->compositor_enabled = true;
+        display->dirty = true;
+        graphics_request_frame(engine);
     }
     return RUNTIME_STATUS_OK;
 }
@@ -210,6 +270,14 @@ static void shutdown_graphics(RuntimeContext *runtime)
     if (graphics_lock(runtime, &engine) != RUNTIME_STATUS_OK) {
         (void)logging_write(runtime, "graphics: lock failed during shutdown");
         return;
+    }
+    if (engine->display.presenter_started) {
+        graphics_request_frame(engine);
+        engine->display.presenter_stopping = true;
+        pthread_t presenter = engine->display.presenter;
+        graphics_unlock();
+        if (pthread_join(presenter, NULL) != 0 || graphics_lock(runtime, &engine) != RUNTIME_STATUS_OK)
+            abort();
     }
     graphics_surface_cleanup(engine, NULL);
     graphics_memory_cleanup(engine, NULL);
