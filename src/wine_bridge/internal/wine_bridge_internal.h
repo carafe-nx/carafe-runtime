@@ -59,8 +59,9 @@ struct WineBridgeConnection {
     ServerHandle completion_port;
     uint32_t completion_wait_cookie;
     uint32_t async_apc_cookie;
-    AsyncOperationId async_apc_operation;
+    AsyncOperation async_apc_operation;
     bool async_apc_completed;
+    bool async_read_delivered;
     int bootstrap_descriptor;
 };
 

@@ -25,11 +25,15 @@ typedef struct TranslationGuest {
     TranslationMachine machine;
 } TranslationGuest;
 
+typedef struct TranslationFexEngineView TranslationFexEngineView;
+
 /* The Wine bridge supplies the resolved FEX entry points and thread-local guest identity.
  * The context switch returns the previous context ID. An adapter with no context switch
  * must identify the root process for shared initialization. The initializer may call the Unix table.
  * Code-range callbacks update ARM64EC's code map. Code protection traps guest writes without
- * changing guest permissions. JIT code-range callbacks cannot reenter the JIT registry. */
+ * changing guest permissions. JIT code-range callbacks cannot reenter the JIT registry.
+ * An optional engine-view allocator owns non-JIT virtual views and writes the address on success. */
+
 typedef struct TranslationFexBridge {
     RuntimeStatus (*identify_guest)(void *bridge, GuestProcess *process, TranslationGuest *out_guest);
     RuntimeStatus (*current_guest)(void *bridge, TranslationGuest *out_guest);
@@ -43,6 +47,7 @@ typedef struct TranslationFexBridge {
     RuntimeStatus (*protect_code)(void *bridge, const TranslationGuest *guest,
                                    uintptr_t address, uint32_t enable);
     bool (*is_root_guest)(void *bridge, const GuestProcess *process);
+    RuntimeStatus (*allocate_engine_view)(void *bridge, TranslationFexEngineView *view);
 } TranslationFexBridge;
 
 /* Copies callbacks into the active runtime. Call once before starting guest threads.
@@ -123,12 +128,12 @@ typedef struct TranslationFexStatsArea {
 
 /* The input address is zero for placement by memory. On success only address changes.
  * Commit and wide are either zero or one. Unhinted wide views start at 4 GiB. */
-typedef struct TranslationFexEngineView {
+struct TranslationFexEngineView {
     uint64_t address;
     uint64_t size;
     uint64_t commit;
     uint64_t wide;
-} TranslationFexEngineView;
+};
 
 /* Wine-compatible NTSTATUS entries. Payloads are borrowed for the synchronous call. */
 typedef int32_t TranslationNtStatus;

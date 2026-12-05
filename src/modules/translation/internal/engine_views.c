@@ -7,6 +7,9 @@ RuntimeStatus translation_allocate_engine_view(TranslationState *state, const Tr
         request->commit > 1 || request->wide > 1)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
 
+    if (state->operations.allocate_engine_view)
+        return state->operations.allocate_engine_view(state->bridge, request);
+
     TranslationGuest owner;
     RuntimeStatus status = translation_guest_owner(guest, &owner);
     if (status != RUNTIME_STATUS_OK)

@@ -112,12 +112,10 @@ static RuntimeStatus map_anonymous(RuntimeContext *runtime, GuestProcess *proces
         unhinted.placement = (MemoryPlacement){0};
         return memory_allocate(memory, &unhinted, view);
     }
-    const uint64_t address = request->placement.address;
-    status = memory_advise_subrange(runtime, guest_pid, address, request->size, MEMORY_ADVICE_DONTNEED);
+    MemoryView span = {request->placement.address, request->size};
+    status = memory_protect_owned_span(runtime, guest_pid, span, request->protection, true);
     if (status == RUNTIME_STATUS_OK)
-        status = memory_protect_subrange(runtime, guest_pid, address, request->size, request->protection, NULL);
-    if (status == RUNTIME_STATUS_OK)
-        *view = (MemoryView){address, request->size};
+        *view = span;
     return status;
 }
 
@@ -142,11 +140,10 @@ static int populate_file_mapping(RuntimeContext *runtime, uint32_t guest_pid, co
 {
     int result = read_mapping(descriptor, offset, view, length);
     if (!result)
-        result = vm_result(memory_protect_subrange(runtime, guest_pid, view->address,
-                                                    view->size, protection, NULL), ENOMEM);
+        result = vm_result(memory_protect_owned_span(runtime, guest_pid, *view, protection, false), ENOMEM);
     if (result) {
         int saved_error = errno;
-        RuntimeStatus cleanup = memory_release_subrange(runtime, guest_pid, view->address, view->size);
+        RuntimeStatus cleanup = memory_release_owned_span(runtime, guest_pid, *view);
         if (cleanup != RUNTIME_STATUS_OK)
             horizon_trace("[VA] failed to release a file mapping: %s", runtime_status_to_string(cleanup));
         errno = saved_error;
@@ -225,7 +222,7 @@ int horizon_mprotect(void *start, size_t size, int prot)
     RuntimeContext *runtime = wine_bridge_active_runtime();
     const uint32_t guest_pid = processes_guest_memory_pid(wine_bridge_current_process());
     horizon_lock_session_views();
-    RuntimeStatus status = memory_protect_subrange(runtime, guest_pid, address, size, protection, NULL);
+    RuntimeStatus status = memory_protect_owned_span(runtime, guest_pid, (MemoryView){address, size}, protection, false);
     horizon_unlock_session_views();
     return vm_result(status, ENOMEM);
 }
@@ -239,7 +236,7 @@ int horizon_munmap(void *start, size_t size)
     RuntimeContext *runtime = wine_bridge_active_runtime();
     const uint32_t guest_pid = processes_guest_memory_pid(wine_bridge_current_process());
     horizon_lock_session_views();
-    RuntimeStatus status = memory_release_subrange(runtime, guest_pid, address, size);
+    RuntimeStatus status = memory_release_owned_span(runtime, guest_pid, (MemoryView){address, size});
     horizon_unlock_session_views();
     return vm_result(status, ENOMEM);
 }

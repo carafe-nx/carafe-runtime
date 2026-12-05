@@ -31,6 +31,11 @@ struct ServerBus {
     HandleTable global_handles;
 };
 
+size_t server_object_reference_count(const ServerObject *object)
+{
+    return object ? atomic_load_explicit(&object->reference_count, memory_order_relaxed) : 0;
+}
+
 RuntimeStatus server_bus_create(ServerBus **out_bus)
 {
     if (!out_bus) {

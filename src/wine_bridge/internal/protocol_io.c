@@ -31,6 +31,7 @@ enum {
 #define WIRE_STATUS_OBJECT_NAME_NOT_FOUND UINT32_C(0xc0000034)
 #define WIRE_STATUS_BUFFER_OVERFLOW UINT32_C(0x80000005)
 #define WIRE_STATUS_NOT_FOUND UINT32_C(0xc0000225)
+#define WIRE_STATUS_BAD_DEVICE_TYPE UINT32_C(0xc00000cb)
 
 typedef struct WirePipePeek {
     uint32_t state;
@@ -312,10 +313,13 @@ static WineBridgeNtStatus get_handle_fd(WireFrame *frame)
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
     switch (handle.kind) {
+    case WIRE_HANDLE_PIPE:
+        if (!frame->connection->resolve_fd && !frame->connection->resolve_queued_fd)
+            return WIRE_STATUS_BAD_DEVICE_TYPE;
+        break;
     case WIRE_HANDLE_FILE:
     case WIRE_HANDLE_AFD:
     case WIRE_HANDLE_NSI:
-    case WIRE_HANDLE_PIPE:
         break;
     default:
         return WINE_BRIDGE_STATUS_INVALID_HANDLE;
@@ -434,6 +438,26 @@ static WineBridgeNtStatus continue_pipe_write(WireFrame *frame, AsyncRegistratio
     else
         free(write);
     return status == RUNTIME_STATUS_OK ? submission.result.status : wire_status(status);
+}
+
+static WineBridgeNtStatus get_async_result(WireFrame *frame)
+{
+    WineBridgeConnection *connection = frame->connection;
+    const AsyncOperation *operation = &connection->async_apc_operation;
+    const AsyncRegistration *registration = &operation->registration;
+    if (!operation->id || connection->async_read_delivered ||
+        registration->user != frame->input.get_async_result.user_arg ||
+        registration->direction != ASYNC_READ)
+        return WIRE_STATUS_NOT_FOUND;
+    if (frame->reply->capacity < registration->count)
+        return WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL;
+    AsyncResult result = named_pipes_read(connection->runtime, connection->process, registration->handle,
+                                          frame->reply->data, registration->count);
+    connection->async_read_delivered = true;
+    if (result.information > registration->count)
+        return WINE_BRIDGE_STATUS_UNSUCCESSFUL;
+    frame->reply->size = (size_t)result.information;
+    return result.status;
 }
 
 static WineBridgeNtStatus read_write(WireFrame *frame, bool writing)
@@ -811,10 +835,10 @@ RuntimeStatus wine_bridge_protocol_disconnect(WineBridgeConnection *connection)
 {
     WireFrame frame = {.connection = connection};
     RuntimeStatus status = close_completion_wait(&frame);
-    if (!connection->async_apc_operation)
+    if (!connection->async_apc_operation.id)
         return status;
     AsyncQueue *queue = async_io_runtime_queue(connection->runtime);
-    RuntimeStatus cancelled = async_queue_set_result(queue, wire_pid(&frame), connection->async_apc_operation,
+    RuntimeStatus cancelled = async_queue_set_result(queue, wire_pid(&frame), connection->async_apc_operation.id,
                                                      (AsyncResult){ASYNC_STATUS_CANCELLED, 0}, true);
     if (cancelled == RUNTIME_STATUS_NOT_FOUND)
         cancelled = RUNTIME_STATUS_OK;
@@ -1002,6 +1026,7 @@ WineBridgeNtStatus wine_wire_io(WireFrame *frame)
     case WIRE_REGISTER_ASYNC: return register_async(frame);
     case WIRE_CANCEL_ASYNC: return cancel_async(frame);
     case WIRE_READ: return read_write(frame, false);
+    case WIRE_GET_ASYNC_RESULT: return get_async_result(frame);
     case WIRE_SEND_SOCKET: return socket_io(frame, true);
     case WIRE_RECV_SOCKET: return socket_io(frame, false);
     case WIRE_SOCKET_GET_EVENTS: {

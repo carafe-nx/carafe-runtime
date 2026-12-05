@@ -359,6 +359,32 @@ RuntimeStatus processes_handle_allocate(RuntimeContext *runtime, uint32_t proces
     return status;
 }
 
+RuntimeStatus processes_guest_thread_handle_info(RuntimeContext *runtime, uint32_t process_id, ServerHandle handle,
+                                                 uint32_t calling_thread_id, GuestThreadHandleInfo *out_info)
+{
+    if (!out_info)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    ProcessesDomain *domain;
+    RuntimeStatus status = processes_domain_acquire(runtime, &domain);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    GuestProcess *caller = processes_find_caller_locked(domain, process_id);
+    GuestThread *thread;
+    status = processes_resolve_thread_locked(domain, caller, handle, calling_thread_id, 0, &thread);
+    if (status == RUNTIME_STATUS_OK) {
+        *out_info = (GuestThreadHandleInfo){
+            .access = handle == GUEST_CURRENT_THREAD_HANDLE ? GUEST_THREAD_ALL_ACCESS :
+                      processes_find_handle_locked(&caller->handles, handle)->access,
+            .reference_count = server_object_reference_count(thread->waitable)
+        };
+        for (const GuestProcess *process = domain->processes; process; process = process->next)
+            for (const GuestHandleEntry *entry = process->handles.entries; entry; entry = entry->next)
+                out_info->handle_count += entry->kind == GUEST_HANDLE_THREAD && entry->record == thread;
+    }
+    processes_domain_unlock(domain);
+    return status;
+}
+
 RuntimeStatus processes_handle_lookup(RuntimeContext *runtime, uint32_t process_id, ServerHandle handle,
                                       uint32_t required_access, ServerObject **out_object)
 {

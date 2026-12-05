@@ -297,6 +297,7 @@ typedef struct MemoryRangeRequest {
     uint32_t advice;
     MemoryProtection *previous_protection;
     bool whole_view;
+    bool adjacent_allocations;
 } MemoryRangeRequest;
 
 static bool valid_subrange(uint64_t address, uint64_t size)
@@ -314,7 +315,9 @@ static MemoryAllocationRegion *find_range(GuestMemoryContext *context, const Mem
         return NULL;
     MemoryAllocationRegion *last = first;
     while (memory_region_end(last) < request->end) {
-        if (!memory_same_allocation(last, last->next))
+        bool adjacent = request->adjacent_allocations && last->next->owner == context &&
+                        last->next->allocation_id && memory_region_end(last) == last->next->view.address;
+        if (!adjacent && !memory_same_allocation(last, last->next))
             return NULL;
         last = last->next;
     }
@@ -430,14 +433,18 @@ RuntimeStatus memory_release(GuestMemoryContext *context, MemoryView view)
     return status;
 }
 
+static GuestMemoryContext *find_guest_range_owner(RuntimeContext *runtime, uint32_t guest_pid)
+{
+    RuntimeMemoryState *state = memory_find_state_locked(runtime);
+    return state ? find_guest_pid(state, guest_pid) : NULL;
+}
+
 static RuntimeStatus apply_guest_range(RuntimeContext *runtime, uint32_t guest_pid, const MemoryRangeRequest *request)
 {
     if (!runtime || !valid_subrange(request->start, request->end - request->start))
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     memory_lock();
-    RuntimeMemoryState *state = memory_find_state_locked(runtime);
-    GuestMemoryContext *guest = state ? find_guest_pid(state, guest_pid) : NULL;
-    RuntimeStatus status = apply_range(guest, request);
+    RuntimeStatus status = apply_range(find_guest_range_owner(runtime, guest_pid), request);
     memory_unlock();
     return status;
 }
@@ -474,6 +481,36 @@ RuntimeStatus memory_advise_subrange(RuntimeContext *context, uint32_t guest_pid
     const MemoryRangeRequest request = {.start = address, .end = address + size,
                                         .action = MEMORY_RANGE_ADVISE, .advice = advice};
     return apply_guest_range(context, guest_pid, &request);
+}
+
+RuntimeStatus memory_protect_owned_span(RuntimeContext *runtime, uint32_t guest_pid, MemoryView view,
+                                       MemoryProtection protection, bool discard)
+{
+    if (!runtime || !valid_subrange(view.address, view.size) || !memory_valid_protection(protection))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    MemoryRangeRequest request = {.start = view.address, .end = view.address + view.size,
+                                  .adjacent_allocations = true};
+    memory_lock();
+    GuestMemoryContext *owner = find_guest_range_owner(runtime, guest_pid);
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+    if (discard) {
+        request.action = MEMORY_RANGE_ADVISE;
+        request.advice = MEMORY_ADVICE_DONTNEED;
+        status = apply_range(owner, &request);
+    }
+    request.action = MEMORY_RANGE_PROTECT;
+    request.protection = protection;
+    if (status == RUNTIME_STATUS_OK)
+        status = apply_range(owner, &request);
+    memory_unlock();
+    return status;
+}
+
+RuntimeStatus memory_release_owned_span(RuntimeContext *runtime, uint32_t guest_pid, MemoryView view)
+{
+    const MemoryRangeRequest request = {.start = view.address, .end = view.address + view.size,
+                                        .action = MEMORY_RANGE_RELEASE, .adjacent_allocations = true};
+    return apply_guest_range(runtime, guest_pid, &request);
 }
 
 RuntimeStatus memory_allocate_engine_view(GuestMemoryContext *context, const MemoryPlacement *placement,

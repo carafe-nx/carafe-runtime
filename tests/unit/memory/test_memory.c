@@ -317,6 +317,25 @@ static void test_subrange_release(RuntimeContext *runtime, GuestMemoryContext *r
     CHECK(memory_release(root, recovered) == RUNTIME_STATUS_OK);
 }
 
+static void test_owned_span(RuntimeContext *runtime, GuestMemoryContext *root)
+{
+    size_t page = MEMORY_PAGE_SIZE;
+    MemoryView first = allocate_view(root, 0, 3 * page, 0, READ_WRITE);
+    uint64_t base = first.address;
+    CHECK(memory_release_subrange(runtime, 0, base + page, 2 * page) == RUNTIME_STATUS_OK);
+    (void)allocate_view(root, base + page, page, 0, READ_WRITE);
+    unsigned char *data = view_address(first);
+    memset(data, 0xb6, 2 * page);
+    CHECK(memory_protect_owned_span(runtime, 0, first, MEMORY_PROTECTION_READ, true) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(data[0] == 0xb6 && data[page] == 0xb6);
+    MemoryView span = {base, 2 * page};
+    CHECK(memory_protect_subrange(runtime, 0, base, 2 * page, MEMORY_PROTECTION_READ, NULL) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(memory_protect_owned_span(runtime, 0, span, MEMORY_PROTECTION_READ, true) == RUNTIME_STATUS_OK);
+    CHECK(data[0] == 0 && data[page] == 0);
+    CHECK(memory_release_owned_span(runtime, 0, span) == RUNTIME_STATUS_OK);
+    check_backing_bytes(runtime, 0);
+}
+
 static void test_invalid_subranges(RuntimeContext *runtime, GuestMemoryContext *root)
 {
     const size_t page = MEMORY_PAGE_SIZE;
@@ -672,6 +691,7 @@ int main(void)
     test_subrange_protect(runtime, root);
     test_subrange_commit_and_discard(runtime, root);
     test_subrange_release(runtime, root);
+    test_owned_span(runtime, root);
     test_invalid_subranges(runtime, root);
     test_anonymous_aliases(runtime, root);
     test_file_aliases(runtime, root, &file);

@@ -101,10 +101,16 @@ static const WireLayout wire_layouts[] = {
     [WIRE_TERMINATE_PROCESS] = {sizeof(WireTerminateProcessRequest), sizeof(WireTerminateProcessReply), wine_wire_objects},
     [WIRE_TERMINATE_THREAD] = {sizeof(WireTerminateThreadRequest), sizeof(WireTerminateThreadReply), wine_wire_objects},
     [WIRE_GET_PROCESS_INFO] = {sizeof(WireGetProcessInfoRequest), sizeof(WireGetProcessInfoReply), wine_wire_objects},
+    [WIRE_GET_PROCESS_DEBUG_INFO] = {sizeof(WireGetProcessInfoRequest), sizeof(WireGetProcessDebugInfoReply),
+                                     wine_wire_objects},
+    [WIRE_GET_OBJECT_INFO] = {sizeof(WireGetProcessInfoRequest), sizeof(WireGetObjectInfoReply), wine_wire_objects},
     [WIRE_GET_THREAD_INFO] = {sizeof(WireGetThreadInfoRequest), sizeof(WireGetThreadInfoReply), wine_wire_objects},
     [WIRE_SUSPEND_THREAD] = {sizeof(WireSuspendThreadRequest), sizeof(WireSuspendThreadReply), wine_wire_objects},
     [WIRE_RESUME_THREAD] = {sizeof(WireResumeThreadRequest), sizeof(WireResumeThreadReply), wine_wire_objects},
     [WIRE_CLOSE_HANDLE] = {sizeof(WireCloseHandleRequest), sizeof(WireCloseHandleReply), wine_wire_objects},
+    [WIRE_DUPLICATE_HANDLE] = {sizeof(WireDuplicateHandleRequest), sizeof(WireDuplicateHandleReply),
+                               wine_wire_objects},
+    [WIRE_COMPARE_OBJECTS] = {sizeof(WireCompareObjectsRequest), sizeof(WineBridgeReplyHeader), wine_wire_objects},
     [WIRE_SET_HANDLE_INFO] = {sizeof(WireSetHandleInfoRequest), sizeof(WireSetHandleInfoReply), wine_wire_objects},
     [WIRE_OPEN_PROCESS] = {sizeof(WireOpenProcessRequest), sizeof(WireOpenProcessReply), wine_wire_objects},
     [WIRE_OPEN_THREAD] = {sizeof(WireOpenThreadRequest), sizeof(WireOpenThreadReply), wine_wire_objects},
@@ -165,6 +171,7 @@ static const WireLayout wire_layouts[] = {
     [WIRE_REGISTER_ASYNC] = {sizeof(WireRegisterAsyncRequest), sizeof(WireRegisterAsyncReply), wine_wire_io},
     [WIRE_CANCEL_ASYNC] = {sizeof(WireCancelAsyncRequest), sizeof(WireCancelAsyncReply), wine_wire_io},
     [WIRE_READ] = {sizeof(WireReadRequest), sizeof(WireReadReply), wine_wire_io},
+    [WIRE_GET_ASYNC_RESULT] = {sizeof(WireGetAsyncResultRequest), sizeof(WineBridgeReplyHeader), wine_wire_io},
     [WIRE_WRITE] = {sizeof(WireWriteRequest), sizeof(WireWriteReply), wine_wire_io},
     [WIRE_IOCTL] = {sizeof(WireIoctlRequest), sizeof(WireIoctlReply), wine_wire_io},
     [WIRE_CREATE_NAMED_PIPE] = {sizeof(WireCreateNamedPipeRequest), sizeof(WireCreateNamedPipeReply), wine_wire_io},
@@ -1088,11 +1095,16 @@ RuntimeStatus wire_timeout(int64_t ticks, bool absolute, uint64_t *out_nanosecon
     if (!absolute && ticks <= 0) {
         remaining = UINT64_C(0) - (uint64_t)ticks;
     } else if (ticks < 0) {
+#ifdef CARAFE_SWITCH_WINE_FRONTEND
+        extern unsigned long long horizon_interrupt_time(void);
+        uint64_t now = horizon_interrupt_time();
+#else
         struct timespec monotonic;
         if (clock_gettime(CLOCK_MONOTONIC, &monotonic))
             return RUNTIME_STATUS_IO_ERROR;
         uint64_t now = (uint64_t)monotonic.tv_sec * WIRE_TICKS_PER_SECOND +
                        (uint64_t)monotonic.tv_nsec / WIRE_NANOSECONDS_PER_TICK;
+#endif
         uint64_t deadline = UINT64_C(0) - (uint64_t)ticks;
         remaining = deadline > now ? deadline - now : 0;
     } else if (ticks > 0) {

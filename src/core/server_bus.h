@@ -64,6 +64,7 @@ RuntimeStatus server_object_create(ServerObjectType type, const ServerObjectOps 
                                    void *data, ServerObject **out_object);
 void *server_object_data(const ServerObject *object);
 ServerObjectType server_object_type(const ServerObject *object);
+size_t server_object_reference_count(const ServerObject *object);
 
 /* References may be retained and released across threads. Retain needs a live reference. */
 RuntimeStatus server_object_retain(ServerObject *object);

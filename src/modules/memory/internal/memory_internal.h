@@ -15,7 +15,7 @@ typedef struct MemorySwitchAnchor MemorySwitchAnchor;
 typedef struct MemorySwitchSection MemorySwitchSection;
 #endif
 
-enum { MEMORY_KERNEL_RANGE_COUNT = 3 };
+enum { MEMORY_KERNEL_RANGE_COUNT = 2 };
 
 typedef struct MemoryAddressRange {
     uint64_t start;

@@ -31,6 +31,7 @@ enum {
     GUEST_THREAD_SUSPEND_RESUME_ACCESS = 0x0002,
     GUEST_THREAD_QUERY_ACCESS = 0x0040,
     GUEST_THREAD_QUERY_LIMITED_ACCESS = 0x0800,
+    GUEST_THREAD_ALL_ACCESS = 0x001fffff,
     GUEST_SYNCHRONIZE_ACCESS = 0x00100000,
     GUEST_DUPLICATE_CLOSE_SOURCE = 0x0001,
     GUEST_DUPLICATE_SAME_ACCESS = 0x0002
@@ -226,6 +227,16 @@ RuntimeStatus processes_guest_thread_wait_until_runnable(RuntimeContext *runtime
 RuntimeStatus processes_guest_thread_synchronization(RuntimeContext *runtime, uint32_t thread_id,
                                                      SynchronizationThread **out_thread);
 RuntimeStatus processes_guest_thread_exit(RuntimeContext *runtime, uint32_t thread_id, uint32_t exit_code);
+
+typedef struct GuestThreadHandleInfo {
+    uint32_t access;
+    size_t reference_count;
+    size_t handle_count;
+} GuestThreadHandleInfo;
+
+/* Reports access and counts for a thread handle, including the current thread pseudohandle. */
+RuntimeStatus processes_guest_thread_handle_info(RuntimeContext *runtime, uint32_t process_id, ServerHandle handle,
+                                                 uint32_t calling_thread_id, GuestThreadHandleInfo *out_info);
 
 /* The guest table takes its own reference. Lookup returns an owned reference
  * if all required access bits are granted. A close callback must not reenter. */

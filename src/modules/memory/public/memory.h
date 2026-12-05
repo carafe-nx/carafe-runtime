@@ -125,6 +125,12 @@ RuntimeStatus memory_release_subrange(RuntimeContext *context, uint32_t guest_pi
 RuntimeStatus memory_advise_subrange(RuntimeContext *context, uint32_t guest_pid, uint64_t address, uint64_t size,
                                      uint32_t advice);
 
+/* Protects or releases an owned span across adjacent allocations. A gap or a
+ * foreign allocation returns NOT_FOUND. Protection can discard old contents. */
+RuntimeStatus memory_protect_owned_span(RuntimeContext *runtime, uint32_t guest_pid, MemoryView view,
+                                       MemoryProtection protection, bool discard);
+RuntimeStatus memory_release_owned_span(RuntimeContext *runtime, uint32_t guest_pid, MemoryView view);
+
 /* Places engine views top-down. Unhinted WIDE starts at 4 GiB. COMMIT makes the
  * view writable. Pass context 0 for shared WoW64 storage. */
 RuntimeStatus memory_allocate_engine_view(GuestMemoryContext *context, const MemoryPlacement *placement,

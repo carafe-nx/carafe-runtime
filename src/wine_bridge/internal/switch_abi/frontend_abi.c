@@ -24,6 +24,7 @@
 #include "logging.h"
 #include "memory.h"
 #include "registry.h"
+#include "synchronization.h"
 #include "../protocol_internal.h"
 #include "../wine_bridge_internal.h"
 
@@ -219,21 +220,6 @@ int carafe_wine_transfer_vm_reservation(void *base, size_t size, int protection,
     return 0;
 }
 
-static RuntimeStatus update_wine_virtual_range(RuntimeContext *runtime, uint32_t guest_pid, uintptr_t base, size_t size,
-                                                MemoryProtection protection, bool discard)
-{
-    RuntimeStatus status = discard ? memory_advise_subrange(runtime, guest_pid, base, size, MEMORY_ADVICE_DONTNEED) :
-                                    RUNTIME_STATUS_OK;
-    if (status == RUNTIME_STATUS_OK)
-        status = memory_protect_subrange(runtime, guest_pid, base, size, protection, NULL);
-    if (status != RUNTIME_STATUS_NOT_FOUND || size <= MEMORY_PAGE_SIZE)
-        return status;
-    size_t left = (size / 2) & ~(size_t)(MEMORY_PAGE_SIZE - 1);
-    status = update_wine_virtual_range(runtime, guest_pid, base, left, protection, discard);
-    return status == RUNTIME_STATUS_OK ?
-        update_wine_virtual_range(runtime, guest_pid, base + left, size - left, protection, discard) : status;
-}
-
 static int change_wine_virtual_range(void *base, size_t size, int protection, bool discard)
 {
     if (!base || (uintptr_t)base % MEMORY_PAGE_SIZE || size % MEMORY_PAGE_SIZE || !size ||
@@ -249,7 +235,8 @@ static int change_wine_virtual_range(void *base, size_t size, int protection, bo
     RuntimeContext *runtime = wine_bridge_active_runtime();
     uint32_t guest_pid = processes_guest_memory_pid(wine_bridge_current_process());
     horizon_lock_session_views();
-    RuntimeStatus status = update_wine_virtual_range(runtime, guest_pid, (uintptr_t)base, size, access, discard);
+    RuntimeStatus status = memory_protect_owned_span(runtime, guest_pid, (MemoryView){(uintptr_t)base, size},
+                                                     access, discard);
     horizon_unlock_session_views();
     if (status == RUNTIME_STATUS_OK)
         return 0;
@@ -360,6 +347,74 @@ static RuntimeStatus bind_root_registry(RuntimeContext *runtime, GuestProcess *g
     return status;
 }
 
+static void write_guest_io_status(void *context, const AsyncOperation *operation, const AsyncResult *result)
+{
+    const GuestProcess *guest = context;
+    uintptr_t address = (uintptr_t)operation->registration.iosb;
+    bool wow64 = processes_guest_execution_mode(guest) == GUEST_EXECUTION_WOW64_X86;
+    size_t size = wow64 ? sizeof(IO_STATUS_BLOCK32) : sizeof(IO_STATUS_BLOCK);
+    size_t alignment = wow64 ? _Alignof(IO_STATUS_BLOCK32) : _Alignof(IO_STATUS_BLOCK);
+    if (!address || address % alignment || size > UINTPTR_MAX - address)
+        return;
+    horizon_lock_session_views();
+    MemoryInfo region;
+    uint32_t page_info;
+    if (R_FAILED(svcQueryMemory(&region, &page_info, address)) || region.addr > address ||
+        address - region.addr >= region.size || size > region.size - (address - region.addr) ||
+        !(region.perm & Perm_W)) {
+        horizon_unlock_session_views();
+        return;
+    }
+    if (wow64) {
+        IO_STATUS_BLOCK32 *status = (void *)address;
+        status->Information = (ULONG)result->information;
+        __atomic_store_n(&status->Status, (NTSTATUS)result->status, __ATOMIC_RELEASE);
+    } else {
+        IO_STATUS_BLOCK *status = (void *)address;
+        status->Information = result->information;
+        __atomic_store_n(&status->Status, (NTSTATUS)result->status, __ATOMIC_RELEASE);
+    }
+    horizon_unlock_session_views();
+}
+
+static void change_guest_io_event(const AsyncOperation *operation, SynchronizationEventOperation action)
+{
+    RuntimeContext *runtime = wine_bridge_active_runtime();
+    if (!runtime)
+        return;
+    ServerObject *event;
+    RuntimeStatus status = processes_handle_lookup(runtime, operation->process_id,
+                                                  operation->registration.event, 0, &event);
+    if (status != RUNTIME_STATUS_OK)
+        return;
+    const SynchronizationEventRequest request = {.object = event, .operation = action};
+    bool previous;
+    status = synchronization_operate_event(&request, &previous);
+    server_object_release(event);
+    if (status != RUNTIME_STATUS_OK)
+        horizon_trace("[IO] change event state: %s", runtime_status_to_string(status));
+}
+
+static void reset_guest_io_event(void *context, const AsyncOperation *operation)
+{
+    (void)context;
+    change_guest_io_event(operation, SYNCHRONIZATION_RESET_EVENT);
+}
+
+static void signal_guest_io_event(void *context, const AsyncOperation *operation)
+{
+    (void)context;
+    change_guest_io_event(operation, SYNCHRONIZATION_SET_EVENT);
+}
+
+static RuntimeStatus bind_guest_io(RuntimeContext *runtime, GuestProcess *guest)
+{
+    static const AsyncDeliveryOps delivery = {
+        .write_iosb = write_guest_io_status, .reset_event = reset_guest_io_event, .signal_event = signal_guest_io_event
+    };
+    return wine_bridge_bind_process(runtime, guest, &delivery, guest);
+}
+
 static RuntimeStatus connect_root(RuntimeContext *runtime, GuestMachine machine, GuestObjectHandle *process,
                                   GuestObjectHandle *thread, WineBridgeConnection **connection)
 {
@@ -374,7 +429,7 @@ static RuntimeStatus connect_root(RuntimeContext *runtime, GuestMachine machine,
         return status;
     status = bind_root_registry(runtime, guest);
     if (status == RUNTIME_STATUS_OK)
-        status = wine_bridge_bind_process(runtime, guest, NULL, NULL);
+        status = bind_guest_io(runtime, guest);
     server_object_release(reference);
     if (status != RUNTIME_STATUS_OK)
         return status;
@@ -965,6 +1020,33 @@ void __libnx_exception_handler(ThreadExceptionDump *dump)
                   (unsigned long long)dump->pc.x, (unsigned long long)dump->far.x, dump->esr);
 }
 
+static RuntimeStatus allocate_fex_engine_view(void *bridge, TranslationFexEngineView *view)
+{
+    (void)bridge;
+    void *base = (void *)(uintptr_t)view->address;
+    SIZE_T size = (SIZE_T)view->size;
+    ULONG type = MEM_RESERVE | MEM_TOP_DOWN;
+    if (view->commit)
+        type |= MEM_COMMIT;
+    NTSTATUS status;
+    if (!base && view->wide) {
+        MEM_ADDRESS_REQUIREMENTS bounds = {.LowestStartingAddress = (void *)(uintptr_t)MEMORY_WIDE_BASE};
+        MEM_EXTENDED_PARAMETER placement = {.Type = MemExtendedParameterAddressRequirements, .Pointer = &bounds};
+        status = NtAllocateVirtualMemoryEx(NtCurrentProcess(), &base, &size, type, PAGE_READWRITE, &placement, 1);
+    } else {
+        status = NtAllocateVirtualMemory(NtCurrentProcess(), &base, 0, &size, type, PAGE_READWRITE);
+    }
+    if (status != STATUS_SUCCESS) {
+        if (status == STATUS_CONFLICTING_ADDRESSES)
+            return RUNTIME_STATUS_ALREADY_EXISTS;
+        if (status == STATUS_INVALID_PARAMETER)
+            return RUNTIME_STATUS_INVALID_ARGUMENT;
+        return report_startup_status("allocate FEX engine view", status);
+    }
+    view->address = (uintptr_t)base;
+    return RUNTIME_STATUS_OK;
+}
+
 static RuntimeStatus configure_fex(RuntimeContext *runtime)
 {
     static const TranslationFexBridge operations = {
@@ -972,7 +1054,7 @@ static RuntimeStatus configure_fex(RuntimeContext *runtime)
         .initialize_wow64_process = initialize_shared_wow64, .enter = enter_fex_guest,
         .attach_thread = attach_fex_thread, .handle_exception = handle_fex_exception,
         .set_code_range = update_fex_code_range, .protect_code = protect_fex_code,
-        .is_root_guest = is_fex_root_guest
+        .is_root_guest = is_fex_root_guest, .allocate_engine_view = allocate_fex_engine_view
     };
     RuntimeStatus status = wine_bridge_set_fex_callbacks(runtime, &operations, NULL);
     if (status == RUNTIME_STATUS_OK)
@@ -1391,7 +1473,7 @@ static RuntimeStatus bind_child_process(WineBridgeConnection *parent, uint32_t c
     if (status != RUNTIME_STATUS_OK)
         return status;
     return processes_guest_process_id(child) == child_id ?
-        wine_bridge_bind_process(parent->runtime, child, NULL, NULL) : RUNTIME_STATUS_INVALID_ARGUMENT;
+        bind_guest_io(parent->runtime, child) : RUNTIME_STATUS_INVALID_ARGUMENT;
 }
 
 static RuntimeStatus inherit_child_handles(WineBridgeConnection *parent, GuestProcess *child,
@@ -1558,6 +1640,9 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
         return status;
     server_init_process(thread);
     horizon_trace("[BOOT] Wine init_environment");
+    status = logging_flush(launch->runtime);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
     init_environment();
     NTSTATUS nt_status = map_guest_image(path, &nt_name, machine);
     if (nt_status != STATUS_SUCCESS)

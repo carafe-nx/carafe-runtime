@@ -1164,6 +1164,12 @@ static void test_wire_processes(RuntimeContext *runtime, const TestGuest *guest)
     RAW(connection, PROTOCOL_PROCESS_INFO, process_query, process_info);
     CHECK(process_info[0] == guest->object.id);
     CHECK((process_info[13] >> 16) == GUEST_MACHINE_ARM64);
+    enum { PROTOCOL_GET_PROCESS_DEBUG_INFO = 10 };
+    const uint32_t port_not_set = UINT32_C(0xc0000353);
+    uint32_t debug_info[2];
+    expect_raw(connection, PROTOCOL_GET_PROCESS_DEBUG_INFO, process_query, 1, NULL, 0,
+               debug_info, 2, NULL, 0, port_not_set, 0);
+    CHECK(debug_info[0] == 0 && debug_info[1] == 1);
 
     const uint32_t open_thread[] = {guest->thread.id, GUEST_THREAD_QUERY_LIMITED_ACCESS, 0};
     uint32_t thread[2];
@@ -1172,6 +1178,30 @@ static void test_wire_processes(RuntimeContext *runtime, const TestGuest *guest)
     uint32_t thread_info[14];
     RAW(connection, PROTOCOL_THREAD_INFO, thread_query, thread_info);
     CHECK(thread_info[0] == guest->object.id && thread_info[1] == guest->thread.id);
+    enum { PROTOCOL_GET_OBJECT_INFO = 246 };
+    const uint32_t current_thread[] = {UINT32_MAX - 1};
+    const uint32_t opened_thread[] = {thread[0]};
+    uint32_t object_info[4];
+    RAW(connection, PROTOCOL_GET_OBJECT_INFO, current_thread, object_info);
+    CHECK(object_info[0] == GUEST_THREAD_ALL_ACCESS && object_info[1] >= object_info[2] && object_info[2]);
+    RAW(connection, PROTOCOL_GET_OBJECT_INFO, opened_thread, object_info);
+    CHECK(object_info[0] == GUEST_THREAD_QUERY_LIMITED_ACCESS && object_info[1] >= object_info[2]);
+    enum { PROTOCOL_DUPLICATE_HANDLE = 23 };
+    const uint32_t duplicate_thread[] = {UINT32_MAX, current_thread[0], UINT32_MAX,
+                                          GUEST_THREAD_QUERY_LIMITED_ACCESS, 0, 0, 0};
+    uint32_t duplicated[2];
+    RAW(connection, PROTOCOL_DUPLICATE_HANDLE, duplicate_thread, duplicated);
+    uint32_t duplicate_query[] = {duplicated[0]};
+    RAW(connection, PROTOCOL_GET_OBJECT_INFO, duplicate_query, object_info);
+    CHECK(object_info[0] == GUEST_THREAD_QUERY_LIMITED_ACCESS && object_info[2] >= 2);
+    enum { PROTOCOL_COMPARE_OBJECTS = 25 };
+    const uint32_t equal_objects[] = {current_thread[0], duplicated[0], 0};
+    const uint32_t different_objects[] = {current_thread[0], UINT32_MAX, 0};
+    expect_raw(connection, PROTOCOL_COMPARE_OBJECTS, equal_objects, 3, NULL, 0, NULL, 0,
+               NULL, 0, NT_SUCCESS, 0);
+    expect_raw(connection, PROTOCOL_COMPARE_OBJECTS, different_objects, 3, NULL, 0, NULL, 0,
+               NULL, 0, UINT32_C(0xc00001ac), 0);
+    raw_close(connection, duplicated[0]);
 
     WineBridgeConnection *other;
     OK(wine_bridge_connect(runtime, guest->object.id, GUEST_CURRENT_PROCESS_HANDLE, 0, &other));
@@ -1609,6 +1639,11 @@ static void test_wire_pipe(RuntimeContext *runtime, const TestGuest *server, sem
     uint32_t pipe[2];
     expect_raw(connection, PROTOCOL_CREATE_PIPE, create, 11, &pipe_name, 1, pipe, 2, NULL, 0, NT_SUCCESS, 0);
     CHECK(pipe[0] && pipe[1] == 1);
+    const uint32_t pipe_fd_request[] = {pipe[0]};
+    const uint32_t bad_device_type = UINT32_C(0xc00000cb);
+    uint32_t pipe_fd_reply[4];
+    expect_raw(connection, WINE_BRIDGE_REQUEST_GET_HANDLE_FD, pipe_fd_request, 1, NULL, 0,
+               pipe_fd_reply, 4, NULL, 0, bad_device_type, 0);
     const uint32_t cancel[] = {pipe[0], 0, 0, 1, 0};
     uint32_t cancel_result[2];
     expect_raw(connection, PROTOCOL_CANCEL_ASYNC, cancel, 5, NULL, 0, cancel_result, 2,
@@ -1674,7 +1709,9 @@ static void test_wire_pipe(RuntimeContext *runtime, const TestGuest *server, sem
     char received[sizeof(payload)];
     uint32_t read[13] = {0};
     wire_async_fields(read + 1, pipe[0], NULL, 0);
-    expect_raw(connection, PROTOCOL_READ, read, 13, NULL, 0, output, 2, received, sizeof(received),
+    enum { PROTOCOL_GET_ASYNC_RESULT = 134 };
+    const uint32_t result_request[] = {0, callback_user, 0};
+    expect_raw(connection, PROTOCOL_GET_ASYNC_RESULT, result_request, 3, NULL, 0, NULL, 0, received, sizeof(received),
                NT_SUCCESS, sizeof(received));
     CHECK(!memcmp(received, payload, sizeof(payload)));
     finish_wire_async_apc(connection, apc, sizeof(received));

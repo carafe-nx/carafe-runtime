@@ -25,8 +25,7 @@ RuntimeStatus memory_low_window_open(RuntimeMemoryState *state)
         InfoType size;
     } exclusions[MEMORY_KERNEL_RANGE_COUNT] = {
         {InfoType_HeapRegionAddress, InfoType_HeapRegionSize},
-        {InfoType_AliasRegionAddress, InfoType_AliasRegionSize},
-        {InfoType_StackRegionAddress, InfoType_StackRegionSize}
+        {InfoType_AliasRegionAddress, InfoType_AliasRegionSize}
     };
     if (memory_platform_active)
         return RUNTIME_STATUS_BUSY;

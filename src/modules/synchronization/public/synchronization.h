@@ -142,6 +142,9 @@ typedef struct SynchronizationEventState {
     bool signaled;
 } SynchronizationEventState;
 
+/* Changes a borrowed event and reports its previous state. */
+RuntimeStatus synchronization_operate_event(const SynchronizationEventRequest *request, bool *out_previous);
+
 typedef struct SynchronizationMutexRequest {
     ServerObject *object;
     SynchronizationThread *thread;

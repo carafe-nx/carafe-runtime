@@ -57,6 +57,11 @@ RuntimeStatus sync_event_op(const SynchronizationEventRequest *request, bool *ou
     return RUNTIME_STATUS_OK;
 }
 
+RuntimeStatus synchronization_operate_event(const SynchronizationEventRequest *request, bool *out_previous)
+{
+    return sync_event_op(request, out_previous, false);
+}
+
 RuntimeStatus sync_query_event(ServerObject *object, SynchronizationEventState *out_state, bool direct)
 {
     WaitQueue *queue = sync_typed_queue(object, SYNCHRONIZATION_EVENT);

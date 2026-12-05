@@ -8,10 +8,13 @@ enum {
     WIRE_TERMINATE_PROCESS = 7,
     WIRE_TERMINATE_THREAD = 8,
     WIRE_GET_PROCESS_INFO = 9,
+    WIRE_GET_PROCESS_DEBUG_INFO = 10,
     WIRE_GET_THREAD_INFO = 14,
     WIRE_SUSPEND_THREAD = 17,
     WIRE_RESUME_THREAD = 18,
     WIRE_CLOSE_HANDLE = 21,
+    WIRE_DUPLICATE_HANDLE = 23,
+    WIRE_COMPARE_OBJECTS = 25,
     WIRE_OPEN_PROCESS = 27,
     WIRE_OPEN_THREAD = 28,
     WIRE_SELECT = 29,
@@ -54,6 +57,7 @@ enum {
     WIRE_GET_MESSAGE = 122,
     WIRE_REGISTER_ASYNC = 132,
     WIRE_CANCEL_ASYNC = 133,
+    WIRE_GET_ASYNC_RESULT = 134,
     WIRE_READ = 136,
     WIRE_WRITE = 137,
     WIRE_IOCTL = 138,
@@ -79,6 +83,7 @@ enum {
     WIRE_SET_CLIPBOARD_DATA = 211,
     WIRE_GET_CLIPBOARD_DATA = 212,
     WIRE_GET_TOKEN_SID = 229,
+    WIRE_GET_OBJECT_INFO = 246,
     WIRE_CREATE_COMPLETION = 264,
     WIRE_ADD_COMPLETION = 266,
     WIRE_REMOVE_COMPLETION = 267,
@@ -207,6 +212,49 @@ typedef struct WireGetProcessInfoReply {
     uint16_t machine;
 } WireGetProcessInfoReply;
 _Static_assert(sizeof(WireGetProcessInfoReply) == 64, "get_process_info_reply wire size");
+
+typedef struct WireGetProcessDebugInfoReply {
+    WineBridgeReplyHeader header;
+    uint32_t debug;
+    int32_t debug_children;
+} WireGetProcessDebugInfoReply;
+_Static_assert(sizeof(WireGetProcessDebugInfoReply) == 16, "get_process_debug_info_reply wire size");
+
+typedef struct WireGetObjectInfoReply {
+    WineBridgeReplyHeader header;
+    uint32_t access;
+    uint32_t reference_count;
+    uint32_t handle_count;
+    uint32_t padding;
+} WireGetObjectInfoReply;
+_Static_assert(sizeof(WireGetObjectInfoReply) == 24, "get_object_info_reply wire size");
+
+typedef struct WireDuplicateHandleRequest {
+    WineBridgeRequestHeader header;
+    uint32_t source_process;
+    uint32_t source_handle;
+    uint32_t destination_process;
+    uint32_t access;
+    uint32_t attributes;
+    uint32_t options;
+    uint32_t padding;
+} WireDuplicateHandleRequest;
+_Static_assert(sizeof(WireDuplicateHandleRequest) == 40, "dup_handle_request wire size");
+
+typedef struct WireDuplicateHandleReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    uint32_t padding;
+} WireDuplicateHandleReply;
+_Static_assert(sizeof(WireDuplicateHandleReply) == 16, "dup_handle_reply wire size");
+
+typedef struct WireCompareObjectsRequest {
+    WineBridgeRequestHeader header;
+    uint32_t first;
+    uint32_t second;
+    uint32_t padding;
+} WireCompareObjectsRequest;
+_Static_assert(sizeof(WireCompareObjectsRequest) == 24, "compare_objects_request wire size");
 
 typedef struct WireGetThreadInfoRequest {
     WineBridgeRequestHeader header;
@@ -900,6 +948,13 @@ typedef struct WireReadRequest {
 } WireReadRequest;
 _Static_assert(sizeof(WireReadRequest) == 64, "read_request wire size");
 
+typedef struct WireGetAsyncResultRequest {
+    WineBridgeRequestHeader header;
+    uint32_t padding;
+    uint64_t user_arg;
+} WireGetAsyncResultRequest;
+_Static_assert(sizeof(WireGetAsyncResultRequest) == 24, "get_async_result_request wire size");
+
 typedef struct WireReadReply {
     WineBridgeReplyHeader header;
     uint32_t wait;
@@ -1384,6 +1439,8 @@ typedef union WireFixedRequest {
     WireTerminateProcessRequest terminate_process;
     WireTerminateThreadRequest terminate_thread;
     WireGetProcessInfoRequest get_process_info;
+    WireDuplicateHandleRequest duplicate_handle;
+    WireCompareObjectsRequest compare_objects;
     WireGetThreadInfoRequest get_thread_info;
     WireSuspendThreadRequest suspend_thread;
     WireResumeThreadRequest resume_thread;
@@ -1426,6 +1483,7 @@ typedef union WireFixedRequest {
     WireRegisterAsyncRequest register_async;
     WireCancelAsyncRequest cancel_async;
     WireReadRequest read;
+    WireGetAsyncResultRequest get_async_result;
     WireWriteRequest write;
     WireIoctlRequest ioctl;
     WireCreateNamedPipeRequest create_named_pipe;
@@ -1471,6 +1529,9 @@ typedef union WireFixedReply {
     WireTerminateProcessReply terminate_process;
     WireTerminateThreadReply terminate_thread;
     WireGetProcessInfoReply get_process_info;
+    WireGetProcessDebugInfoReply get_process_debug_info;
+    WireGetObjectInfoReply get_object_info;
+    WireDuplicateHandleReply duplicate_handle;
     WireGetThreadInfoReply get_thread_info;
     WireSuspendThreadReply suspend_thread;
     WireResumeThreadReply resume_thread;
