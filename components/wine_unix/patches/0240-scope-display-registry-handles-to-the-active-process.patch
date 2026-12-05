@@ -1,0 +1,377 @@
+--- a/dlls/win32u/ntuser_private.h
++++ b/dlls/win32u/ntuser_private.h
+@@ -173,6 +173,17 @@
+ extern void spy_exit_message( INT flag, HWND hwnd, UINT msg,
+                               LRESULT lreturn, WPARAM wparam, LPARAM lparam );
+ 
++enum display_registry_root
++{
++    DISPLAY_REGISTRY_ENUMERATION,
++    DISPLAY_REGISTRY_CONTROL,
++    DISPLAY_REGISTRY_DEVICE_MAP,
++    DISPLAY_REGISTRY_PROFILE,
++    DISPLAY_REGISTRY_ROOT_COUNT,
++};
++
++HKEY *get_display_registry_handles(void);
++
+ /* class.c */
+ WNDPROC alloc_winproc( WNDPROC func, BOOL ansi );
+ DWORD get_class_long( HWND hwnd, INT offset, BOOL ansi );
+--- a/dlls/win32u/class.c
++++ b/dlls/win32u/class.c
+@@ -176,6 +176,7 @@
+     pthread_mutex_t procedures_lock;
+     struct list classes;
+     HINSTANCE user_module;
++    HKEY display_registry[DISPLAY_REGISTRY_ROOT_COUNT];
+     UINT procedures_used;
+     ATOM atoms[NTUSER_NB_PROCS];
+     WINDOWPROC procedures[MAX_WINPROCS];
+@@ -218,6 +219,11 @@
+     if (current_class_state) return current_class_state;
+ #endif
+     return &default_class_state;
++}
++
++HKEY *get_display_registry_handles(void)
++{
++    return get_class_state()->display_registry;
+ }
+ 
+ #ifdef __SWITCH__
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -42,7 +42,7 @@
+ 
+ static LONG dpi_context; /* process DPI awareness context */
+ 
+-static HKEY video_key, enum_key, control_key, config_key, volatile_base_key;
++static HKEY volatile_base_key;
+ 
+ static const char devicemap_video_keyA[] = "\\Registry\\Machine\\HARDWARE\\DEVICEMAP\\VIDEO";
+ static const char enum_keyA[] = "\\Registry\\Machine\\System\\CurrentControlSet\\Enum";
+@@ -556,6 +556,37 @@
+     return TRUE;
+ }
+ 
++static HKEY get_display_registry_key( enum display_registry_root root, BOOL create )
++{
++    static const char *const paths[DISPLAY_REGISTRY_ROOT_COUNT] =
++    {
++        [DISPLAY_REGISTRY_ENUMERATION] = enum_keyA,
++        [DISPLAY_REGISTRY_CONTROL] = control_keyA,
++        [DISPLAY_REGISTRY_DEVICE_MAP] = devicemap_video_keyA,
++        [DISPLAY_REGISTRY_PROFILE] = config_keyA,
++    };
++    HKEY *slot = &get_display_registry_handles()[root];
++    HKEY existing = InterlockedCompareExchangePointer( (void **)slot, NULL, NULL );
++    HKEY key;
++
++    if (existing) return existing;
++    if (create)
++        key = reg_create_ascii_key( NULL, paths[root], root == DISPLAY_REGISTRY_DEVICE_MAP ? REG_OPTION_VOLATILE : 0, NULL );
++    else
++        key = reg_open_ascii_key( NULL, paths[root] );
++    if (!key) return NULL;
++    existing = InterlockedCompareExchangePointer( (void **)slot, key, NULL );
++    if (!existing) return key;
++    NtClose( key );
++    return existing;
++}
++
++static HKEY open_display_profile_key( const char *path )
++{
++    HKEY profile = get_display_registry_key( DISPLAY_REGISTRY_PROFILE, TRUE );
++    return profile ? reg_open_ascii_key( profile, path ) : NULL;
++}
++
+ static BOOL source_get_registry_settings( const struct source *source, DEVMODEW *mode )
+ {
+     BOOL ret = FALSE;
+@@ -564,7 +595,7 @@
+ 
+     mutex = get_display_device_init_mutex();
+ 
+-    if (!(hkey = reg_open_ascii_key( config_key, source->path ))) ret = FALSE;
++    if (!(hkey = open_display_profile_key( source->path ))) ret = FALSE;
+     else
+     {
+         ret = read_source_mode( hkey, ENUM_REGISTRY_SETTINGS, mode );
+@@ -583,7 +614,7 @@
+ 
+     mutex = get_display_device_init_mutex();
+ 
+-    if (!(hkey = reg_open_ascii_key( config_key, source->path ))) ret = FALSE;
++    if (!(hkey = open_display_profile_key( source->path ))) ret = FALSE;
+     else
+     {
+         ret = write_source_mode( hkey, ENUM_REGISTRY_SETTINGS, mode );
+@@ -609,7 +640,7 @@
+ 
+     mutex = get_display_device_init_mutex();
+ 
+-    if (!(hkey = reg_open_ascii_key( config_key, source->path ))) ret = FALSE;
++    if (!(hkey = open_display_profile_key( source->path ))) ret = FALSE;
+     else
+     {
+         ret = write_source_mode( hkey, ENUM_CURRENT_SETTINGS, mode );
+@@ -701,9 +732,9 @@
+     KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
+     WCHAR *value_str = (WCHAR *)value->Data;
+     DWORD i, size;
+-    HKEY hkey;
+-
+-    if (!enum_key && !(enum_key = reg_open_ascii_key( NULL, enum_keyA )))
++    HKEY hkey, video_key = get_display_registry_key( DISPLAY_REGISTRY_DEVICE_MAP, FALSE );
++
++    if (!video_key)
+         return FALSE;
+ 
+     /* Find source */
+@@ -715,7 +746,7 @@
+     size = sizeof("\\Registry\\Machine");
+     if (value->DataLength / sizeof(WCHAR) <= size) return FALSE;
+     for (i = 0; i < value->DataLength / sizeof(WCHAR) - size; i++) source->path[i] = value_str[size + i];
+-    if (!(hkey = reg_open_ascii_key( config_key, source->path ))) return FALSE;
++    if (!(hkey = open_display_profile_key( source->path ))) return FALSE;
+ 
+     /* StateFlags */
+     if (query_reg_ascii_value( hkey, "StateFlags", value, sizeof(buffer) ) && value->Type == REG_DWORD)
+@@ -766,10 +797,10 @@
+ {
+     char buffer[4096];
+     KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
+-    HKEY hkey, subkey;
++    HKEY hkey, subkey, enum_key = get_display_registry_key( DISPLAY_REGISTRY_ENUMERATION, FALSE );
+     DWORD size;
+ 
+-    if (!(hkey = reg_open_ascii_key( enum_key, monitor->path ))) return FALSE;
++    if (!enum_key || !(hkey = reg_open_ascii_key( enum_key, monitor->path ))) return FALSE;
+ 
+     /* Output ID */
+     size = query_reg_subkey_value( hkey, devpropkey_monitor_output_idA,
+@@ -886,7 +917,7 @@
+     }
+ }
+ 
+-static void prepare_devices(void)
++static BOOL prepare_devices(void)
+ {
+     char buffer[4096];
+     KEY_NODE_INFORMATION *key = (void *)buffer;
+@@ -896,11 +927,12 @@
+     DWORD size;
+     HKEY hkey, subkey, device_key, prop_key;
+ 
++    HKEY enum_key = get_display_registry_key( DISPLAY_REGISTRY_ENUMERATION, TRUE );
++    HKEY control_key = get_display_registry_key( DISPLAY_REGISTRY_CONTROL, TRUE );
++    HKEY video_key = get_display_registry_key( DISPLAY_REGISTRY_DEVICE_MAP, TRUE );
++
++    if (!enum_key || !control_key || !video_key) return FALSE;
+     clear_display_devices();
+-
+-    if (!enum_key) enum_key = reg_create_ascii_key( NULL, enum_keyA, 0, NULL );
+-    if (!control_key) control_key = reg_create_ascii_key( NULL, control_keyA, 0, NULL );
+-    if (!video_key) video_key = reg_create_ascii_key( NULL, devicemap_video_keyA, REG_OPTION_VOLATILE, NULL );
+ 
+     /* delete monitors */
+     reg_empty_key( enum_key, "DISPLAY", FALSE );
+@@ -965,6 +997,7 @@
+     }
+ 
+     NtClose( hkey );
++    return TRUE;
+ }
+ 
+ static void cleanup_devices(void)
+@@ -977,6 +1010,9 @@
+     DWORD size;
+     HKEY hkey, subkey, device_key, prop_key;
+ 
++    HKEY enum_key = get_display_registry_key( DISPLAY_REGISTRY_ENUMERATION, FALSE );
++
++    if (!enum_key) return;
+     hkey = reg_open_ascii_key( enum_key, "PCI" );
+ 
+     while (!NtEnumerateKey( hkey, i++, KeyNodeInformation, key, sizeof(buffer), &size ))
+@@ -1083,14 +1119,16 @@
+ static void link_device( const char *instance, const char *class )
+ {
+     char buffer[MAX_PATH], *ptr;
+-    HKEY hkey, subkey;
++    HKEY hkey, subkey, control_key = get_display_registry_key( DISPLAY_REGISTRY_CONTROL, FALSE );
+     unsigned int pos;
++
++    if (!control_key) return;
+ 
+     pos = snprintf( buffer, ARRAY_SIZE(buffer), "DeviceClasses\\%s\\", class );
+     snprintf( buffer + pos, ARRAY_SIZE(buffer) - pos, "##?#%s#%s", instance, class );
+     for (ptr = buffer + pos; *ptr; ptr++) if (*ptr == '\\') *ptr = '#';
+ 
+-    hkey = reg_create_ascii_key( control_key, buffer, 0, NULL );
++    if (!(hkey = reg_create_ascii_key( control_key, buffer, 0, NULL ))) return;
+     set_reg_ascii_value( hkey, "DeviceInstance", instance );
+ 
+     subkey = reg_create_ascii_key( hkey, "#", REG_OPTION_VOLATILE, NULL );
+@@ -1117,7 +1155,9 @@
+     HKEY hkey, subkey;
+     unsigned int i;
+ 
+-    if (!(hkey = reg_open_ascii_key( enum_key, gpu->path ))) return FALSE;
++    HKEY enum_key = get_display_registry_key( DISPLAY_REGISTRY_ENUMERATION, FALSE );
++
++    if (!enum_key || !(hkey = reg_open_ascii_key( enum_key, gpu->path ))) return FALSE;
+ 
+     if (query_reg_ascii_value( hkey, "Driver", value, sizeof(buffer) ) && value->Type == REG_SZ)
+         gpu->index = wcstoul( wcsrchr( value_str, '\\' ) + 1, NULL, 16 );
+@@ -1553,6 +1593,10 @@
+     static const WCHAR driver_dateW[] = {'D','r','i','v','e','r','D','a','t','e',0};
+ 
+ 
++    HKEY enum_key = get_display_registry_key( DISPLAY_REGISTRY_ENUMERATION, FALSE );
++    HKEY control_key = get_display_registry_key( DISPLAY_REGISTRY_CONTROL, FALSE );
++
++    if (!enum_key || !control_key) return FALSE;
+     if (!(hkey = reg_create_ascii_key( enum_key, gpu->path, 0, NULL ))) return FALSE;
+ 
+     set_reg_ascii_value( hkey, "Class", "Display" );
+@@ -1761,7 +1805,7 @@
+     ULONGLONG memory = 0;
+     struct gpu *gpu;
+     unsigned int i;
+-    HKEY hkey, subkey;
++    HKEY hkey, subkey, enum_key;
+     DWORD len;
+ 
+     static const GUID empty_uuid;
+@@ -1769,15 +1813,19 @@
+     TRACE( "%s %04X %04X %08X %02X %s\n", debugstr_a( name ), pci_id->vendor, pci_id->device,
+            pci_id->subsystem, pci_id->revision, debugstr_guid( uuid ) );
+ 
+-    if (!enum_key && !(enum_key = reg_create_ascii_key( NULL, enum_keyA, 0, NULL )))
+-        return;
+-
+     if (!ctx->mutex)
+     {
+         ctx->mutex = get_display_device_init_mutex();
+-        prepare_devices();
+-    }
+-
++        if (!ctx->mutex) return;
++        if (!prepare_devices())
++        {
++            release_display_device_init_mutex( ctx->mutex );
++            ctx->mutex = 0;
++            return;
++        }
++    }
++
++    if (!(enum_key = get_display_registry_key( DISPLAY_REGISTRY_ENUMERATION, FALSE ))) return;
+     if (!(gpu = calloc( 1, sizeof(*gpu) ))) return;
+     gpu->refcount = 1;
+     gpu->index = ctx->gpu_count;
+@@ -1798,7 +1846,11 @@
+ 
+     snprintf( gpu->path, sizeof(gpu->path), "PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X\\%08X",
+               pci_id->vendor, pci_id->device, pci_id->subsystem, pci_id->revision, gpu->index );
+-    if (!(hkey = reg_create_ascii_key( enum_key, gpu->path, 0, NULL ))) return;
++    if (!(hkey = reg_create_ascii_key( enum_key, gpu->path, 0, NULL )))
++    {
++        gpu_release( gpu );
++        return;
++    }
+ 
+     if ((subkey = reg_create_ascii_key( hkey, "Device Parameters", 0, NULL )))
+     {
+@@ -1863,7 +1915,10 @@
+     unsigned int len, source_index = gpu->source_count;
+     char name[64], buffer[MAX_PATH];
+     WCHAR bufferW[MAX_PATH];
+-    HKEY hkey;
++    HKEY hkey, video_key = get_display_registry_key( DISPLAY_REGISTRY_DEVICE_MAP, FALSE );
++    HKEY config_key = get_display_registry_key( DISPLAY_REGISTRY_PROFILE, TRUE );
++
++    if (!video_key || !config_key) return FALSE;
+ 
+     snprintf( buffer, sizeof(buffer), "%s\\Video\\%s\\%04x", control_keyA, gpu->guid, source_index );
+     len = asciiz_to_unicode( bufferW, buffer ) - sizeof(WCHAR);
+@@ -1883,6 +1938,7 @@
+ 
+     /* Following information is Wine specific, it doesn't really exist on Windows. */
+     source->key = reg_create_ascii_key( NULL, source->path, REG_OPTION_VOLATILE, NULL );
++    if (!source->key) return FALSE;
+     set_reg_ascii_value( source->key, "GPUID", gpu->path );
+     set_reg_value( source->key, state_flagsW, REG_DWORD, &source->state_flags,
+                    sizeof(source->state_flags) );
+@@ -1891,6 +1947,7 @@
+     snprintf( buffer, sizeof(buffer), "System\\CurrentControlSet\\Control\\Video\\%s\\%04x", gpu->guid, source_index );
+     hkey = reg_create_ascii_key( config_key, buffer, REG_OPTION_VOLATILE | REG_OPTION_CREATE_LINK, NULL );
+     if (!hkey) hkey = reg_create_ascii_key( config_key, buffer, REG_OPTION_VOLATILE | REG_OPTION_OPEN_LINK, NULL );
++    if (!hkey) return FALSE;
+ 
+     len = asciiz_to_unicode( bufferW, source->path ) - sizeof(WCHAR);
+     set_reg_value( hkey, symbolic_link_valueW, REG_LINK, bufferW, len );
+@@ -1959,6 +2016,10 @@
+     HKEY hkey, subkey;
+     unsigned int len;
+ 
++    HKEY enum_key = get_display_registry_key( DISPLAY_REGISTRY_ENUMERATION, FALSE );
++    HKEY control_key = get_display_registry_key( DISPLAY_REGISTRY_CONTROL, FALSE );
++
++    if (!enum_key || !control_key) return FALSE;
+     if (!(hkey = reg_create_ascii_key( enum_key, monitor->path, 0, NULL ))) return FALSE;
+ 
+     set_reg_ascii_value( hkey, "DeviceDesc", "Generic Non-PnP Monitor" );
+@@ -2548,12 +2609,13 @@
+     KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
+     KEY_BASIC_INFORMATION *key2 = (void *)buffer;
+     HKEY root_key, device_key, instance_key;
++    HKEY enum_key = get_display_registry_key( DISPLAY_REGISTRY_ENUMERATION, FALSE );
+     DWORD size, i = 0;
+     char path[MAX_PATH];
+     int root_len = snprintf( path, sizeof(path), "%s\\", root );
+ 
+     if (root_len < 0 || (size_t)root_len >= sizeof(path)) return;
+-    if (!(root_key = reg_open_ascii_key( enum_key, root ))) return;
++    if (!enum_key || !(root_key = reg_open_ascii_key( enum_key, root ))) return;
+     while (!NtEnumerateKey( root_key, i++, KeyBasicInformation, key2, sizeof(buffer), &size ))
+     {
+         DWORD j = 0;
+@@ -2640,10 +2702,9 @@
+     BOOL ret;
+ 
+     /* If user driver didn't initialize the registry, then exit */
+-    if (!enum_key && !(enum_key = reg_open_ascii_key( NULL, enum_keyA )))
+-        return FALSE;
+-    if (!video_key && !(video_key = reg_open_ascii_key( NULL, devicemap_video_keyA )))
+-        return FALSE;
++    HKEY video_key = get_display_registry_key( DISPLAY_REGISTRY_DEVICE_MAP, FALSE );
++
++    if (!video_key || !get_display_registry_key( DISPLAY_REGISTRY_ENUMERATION, FALSE )) return FALSE;
+ 
+     status = NtQueryKey( video_key, KeyBasicInformation, &key,
+                          offsetof(KEY_BASIC_INFORMATION, Name), &size );
+@@ -2690,7 +2751,7 @@
+         }
+ 
+         list_add_tail( &sources, &source->entry );
+-        if (!(hkey = reg_open_ascii_key( config_key, source->path ))) continue;
++        if (!(hkey = open_display_profile_key( source->path ))) continue;
+ 
+         for (monitor_id = 0;; monitor_id++)
+         {
+@@ -6156,12 +6217,10 @@
+ 
+     NtClose( hkey );
+ 
+-    config_key = reg_create_ascii_key( NULL, config_keyA, 0, NULL );
+-
+     get_dword_entry( (union sysparam_all_entry *)&entry_LOGPIXELS, 0, &system_dpi, 0 );
+     if (!system_dpi)  /* check fallback key */
+     {
+-        if ((hkey = reg_open_ascii_key( config_key, "Software\\Fonts" )))
++        if ((hkey = open_display_profile_key( "Software\\Fonts" )))
+         {
+             char buffer[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[sizeof(DWORD)])];
+             KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
