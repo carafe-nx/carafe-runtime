@@ -305,6 +305,20 @@ RuntimeStatus logging_sinks_flush(LoggingSinks *sinks)
     return logging_merge_status(status, flush_sink(&sinks->mirror));
 }
 
+RuntimeStatus logging_sinks_publish(LoggingSinks *sinks)
+{
+    if (!sinks->runtime.file)
+        return RUNTIME_STATUS_NOT_FOUND;
+    RuntimeStatus status = flush_sink(&sinks->mirror);
+    if (fclose(sinks->runtime.file) != 0)
+        status = RUNTIME_STATUS_IO_ERROR;
+    sinks->runtime.file = fopen(sinks->runtime_path, "ab");
+    if (!sinks->runtime.file ||
+        setvbuf(sinks->runtime.file, runtime_file_buffer, _IOFBF, sizeof(runtime_file_buffer)) != 0)
+        return RUNTIME_STATUS_IO_ERROR;
+    return status;
+}
+
 RuntimeStatus logging_sinks_close(LoggingSinks *sinks)
 {
     RuntimeStatus status = close_sink(&sinks->runtime);

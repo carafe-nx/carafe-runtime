@@ -1,6 +1,7 @@
 #include <limits.h>
 #include <inttypes.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <string.h>
 
 #include <switch/arm/counter.h>
@@ -37,7 +38,7 @@ static atomic_bool picture_pending;
 static uint64_t loading_start_tick;
 static atomic_bool loading_drawn;
 static atomic_bool loading_surface_drawn;
-enum { LOADING_NANOSECONDS_PER_SECOND = 1000000000 };
+enum { LOADING_NANOSECONDS_PER_SECOND = 1000000000, LOADING_MARKER_CAPACITY = 128 };
 
 static uint64_t loading_seconds(void)
 {
@@ -83,8 +84,12 @@ static void dismiss_loading(RuntimeContext *runtime, const char *reason)
 {
 #if CARAFE_ENABLE_OVERLAY
     if (overlay_finish_loading(runtime)) {
-        horizon_trace("[CARAFE] loading screen hidden after %" PRIu64 " s: %s", loading_seconds(), reason);
-        report_display_error(runtime, logging_flush(runtime), "wine_bridge: first picture marker flush failed");
+        char marker[LOADING_MARKER_CAPACITY];
+        int length = snprintf(marker, sizeof(marker), "[CARAFE] loading screen hidden after %" PRIu64 " s: %s",
+                              loading_seconds(), reason);
+        RuntimeStatus status = length < 0 || (size_t)length >= sizeof(marker) ? RUNTIME_STATUS_INTERNAL_ERROR :
+                               logging_publish(runtime, marker);
+        report_display_error(runtime, status, "wine_bridge: first picture marker publication failed");
         wine_nx_fb_present();
     }
 #else

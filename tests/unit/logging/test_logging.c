@@ -327,6 +327,21 @@ static void test_diagnostic_providers(void)
     assert(runtime_destroy(context) == RUNTIME_STATUS_OK);
 }
 
+static void test_published_record_and_continued_logging(void)
+{
+    RuntimeContext *context = start_runtime(0);
+    assert(logging_open_mirror(context, mirror_path) == RUNTIME_STATUS_OK);
+    assert(logging_write(context, "startup") == RUNTIME_STATUS_OK);
+    assert(logging_publish(context, "ready") == RUNTIME_STATUS_OK);
+    check_file(runtime_path, "startup\nready\n");
+    check_file(mirror_path, "startup\nready\n");
+    assert(logging_write(context, "running") == RUNTIME_STATUS_OK);
+    assert(logging_publish(context, "checkpoint") == RUNTIME_STATUS_OK);
+    check_file(runtime_path, "startup\nready\nrunning\ncheckpoint\n");
+    check_file(mirror_path, "startup\nready\nrunning\ncheckpoint\n");
+    assert(runtime_destroy(context) == RUNTIME_STATUS_OK);
+}
+
 int main(void)
 {
     test_budget_and_terminal_records();
@@ -337,6 +352,7 @@ int main(void)
     test_stream_splitting_and_lifecycle_flush();
     test_stream_length_and_line_cap();
     test_diagnostic_providers();
+    test_published_record_and_continued_logging();
     assert(remove(runtime_path) == 0);
     assert(remove(mirror_path) == 0);
     assert(remove(second_mirror_path) == 0);

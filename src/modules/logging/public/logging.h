@@ -41,7 +41,7 @@ typedef RuntimeStatus (*LoggingDiagnosticProvider)(void *user_data, LoggingDiagn
 /* Supports one active runtime. Logging owns its files until runtime shutdown. */
 extern const RuntimeModule logging_module;
 
-/* Starts a fresh live log, opened once per runtime. Copies path. Zero uses the default budget.
+/* Starts a fresh live log for this runtime. Copies path. Zero uses the default budget.
  * Smaller budgets keep the same priority reserves. Each live file gets half the combined cap.
  * Returns ALREADY_EXISTS if open, INVALID_ARGUMENT for invalid inputs,
  * OUT_OF_MEMORY if the path cannot be copied, or IO_ERROR if opening fails.
@@ -61,6 +61,11 @@ RuntimeStatus logging_open_mirror(RuntimeContext *context, const char *path);
  * Returns NOT_FOUND without a live log or IO_ERROR on write or urgent flush failure.
  */
 RuntimeStatus logging_write(RuntimeContext *context, const char *line);
+
+/* Writes a borrowed record, flushes both sinks, and reopens the live log in append mode.
+ * The budget stays in effect. Returns NOT_FOUND without a live log or IO_ERROR on file failure.
+ */
+RuntimeStatus logging_publish(RuntimeContext *context, const char *line);
 
 /* Consumes bytes for a named standard stream. CR/LF delimit lines, backspace moves
  * the cursor left, and lines split after 511 bytes. Each stream has a 2000-line log cap.

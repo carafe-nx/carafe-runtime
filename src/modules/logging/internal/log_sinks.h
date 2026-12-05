@@ -26,6 +26,7 @@ RuntimeStatus logging_sinks_write(LoggingSinks *sinks, const char *line);
 RuntimeStatus logging_sinks_report_dropped(LoggingSinks *sinks, unsigned int dropped_lines);
 RuntimeStatus logging_sinks_report_stream_limit(LoggingSinks *sinks, const char *tag, const char *file);
 RuntimeStatus logging_sinks_flush(LoggingSinks *sinks);
+RuntimeStatus logging_sinks_publish(LoggingSinks *sinks);
 RuntimeStatus logging_sinks_close(LoggingSinks *sinks);
 RuntimeStatus logging_merge_status(RuntimeStatus first, RuntimeStatus second);
 

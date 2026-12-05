@@ -363,7 +363,7 @@ static void report_unsupported_request(unsigned int opcode)
         return;
     unsigned int count = 1 + atomic_fetch_add_explicit(&occurrences[opcode], 1, memory_order_relaxed);
     if (count == 1)
-        horizon_trace("[FAIL] wine_bridge: unsupported server request %u", opcode);
+        horizon_trace("[WINE] wine_bridge: unsupported server request %u", opcode);
     else if (count && !(count & (count - 1)))
         horizon_trace("[WINE] wine_bridge: unsupported server request %u repeated %u times", opcode, count);
 }

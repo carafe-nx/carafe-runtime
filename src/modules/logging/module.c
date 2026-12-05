@@ -200,6 +200,18 @@ RuntimeStatus logging_write(RuntimeContext *context, const char *line)
     return unlock_logging(logging_merge_status(status, logging_sinks_write(&runtime_logging.sinks, line)));
 }
 
+RuntimeStatus logging_publish(RuntimeContext *context, const char *line)
+{
+    if (!line)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    RuntimeStatus status = lock_active_runtime(context);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    status = report_dropped_lines();
+    status = logging_merge_status(status, logging_sinks_write(&runtime_logging.sinks, line));
+    return unlock_logging(logging_merge_status(status, logging_sinks_publish(&runtime_logging.sinks)));
+}
+
 RuntimeStatus logging_feed_stream(RuntimeContext *context, LoggingStream stream, const void *bytes, size_t size)
 {
     if (!valid_stream(stream) || (!bytes && size)) {
