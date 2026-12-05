@@ -871,6 +871,12 @@ enum {
     PROTOCOL_SET_TIMER = 102,
     PROTOCOL_CANCEL_TIMER = 103,
     PROTOCOL_GET_TIMER = 104,
+    PROTOCOL_ADD_ATOM = 107,
+    PROTOCOL_DELETE_ATOM = 108,
+    PROTOCOL_FIND_ATOM = 109,
+    PROTOCOL_GET_ATOM_INFO = 110,
+    PROTOCOL_ADD_USER_ATOM = 111,
+    PROTOCOL_GET_USER_ATOM_NAME = 112,
     PROTOCOL_SEND_MESSAGE = 119,
     PROTOCOL_GET_MESSAGE = 122,
     PROTOCOL_REGISTER_ASYNC = 132,
@@ -883,15 +889,23 @@ enum {
     PROTOCOL_CREATE_PIPE = 140,
     PROTOCOL_CREATE_WINDOW = 142,
     PROTOCOL_DESTROY_WINDOW = 143,
+    PROTOCOL_WINDOW_LIST = 152,
     PROTOCOL_WINDOWS_AT_POINT = 154,
     PROTOCOL_WINDOW_TREE = 155,
     PROTOCOL_POSITION_WINDOW = 156,
     PROTOCOL_GET_VISIBLE_REGION = 161,
     PROTOCOL_CREATE_STATION = 171,
+    PROTOCOL_SET_MONITORS = 174,
     PROTOCOL_SET_STATION = 176,
     PROTOCOL_CREATE_DESKTOP = 178,
     PROTOCOL_GET_DESKTOP = 183,
     PROTOCOL_SET_DESKTOP = 184,
+    PROTOCOL_SET_FOREGROUND_WINDOW = 193,
+    PROTOCOL_SET_FOCUS_WINDOW = 194,
+    PROTOCOL_SET_ACTIVE_WINDOW = 195,
+    PROTOCOL_SET_CAPTURE_WINDOW = 196,
+    PROTOCOL_SET_CARET_WINDOW = 197,
+    PROTOCOL_SET_CARET_INFO = 198,
     PROTOCOL_OPEN_CLIPBOARD = 208,
     PROTOCOL_CLOSE_CLIPBOARD = 209,
     PROTOCOL_EMPTY_CLIPBOARD = 210,
@@ -899,6 +913,7 @@ enum {
     PROTOCOL_GET_CLIPBOARD = 212,
     PROTOCOL_CREATE_OBJECT_DIRECTORY = 240,
     PROTOCOL_OPEN_OBJECT_DIRECTORY = 241,
+    PROTOCOL_ALLOCATE_LUID = 250,
     PROTOCOL_SET_HANDLE_INFO = 22,
     PROTOCOL_GET_NEXT_THREAD = 295,
     PROTOCOL_CREATE_PORT = 264,
@@ -906,6 +921,8 @@ enum {
     PROTOCOL_REMOVE_PACKET = 267,
     PROTOCOL_GET_THREAD_PACKET = 268,
     PROTOCOL_ASSOCIATE_PORT = 270,
+    PROTOCOL_GET_LAYERED_ATTRIBUTES = 276,
+    PROTOCOL_SET_LAYERED_ATTRIBUTES = 277,
     PROTOCOL_DIRECTORY = 308,
     PROTOCOL_UNSUPPORTED = 309,
     PROTOCOL_REPLY_CANARY = 0x12345678,
@@ -916,6 +933,8 @@ enum {
 #define NT_INFO_LENGTH_MISMATCH UINT32_C(0xc0000004)
 #define NT_INVALID_HANDLE UINT32_C(0xc0000008)
 #define NT_INVALID_PARAMETER UINT32_C(0xc000000d)
+#define NT_ACCESS_DENIED UINT32_C(0xc0000022)
+#define NT_INVALID_WINDOW_HANDLE UINT32_C(0xc0010578)
 #define NT_BUFFER_TOO_SMALL UINT32_C(0xc0000023)
 #define NT_NOT_FOUND UINT32_C(0xc0000225)
 #define NT_KERNEL_APC UINT32_C(0x00000100)
@@ -950,6 +969,41 @@ static void expect_raw(WineBridgeConnection *connection, uint32_t opcode,
 #define RAW(connection, opcode, input, output) \
     expect_raw(connection, opcode, input, sizeof(input) / sizeof(uint32_t), NULL, 0, \
                output, sizeof(output) / sizeof(uint32_t), NULL, 0, NT_SUCCESS, 0)
+
+static uint64_t allocate_wire_luid(WineBridgeConnection *connection)
+{
+    const uint32_t padding[] = {0};
+    uint32_t parts[2];
+    RAW(connection, PROTOCOL_ALLOCATE_LUID, padding, parts);
+    return (uint64_t)parts[1] << 32 | parts[0];
+}
+
+static void test_wire_atoms(WineBridgeConnection *first, WineBridgeConnection *second)
+{
+    const uint16_t name[] = u"SharedAtom", folded[] = u"sharedatom", other[] = u"UserAtom";
+    const WineBridgeBytes original = {name, sizeof(name) - sizeof(*name)};
+    const WineBridgeBytes same = {folded, sizeof(folded) - sizeof(*folded)};
+    const WineBridgeBytes user = {other, sizeof(other) - sizeof(*other)};
+    const uint32_t padding[] = {0};
+    uint32_t atom[2], found[2], information[4], user_atom[2];
+    uint16_t copied[sizeof(name) / sizeof(*name)];
+    expect_raw(first, PROTOCOL_ADD_ATOM, padding, 1, &original, 1, atom, 2, NULL, 0, NT_SUCCESS, 0);
+    expect_raw(second, PROTOCOL_ADD_ATOM, padding, 1, &same, 1, found, 2, NULL, 0, NT_SUCCESS, 0);
+    CHECK(atom[0] == found[0]);
+    expect_raw(second, PROTOCOL_FIND_ATOM, padding, 1, &same, 1, found, 2, NULL, 0, NT_SUCCESS, 0);
+    CHECK(atom[0] == found[0]);
+    expect_raw(first, PROTOCOL_GET_ATOM_INFO, atom, 1, NULL, 0, information, 4,
+               copied, sizeof(copied), NT_SUCCESS, original.size);
+    CHECK(information[0] == 2 && information[2] == original.size && !memcmp(copied, name, original.size));
+    expect_raw(second, PROTOCOL_ADD_USER_ATOM, padding, 1, &user, 1, user_atom, 2, NULL, 0, NT_SUCCESS, 0);
+    expect_raw(first, PROTOCOL_GET_USER_ATOM_NAME, user_atom, 1, NULL, 0, information, 2,
+               copied, sizeof(copied), NT_SUCCESS, user.size);
+    CHECK(information[0] == user.size && !memcmp(copied, other, user.size));
+    expect_raw(first, PROTOCOL_DELETE_ATOM, atom, 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    expect_raw(second, PROTOCOL_DELETE_ATOM, atom, 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    expect_raw(first, PROTOCOL_GET_ATOM_INFO, atom, 1, NULL, 0, information, 4,
+               copied, sizeof(copied), NT_INVALID_HANDLE, 0);
+}
 
 static void raw_close(WineBridgeConnection *connection, uint32_t handle)
 {
@@ -2348,6 +2402,9 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
 {
     TestGuest guest = create_guest(runtime, parent->object.id, GUEST_MACHINE_ARM64, NULL, NULL);
     WineBridgeConnection *connection = guest.connection;
+    uint64_t first_luid = allocate_wire_luid(parent->connection);
+    CHECK(first_luid && allocate_wire_luid(connection) == first_luid + 1);
+    test_wire_atoms(parent->connection, connection);
     uint8_t attributes[128];
     WineBridgeBytes name = make_attributes(attributes, sizeof(attributes), 0, 0, "WireStation");
     const uint32_t create_scope[] = {1, 0, 0};
@@ -2369,6 +2426,18 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     uint32_t get_desktop[6];
     RAW(connection, PROTOCOL_GET_DESKTOP, thread, get_desktop);
     CHECK(!memcmp(desktop_result, get_desktop, sizeof(desktop_result)) && get_desktop[4] == desktop[0]);
+
+    const WindowingMonitor monitor = {.raw = {0, 0, 1280, 720}, .virtual_bounds = {0, 0, 1280, 720},
+                                       .flags = 1, .dpi = {96, 1}, .raw_dpi = {96, 1}};
+    WineBridgeBytes topology = {&monitor, sizeof(monitor)};
+    const uint32_t unchanged = 0, refresh = 1;
+    uint32_t revision[2];
+    expect_raw(connection, PROTOCOL_SET_MONITORS, &unchanged, 1, &topology, 1, revision, 2, NULL, 0, NT_SUCCESS, 0);
+    CHECK(revision[0] == 1 && !revision[1]);
+    expect_raw(connection, PROTOCOL_SET_MONITORS, &unchanged, 1, &topology, 1, revision, 2, NULL, 0, NT_SUCCESS, 0);
+    CHECK(revision[0] == 1);
+    expect_raw(connection, PROTOCOL_SET_MONITORS, &refresh, 1, &topology, 1, revision, 2, NULL, 0, NT_SUCCESS, 0);
+    CHECK(revision[0] == 2);
 
     uint32_t create_window[13] = {0};
     WindowingClassInfo class_info = {.instance = 17, .procedure = UINT64_C(0x1234567887654321)};
@@ -2410,6 +2479,58 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     uint32_t tree[8];
     expect_raw(connection, PROTOCOL_WINDOW_TREE, child, 1, NULL, 0, tree, 8, NULL, 0, NT_SUCCESS, 0);
     CHECK(tree[0] == window[0]);
+
+    const uint32_t list_children[] = {0, window[0], guest.thread.id, 1, 0};
+    uint32_t listed[2], list_reply[2];
+    expect_raw(connection, PROTOCOL_WINDOW_LIST, list_children, 5, NULL, 0, list_reply, 2,
+               NULL, 0, NT_BUFFER_TOO_SMALL, 0);
+    CHECK(list_reply[0] == 1);
+    expect_raw(connection, PROTOCOL_WINDOW_LIST, list_children, 5, NULL, 0, list_reply, 2,
+               listed, sizeof(listed), NT_SUCCESS, sizeof(*listed));
+    CHECK(list_reply[0] == 1 && listed[0] == child[0]);
+    const uint32_t list_desktop[] = {desktop[0], 0, 0, 0, 0};
+    expect_raw(connection, PROTOCOL_WINDOW_LIST, list_desktop, 5, NULL, 0, list_reply, 2,
+               listed, sizeof(listed), NT_SUCCESS, sizeof(*listed));
+    CHECK(list_reply[0] == 1 && listed[0] == window[0]);
+
+    const uint32_t make_caret[] = {child[0], 3, 10};
+    const uint32_t move_show_caret[] = {7, child[0], 4, 5, UINT32_MAX, 1, 0};
+    const uint32_t wrong_caret[] = {0, window[0], 0, 0, 0, 0, 0};
+    const uint32_t remove_caret[] = {0, 0, 0};
+    uint32_t caret[8];
+    RAW(connection, PROTOCOL_SET_CARET_WINDOW, make_caret, caret);
+    CHECK(!caret[0]);
+    RAW(connection, PROTOCOL_SET_CARET_INFO, move_show_caret, caret);
+    CHECK(caret[0] == child[0] && caret[3] == 3 && caret[4] == 10 && caret[5] == 1 && !caret[6]);
+    expect_raw(connection, PROTOCOL_SET_CARET_INFO, wrong_caret, 7, NULL, 0, caret, 8,
+               NULL, 0, NT_ACCESS_DENIED, 0);
+    RAW(connection, PROTOCOL_SET_CARET_WINDOW, remove_caret, caret);
+    CHECK(caret[0] == child[0] && caret[1] == 4 && caret[2] == 5 && caret[3] == 7 && caret[4] == 15 &&
+          !caret[5] && caret[6] == 1);
+
+    const uint32_t foreground[] = {window[0], 0, 0};
+    uint32_t foreground_result[4];
+    RAW(connection, PROTOCOL_SET_FOREGROUND_WINDOW, foreground, foreground_result);
+    CHECK(!foreground_result[0] && !foreground_result[2]);
+    uint32_t previous_input[2];
+    expect_raw(connection, PROTOCOL_SET_ACTIVE_WINDOW, window, 1, NULL, 0, previous_input, 2,
+               NULL, 0, NT_SUCCESS, 0);
+    CHECK(!previous_input[0]);
+    expect_raw(connection, PROTOCOL_SET_FOCUS_WINDOW, child, 1, NULL, 0, previous_input, 2, NULL, 0, NT_SUCCESS, 0);
+    CHECK(!previous_input[0]);
+    RAW(connection, PROTOCOL_SET_FOREGROUND_WINDOW, foreground, foreground_result);
+    CHECK(foreground_result[0] == window[0] && !foreground_result[1]);
+
+    const uint32_t capture_target[] = {child[0], 0, 0}, release_capture[] = {0, 0, 0};
+    uint32_t capture[2];
+    RAW(connection, PROTOCOL_SET_CAPTURE_WINDOW, capture_target, capture);
+    CHECK(!capture[0] && capture[1] == child[0]);
+    RAW(connection, PROTOCOL_SET_CAPTURE_WINDOW, release_capture, capture);
+    CHECK(capture[0] == child[0] && !capture[1]);
+
+    uint32_t layered_attributes[4];
+    expect_raw(connection, PROTOCOL_GET_LAYERED_ATTRIBUTES, child, 1, NULL, 0, layered_attributes, 4,
+               NULL, 0, NT_INVALID_WINDOW_HANDLE, 0);
 
     enum { SHOW_WINDOW = 0x0040, PAINT_SURFACE = 0x00010000 };
     const uint32_t parent_position[] = {
@@ -2469,6 +2590,18 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
                NT_SUCCESS, sizeof(text));
     CHECK(result[1] == window[0] && result[3] == sizeof(text) && !memcmp(text, value, sizeof(text)));
     RAW(connection, PROTOCOL_CLOSE_CLIPBOARD, empty, clipboard);
+
+    enum { INITIALIZE_WINDOW_INFO = 147, STYLE_LAYERED = 0x00080000, LAYERED_ALPHA = 0x02 };
+    const uint32_t initialize_layered[] = {child[0], 0, STYLE_LAYERED};
+    expect_raw(connection, INITIALIZE_WINDOW_INFO, initialize_layered, 3, NULL, 0, NULL, 0,
+               NULL, 0, NT_SUCCESS, 0);
+    const uint32_t set_layered[] = {child[0], 0x1234, 192, LAYERED_ALPHA, 0};
+    expect_raw(connection, PROTOCOL_SET_LAYERED_ATTRIBUTES, set_layered, 5, NULL, 0, NULL, 0,
+               NULL, 0, NT_SUCCESS, 0);
+    expect_raw(connection, PROTOCOL_GET_LAYERED_ATTRIBUTES, child, 1, NULL, 0, layered_attributes, 4,
+               NULL, 0, NT_SUCCESS, 0);
+    CHECK(layered_attributes[0] == set_layered[1] && layered_attributes[1] == set_layered[2] &&
+          layered_attributes[2] == set_layered[3]);
     expect_raw(connection, PROTOCOL_DESTROY_WINDOW, child, 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
     expect_raw(connection, PROTOCOL_DESTROY_WINDOW, window, 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
     memcpy(&identity, session_bytes + entry + USER_ENTRY_IDENTITY_OFFSET, sizeof(identity));

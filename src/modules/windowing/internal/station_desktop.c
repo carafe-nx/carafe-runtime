@@ -105,6 +105,7 @@ static void release_station(WindowingStation *station)
     }
     windowing_clipboard_clear(station);
     windowing_close_handle(&station->object);
+    free(station->monitors);
     free(station);
 }
 

@@ -469,6 +469,43 @@ static RuntimeStatus invalidate_window(WindowingWindow *root, WindowingRectangle
     return RUNTIME_STATUS_OK;
 }
 
+static RuntimeStatus set_layered_attributes(WindowingWindow *window, const WindowingLayeredAttributes *attributes)
+{
+    enum { LAYERED_ALPHA = 0x02 };
+    if (!(window->extended_style & WINDOWING_STYLE_LAYERED))
+        return RUNTIME_STATUS_NOT_FOUND;
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+    if (!window->has_layered_attributes)
+        status = invalidate_window(window, window->bounds,
+                                   WINDOWING_PAINT_CHILDREN | WINDOWING_PAINT_ERASE | WINDOWING_PAINT_FRAME);
+    if (status == RUNTIME_STATUS_OK) {
+        uint32_t alpha = attributes->flags & LAYERED_ALPHA ? attributes->alpha : window->layered.alpha;
+        window->layered = (WindowingLayeredAttributes){attributes->color_key, alpha, attributes->flags};
+        window->has_layered_attributes = true;
+    }
+    return status;
+}
+
+RuntimeStatus windowing_layered_attributes(RuntimeContext *context, GuestProcess *process, WindowingHandle handle,
+                                          bool set, WindowingLayeredAttributes *attributes)
+{
+    if (!attributes)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingWindow *window = windowing_lookup_handle(guest, handle, WINDOWING_OBJECT_WINDOW);
+    if (!window || (!set && !window->has_layered_attributes))
+        status = RUNTIME_STATUS_NOT_FOUND;
+    else if (set)
+        status = set_layered_attributes(window, attributes);
+    else
+        *attributes = window->layered;
+    windowing_unlock_state(guest->state);
+    return status;
+}
+
 static bool translate_window_geometry(WindowingWindowGeometry *geometry, WindowingOffset offset)
 {
     return translate_bounds(geometry->window, offset, &geometry->window) &&

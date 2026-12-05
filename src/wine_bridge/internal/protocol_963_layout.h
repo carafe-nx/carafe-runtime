@@ -52,6 +52,12 @@ enum {
     WIRE_SET_TIMER = 102,
     WIRE_CANCEL_TIMER = 103,
     WIRE_GET_TIMER_INFO = 104,
+    WIRE_ADD_ATOM = 107,
+    WIRE_DELETE_ATOM = 108,
+    WIRE_FIND_ATOM = 109,
+    WIRE_GET_ATOM_INFORMATION = 110,
+    WIRE_ADD_USER_ATOM = 111,
+    WIRE_GET_USER_ATOM_NAME = 112,
     WIRE_GET_MSG_QUEUE_HANDLE = 113,
     WIRE_GET_MSG_QUEUE = 114,
     WIRE_SET_QUEUE_MASK = 116,
@@ -73,6 +79,7 @@ enum {
     WIRE_GET_WINDOW_INFO = 146,
     WIRE_INIT_WINDOW_INFO = 147,
     WIRE_SET_WINDOW_INFO = 148,
+    WIRE_GET_WINDOW_LIST = 152,
     WIRE_GET_WINDOWS_AT_POINT = 154,
     WIRE_GET_WINDOW_TREE = 155,
     WIRE_SET_WINDOW_POS = 156,
@@ -89,6 +96,7 @@ enum {
     WIRE_CREATE_WINSTATION = 171,
     WIRE_OPEN_WINSTATION = 172,
     WIRE_CLOSE_WINSTATION = 173,
+    WIRE_SET_WINSTATION_MONITORS = 174,
     WIRE_GET_PROCESS_WINSTATION = 175,
     WIRE_SET_PROCESS_WINSTATION = 176,
     WIRE_CREATE_DESKTOP = 178,
@@ -98,6 +106,12 @@ enum {
     WIRE_SET_THREAD_DESKTOP = 184,
     WIRE_SET_USER_OBJECT_INFO = 185,
     WIRE_GET_THREAD_INPUT = 189,
+    WIRE_SET_FOREGROUND_WINDOW = 193,
+    WIRE_SET_FOCUS_WINDOW = 194,
+    WIRE_SET_ACTIVE_WINDOW = 195,
+    WIRE_SET_CAPTURE_WINDOW = 196,
+    WIRE_SET_CARET_WINDOW = 197,
+    WIRE_SET_CARET_INFO = 198,
     WIRE_CREATE_CLASS = 204,
     WIRE_DESTROY_CLASS = 205,
     WIRE_SET_CLASS_INFO = 206,
@@ -109,12 +123,15 @@ enum {
     WIRE_GET_CLIPBOARD_DATA = 212,
     WIRE_GET_TOKEN_SID = 229,
     WIRE_GET_OBJECT_INFO = 246,
+    WIRE_ALLOCATE_LOCALLY_UNIQUE_ID = 250,
     WIRE_CREATE_COMPLETION = 264,
     WIRE_ADD_COMPLETION = 266,
     WIRE_REMOVE_COMPLETION = 267,
     WIRE_GET_THREAD_COMPLETION = 268,
     WIRE_SET_FD_DISPOSITION = 273,
     WIRE_SET_FD_NAME = 274,
+    WIRE_GET_WINDOW_LAYERED_INFO = 276,
+    WIRE_SET_WINDOW_LAYERED_INFO = 277,
     WIRE_QUERY_COMPLETION = 269,
     WIRE_SET_COMPLETION_INFO = 270,
     WIRE_ADD_FD_COMPLETION = 271,
@@ -150,6 +167,183 @@ typedef struct WireRectangle {
     int32_t right;
     int32_t bottom;
 } WireRectangle;
+
+typedef struct WireAllocateLuidRequest {
+    WineBridgeRequestHeader header;
+    uint32_t padding;
+} WireAllocateLuidRequest;
+_Static_assert(sizeof(WireAllocateLuidRequest) == 16, "allocate_locally_unique_id_request wire size");
+
+typedef struct WireAllocateLuidReply {
+    WineBridgeReplyHeader header;
+    uint32_t low;
+    int32_t high;
+} WireAllocateLuidReply;
+_Static_assert(sizeof(WireAllocateLuidReply) == 16, "allocate_locally_unique_id_reply wire size");
+
+typedef struct WireGetWindowListRequest {
+    WineBridgeRequestHeader header;
+    uint32_t desktop;
+    uint32_t window;
+    uint32_t thread;
+    int32_t children;
+    uint32_t padding;
+} WireGetWindowListRequest;
+
+typedef struct WireSetWinstationMonitorsRequest {
+    WineBridgeRequestHeader header;
+    int32_t increment;
+} WireSetWinstationMonitorsRequest;
+
+typedef struct WireAtomNameRequest {
+    WineBridgeRequestHeader header;
+    uint32_t padding;
+} WireAtomNameRequest;
+_Static_assert(sizeof(WireAtomNameRequest) == 16, "atom name request wire size");
+
+typedef struct WireAtomHandleRequest {
+    WineBridgeRequestHeader header;
+    uint32_t atom;
+} WireAtomHandleRequest;
+_Static_assert(sizeof(WireAtomHandleRequest) == 16, "atom handle request wire size");
+
+typedef struct WireAtomHandleReply {
+    WineBridgeReplyHeader header;
+    uint32_t atom;
+    uint32_t padding;
+} WireAtomHandleReply;
+_Static_assert(sizeof(WireAtomHandleReply) == 16, "atom handle reply wire size");
+
+typedef struct WireAtomInformationReply {
+    WineBridgeReplyHeader header;
+    int32_t count;
+    int32_t pinned;
+    uint32_t total;
+    uint32_t padding;
+} WireAtomInformationReply;
+_Static_assert(sizeof(WireAtomInformationReply) == 24, "get_atom_information_reply wire size");
+
+typedef struct WireUserAtomNameReply {
+    WineBridgeReplyHeader header;
+    uint32_t total;
+    uint32_t padding;
+} WireUserAtomNameReply;
+_Static_assert(sizeof(WireUserAtomNameReply) == 16, "get_user_atom_name_reply wire size");
+_Static_assert(sizeof(WireSetWinstationMonitorsRequest) == 16, "set_winstation_monitors_request wire size");
+
+typedef struct WireSetWinstationMonitorsReply {
+    WineBridgeReplyHeader header;
+    uint64_t serial;
+} WireSetWinstationMonitorsReply;
+_Static_assert(sizeof(WireSetWinstationMonitorsReply) == 16, "set_winstation_monitors_reply wire size");
+_Static_assert(sizeof(WireGetWindowListRequest) == 32, "get_window_list_request wire size");
+
+typedef struct WireGetWindowListReply {
+    WineBridgeReplyHeader header;
+    uint32_t count;
+    uint32_t padding;
+} WireGetWindowListReply;
+_Static_assert(sizeof(WireGetWindowListReply) == 16, "get_window_list_reply wire size");
+
+typedef struct WireSetCaretWindowRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+    int32_t width;
+    int32_t height;
+} WireSetCaretWindowRequest;
+
+typedef struct WireSetForegroundWindowRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+    int32_t internal;
+    uint32_t padding;
+} WireSetForegroundWindowRequest;
+_Static_assert(sizeof(WireSetForegroundWindowRequest) == 24, "set_foreground_window_request wire size");
+
+typedef struct WireSetForegroundWindowReply {
+    WineBridgeReplyHeader header;
+    uint32_t previous;
+    int32_t notify_previous;
+    int32_t notify_new;
+    uint32_t padding;
+} WireSetForegroundWindowReply;
+
+typedef struct WireSetInputWindowRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+} WireSetInputWindowRequest;
+_Static_assert(sizeof(WireSetInputWindowRequest) == 16, "set_focus_window and set_active_window request wire size");
+
+typedef struct WireSetInputWindowReply {
+    WineBridgeReplyHeader header;
+    uint32_t previous;
+    uint32_t padding;
+} WireSetInputWindowReply;
+_Static_assert(sizeof(WireSetInputWindowReply) == 16, "set_focus_window and set_active_window reply wire size");
+_Static_assert(sizeof(WireSetForegroundWindowReply) == 24, "set_foreground_window_reply wire size");
+
+typedef struct WireSetCaptureWindowRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+    uint32_t flags;
+    uint32_t padding;
+} WireSetCaptureWindowRequest;
+_Static_assert(sizeof(WireSetCaptureWindowRequest) == 24, "set_capture_window_request wire size");
+
+typedef struct WireSetCaptureWindowReply {
+    WineBridgeReplyHeader header;
+    uint32_t previous;
+    uint32_t window;
+} WireSetCaptureWindowReply;
+
+typedef struct WireGetWindowLayeredInfoRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+} WireGetWindowLayeredInfoRequest;
+_Static_assert(sizeof(WireGetWindowLayeredInfoRequest) == 16, "get_window_layered_info_request wire size");
+
+typedef struct WireSetWindowLayeredInfoRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+    uint32_t color_key;
+    uint32_t alpha;
+    uint32_t flags;
+    uint32_t padding;
+} WireSetWindowLayeredInfoRequest;
+_Static_assert(sizeof(WireSetWindowLayeredInfoRequest) == 32, "set_window_layered_info_request wire size");
+
+typedef struct WireGetWindowLayeredInfoReply {
+    WineBridgeReplyHeader header;
+    uint32_t color_key;
+    uint32_t alpha;
+    uint32_t flags;
+    uint32_t padding;
+} WireGetWindowLayeredInfoReply;
+_Static_assert(sizeof(WireGetWindowLayeredInfoReply) == 24, "get_window_layered_info_reply wire size");
+_Static_assert(sizeof(WireSetCaptureWindowReply) == 16, "set_capture_window_reply wire size");
+_Static_assert(sizeof(WireSetCaretWindowRequest) == 24, "set_caret_window_request wire size");
+
+typedef struct WireSetCaretInfoRequest {
+    WineBridgeRequestHeader header;
+    uint32_t flags;
+    uint32_t window;
+    int32_t x;
+    int32_t y;
+    int32_t hide;
+    int32_t state;
+    uint32_t padding;
+} WireSetCaretInfoRequest;
+_Static_assert(sizeof(WireSetCaretInfoRequest) == 40, "set_caret_info_request wire size");
+
+typedef struct WireCaretReply {
+    WineBridgeReplyHeader header;
+    uint32_t window;
+    WireRectangle bounds;
+    int32_t hide;
+    int32_t state;
+    uint32_t padding;
+} WireCaretReply;
+_Static_assert(sizeof(WireCaretReply) == 40, "caret reply wire size");
 
 typedef struct WireAsyncData {
     uint32_t handle;
@@ -1980,6 +2174,16 @@ typedef union WireFixedRequest {
     WireCreateWindowRequest create_window;
     WireDestroyWindowRequest destroy_window;
     WireGetWindowsAtPointRequest get_windows_at_point;
+    WireGetWindowListRequest get_window_list;
+    WireSetWinstationMonitorsRequest set_winstation_monitors;
+    WireAtomHandleRequest atom_handle;
+    WireSetCaretWindowRequest set_caret_window;
+    WireSetForegroundWindowRequest set_foreground_window;
+    WireSetInputWindowRequest set_input_window;
+    WireSetCaptureWindowRequest set_capture_window;
+    WireGetWindowLayeredInfoRequest get_window_layered_info;
+    WireSetWindowLayeredInfoRequest set_window_layered_info;
+    WireSetCaretInfoRequest set_caret_info;
     WireGetWindowTreeRequest get_window_tree;
     WireSetWindowPosRequest set_window_pos;
     WireGetVisibleRegionRequest get_visible_region;
@@ -2097,6 +2301,17 @@ typedef union WireFixedReply {
     WireCreateWindowReply create_window;
     WireDestroyWindowReply destroy_window;
     WireGetWindowsAtPointReply get_windows_at_point;
+    WireGetWindowListReply get_window_list;
+    WireSetWinstationMonitorsReply set_winstation_monitors;
+    WireAtomHandleReply atom_handle;
+    WireAtomInformationReply atom_info;
+    WireUserAtomNameReply user_atom_name;
+    WireCaretReply caret;
+    WireSetForegroundWindowReply set_foreground_window;
+    WireSetInputWindowReply set_input_window;
+    WireSetCaptureWindowReply set_capture_window;
+    WireGetWindowLayeredInfoReply get_window_layered_info;
+    WireAllocateLuidReply allocate_luid;
     WireGetWindowTreeReply get_window_tree;
     WireSetWindowPosReply set_window_pos;
     WireGetVisibleRegionReply get_visible_region;

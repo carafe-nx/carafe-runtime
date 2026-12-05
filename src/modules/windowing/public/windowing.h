@@ -81,6 +81,29 @@ typedef struct WindowingRatio {
     uint16_t numerator, denominator;
 } WindowingRatio;
 
+typedef struct WindowingMonitor {
+    WindowingRectangle raw, virtual_bounds;
+    uint32_t flags;
+    WindowingRatio dpi, raw_dpi;
+} WindowingMonitor;
+
+typedef enum WindowingAtomOperation {
+    WINDOWING_ATOM_ADD, WINDOWING_ATOM_FIND, WINDOWING_ATOM_REMOVE, WINDOWING_ATOM_QUERY
+} WindowingAtomOperation;
+
+typedef struct WindowingAtomRequest {
+    WindowingAtomOperation operation;
+    bool user;
+    uint32_t atom;
+    const uint16_t *name;
+    size_t units;
+} WindowingAtomRequest;
+
+typedef struct WindowingAtomResult {
+    uint32_t atom, references;
+    size_t size;
+} WindowingAtomResult;
+
 typedef struct WindowingUserWindowRequest {
     uint32_t thread_id, parent, owner, atom, dpi_context, style, extended_style;
     uint64_t class_instance, instance;
@@ -94,6 +117,47 @@ typedef struct WindowingUserWindowResult {
     uint32_t handle, parent, owner;
     uint64_t class_pointer;
 } WindowingUserWindowResult;
+
+typedef struct WindowingUserWindowList {
+    WindowingHandle desktop;
+    uint32_t window;
+    uint32_t thread_id;
+    bool children;
+} WindowingUserWindowList;
+
+typedef struct WindowingCaret {
+    uint32_t window;
+    WindowingRectangle bounds;
+    int32_t hide_count;
+    bool visible;
+} WindowingCaret;
+
+typedef enum WindowingCaretState {
+    WINDOWING_CARET_OFF,
+    WINDOWING_CARET_ON,
+    WINDOWING_CARET_TOGGLE,
+    WINDOWING_CARET_ON_IF_MOVED
+} WindowingCaretState;
+
+typedef struct WindowingCaretChange {
+    uint32_t window;
+    int32_t x, y, hide_delta;
+    WindowingCaretState state;
+    bool move, change_hide, change_state;
+} WindowingCaretChange;
+
+typedef struct WindowingForegroundChange {
+    uint32_t previous;
+    bool notify_previous, notify_new;
+} WindowingForegroundChange;
+
+typedef struct WindowingCaptureChange {
+    uint32_t previous, window;
+} WindowingCaptureChange;
+
+typedef struct WindowingLayeredAttributes {
+    uint32_t color_key, alpha, flags;
+} WindowingLayeredAttributes;
 
 typedef struct WindowingUserValue {
     int32_t offset;
@@ -130,6 +194,34 @@ RuntimeStatus windowing_create_user_window(RuntimeContext *, GuestProcess *, con
                                            WindowingUserWindowResult *);
 RuntimeStatus windowing_get_desktop_windows(RuntimeContext *, GuestProcess *, uint32_t thread_id,
                                             uint32_t *out_top, uint32_t *out_message);
+/* Updates the current station's monitor topology and returns its revision. Size is in bytes. */
+RuntimeStatus windowing_set_station_monitors(RuntimeContext *, GuestProcess *, const void *monitors, size_t size,
+                                             bool invalidate, uint64_t *out_revision);
+/* Operates on separate system and USER atom tables. Query reports the full name size and copies up to capacity. */
+RuntimeStatus windowing_atom(RuntimeContext *, const WindowingAtomRequest *, WindowingAtomResult *,
+                             void *name, size_t capacity);
+/* Writes USER handles in stacking order to borrowed storage. LIMIT_REACHED returns the required count. */
+RuntimeStatus windowing_list_user_windows(RuntimeContext *, GuestProcess *, uint32_t caller_thread,
+                                         const WindowingUserWindowList *, void *handles, size_t capacity,
+                                         size_t *out_count);
+/* Changes the calling thread's caret and returns its previous state. A zero window removes the caret. */
+RuntimeStatus windowing_set_caret_window(RuntimeContext *, GuestProcess *, uint32_t thread_id, uint32_t window,
+                                         int32_t width, int32_t height, WindowingCaret *previous);
+/* Changes or queries the calling thread's caret and returns its previous state. */
+RuntimeStatus windowing_set_caret_info(RuntimeContext *, GuestProcess *, uint32_t thread_id,
+                                      const WindowingCaretChange *, WindowingCaret *previous);
+/* Selects the foreground input queue on the caller's desktop and reports notification targets. */
+RuntimeStatus windowing_set_foreground_window(RuntimeContext *, GuestProcess *, uint32_t thread_id, uint32_t window,
+                                              bool internal, WindowingForegroundChange *);
+/* Sets the calling thread's active window or keyboard focus and returns the previous handle. */
+RuntimeStatus windowing_set_input_window(RuntimeContext *, GuestProcess *, uint32_t thread_id, uint32_t window,
+                                         bool active, uint32_t *previous);
+/* Exchanges the calling thread's capture target. A zero window releases capture. */
+RuntimeStatus windowing_set_capture_window(RuntimeContext *, GuestProcess *, uint32_t thread_id, uint32_t window,
+                                           bool menu, bool move_size, WindowingCaptureChange *);
+/* Sets layered-window attributes or returns existing attributes. NOT_FOUND indicates no attributes. */
+RuntimeStatus windowing_layered_attributes(RuntimeContext *, GuestProcess *, WindowingHandle window,
+                                          bool set, WindowingLayeredAttributes *);
 RuntimeStatus windowing_user_lookup(RuntimeContext *, GuestProcess *, uint32_t handle, WindowingHandle *);
 RuntimeStatus windowing_user_export(RuntimeContext *, GuestProcess *, WindowingHandle, uint32_t *out_handle);
 RuntimeStatus windowing_user_window_value(RuntimeContext *, GuestProcess *, uint32_t handle,

@@ -18,6 +18,11 @@ enum {
     WIRE_DCX_CLIP_SIBLINGS = 0x0010,
     WIRE_DCX_PARENT_CLIP = 0x0020,
     WIRE_USER_OBJECT_SET_FLAGS = 1,
+    WIRE_CARET_POSITION = 0x01,
+    WIRE_CARET_HIDE = 0x02,
+    WIRE_CARET_STATE = 0x04,
+    WIRE_CAPTURE_MENU = 0x01,
+    WIRE_CAPTURE_MOVE_SIZE = 0x02,
     WIRE_REDRAW_INVALIDATE = 0x0001,
     WIRE_REDRAW_INTERNAL = 0x0002,
     WIRE_REDRAW_ERASE = 0x0004,
@@ -43,8 +48,12 @@ enum {
 #define WIRE_STATUS_CLASS_ALREADY_EXISTS UINT32_C(0xc0010582)
 #define WIRE_STATUS_CLASS_DOES_NOT_EXIST UINT32_C(0xc0010583)
 #define WIRE_STATUS_CLASS_HAS_WINDOWS UINT32_C(0xc0010584)
+#define WIRE_STATUS_INVALID_WINDOW_HANDLE UINT32_C(0xc0010578)
+#define WIRE_STATUS_INVALID_OBJECT_NAME UINT32_C(0xc0000033)
 #define WIRE_WINDOW_TOPMOST UINT32_MAX
 #define WIRE_WINDOW_NOT_TOPMOST (UINT32_MAX - 1)
+
+_Static_assert(sizeof(WindowingMonitor) == 44, "monitor_info wire size");
 
 static RuntimeStatus optional_window(WireFrame *frame, uint32_t cookie, WindowingHandle *out_window)
 {
@@ -798,11 +807,167 @@ static WineBridgeNtStatus update_region(WireFrame *frame)
     return WINE_BRIDGE_STATUS_SUCCESS;
 }
 
+static WineBridgeNtStatus get_window_list(WireFrame *frame)
+{
+    const WireGetWindowListRequest *input = &frame->input.get_window_list;
+    WineBridgeConnection *connection = frame->connection;
+    WindowingUserWindowList request = {
+        .window = input->window, .thread_id = input->thread, .children = input->children != 0
+    };
+    if (input->thread && input->thread != connection->thread_id) {
+        SynchronizationThread *thread;
+        RuntimeStatus status = processes_guest_thread_synchronization(connection->runtime, input->thread, &thread);
+        if (status != RUNTIME_STATUS_OK)
+            return wire_status(status);
+    }
+    if (input->desktop) {
+        WireHandle desktop;
+        RuntimeStatus status = wire_lookup(frame, input->desktop, WIRE_HANDLE_DESKTOP, &desktop);
+        if (status != RUNTIME_STATUS_OK)
+            return wire_status(status);
+        request.desktop = desktop.native;
+    }
+    size_t count;
+    RuntimeStatus status = windowing_list_user_windows(connection->runtime, connection->process,
+        connection->thread_id, &request, frame->reply->data, frame->reply->capacity / sizeof(uint32_t), &count);
+    frame->output.get_window_list.count = (uint32_t)count;
+    if (status == RUNTIME_STATUS_LIMIT_REACHED)
+        return WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL;
+    if (status == RUNTIME_STATUS_OK)
+        frame->reply->size = count * sizeof(uint32_t);
+    return wire_status(status);
+}
+
+static WineBridgeNtStatus caret_request(WireFrame *frame, bool set_window)
+{
+    WineBridgeConnection *connection = frame->connection;
+    WindowingCaret previous = {0};
+    RuntimeStatus status;
+    if (set_window) {
+        const WireSetCaretWindowRequest *request = &frame->input.set_caret_window;
+        status = windowing_set_caret_window(connection->runtime, connection->process, connection->thread_id,
+                                           request->window, request->width, request->height, &previous);
+    } else {
+        const WireSetCaretInfoRequest *request = &frame->input.set_caret_info;
+        WindowingCaretChange change = {
+            .window = request->window, .x = request->x, .y = request->y, .hide_delta = request->hide,
+            .state = (WindowingCaretState)request->state, .move = request->flags & WIRE_CARET_POSITION,
+            .change_hide = request->flags & WIRE_CARET_HIDE, .change_state = request->flags & WIRE_CARET_STATE
+        };
+        status = windowing_set_caret_info(connection->runtime, connection->process, connection->thread_id,
+                                         &change, &previous);
+    }
+    frame->output.caret.window = previous.window;
+    frame->output.caret.bounds = (WireRectangle){previous.bounds.left, previous.bounds.top,
+                                                previous.bounds.right, previous.bounds.bottom};
+    frame->output.caret.hide = previous.hide_count;
+    frame->output.caret.state = previous.visible;
+    return wire_status(status);
+}
+
+static WineBridgeNtStatus set_foreground_window(WireFrame *frame)
+{
+    WineBridgeConnection *connection = frame->connection;
+    const WireSetForegroundWindowRequest *request = &frame->input.set_foreground_window;
+    WindowingForegroundChange change;
+    RuntimeStatus status = windowing_set_foreground_window(connection->runtime, connection->process,
+        connection->thread_id, request->window, request->internal != 0, &change);
+    if (status == RUNTIME_STATUS_OK) {
+        frame->output.set_foreground_window.previous = change.previous;
+        frame->output.set_foreground_window.notify_previous = change.notify_previous;
+        frame->output.set_foreground_window.notify_new = change.notify_new;
+    }
+    return wire_status(status);
+}
+
+static WineBridgeNtStatus set_capture_window(WireFrame *frame)
+{
+    WineBridgeConnection *connection = frame->connection;
+    const WireSetCaptureWindowRequest *request = &frame->input.set_capture_window;
+    WindowingCaptureChange change;
+    RuntimeStatus status = windowing_set_capture_window(connection->runtime, connection->process,
+        connection->thread_id, request->window, request->flags & WIRE_CAPTURE_MENU,
+        request->flags & WIRE_CAPTURE_MOVE_SIZE, &change);
+    if (status == RUNTIME_STATUS_OK) {
+        frame->output.set_capture_window.previous = change.previous;
+        frame->output.set_capture_window.window = change.window;
+    }
+    return wire_status(status);
+}
+
+static WineBridgeNtStatus window_layered_info(WireFrame *frame, bool set)
+{
+    const WireSetWindowLayeredInfoRequest *request = &frame->input.set_window_layered_info;
+    WindowingHandle window;
+    RuntimeStatus status = optional_window(frame, set ? request->window : frame->input.get_window_layered_info.window,
+                                          &window);
+    if (status != RUNTIME_STATUS_OK || !window)
+        return WIRE_STATUS_INVALID_WINDOW_HANDLE;
+    WindowingLayeredAttributes attributes = {0};
+    if (set)
+        attributes = (WindowingLayeredAttributes){request->color_key, request->alpha, request->flags};
+    status = windowing_layered_attributes(frame->connection->runtime, frame->connection->process, window,
+                                          set, &attributes);
+    if (status == RUNTIME_STATUS_NOT_FOUND)
+        return WIRE_STATUS_INVALID_WINDOW_HANDLE;
+    if (!set && status == RUNTIME_STATUS_OK) {
+        frame->output.get_window_layered_info.color_key = attributes.color_key;
+        frame->output.get_window_layered_info.alpha = attributes.alpha;
+        frame->output.get_window_layered_info.flags = attributes.flags;
+    }
+    return wire_status(status);
+}
+
+static WineBridgeNtStatus wire_atom_name(WireFrame *frame, bool find, bool user)
+{
+    if (!frame->data.size)
+        return WIRE_STATUS_INVALID_OBJECT_NAME;
+    WindowingAtomRequest request = {.operation = find ? WINDOWING_ATOM_FIND : WINDOWING_ATOM_ADD, .user = user};
+    uint16_t *name;
+    RuntimeStatus status = wire_utf16(frame->data, &name, &request.units);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    request.name = name;
+    WindowingAtomResult result;
+    status = windowing_atom(frame->connection->runtime, &request, &result, NULL, 0);
+    free(name);
+    if (status == RUNTIME_STATUS_OK)
+        frame->output.atom_handle.atom = result.atom;
+    if (status == RUNTIME_STATUS_NOT_FOUND)
+        return WIRE_STATUS_OBJECT_NAME_NOT_FOUND;
+    return wire_status(status);
+}
+
+static WineBridgeNtStatus wire_atom_handle(WireFrame *frame, bool remove, bool user)
+{
+    WindowingAtomRequest request = {.operation = remove ? WINDOWING_ATOM_REMOVE : WINDOWING_ATOM_QUERY,
+                                    .user = user, .atom = frame->input.atom_handle.atom};
+    WindowingAtomResult result = {0};
+    size_t capacity = frame->reply->capacity;
+    RuntimeStatus status = windowing_atom(frame->connection->runtime, &request, &result, frame->reply->data, capacity);
+    if (status == RUNTIME_STATUS_OK && !remove)
+        frame->reply->size = capacity < result.size ? capacity : result.size;
+    if (user)
+        frame->output.user_atom_name.total = (uint32_t)result.size;
+    else if (!remove) {
+        frame->output.atom_info.count = status == RUNTIME_STATUS_OK ? (int32_t)result.references : -1;
+        frame->output.atom_info.total = (uint32_t)result.size;
+    }
+    return wire_status(status);
+}
+
 WineBridgeNtStatus wine_wire_user(WireFrame *frame)
 {
     uint32_t opcode = frame->header->opcode;
     switch (opcode) {
+    case WIRE_ADD_ATOM: return wire_atom_name(frame, false, false);
+    case WIRE_FIND_ATOM: return wire_atom_name(frame, true, false);
+    case WIRE_ADD_USER_ATOM: return wire_atom_name(frame, false, true);
     case WIRE_CREATE_WINSTATION: return named_scope(frame, true, true);
+    case WIRE_SET_WINSTATION_MONITORS:
+        return wire_status(windowing_set_station_monitors(frame->connection->runtime, frame->connection->process,
+            frame->data.data, frame->data.size, frame->input.set_winstation_monitors.increment != 0,
+            &frame->output.set_winstation_monitors.serial));
     case WIRE_OPEN_WINSTATION: return named_scope(frame, true, false);
     case WIRE_CREATE_DESKTOP: return named_scope(frame, false, true);
     case WIRE_OPEN_DESKTOP: return named_scope(frame, false, false);
@@ -823,6 +988,9 @@ WineBridgeNtStatus wine_wire_user(WireFrame *frame)
     if (frame->data.size)
         return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
     switch (opcode) {
+    case WIRE_DELETE_ATOM: return wire_atom_handle(frame, true, false);
+    case WIRE_GET_ATOM_INFORMATION: return wire_atom_handle(frame, false, false);
+    case WIRE_GET_USER_ATOM_NAME: return wire_atom_handle(frame, false, true);
     case WIRE_GET_PROCESS_WINSTATION: return get_scope(frame, false);
     case WIRE_GET_THREAD_DESKTOP: return get_scope(frame, true);
     case WIRE_SET_PROCESS_WINSTATION: return set_scope(frame, frame->input.set_process_winstation.handle, false);
@@ -854,6 +1022,18 @@ WineBridgeNtStatus wine_wire_user(WireFrame *frame)
             frame->input.free_user_handle.handle, frame->input.free_user_handle.type));
     case WIRE_GET_WINDOWS_AT_POINT: return get_windows_at_point(frame);
     case WIRE_GET_WINDOW_TREE: return get_window_tree(frame);
+    case WIRE_GET_WINDOW_LIST: return get_window_list(frame);
+    case WIRE_SET_CARET_WINDOW: return caret_request(frame, true);
+    case WIRE_SET_CARET_INFO: return caret_request(frame, false);
+    case WIRE_SET_FOREGROUND_WINDOW: return set_foreground_window(frame);
+    case WIRE_SET_FOCUS_WINDOW:
+    case WIRE_SET_ACTIVE_WINDOW:
+        return wire_status(windowing_set_input_window(frame->connection->runtime, frame->connection->process,
+            frame->connection->thread_id, frame->input.set_input_window.window, opcode == WIRE_SET_ACTIVE_WINDOW,
+            &frame->output.set_input_window.previous));
+    case WIRE_SET_CAPTURE_WINDOW: return set_capture_window(frame);
+    case WIRE_GET_WINDOW_LAYERED_INFO: return window_layered_info(frame, false);
+    case WIRE_SET_WINDOW_LAYERED_INFO: return window_layered_info(frame, true);
     case WIRE_GET_MSG_QUEUE_HANDLE: return get_queue_handle(frame);
     case WIRE_SET_QUEUE_MASK: return queue_status(frame, true);
     case WIRE_GET_QUEUE_STATUS: return queue_status(frame, false);

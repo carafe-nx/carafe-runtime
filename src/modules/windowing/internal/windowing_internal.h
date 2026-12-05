@@ -31,6 +31,7 @@ typedef struct WindowingHookEntry WindowingHookEntry;
 typedef struct WindowingSession WindowingSession;
 typedef struct WindowingClass WindowingClass;
 typedef struct WindowingProperty WindowingProperty;
+typedef struct WindowingAtom WindowingAtom;
 
 typedef enum WindowingObjectType {
     WINDOWING_OBJECT_STATION = 1,
@@ -50,7 +51,7 @@ typedef struct WindowingMessageList {
 } WindowingMessageList;
 
 enum { WINDOWING_TOUCH_WIDTH = 1280, WINDOWING_TOUCH_HEIGHT = 720, WINDOWING_OSK_EVENT_CAPACITY = 128 };
-enum { WINDOWING_STYLE_VISIBLE = 0x10000000 };
+enum { WINDOWING_STYLE_VISIBLE = 0x10000000, WINDOWING_STYLE_LAYERED = 0x00080000 };
 
 typedef struct WindowingTimedKey {
     WindowingDisplayKeyEvent event;
@@ -85,6 +86,7 @@ struct WindowingState {
     WindowingGuest *guests;
     WindowingPublication *publications;
     WindowingSession *session;
+    WindowingAtom *system_atoms, *user_atoms;
     uint64_t clock_ms, next_publication, next_send;
     WindowingInputObserver input_observer;
     WindowingSwitchPad raw_pad;
@@ -118,7 +120,6 @@ struct WindowingGuest {
     WindowingWindow *windows;
     WindowingHookEntry *hooks;
     WindowingClass *classes;
-    uint32_t next_class_atom;
 };
 
 struct WindowingStation {
@@ -127,6 +128,9 @@ struct WindowingStation {
     WindowingDesktop *desktops, *default_desktop;
     size_t references;
     uint32_t flags;
+    uint64_t monitor_revision;
+    WindowingMonitor *monitors;
+    size_t monitor_bytes;
     WindowingThread *clipboard_opener;
     WindowingWindow *clipboard_window, *clipboard_owner;
     WindowingClipboardFormat *formats;
@@ -139,6 +143,7 @@ struct WindowingDesktop {
     WindowingDesktop *next;
     WindowingStation *station;
     WindowingWindow *roots;
+    WindowingWindow *foreground;
     WindowingInputState input;
     WindowingDesktopLocator locator;
     uint32_t flags;
@@ -153,6 +158,9 @@ struct WindowingThread {
     uint32_t thread_id, pending_count, window_count, hook_count;
     uint32_t wake_mask, changed_mask, wake_bits, changed_bits;
     WindowingDesktopLocator queue_locator, input_locator;
+    WindowingCaret caret;
+    WindowingWindow *active, *focus, *capture;
+    bool capture_menu, capture_move_size;
     bool quit_pending;
     uint32_t quit_code;
     ServerObject *waitable;
@@ -188,8 +196,9 @@ struct WindowingWindow {
     size_t region_count;
     uint32_t user_handle, style, extended_style, user_owner;
     uint32_t system_window;
+    WindowingLayeredAttributes layered;
     WindowingPublication publications[WINDOWING_SURFACE_VULKAN];
-    bool visible;
+    bool visible, has_layered_attributes;
 };
 
 struct WindowingHookEntry {

@@ -1,3 +1,4 @@
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -1230,12 +1231,25 @@ static WineBridgeNtStatus registry_request(WireFrame *frame)
     }
 }
 
+static WineBridgeNtStatus allocate_locally_unique_id(WireFrame *frame)
+{
+    static _Atomic uint64_t next_identifier = 1;
+    if (frame->data.size)
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    uint64_t identifier = atomic_fetch_add_explicit(&next_identifier, 1, memory_order_relaxed);
+    frame->output.allocate_luid.low = (uint32_t)identifier;
+    frame->output.allocate_luid.high = (int32_t)(identifier >> 32);
+    return WINE_BRIDGE_STATUS_SUCCESS;
+}
+
 WineBridgeNtStatus wine_wire_objects(WireFrame *frame)
 {
     if (frame->header->opcode == WIRE_CREATE_DIRECTORY || frame->header->opcode == WIRE_OPEN_DIRECTORY)
         return object_directory(frame);
     uint32_t opcode = frame->header->opcode;
     switch (opcode) {
+    case WIRE_ALLOCATE_LOCALLY_UNIQUE_ID:
+        return allocate_locally_unique_id(frame);
     case WIRE_GET_TOKEN_SID:
         return local_user_token_sid(frame);
     case WIRE_GET_OBJECT_INFO:

@@ -38,8 +38,11 @@ enum {
     USER_GCL_ICON = -14,
     USER_GCL_SMALL_ICON = -34,
     USER_GCL_MENU_NAME = -8,
-    USER_GCL_ATOM = -32
+    USER_GCL_ATOM = -32,
+    USER_STYLE_CHILD = 0x40000000
 };
+
+#define USER_STYLE_POPUP UINT32_C(0x80000000)
 
 typedef struct UserEntry {
     uint64_t offset;
@@ -113,13 +116,20 @@ struct WindowingClass {
     SharedClass *shared;
     uint64_t client_pointer;
     uint32_t atom, function_id, windows;
-    bool ansi;
+    bool ansi, owns_atom;
 };
 
 struct WindowingProperty {
     WindowingProperty *next;
     uint64_t value;
     uint32_t atom;
+    size_t units;
+    uint16_t name[];
+};
+
+struct WindowingAtom {
+    WindowingAtom *next;
+    uint32_t atom, references;
     size_t units;
     uint16_t name[];
 };
@@ -134,6 +144,7 @@ _Static_assert(offsetof(SharedClass, extra) == 576 && offsetof(SharedWindow, ext
 static const uint16_t session_name[] = u"\\KernelObjects\\__wine_session";
 static const size_t session_name_units = sizeof(session_name) / sizeof(*session_name) - 1;
 static bool class_names_equal(const uint16_t *, const uint16_t *, size_t);
+static void publish_input_windows(WindowingThread *thread);
 
 bool windowing_is_session_name(const uint16_t *name, size_t units, bool case_insensitive)
 {
@@ -183,6 +194,14 @@ RuntimeStatus windowing_ensure_session(RuntimeContext *context)
 
 void windowing_destroy_session(WindowingState *state)
 {
+    WindowingAtom **tables[] = {&state->system_atoms, &state->user_atoms};
+    for (size_t table = 0; table < sizeof(tables) / sizeof(*tables); ++table) {
+        while (*tables[table]) {
+            WindowingAtom *entry = *tables[table];
+            *tables[table] = entry->next;
+            free(entry);
+        }
+    }
     if (!state->session)
         return;
     memory_mapping_release(state->session->mapping);
@@ -211,6 +230,24 @@ static void write_key_state(uint8_t *keys, const WindowingInputState *input)
         keys[key] = (input->keys_down[key / KEYS_PER_WORD] >> (key % KEYS_PER_WORD)) & 1 ? KEY_DOWN : 0;
 }
 
+static uint32_t window_user_handle(const WindowingWindow *window)
+{
+    return window ? window->user_handle : 0;
+}
+
+static void copy_input_windows(SharedInput *shared, const WindowingThread *thread)
+{
+    WindowingWindow *foreground = thread->desktop->foreground;
+    shared->foreground = foreground && foreground->thread == thread;
+    shared->active = window_user_handle(thread->active);
+    shared->focus = window_user_handle(thread->focus);
+    shared->capture = window_user_handle(thread->capture);
+    shared->menu_owner = thread->capture_menu ? shared->capture : 0;
+    shared->move_size = thread->capture_move_size ? shared->capture : 0;
+    shared->caret = thread->caret.window;
+    shared->caret_bounds = thread->caret.bounds;
+}
+
 void windowing_update_shared_input(WindowingThread *thread)
 {
     WindowingDesktop *desktop = thread->desktop;
@@ -231,6 +268,7 @@ void windowing_update_shared_input(WindowingThread *thread)
         SharedInput *shared = (SharedInput *)object->data;
         begin_update(object);
         write_key_state(shared->keys, &desktop->input);
+        copy_input_windows(shared, thread);
         ++shared->key_serial;
         end_update(object);
     }
@@ -316,6 +354,7 @@ RuntimeStatus windowing_ensure_desktop_locator(RuntimeContext *context, GuestPro
             shared->cursor_x = desktop->input.mouse_x;
             shared->cursor_y = desktop->input.mouse_y;
             write_key_state(shared->keys, &desktop->input);
+            shared->monitor_serial = desktop->station->monitor_revision;
             end_update(object);
             desktop->owns_locator = true;
         }
@@ -341,6 +380,56 @@ void windowing_update_shared_queue(WindowingThread *thread)
     queue->changed_mask = thread->changed_mask;
     queue->changed_bits = thread->changed_bits;
     end_update(object);
+}
+
+static RuntimeStatus update_station_monitors(WindowingStation *station, const void *monitors, size_t size,
+                                            bool invalidate)
+{
+    bool changed = size != station->monitor_bytes || (size && memcmp(station->monitors, monitors, size));
+    if (changed) {
+        WindowingMonitor *replacement = size ? malloc(size) : NULL;
+        if (size && !replacement)
+            return RUNTIME_STATUS_OUT_OF_MEMORY;
+        if (size)
+            memcpy(replacement, monitors, size);
+        free(station->monitors);
+        station->monitors = replacement;
+        station->monitor_bytes = size;
+    }
+    if (!changed && !invalidate && station->monitor_revision)
+        return RUNTIME_STATUS_OK;
+
+    ++station->monitor_revision;
+    for (WindowingDesktop *desktop = station->desktops; desktop; desktop = desktop->next) {
+        if (!desktop->owns_locator)
+            continue;
+        SharedObject *object = session_object(station->object.state->session, desktop->locator);
+        SharedDesktop *shared = (SharedDesktop *)object->data;
+        begin_update(object);
+        shared->monitor_serial = station->monitor_revision;
+        end_update(object);
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus windowing_set_station_monitors(RuntimeContext *context, GuestProcess *process, const void *monitors,
+                                             size_t size, bool invalidate, uint64_t *out_revision)
+{
+    if (!out_revision || (size && !monitors) || size % sizeof(WindowingMonitor))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status == RUNTIME_STATUS_OK) {
+        if (!guest->station) {
+            status = RUNTIME_STATUS_NOT_FOUND;
+        } else {
+            status = update_station_monitors(guest->station, monitors, size, invalidate);
+            if (status == RUNTIME_STATUS_OK)
+                *out_revision = guest->station->monitor_revision;
+        }
+        windowing_unlock_state(guest->state);
+    }
+    return status;
 }
 
 static RuntimeStatus thread_locator(RuntimeContext *context, GuestProcess *process, uint32_t thread_id,
@@ -427,6 +516,105 @@ static bool class_names_equal(const uint16_t *left, const uint16_t *right, size_
     return true;
 }
 
+static uint32_t integer_atom(const uint16_t *name, size_t units)
+{
+    if (units < 2 || name[0] != '#')
+        return 0;
+    uint32_t value = 0;
+    for (size_t index = 1; index < units; ++index) {
+        if (name[index] < '0' || name[index] > '9')
+            return 0;
+        value = value * 10 + (uint32_t)(name[index] - '0');
+        if (value >= USER_FIRST_STRING_ATOM)
+            return 0;
+    }
+    return value;
+}
+
+static RuntimeStatus find_or_add_atom(WindowingAtom **table, const uint16_t *name, size_t units,
+                                      bool add, uint32_t *out_atom)
+{
+    *out_atom = integer_atom(name, units);
+    if (*out_atom)
+        return RUNTIME_STATUS_OK;
+
+    WindowingAtom **available = table;
+    uint32_t atom = USER_FIRST_STRING_ATOM + 1;
+    for (WindowingAtom *entry = *table; entry; entry = entry->next) {
+        if (entry->units == units && class_names_equal(entry->name, name, units)) {
+            if (add && entry->references == INT32_MAX)
+                return RUNTIME_STATUS_LIMIT_REACHED;
+            if (add)
+                ++entry->references;
+            *out_atom = entry->atom;
+            return RUNTIME_STATUS_OK;
+        }
+        if (entry->atom == atom) {
+            ++atom;
+            available = &entry->next;
+        }
+    }
+    if (!add)
+        return RUNTIME_STATUS_NOT_FOUND;
+    if (atom > USER_LAST_STRING_ATOM)
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    WindowingAtom *entry = malloc(sizeof(*entry) + units * sizeof(*name));
+    if (!entry)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    *entry = (WindowingAtom){.next = *available, .atom = atom, .references = 1, .units = units};
+    memcpy(entry->name, name, units * sizeof(*name));
+    *available = entry;
+    *out_atom = atom;
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus query_or_remove_atom(WindowingAtom **table, uint32_t atom, bool remove,
+                                          WindowingAtomResult *result, void *name, size_t capacity)
+{
+    WindowingAtom **link = table;
+    while (*link && (*link)->atom < atom)
+        link = &(*link)->next;
+    WindowingAtom *entry = *link;
+    if (!entry || entry->atom != atom)
+        return RUNTIME_STATUS_NOT_FOUND;
+    if (remove) {
+        if (!--entry->references) {
+            *link = entry->next;
+            free(entry);
+        }
+        return RUNTIME_STATUS_OK;
+    }
+    size_t bytes = entry->units * sizeof(*entry->name);
+    *result = (WindowingAtomResult){entry->atom, entry->references, bytes};
+    if (capacity)
+        memcpy(name, entry->name, capacity < bytes ? capacity : bytes);
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus windowing_atom(RuntimeContext *context, const WindowingAtomRequest *request,
+                             WindowingAtomResult *result, void *name, size_t capacity)
+{
+    if (!request || !result || (capacity && !name))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    bool find = request->operation == WINDOWING_ATOM_FIND;
+    bool add = request->operation == WINDOWING_ATOM_ADD;
+    if ((find || add) && (!request->name || !request->units || request->units > WINDOWING_CLASS_NAME_LIMIT))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (!find && !add && request->operation != WINDOWING_ATOM_REMOVE && request->operation != WINDOWING_ATOM_QUERY)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *result = (WindowingAtomResult){0};
+    WindowingState *state;
+    RuntimeStatus status = windowing_lock_state(context, &state);
+    if (status == RUNTIME_STATUS_OK) {
+        WindowingAtom **table = request->user ? &state->user_atoms : &state->system_atoms;
+        status = find || add ? find_or_add_atom(table, request->name, request->units, add, &result->atom) :
+                 query_or_remove_atom(table, request->atom, request->operation == WINDOWING_ATOM_REMOVE,
+                                      result, name, capacity);
+        windowing_unlock_state(state);
+    }
+    return status;
+}
+
 static bool class_matches(const WindowingClass *window_class, uint32_t atom, const uint16_t *name, size_t units)
 {
     const SharedClass *shared = window_class->shared;
@@ -487,17 +675,7 @@ static RuntimeStatus register_class_locked(WindowingGuest *guest, const Windowin
             continue;
         if (local == (bool)entry->shared->local && (!local || request->info.instance == entry->shared->info.instance))
             return RUNTIME_STATUS_ALREADY_EXISTS;
-        if (!atom)
-            atom = entry->atom;
     }
-    if (!atom) {
-        if (!guest->next_class_atom)
-            guest->next_class_atom = USER_FIRST_STRING_ATOM;
-        if (guest->next_class_atom > USER_LAST_STRING_ATOM)
-            return RUNTIME_STATUS_LIMIT_REACHED;
-        atom = guest->next_class_atom++;
-    }
-
     WindowingClass *window_class = calloc(1, sizeof(*window_class));
     if (!window_class)
         return RUNTIME_STATUS_OUT_OF_MEMORY;
@@ -507,6 +685,14 @@ static RuntimeStatus register_class_locked(WindowingGuest *guest, const Windowin
     if (status != RUNTIME_STATUS_OK) {
         free(window_class);
         return status;
+    }
+    if (!atom) {
+        status = find_or_add_atom(&guest->state->user_atoms, name, units, true, &atom);
+        if (status != RUNTIME_STATUS_OK) {
+            windowing_release_session_object(guest->state, &window_class->locator);
+            free(window_class);
+            return status;
+        }
     }
     SharedClass *shared = (SharedClass *)object->data;
     shared->info = request->info;
@@ -520,6 +706,7 @@ static RuntimeStatus register_class_locked(WindowingGuest *guest, const Windowin
     window_class->function_id = request->function_id;
     window_class->atom = atom;
     window_class->ansi = request->ansi;
+    window_class->owns_atom = !request->atom && atom > USER_FIRST_STRING_ATOM;
     window_class->next = guest->classes;
     guest->classes = window_class;
     end_update(object);
@@ -547,6 +734,8 @@ static void release_class(WindowingGuest *guest, WindowingClass **link)
 {
     WindowingClass *window_class = *link;
     *link = window_class->next;
+    if (window_class->owns_atom)
+        (void)query_or_remove_atom(&guest->state->user_atoms, window_class->atom, true, NULL, NULL, 0);
     windowing_release_session_object(guest->state, &window_class->locator);
     free(window_class);
 }
@@ -700,6 +889,27 @@ RuntimeStatus windowing_free_user_handle(RuntimeContext *context, GuestProcess *
 void windowing_drop_user_window(WindowingWindow *window)
 {
     WindowingState *state = window->object.state;
+    WindowingThread *thread = window->thread;
+    bool was_caret = window->user_handle && thread->caret.window == window->user_handle;
+    bool was_foreground = thread->desktop->foreground == window;
+    bool was_capture = thread->capture == window;
+    bool was_active = thread->active == window;
+    bool was_focus = thread->focus == window;
+    if (was_caret)
+        thread->caret = (WindowingCaret){.hide_count = 1};
+    if (was_foreground)
+        thread->desktop->foreground = NULL;
+    if (was_active)
+        thread->active = NULL;
+    if (was_focus)
+        thread->focus = NULL;
+    if (was_capture) {
+        thread->capture = NULL;
+        thread->capture_menu = false;
+        thread->capture_move_size = false;
+    }
+    if (was_caret || was_foreground || was_capture || was_active || was_focus)
+        publish_input_windows(thread);
     free(window->title);
     free(window->region);
     while (window->properties) {
@@ -831,6 +1041,267 @@ RuntimeStatus windowing_get_desktop_windows(RuntimeContext *context, GuestProces
             status = ensure_desktop_windows(guest, thread, out_top, out_message);
         windowing_unlock_state(guest->state);
     }
+    return status;
+}
+
+static WindowingWindow *next_list_window(WindowingWindow *window, const WindowingWindow *parent, bool children)
+{
+    if (!children)
+        return window->sibling;
+    if (window->children)
+        return window->children;
+    while (!window->sibling) {
+        window = window->parent;
+        if (window == parent)
+            return NULL;
+    }
+    return window->sibling;
+}
+
+static void append_list_window(const WindowingGuest *guest, const WindowingWindow *window, uint32_t thread_id,
+                               void *handles, size_t capacity, size_t *count)
+{
+    if (!window->user_handle || window->object.guest != guest ||
+        (thread_id && (window->system_window || window->thread->thread_id != thread_id)))
+        return;
+    if (*count < capacity)
+        memcpy((unsigned char *)handles + *count * sizeof(window->user_handle),
+               &window->user_handle, sizeof(window->user_handle));
+    ++*count;
+}
+
+static RuntimeStatus list_user_windows_locked(WindowingGuest *guest, uint32_t caller_thread,
+                                              const WindowingUserWindowList *request, void *handles,
+                                              size_t capacity, size_t *count)
+{
+    WindowingWindow *window = lookup_user_window(guest, request->window);
+    if (request->window && !window)
+        return RUNTIME_STATUS_NOT_FOUND;
+    WindowingThread *caller = windowing_thread_find(guest, caller_thread);
+    WindowingDesktop *desktop = request->desktop ? windowing_lookup_handle(guest, request->desktop,
+        WINDOWING_OBJECT_DESKTOP) : caller ? caller->desktop : guest->desktop;
+    if (!desktop)
+        return RUNTIME_STATUS_NOT_FOUND;
+    if (request->desktop && request->children)
+        return RUNTIME_STATUS_OK;
+
+    bool descendants = !request->desktop && window && request->children;
+    WindowingWindow *first = window;
+    if (request->desktop || !window) {
+        WindowingWindow *top = find_desktop_window(guest, desktop, USER_TOP_WINDOW);
+        first = top ? top->children : desktop->roots;
+    } else if (descendants) {
+        first = window->children;
+    } else if (window->system_window) {
+        append_list_window(guest, window, request->thread_id, handles, capacity, count);
+        first = window->system_window == USER_TOP_WINDOW ?
+                find_desktop_window(guest, window->thread->desktop, USER_MESSAGE_WINDOW) : NULL;
+        if (first)
+            append_list_window(guest, first, request->thread_id, handles, capacity, count);
+        return *count > capacity ? RUNTIME_STATUS_LIMIT_REACHED : RUNTIME_STATUS_OK;
+    }
+    for (WindowingWindow *entry = first; entry; entry = next_list_window(entry, window, descendants)) {
+        if ((!request->desktop && window) || !entry->system_window)
+            append_list_window(guest, entry, request->thread_id, handles, capacity, count);
+    }
+    return *count > capacity ? RUNTIME_STATUS_LIMIT_REACHED : RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus windowing_list_user_windows(RuntimeContext *context, GuestProcess *process, uint32_t caller_thread,
+                                         const WindowingUserWindowList *request, void *handles, size_t capacity,
+                                         size_t *out_count)
+{
+    if (!request || !out_count || (capacity && !handles))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *out_count = 0;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status == RUNTIME_STATUS_OK) {
+        status = list_user_windows_locked(guest, caller_thread, request, handles, capacity, out_count);
+        windowing_unlock_state(guest->state);
+    }
+    return status;
+}
+
+static int32_t caret_coordinate(int64_t value)
+{
+    return value > INT32_MAX ? INT32_MAX : value < INT32_MIN ? INT32_MIN : (int32_t)value;
+}
+
+static void publish_input_windows(WindowingThread *thread)
+{
+    if (!thread->input_locator.id)
+        return;
+    SharedObject *object = session_object(thread->guest->state->session, thread->input_locator);
+    SharedInput *shared = (SharedInput *)object->data;
+    begin_update(object);
+    copy_input_windows(shared, thread);
+    end_update(object);
+}
+
+RuntimeStatus windowing_set_caret_window(RuntimeContext *context, GuestProcess *process, uint32_t thread_id,
+                                         uint32_t handle, int32_t width, int32_t height, WindowingCaret *previous)
+{
+    if (!previous)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingWindow *window = lookup_user_window(guest, handle);
+    WindowingThread *thread;
+    status = windowing_thread_get(guest, thread_id, &thread);
+    if (status == RUNTIME_STATUS_OK && handle && (!window || window->thread != thread))
+        status = RUNTIME_STATUS_PERMISSION_DENIED;
+    if (status == RUNTIME_STATUS_OK) {
+        *previous = thread->caret;
+        uint32_t new_handle = window ? window->user_handle : 0;
+        if (!new_handle || thread->caret.window != new_handle)
+            thread->caret.bounds = (WindowingRectangle){0};
+        thread->caret.window = new_handle;
+        thread->caret.bounds.right = caret_coordinate((int64_t)thread->caret.bounds.left + width);
+        thread->caret.bounds.bottom = caret_coordinate((int64_t)thread->caret.bounds.top + height);
+        thread->caret.hide_count = 1;
+        thread->caret.visible = false;
+        publish_input_windows(thread);
+    }
+    windowing_unlock_state(guest->state);
+    return status;
+}
+
+static void change_caret(WindowingThread *thread, const WindowingCaretChange *change)
+{
+    WindowingCaret *caret = &thread->caret;
+    bool moved = change->x != caret->bounds.left || change->y != caret->bounds.top;
+    if (change->move) {
+        caret->bounds.right = caret_coordinate((int64_t)caret->bounds.right + change->x - caret->bounds.left);
+        caret->bounds.bottom = caret_coordinate((int64_t)caret->bounds.bottom + change->y - caret->bounds.top);
+        caret->bounds.left = change->x;
+        caret->bounds.top = change->y;
+        publish_input_windows(thread);
+    }
+    if (change->change_hide) {
+        int64_t hidden = (int64_t)caret->hide_count + change->hide_delta;
+        caret->hide_count = hidden < 0 ? 0 : caret_coordinate(hidden);
+    }
+    if (!change->change_state)
+        return;
+    switch (change->state) {
+    case WINDOWING_CARET_OFF: caret->visible = false; break;
+    case WINDOWING_CARET_ON: caret->visible = true; break;
+    case WINDOWING_CARET_TOGGLE: caret->visible = !caret->visible; break;
+    case WINDOWING_CARET_ON_IF_MOVED: caret->visible |= moved; break;
+    }
+}
+
+RuntimeStatus windowing_set_caret_info(RuntimeContext *context, GuestProcess *process, uint32_t thread_id,
+                                      const WindowingCaretChange *change, WindowingCaret *previous)
+{
+    if (!change || !previous)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingThread *thread;
+    status = windowing_thread_get(guest, thread_id, &thread);
+    if (status == RUNTIME_STATUS_OK) {
+        *previous = thread->caret;
+        WindowingWindow *window = lookup_user_window(guest, change->window);
+        if (change->window && (!window || window->user_handle != thread->caret.window))
+            status = RUNTIME_STATUS_PERMISSION_DENIED;
+        else
+            change_caret(thread, change);
+    }
+    windowing_unlock_state(guest->state);
+    return status;
+}
+
+RuntimeStatus windowing_set_foreground_window(RuntimeContext *context, GuestProcess *process, uint32_t thread_id,
+                                              uint32_t handle, bool internal, WindowingForegroundChange *out_change)
+{
+    if (!out_change)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingThread *caller;
+    status = windowing_thread_get(guest, thread_id, &caller);
+    WindowingWindow *window = lookup_user_window(guest, handle);
+    if (status == RUNTIME_STATUS_OK && (!window || window->thread->desktop != caller->desktop ||
+        (window->style & (USER_STYLE_POPUP | USER_STYLE_CHILD)) == USER_STYLE_CHILD))
+        status = RUNTIME_STATUS_NOT_FOUND;
+    if (status == RUNTIME_STATUS_OK) {
+        WindowingWindow *previous = caller->desktop->foreground;
+        WindowingWindow *next = internal || !window->system_window ? window : NULL;
+        uint32_t previous_active = previous ? window_user_handle(previous->thread->active) : 0;
+        *out_change = (WindowingForegroundChange){previous_active,
+            previous_active && previous->thread != caller, !next || next->thread != caller};
+        caller->desktop->foreground = next;
+        if (previous)
+            publish_input_windows(previous->thread);
+        if (next && (!previous || next->thread != previous->thread))
+            publish_input_windows(next->thread);
+    }
+    windowing_unlock_state(guest->state);
+    return status;
+}
+
+RuntimeStatus windowing_set_capture_window(RuntimeContext *context, GuestProcess *process, uint32_t thread_id,
+                                           uint32_t handle, bool menu, bool move_size, WindowingCaptureChange *change)
+{
+    if (!change)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingThread *caller;
+    status = windowing_thread_get(guest, thread_id, &caller);
+    WindowingWindow *window = lookup_user_window(guest, handle);
+    if (status == RUNTIME_STATUS_OK && handle && !window)
+        status = RUNTIME_STATUS_NOT_FOUND;
+    if (status == RUNTIME_STATUS_OK && ((window && window->thread != caller) || (caller->capture_menu && !menu)))
+        status = RUNTIME_STATUS_PERMISSION_DENIED;
+    if (status == RUNTIME_STATUS_OK) {
+        *change = (WindowingCaptureChange){caller->capture ? caller->capture->user_handle : 0,
+                                           window ? window->user_handle : 0};
+        caller->capture = window;
+        caller->capture_menu = window && menu;
+        caller->capture_move_size = window && move_size;
+        publish_input_windows(caller);
+    }
+    windowing_unlock_state(guest->state);
+    return status;
+}
+
+RuntimeStatus windowing_set_input_window(RuntimeContext *context, GuestProcess *process, uint32_t thread_id,
+                                         uint32_t handle, bool active, uint32_t *previous)
+{
+    if (!previous)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingThread *caller;
+    status = windowing_thread_get(guest, thread_id, &caller);
+    WindowingWindow *window = lookup_user_window(guest, handle);
+    if (status == RUNTIME_STATUS_OK && handle && !window)
+        status = RUNTIME_STATUS_NOT_FOUND;
+    if (status == RUNTIME_STATUS_OK && window && window->thread != caller)
+        status = RUNTIME_STATUS_PERMISSION_DENIED;
+    if (status == RUNTIME_STATUS_OK && active && window &&
+        (window->style & (USER_STYLE_POPUP | USER_STYLE_CHILD)) == USER_STYLE_CHILD)
+        status = RUNTIME_STATUS_NOT_FOUND;
+    if (status == RUNTIME_STATUS_OK) {
+        WindowingWindow **slot = active ? &caller->active : &caller->focus;
+        *previous = window_user_handle(*slot);
+        *slot = window;
+        publish_input_windows(caller);
+    }
+    windowing_unlock_state(guest->state);
     return status;
 }
 
@@ -982,6 +1453,14 @@ RuntimeStatus windowing_user_class_value(RuntimeContext *context, GuestProcess *
     return status;
 }
 
+static void reset_layered_attributes(WindowingWindow *window)
+{
+    if (!(window->extended_style & WINDOWING_STYLE_LAYERED)) {
+        window->layered = (WindowingLayeredAttributes){0};
+        window->has_layered_attributes = false;
+    }
+}
+
 static RuntimeStatus exchange_window_value(WindowingWindow *window, SharedWindow *shared,
                                            const WindowingUserValue *request, uint64_t *old_value)
 {
@@ -991,7 +1470,11 @@ static RuntimeStatus exchange_window_value(WindowingWindow *window, SharedWindow
         if (request->set)
             return windowing_change_visibility(window, (window->style & WINDOWING_STYLE_VISIBLE) != 0);
         break;
-    case USER_GWL_EXTENDED_STYLE: exchange_word(&window->extended_style, request, old_value); break;
+    case USER_GWL_EXTENDED_STYLE:
+        exchange_word(&window->extended_style, request, old_value);
+        if (request->set)
+            reset_layered_attributes(window);
+        break;
     case USER_GWLP_ID: exchange_long(&shared->id, request, old_value); break;
     case USER_GWLP_INSTANCE: exchange_long(&shared->instance, request, old_value); break;
     case USER_GWLP_PROCEDURE:
@@ -1044,6 +1527,7 @@ RuntimeStatus windowing_user_window_styles(RuntimeContext *context, GuestProcess
     } else if (set) {
         window->style = *style;
         window->extended_style = *extended_style;
+        reset_layered_attributes(window);
         status = windowing_change_visibility(window, (window->style & WINDOWING_STYLE_VISIBLE) != 0);
     } else {
         *style = (window->style & ~WINDOWING_STYLE_VISIBLE) | (window->visible ? WINDOWING_STYLE_VISIBLE : 0);
