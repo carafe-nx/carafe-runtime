@@ -969,11 +969,12 @@ static WineBridgeNtStatus select_wait(WireFrame *frame)
 
 static bool registry_access(uint32_t access, uint32_t required)
 {
-    if (access & (WIRE_GENERIC_READ | WIRE_GENERIC_ALL))
+    const uint32_t all_rights = WIRE_GENERIC_ALL | WIRE_MAXIMUM_ALLOWED;
+    if (access & (WIRE_GENERIC_READ | all_rights))
         access |= WIRE_KEY_QUERY_VALUE;
-    if (access & (WIRE_GENERIC_WRITE | WIRE_GENERIC_ALL))
+    if (access & (WIRE_GENERIC_WRITE | all_rights))
         access |= WIRE_KEY_SET_VALUE | WIRE_KEY_CREATE_SUB_KEY;
-    if (access & WIRE_GENERIC_ALL)
+    if (access & all_rights)
         access |= WIRE_DELETE_ACCESS;
     return (access & required) == required;
 }

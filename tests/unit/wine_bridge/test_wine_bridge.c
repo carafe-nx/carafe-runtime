@@ -861,6 +861,7 @@ enum {
     PROTOCOL_COMMIT_MAPPING_RANGE = 73,
     PROTOCOL_GET_MAPPING_FILENAME = 75,
     PROTOCOL_CREATE_KEY = 86,
+    PROTOCOL_OPEN_KEY = 87,
     PROTOCOL_GET_TOKEN_SID = 229,
     PROTOCOL_SET_VALUE = 91,
     PROTOCOL_QUERY_VALUE = 92,
@@ -2078,6 +2079,24 @@ static void test_wire_registry(RuntimeContext *runtime, const TestGuest *guest)
     uint8_t partial;
     expect_raw(connection, PROTOCOL_QUERY_VALUE, query, 1, set_data, 1, reply, 2, &partial, 1, NT_SUCCESS, 1);
     CHECK(reply[1] == sizeof(value) && partial == (value & 0xff));
+
+    uint8_t relative_attributes[128];
+    WineBridgeBytes child_name = make_attributes(relative_attributes, sizeof(relative_attributes), key[0], 0, "Child");
+    uint32_t child[2];
+    expect_raw(connection, PROTOCOL_CREATE_KEY, create, 3, &child_name, 1, child, 2, NULL, 0,
+               WINE_BRIDGE_STATUS_ACCESS_DENIED, 0);
+
+    enum { MAXIMUM_ALLOWED = 0x02000000 };
+    const uint32_t open_root[] = {0, MAXIMUM_ALLOWED, 0};
+    uint16_t root_text[64];
+    WineBridgeBytes root_name = path_data("\\Registry\\Machine\\Wire", root_text,
+                                         sizeof(root_text) / sizeof(*root_text));
+    uint32_t root[2];
+    expect_raw(connection, PROTOCOL_OPEN_KEY, open_root, 3, &root_name, 1, root, 2, NULL, 0, NT_SUCCESS, 0);
+    child_name = make_attributes(relative_attributes, sizeof(relative_attributes), root[0], 0, "Child");
+    expect_raw(connection, PROTOCOL_CREATE_KEY, create, 3, &child_name, 1, child, 2, NULL, 0, NT_SUCCESS, 0);
+    raw_close(connection, child[0]);
+    raw_close(connection, root[0]);
     raw_close(connection, key[0]);
 }
 
