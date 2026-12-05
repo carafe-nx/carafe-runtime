@@ -89,7 +89,10 @@ extern RuntimeStatus wine_bridge_cancel_thread(uint32_t thread_id, uint32_t exit
 extern void *wine_nx_syscall_dispatcher_ptr;
 extern NTSTATUS (WINAPI *wine_nx_unix_call_dispatcher_ptr)(unixlib_handle_t, unsigned int, void *);
 
-static const char sd_prefix[] = "sdmc:/switch/wine/drive_c/";
+#define SWITCH_WINE_DRIVE_C "sdmc:/switch/wine/drive_c"
+#define SWITCH_WINE_USER_HOME SWITCH_WINE_DRIVE_C "/users/steamuser"
+
+static const char sd_prefix[] = SWITCH_WINE_DRIVE_C "/";
 static const char romfs_prefix[] = "romfs:/switch/wine/drive_c/";
 static const char title_directory[] = "sdmc:/switch/carafe";
 static const char standalone_log_directory[] = "sdmc:/switch/wine/logs";
@@ -642,10 +645,23 @@ static RuntimeStatus configure_peb(const WineFrontendLaunch *launch, TEB *teb, c
     size_t path_length = wcslen(path), command_length = wcslen(command), directory_length = path_length;
     while (directory_length && path[directory_length - 1] != '\\')
         --directory_length;
-    static const WCHAR environment[] = {'S','y','s','t','e','m','R','o','o','t','=','C',':','\\',
-                                        'w','i','n','d','o','w','s',0,0};
-    static const WCHAR dll_path[] = {'C',':','\\','w','i','n','d','o','w','s','\\','s','y','s','t','e','m','3','2',
-                                     ';','C',':','\\','w','i','n','d','o','w','s',0};
+    static const WCHAR environment[] =
+        u"ALLUSERSPROFILE=C:\\ProgramData\0"
+        u"APPDATA=C:\\users\\steamuser\\AppData\\Roaming\0"
+        u"HOMEDRIVE=C:\0"
+        u"HOMEPATH=\\users\\steamuser\0"
+        u"LOCALAPPDATA=C:\\users\\steamuser\\AppData\\Local\0"
+        u"PATH=C:\\windows\\system32;C:\\windows\0"
+        u"ProgramData=C:\\ProgramData\0"
+        u"PUBLIC=C:\\users\\Public\0"
+        u"SystemDrive=C:\0"
+        u"SystemRoot=C:\\windows\0"
+        u"TEMP=C:\\windows\\temp\0"
+        u"TMP=C:\\windows\\temp\0"
+        u"USERNAME=steamuser\0"
+        u"USERPROFILE=C:\\users\\steamuser\0"
+        u"windir=C:\\windows\0";
+    static const WCHAR dll_path[] = u"C:\\windows\\system32;C:\\windows";
     SIZE_T size = sizeof(RTL_USER_PROCESS_PARAMETERS) + sizeof(environment) + sizeof(dll_path) +
                   (2 * path_length + command_length + directory_length + 4) * sizeof(WCHAR);
     RTL_USER_PROCESS_PARAMETERS *parameters = NULL;
@@ -1906,13 +1922,37 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
 
 static bool ensure_directory(const char *path)
 {
-    return mkdir(path, RUNTIME_DIRECTORY_PERMISSIONS) == 0 || errno == EEXIST;
+    if (mkdir(path, RUNTIME_DIRECTORY_PERMISSIONS) == 0)
+        return true;
+    struct stat information;
+    return errno == EEXIST && stat(path, &information) == 0 && S_ISDIR(information.st_mode);
+}
+
+static RuntimeStatus prepare_wine_profile(void)
+{
+    static const char *const directories[] = {
+        SWITCH_WINE_DRIVE_C "/windows", SWITCH_WINE_DRIVE_C "/windows/temp",
+        SWITCH_WINE_DRIVE_C "/ProgramData", SWITCH_WINE_DRIVE_C "/users",
+        SWITCH_WINE_DRIVE_C "/users/Public", SWITCH_WINE_DRIVE_C "/users/Public/Documents",
+        SWITCH_WINE_USER_HOME, SWITCH_WINE_USER_HOME "/AppData", SWITCH_WINE_USER_HOME "/AppData/Local",
+        SWITCH_WINE_USER_HOME "/AppData/LocalLow", SWITCH_WINE_USER_HOME "/AppData/Roaming",
+        SWITCH_WINE_USER_HOME "/Desktop", SWITCH_WINE_USER_HOME "/Documents", SWITCH_WINE_USER_HOME "/Downloads",
+        SWITCH_WINE_USER_HOME "/Music", SWITCH_WINE_USER_HOME "/Pictures", SWITCH_WINE_USER_HOME "/Saved Games",
+        SWITCH_WINE_USER_HOME "/Videos"
+    };
+    for (size_t index = 0; index < ARRAY_SIZE(directories); ++index) {
+        if (!ensure_directory(directories[index])) {
+            horizon_trace("[BOOT] cannot prepare Windows profile directory: %s", directories[index]);
+            return RUNTIME_STATUS_IO_ERROR;
+        }
+    }
+    return RUNTIME_STATUS_OK;
 }
 
 static RuntimeStatus open_runtime_log(RuntimeContext *runtime)
 {
     static const char *const directories[] = {
-        "sdmc:/switch", "sdmc:/switch/wine", "sdmc:/switch/wine/drive_c"
+        "sdmc:/switch", "sdmc:/switch/wine", SWITCH_WINE_DRIVE_C
     };
     for (size_t index = 0; index < ARRAY_SIZE(directories); ++index)
         if (!ensure_directory(directories[index]))
@@ -1958,6 +1998,9 @@ static RuntimeStatus run_frontend(void *context, const WineFrontendLaunch *launc
     if (image_status != STATUS_SUCCESS)
         return report_startup_status("read guest PE header", image_status);
     horizon_trace("[BOOT] PE machine %04x", (unsigned int)machine);
+    status = prepare_wine_profile();
+    if (status != RUNTIME_STATUS_OK)
+        return status;
     GuestObjectHandle process = {0}, thread = {0};
     WineBridgeConnection *connection = NULL;
     status = connect_root(launch->runtime, machine, &process, &thread, &connection);
