@@ -210,6 +210,12 @@ RuntimeStatus windowing_position_user_window(RuntimeContext *, GuestProcess *, W
 RuntimeStatus windowing_get_window_dc(RuntimeContext *, GuestProcess *, WindowingHandle, uint32_t flags,
                                        WindowingWindowDc *, void *rectangles, size_t capacity, size_t *size);
 
+/* Lists USER handles at a screen point, children before their parent and in z-order.
+ * Copies only complete handles into the byte buffer and reports the total handle count. */
+RuntimeStatus windowing_user_windows_at_point(RuntimeContext *, GuestProcess *, WindowingHandle root,
+                                              int32_t x, int32_t y, WindowingRatio dpi,
+                                              void *out_handles, size_t capacity, size_t *out_count);
+
 enum WindowingPaintFlags {
     WINDOWING_PAINT_ERASE = 1u << 0,
     WINDOWING_PAINT_FRAME = 1u << 1,

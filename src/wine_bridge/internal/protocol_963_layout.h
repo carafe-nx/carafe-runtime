@@ -71,6 +71,7 @@ enum {
     WIRE_GET_WINDOW_INFO = 146,
     WIRE_INIT_WINDOW_INFO = 147,
     WIRE_SET_WINDOW_INFO = 148,
+    WIRE_GET_WINDOWS_AT_POINT = 154,
     WIRE_GET_WINDOW_TREE = 155,
     WIRE_SET_WINDOW_POS = 156,
     WIRE_GET_WINDOW_TEXT = 158,
@@ -1120,6 +1121,22 @@ typedef struct WireDestroyWindowReply {
     WineBridgeReplyHeader header;
 } WireDestroyWindowReply;
 
+typedef struct WireGetWindowsAtPointRequest {
+    WineBridgeRequestHeader header;
+    uint32_t parent;
+    int32_t x, y;
+    WireRatio dpi;
+    uint32_t reserved;
+} WireGetWindowsAtPointRequest;
+_Static_assert(sizeof(WireGetWindowsAtPointRequest) == 32, "get_window_children_from_point_request wire size");
+
+typedef struct WireGetWindowsAtPointReply {
+    WineBridgeReplyHeader header;
+    int32_t count;
+    uint32_t reserved;
+} WireGetWindowsAtPointReply;
+_Static_assert(sizeof(WireGetWindowsAtPointReply) == 16, "get_window_children_from_point_reply wire size");
+
 typedef struct WireGetWindowTreeRequest {
     WineBridgeRequestHeader header;
     uint32_t handle;
@@ -1925,6 +1942,7 @@ typedef union WireFixedRequest {
     WirePostQuitMessageRequest post_quit_message;
     WireCreateWindowRequest create_window;
     WireDestroyWindowRequest destroy_window;
+    WireGetWindowsAtPointRequest get_windows_at_point;
     WireGetWindowTreeRequest get_window_tree;
     WireSetWindowPosRequest set_window_pos;
     WireGetVisibleRegionRequest get_visible_region;
@@ -2039,6 +2057,7 @@ typedef union WireFixedReply {
     WirePostQuitMessageReply post_quit_message;
     WireCreateWindowReply create_window;
     WireDestroyWindowReply destroy_window;
+    WireGetWindowsAtPointReply get_windows_at_point;
     WireGetWindowTreeReply get_window_tree;
     WireSetWindowPosReply set_window_pos;
     WireGetVisibleRegionReply get_visible_region;

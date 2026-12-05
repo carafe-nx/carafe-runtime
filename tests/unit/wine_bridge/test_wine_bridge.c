@@ -880,6 +880,7 @@ enum {
     PROTOCOL_CREATE_PIPE = 140,
     PROTOCOL_CREATE_WINDOW = 142,
     PROTOCOL_DESTROY_WINDOW = 143,
+    PROTOCOL_WINDOWS_AT_POINT = 154,
     PROTOCOL_WINDOW_TREE = 155,
     PROTOCOL_POSITION_WINDOW = 156,
     PROTOCOL_GET_VISIBLE_REGION = 161,
@@ -2221,6 +2222,20 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     CHECK(dc_reply[0] == window[0] && dc_reply[1] == 32 && dc_reply[2] == 40);
     CHECK(dc_reply[5] == 44 && dc_reply[6] == 56 && dc_reply[7] == 130 && dc_reply[8] == 100);
     CHECK(dc_reply[10] == sizeof(clip) && !memcmp(&clip, &expected_clip, sizeof(clip)));
+
+    enum { POINT_DPI = 192 | (1 << 16) };
+    const uint32_t query_point[] = {window[0], 98, 120, POINT_DPI, 0};
+    uint32_t point_reply[2], hits[2] = {0};
+    expect_raw(connection, PROTOCOL_WINDOWS_AT_POINT, query_point, 5, NULL, 0, point_reply, 2,
+               hits, sizeof(*hits), NT_SUCCESS, sizeof(*hits));
+    CHECK(point_reply[0] == 2 && hits[0] == child[0] && hits[1] == 0);
+    expect_raw(connection, PROTOCOL_WINDOWS_AT_POINT, query_point, 5, NULL, 0, point_reply, 2,
+               hits, sizeof(hits), NT_SUCCESS, sizeof(hits));
+    CHECK(point_reply[0] == 2 && hits[0] == child[0] && hits[1] == window[0]);
+    const uint32_t query_outside[] = {window[0], 10, 10, POINT_DPI, 0};
+    expect_raw(connection, PROTOCOL_WINDOWS_AT_POINT, query_outside, 5, NULL, 0, point_reply, 2,
+               hits, sizeof(hits), NT_SUCCESS, 0);
+    CHECK(point_reply[0] == 0);
 
     const uint32_t message[] = {guest.thread.id, 6, 0, child[0], 0x401, 0xabcdef, 1, 123, 2, 0, 0};
     expect_raw(connection, PROTOCOL_SEND_MESSAGE, message, 11, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);

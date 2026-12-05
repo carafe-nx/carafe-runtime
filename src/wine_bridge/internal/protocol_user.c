@@ -209,6 +209,28 @@ static WineBridgeNtStatus get_window_tree(WireFrame *frame)
     return wire_status(status);
 }
 
+static WineBridgeNtStatus get_windows_at_point(WireFrame *frame)
+{
+    const WireGetWindowsAtPointRequest *request = &frame->input.get_windows_at_point;
+    WindowingHandle parent;
+    RuntimeStatus status = optional_window(frame, request->parent, &parent);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    const WindowingRatio dpi = {request->dpi.num, request->dpi.den};
+    size_t count;
+    status = windowing_user_windows_at_point(frame->connection->runtime, frame->connection->process,
+                                            parent, request->x, request->y, dpi, frame->reply->data,
+                                            frame->reply->capacity, &count);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    if (count > INT32_MAX)
+        return WINE_BRIDGE_STATUS_NO_MEMORY;
+    frame->output.get_windows_at_point.count = (int32_t)count;
+    const size_t capacity = frame->reply->capacity / sizeof(uint32_t);
+    frame->reply->size = (count < capacity ? count : capacity) * sizeof(uint32_t);
+    return WINE_BRIDGE_STATUS_SUCCESS;
+}
+
 static WindowingRectangle windowing_rectangle(WireRectangle rectangle)
 {
     return (WindowingRectangle){rectangle.left, rectangle.top, rectangle.right, rectangle.bottom};
@@ -799,6 +821,7 @@ WineBridgeNtStatus wine_wire_user(WireFrame *frame)
     case WIRE_FREE_USER_HANDLE:
         return wire_status(windowing_free_user_handle(frame->connection->runtime, frame->connection->process,
             frame->input.free_user_handle.handle, frame->input.free_user_handle.type));
+    case WIRE_GET_WINDOWS_AT_POINT: return get_windows_at_point(frame);
     case WIRE_GET_WINDOW_TREE: return get_window_tree(frame);
     case WIRE_GET_MSG_QUEUE_HANDLE: return get_queue_handle(frame);
     case WIRE_SET_QUEUE_MASK: return queue_status(frame, true);

@@ -10,6 +10,8 @@
 #include "synchronization.h"
 #include "windowing.h"
 
+enum { WINDOWING_DEFAULT_DPI = 96 };
+
 #ifdef __SWITCH__
 #include <switch.h>
 #endif

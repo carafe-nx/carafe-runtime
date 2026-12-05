@@ -19,7 +19,6 @@ enum {
     USER_BUILTIN_CLASS_MASK = 0x8000,
     USER_BUILTIN_DIALOG = 10,
     USER_BUILTIN_MDICLIENT = 13,
-    USER_DEFAULT_DPI = 96,
     USER_PER_MONITOR_DPI_CONTEXT = 0x12,
     USER_STYLE_VISIBLE = 0x10000000,
     USER_TOP_WINDOW = 1,
@@ -760,7 +759,7 @@ static RuntimeStatus create_user_window_locked(WindowingGuest *guest, const Wind
         shared->function_id = window_class->function_id;
         shared->ansi = window_class->ansi;
         shared->dpi = request->dpi.numerator && request->dpi.denominator ? request->dpi :
-                      (WindowingRatio){USER_DEFAULT_DPI, 1};
+                      (WindowingRatio){WINDOWING_DEFAULT_DPI, 1};
         shared->raw_dpi = request->raw_dpi.numerator && request->raw_dpi.denominator ? request->raw_dpi : shared->dpi;
         shared->private_size = class_private_size(window_class);
         shared->extra_size = extra;

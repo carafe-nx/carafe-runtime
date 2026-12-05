@@ -236,6 +236,8 @@ static const WireLayout wire_layouts[] = {
     [WIRE_POST_QUIT_MESSAGE] = {sizeof(WirePostQuitMessageRequest), sizeof(WirePostQuitMessageReply), wine_wire_user},
     [WIRE_CREATE_WINDOW] = {sizeof(WireCreateWindowRequest), sizeof(WireCreateWindowReply), wine_wire_user},
     [WIRE_DESTROY_WINDOW] = {sizeof(WireDestroyWindowRequest), sizeof(WireDestroyWindowReply), wine_wire_user},
+    [WIRE_GET_WINDOWS_AT_POINT] = {sizeof(WireGetWindowsAtPointRequest), sizeof(WireGetWindowsAtPointReply),
+                                  wine_wire_user},
     [WIRE_GET_WINDOW_TREE] = {sizeof(WireGetWindowTreeRequest), sizeof(WireGetWindowTreeReply), wine_wire_user},
     [WIRE_SET_WINDOW_POS] = {sizeof(WireSetWindowPosRequest), sizeof(WireSetWindowPosReply), wine_wire_user},
     [WIRE_GET_VISIBLE_REGION] = {sizeof(WireGetVisibleRegionRequest), sizeof(WireGetVisibleRegionReply), wine_wire_user},
