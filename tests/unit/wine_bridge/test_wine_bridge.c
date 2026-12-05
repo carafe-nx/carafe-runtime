@@ -1855,6 +1855,10 @@ static void test_wire_file_and_fd(RuntimeContext *runtime, const TestGuest *gues
     uint32_t name_size;
     memcpy(&name_size, entry, sizeof(name_size));
     CHECK(name_size == sizeof(filename) && !memcmp(entry + sizeof(name_size), filename, sizeof(filename)));
+    expect_raw(connection, PROTOCOL_DIRECTORY, directory_request, 3, NULL, 0, directory_reply, 2,
+               entry, sizeof(entry), NT_SUCCESS, 24);
+    memcpy(&name_size, entry, sizeof(name_size));
+    CHECK(name_size == sizeof(filename) && !memcmp(entry + sizeof(name_size), filename, sizeof(filename)));
     raw_close(connection, folder);
     char source_path[FILE_SYSTEM_PATH_CAPACITY], renamed_host[128], renamed_path[FILE_SYSTEM_PATH_CAPACITY];
     CHECK(file_system_host_to_nt(runtime, host_path, source_path, sizeof(source_path)) == FILE_SYSTEM_SUCCESS);

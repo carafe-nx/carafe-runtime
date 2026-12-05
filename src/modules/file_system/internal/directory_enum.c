@@ -150,14 +150,11 @@ static FileSystemStatus prepare_scan(FileSystemOpenFile *file, const FileSystemR
     const uint16_t *mask = request->arguments.enumerate.mask;
     if (length >= FILE_SYSTEM_NAME_CAPACITY || (length && !mask))
         return FILE_SYSTEM_INVALID_PARAMETER;
-    if (length || request->arguments.enumerate.restart) {
-        uint16_t *saved = NULL;
-        if (length) {
-            saved = malloc(length * sizeof(*saved));
-            if (!saved)
-                return FILE_SYSTEM_NO_MEMORY;
-            memcpy(saved, mask, length * sizeof(*saved));
-        }
+    if (length) {
+        uint16_t *saved = malloc(length * sizeof(*saved));
+        if (!saved)
+            return FILE_SYSTEM_NO_MEMORY;
+        memcpy(saved, mask, length * sizeof(*saved));
         free(file->mask);
         file->mask = saved;
         file->mask_length = length;

@@ -210,11 +210,17 @@ static void test_directory_cursor(Fixture *fixture)
         CHECK(equal_name(&entry, first_name, sizeof(first_name) / sizeof(*first_name)));
     execute(fixture, NULL, FILE_SYSTEM_OP_ENUMERATE, request, FILE_SYSTEM_NO_MORE_FILES);
 
+    request.arguments.enumerate.restart = true;
+    execute(fixture, NULL, FILE_SYSTEM_OP_ENUMERATE, request, FILE_SYSTEM_SUCCESS);
+    if (was_first)
+        CHECK(equal_name(&entry, first_name, sizeof(first_name) / sizeof(*first_name)));
+    else
+        CHECK(equal_name(&entry, second_name, sizeof(second_name) / sizeof(*second_name)));
+
     static const uint16_t dos_mask[] = {'N', 'o', 'E', 'x', 't', '>', '"'};
     static const uint16_t no_extension[] = {'N', 'o', 'E', 'x', 't'};
     request.arguments.enumerate.mask = dos_mask;
     request.arguments.enumerate.mask_length = sizeof(dos_mask) / sizeof(*dos_mask);
-    request.arguments.enumerate.restart = true;
     execute(fixture, NULL, FILE_SYSTEM_OP_ENUMERATE, request, FILE_SYSTEM_SUCCESS);
     CHECK(equal_name(&entry, no_extension, sizeof(no_extension) / sizeof(*no_extension)));
 

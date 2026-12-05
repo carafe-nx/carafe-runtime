@@ -267,7 +267,7 @@ FileSystemStatus file_system_copy_host_path(RuntimeContext *runtime, GuestProces
  * NULL process selects the runtime namespace. Handles are scoped to their opening process.
  * Offset sentinels select the handle cursor or EOF. Explicit offsets leave the cursor unchanged.
  * Enumeration resumes at the next match. A supplied UTF-16 mask replaces the saved mask.
- * Restart rewinds and uses all names when no mask is supplied.
+ * Restart rewinds and retains the saved mask if no replacement mask is supplied.
  * Information reports transferred bytes, enumeration entry count, or open disposition.
  * The identity control takes a native ServerHandle and returns a uint32_t boolean.
  * Terminal results are written to immediate_result before return. The bridge
