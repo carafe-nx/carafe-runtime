@@ -100,7 +100,9 @@ enum {
     WIRE_POST_QUIT_MESSAGE = 120,
     WIRE_SEND_HARDWARE_MESSAGE = 121,
     WIRE_GET_MESSAGE = 122,
+    WIRE_REPLY_MESSAGE = 123,
     WIRE_ACCEPT_HARDWARE_MESSAGE = 124,
+    WIRE_GET_MESSAGE_REPLY = 125,
     WIRE_REGISTER_ASYNC = 132,
     WIRE_CANCEL_ASYNC = 133,
     WIRE_GET_ASYNC_RESULT = 134,
@@ -1426,6 +1428,25 @@ typedef struct WireGetMessageReply {
 } WireGetMessageReply;
 _Static_assert(sizeof(WireGetMessageReply) == 56, "get_message_reply wire size");
 
+typedef struct WireReplyMessageRequest {
+    WineBridgeRequestHeader header;
+    int32_t remove;
+    uint64_t result;
+} WireReplyMessageRequest;
+_Static_assert(sizeof(WireReplyMessageRequest) == 24, "reply_message_request wire size");
+
+typedef struct WireGetMessageResultRequest {
+    WineBridgeRequestHeader header;
+    int32_t cancel;
+} WireGetMessageResultRequest;
+_Static_assert(sizeof(WireGetMessageResultRequest) == 16, "get_message_reply_request wire size");
+
+typedef struct WireGetMessageResultReply {
+    WineBridgeReplyHeader header;
+    uint64_t result;
+} WireGetMessageResultReply;
+_Static_assert(sizeof(WireGetMessageResultReply) == 16, "get_message_reply_reply wire size");
+
 typedef struct WireRegisterAsyncRequest {
     WineBridgeRequestHeader header;
     int32_t type;
@@ -2427,6 +2448,8 @@ typedef union WireFixedRequest {
     WireGetQueueStatusRequest get_queue_status;
     WireSendMessageRequest send_message;
     WireGetMessageRequest get_message;
+    WireReplyMessageRequest reply_message;
+    WireGetMessageResultRequest get_message_result;
     WirePostQuitMessageRequest post_quit_message;
     WireCreateWindowRequest create_window;
     WireDestroyWindowRequest destroy_window;
@@ -2564,6 +2587,7 @@ typedef union WireFixedReply {
     WireGetQueueStatusReply get_queue_status;
     WireSendMessageReply send_message;
     WireGetMessageReply get_message;
+    WireGetMessageResultReply get_message_result;
     WirePostQuitMessageReply post_quit_message;
     WireCreateWindowReply create_window;
     WireDestroyWindowReply destroy_window;

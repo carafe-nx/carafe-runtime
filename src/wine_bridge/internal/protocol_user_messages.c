@@ -1,10 +1,15 @@
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <time.h>
 
 #include "protocol_user_internal.h"
 #include "hid_devices.h"
 
 enum {
+    WIRE_MESSAGE_ASCII = 0,
+    WIRE_MESSAGE_UNICODE = 1,
+    WIRE_MESSAGE_OTHER_PROCESS = 5,
     WIRE_MESSAGE_POSTED = 6,
     WIRE_MESSAGE_HARDWARE = 7,
     WIRE_MESSAGE_REMOVE = 1,
@@ -27,10 +32,182 @@ enum {
     WIRE_CARET_HIDE = 0x02,
     WIRE_CARET_STATE = 0x04,
     WIRE_CAPTURE_MENU = 0x01,
-    WIRE_CAPTURE_MOVE_SIZE = 0x02
+    WIRE_CAPTURE_MOVE_SIZE = 0x02,
+    WIRE_SEND_LIMIT = 1024,
+    WIRE_SEND_PAYLOAD_LIMIT = 16 * 1024 * 1024,
+    WIRE_SEND_TICKS_PER_SECOND = 10000000,
+    WIRE_SEND_NS_PER_TICK = 100,
+    WIRE_SEND_SELECT_APC_BYTES = 40,
+    WIRE_SEND_SELECT_WAIT = 1
 };
 
 #define WIRE_STATUS_BUFFER_OVERFLOW UINT32_C(0x80000005)
+
+typedef struct WireSentMessage {
+    struct WireSentMessage *next;
+    RuntimeContext *runtime;
+    uint32_t process_id, sender, receiver;
+    int32_t type;
+    uint64_t token, deadline;
+    WindowingMessage message;
+    bool buffered, delivered, replied, removed, collected, expired;
+    void *payload;
+    size_t payload_size;
+} WireSentMessage;
+
+static pthread_mutex_t send_lock = PTHREAD_MUTEX_INITIALIZER;
+static WireSentMessage *sent_messages;
+static size_t send_count, send_bytes;
+
+static RuntimeStatus store_send_payload(WireSentMessage *send, WineBridgeBytes data);
+
+static void lock_sends(void)
+{
+    if (pthread_mutex_lock(&send_lock))
+        abort();
+}
+
+static void unlock_sends(void)
+{
+    if (pthread_mutex_unlock(&send_lock))
+        abort();
+}
+
+static void free_send_payload(WireSentMessage *send)
+{
+    free(send->payload);
+    send_bytes -= send->payload_size;
+    send->payload = NULL;
+    send->payload_size = 0;
+}
+
+static void remove_sent_message(WireSentMessage **link)
+{
+    WireSentMessage *send = *link;
+    *link = send->next;
+    --send_count;
+    free_send_payload(send);
+    free(send);
+}
+
+static void retire_wire_sends(RuntimeContext *runtime, uint32_t process_id)
+{
+    lock_sends();
+    WireSentMessage **link = &sent_messages;
+    while (*link) {
+        WireSentMessage *send = *link;
+        if (send->runtime == runtime && (!process_id || send->process_id == process_id))
+            remove_sent_message(link);
+        else
+            link = &send->next;
+    }
+    unlock_sends();
+}
+
+static void retire_process_sends(RuntimeContext *runtime, GuestProcess *process)
+{
+    retire_wire_sends(runtime, processes_guest_process_id(process));
+}
+
+static void shutdown_wire_sends(RuntimeContext *runtime)
+{
+    retire_wire_sends(runtime, 0);
+}
+
+static const char *const wire_send_dependencies[] = {"wine_bridge", NULL};
+static const RuntimeModule wire_send_module = {
+    .name = "wine_bridge_user_sends", .dependencies = wire_send_dependencies,
+    .on_process_exited = retire_process_sends, .shutdown = shutdown_wire_sends
+};
+CARAFE_REGISTER_MODULE(wire_send_module);
+
+static uint64_t send_clock_ticks(void)
+{
+#if CARAFE_SWITCH_WINE_FRONTEND
+    extern unsigned long long horizon_interrupt_time(void);
+    return horizon_interrupt_time();
+#else
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now))
+        return UINT64_MAX;
+    return (uint64_t)now.tv_sec * WIRE_SEND_TICKS_PER_SECOND + (uint64_t)now.tv_nsec / WIRE_SEND_NS_PER_TICK;
+#endif
+}
+
+static WireSentMessage **find_outgoing_send(WireFrame *frame)
+{
+    WireSentMessage **link = &sent_messages;
+    while (*link) {
+        WireSentMessage *send = *link;
+        if (send->runtime == frame->connection->runtime && send->process_id == wire_pid(frame) &&
+            send->sender == frame->connection->thread_id && !send->collected)
+            break;
+        link = &send->next;
+    }
+    return link;
+}
+
+static bool send_deadline_reached(const WireSentMessage *send)
+{
+    return send && send->deadline != UINT64_MAX && send_clock_ticks() >= send->deadline;
+}
+
+static bool matching_wire_send(WireFrame *frame, const WireSentMessage *send)
+{
+    return send->runtime == frame->connection->runtime && send->process_id == wire_pid(frame);
+}
+
+static RuntimeStatus complete_windowing_send(WireFrame *frame, WireSentMessage *send, uint64_t result)
+{
+    return windowing_reply_message(send->runtime, frame->connection->process, send->receiver, send->token, result);
+}
+
+static RuntimeStatus take_windowing_send(WireFrame *frame, WireSentMessage *send, uint64_t *result)
+{
+    return windowing_take_send_result(send->runtime, frame->connection->process, send->sender, send->token, result);
+}
+
+bool wire_user_limit_send_wait(WireFrame *frame)
+{
+    WireSelectRequest *request = &frame->input.select;
+    uint32_t operation[2];
+    if (request->size != sizeof(operation) || frame->data.size < WIRE_SEND_SELECT_APC_BYTES + sizeof(operation))
+        return false;
+    memcpy(operation, (const uint8_t *)frame->data.data + WIRE_SEND_SELECT_APC_BYTES, sizeof(operation));
+    if (operation[0] != WIRE_SEND_SELECT_WAIT)
+        return false;
+    lock_sends();
+    const WireSentMessage *send = *find_outgoing_send(frame);
+    uint64_t deadline = send ? send->deadline : UINT64_MAX;
+    unlock_sends();
+    if (deadline >= INT64_MAX)
+        return false;
+    WireHandle handle;
+    if (wire_lookup(frame, operation[1], WIRE_HANDLE_WAITABLE, &handle) != RUNTIME_STATUS_OK)
+        return false;
+    ServerObject *waited, *queue;
+    if (processes_handle_lookup(frame->connection->runtime, wire_pid(frame), handle.native, WIRE_SYNCHRONIZE, &waited)
+        != RUNTIME_STATUS_OK)
+        return false;
+    bool limited = false;
+    RuntimeStatus status = windowing_get_queue_waitable(frame->connection->runtime, frame->connection->process,
+                                                        frame->connection->thread_id, &queue);
+    if (status == RUNTIME_STATUS_OK) {
+        if (waited == queue) {
+            uint64_t wait;
+            uint64_t now = send_clock_ticks();
+            uint64_t ticks = deadline > now ? deadline - now : 0;
+            uint64_t remaining = ticks > UINT64_MAX / WIRE_SEND_NS_PER_TICK ? UINT64_MAX : ticks * WIRE_SEND_NS_PER_TICK;
+            if (wire_timeout(request->timeout, true, &wait) == RUNTIME_STATUS_OK && remaining <= wait) {
+                request->timeout = -(int64_t)deadline;
+                limited = true;
+            }
+        }
+        server_object_release(queue);
+    }
+    server_object_release(waited);
+    return limited;
+}
 
 WineBridgeNtStatus wire_user_get_queue_handle(WireFrame *frame)
 {
@@ -73,6 +250,14 @@ WineBridgeNtStatus wire_user_queue_status(WireFrame *frame, bool set)
     WineBridgeNtStatus answer = wire_call(frame, false, WINDOWING_GET_QUEUE_STATUS, &request, sizeof(request),
                                           &reply, sizeof(reply), NULL);
     if (answer == WINE_BRIDGE_STATUS_SUCCESS) {
+        if (request.wake_mask & WINDOWING_QUEUE_SEND_RESULT || !set) {
+            lock_sends();
+            if (send_deadline_reached(*find_outgoing_send(frame))) {
+                reply.wake_bits |= WINDOWING_QUEUE_SEND_RESULT;
+                reply.changed_bits |= WINDOWING_QUEUE_SEND_RESULT;
+            }
+            unlock_sends();
+        }
         if (set) {
             frame->output.set_queue_mask.wake_bits = reply.wake_bits;
             frame->output.set_queue_mask.changed_bits = reply.changed_bits;
@@ -84,20 +269,236 @@ WineBridgeNtStatus wire_user_queue_status(WireFrame *frame, bool set)
     return answer;
 }
 
-WineBridgeNtStatus wire_user_post_message(WireFrame *frame)
+WineBridgeNtStatus wire_user_reply_message(WireFrame *frame)
+{
+    const WireReplyMessageRequest *input = &frame->input.reply_message;
+    lock_sends();
+    WireSentMessage **link = &sent_messages;
+    while (*link && (!matching_wire_send(frame, *link) || (*link)->receiver != frame->connection->thread_id ||
+                      !(*link)->delivered || (*link)->removed))
+        link = &(*link)->next;
+    WireSentMessage *send = *link;
+    if (!send) {
+        unlock_sends();
+        return WINE_BRIDGE_STATUS_INVALID_HANDLE;
+    }
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+    if (!send->replied) {
+        if (!send->collected)
+            status = store_send_payload(send, frame->data);
+        if (status == RUNTIME_STATUS_OK) {
+            status = complete_windowing_send(frame, send, input->result);
+            send->replied = status == RUNTIME_STATUS_OK;
+            if (status == RUNTIME_STATUS_NOT_FOUND)
+                send->collected = true;
+            if (status != RUNTIME_STATUS_OK)
+                free_send_payload(send);
+        }
+    }
+    if (input->remove) {
+        send->removed = true;
+        if (send->collected) {
+            uint64_t unused;
+            if (send->replied)
+                (void)take_windowing_send(frame, send, &unused);
+            remove_sent_message(link);
+        }
+    }
+    unlock_sends();
+    return wire_status(status);
+}
+
+WineBridgeNtStatus wire_user_get_message_result(WireFrame *frame)
+{
+    lock_sends();
+    WireSentMessage **link = find_outgoing_send(frame);
+    WireSentMessage *send = *link;
+    if (!send) {
+        unlock_sends();
+        return WINE_BRIDGE_STATUS_INVALID_HANDLE;
+    }
+    uint64_t result;
+    RuntimeStatus status = take_windowing_send(frame, send, &result);
+    bool cancel = frame->input.get_message_result.cancel != 0;
+    WineBridgeNtStatus answer;
+    if (status == RUNTIME_STATUS_BUSY && !cancel && !send_deadline_reached(send)) {
+        answer = WIRE_STATUS_PENDING;
+    } else if (status == RUNTIME_STATUS_BUSY || send->expired) {
+        send->collected = true;
+        send->expired = true;
+        free_send_payload(send);
+        answer = WIRE_STATUS_TIMEOUT;
+    } else if (status == RUNTIME_STATUS_OK) {
+        frame->output.get_message_result.result = result;
+        size_t size = send->payload_size < frame->reply->capacity ? send->payload_size : frame->reply->capacity;
+        if (size)
+            memcpy(frame->reply->data, send->payload, size);
+        frame->reply->size = size;
+        send->collected = true;
+        free_send_payload(send);
+        answer = WINE_BRIDGE_STATUS_SUCCESS;
+    } else {
+        send->collected = true;
+        send->removed = true;
+        answer = wire_status(status);
+    }
+    if (send->collected && send->removed)
+        remove_sent_message(link);
+    unlock_sends();
+    return answer;
+}
+
+static WineBridgeNtStatus copy_sent_message(WireFrame *frame, WireSentMessage *send)
+{
+    const WindowingMessage *message = &send->message;
+    WireGetMessageReply *output = &frame->output.get_message;
+    RuntimeStatus status = wire_user_export_window(frame, message->window, &output->win);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    output->msg = message->code;
+    output->wparam = message->parameter;
+    output->lparam = message->detail;
+    output->type = send->type;
+    output->x = message->x;
+    output->y = message->y;
+    output->time = (uint32_t)message->time_ms;
+    output->total = (uint32_t)send->payload_size;
+    if (send->payload_size > frame->reply->capacity)
+        return WIRE_STATUS_BUFFER_OVERFLOW;
+    if (send->payload_size)
+        memcpy(frame->reply->data, send->payload, send->payload_size);
+    frame->reply->size = send->payload_size;
+    send->buffered = false;
+    send->delivered = true;
+    free_send_payload(send);
+    return WINE_BRIDGE_STATUS_SUCCESS;
+}
+
+static bool discard_expired_send(WireFrame *frame, WireSentMessage **link)
+{
+    WireSentMessage *send = *link;
+    if (!send->expired && !send_deadline_reached(send))
+        return false;
+    send->expired = true;
+    send->removed = true;
+    send->buffered = false;
+    (void)complete_windowing_send(frame, send, 0);
+    if (send->collected) {
+        uint64_t unused;
+        (void)take_windowing_send(frame, send, &unused);
+        remove_sent_message(link);
+    }
+    return true;
+}
+
+static WineBridgeNtStatus take_wire_message(WireFrame *frame, const WindowingMessageFilter *request,
+                                           WindowingMessage *result, bool *out_sent)
+{
+    *out_sent = false;
+    for (WireSentMessage **link = &sent_messages; *link; ) {
+        WireSentMessage *send = *link;
+        if (matching_wire_send(frame, send) && send->receiver == request->thread_id && send->buffered) {
+            if (!discard_expired_send(frame, link)) {
+                *out_sent = true;
+                return copy_sent_message(frame, send);
+            }
+            if (*link != send)
+                continue;
+        }
+        link = &send->next;
+    }
+    for (;;) {
+        WineBridgeNtStatus answer = wire_call(frame, false, WINDOWING_GET_MESSAGE, request, sizeof(*request),
+                                              result, sizeof(*result), NULL);
+        if (answer != WINE_BRIDGE_STATUS_SUCCESS || !result->send_token)
+            return answer;
+        WireSentMessage **link = &sent_messages;
+        while (*link && (!matching_wire_send(frame, *link) || (*link)->token != result->send_token))
+            link = &(*link)->next;
+        if (!*link)
+            return WINE_BRIDGE_STATUS_INVALID_HANDLE;
+        if (!discard_expired_send(frame, link)) {
+            (*link)->message = *result;
+            (*link)->buffered = true;
+            *out_sent = true;
+            return copy_sent_message(frame, *link);
+        }
+    }
+}
+
+static RuntimeStatus store_send_payload(WireSentMessage *send, WineBridgeBytes data)
+{
+    if (data.size > WIRE_SEND_PAYLOAD_LIMIT - send_bytes)
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    if (data.size) {
+        send->payload = malloc(data.size);
+        if (!send->payload)
+            return RUNTIME_STATUS_OUT_OF_MEMORY;
+        memcpy(send->payload, data.data, data.size);
+        send->payload_size = data.size;
+        send_bytes += data.size;
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+WineBridgeNtStatus wire_user_send_message(WireFrame *frame)
 {
     const WireSendMessageRequest *input = &frame->input.send_message;
-    if (input->type != WIRE_MESSAGE_POSTED || frame->data.size)
+    bool posted = input->type == WIRE_MESSAGE_POSTED;
+    if ((!posted && input->type != WIRE_MESSAGE_ASCII && input->type != WIRE_MESSAGE_UNICODE &&
+         input->type != WIRE_MESSAGE_OTHER_PROCESS) || (posted && frame->data.size))
         return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
     WindowingServerMessageRequest request = {
-        .thread_id = input->id, .posted = true,
+        .thread_id = posted ? input->id : frame->connection->thread_id, .posted = posted,
         .message = {.code = input->msg, .parameter = input->wparam, .detail = input->lparam}
     };
     RuntimeStatus status = wire_user_optional_window(frame, input->win, &request.message.window);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
-    uint64_t unused;
-    return wire_call(frame, false, WINDOWING_SEND_MESSAGE, &request, sizeof(request), &unused, sizeof(unused), NULL);
+    uint64_t token;
+    if (posted)
+        return wire_call(frame, false, WINDOWING_SEND_MESSAGE, &request, sizeof(request), &token, sizeof(token), NULL);
+    WindowingWindowInfo window;
+    status = windowing_get_window(frame->connection->runtime, frame->connection->process, request.message.window, &window);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    if (input->id != window.window.thread_id)
+        return WIRE_STATUS_INVALID_WINDOW_HANDLE;
+    uint64_t deadline = UINT64_MAX;
+    if (input->timeout != WIRE_INFINITE) {
+        uint64_t now = send_clock_ticks();
+        if (now == UINT64_MAX)
+            return WINE_BRIDGE_STATUS_IO_DEVICE_ERROR;
+        uint64_t duration = input->timeout < 0 ? UINT64_C(0) - (uint64_t)input->timeout : 0;
+        deadline = duration > INT64_MAX - now ? INT64_MAX - 1 : now + duration;
+    }
+    lock_sends();
+    if (send_count == WIRE_SEND_LIMIT) {
+        unlock_sends();
+        return WINE_BRIDGE_STATUS_NO_MEMORY;
+    }
+    WireSentMessage *send = calloc(1, sizeof(*send));
+    if (!send) {
+        unlock_sends();
+        return WINE_BRIDGE_STATUS_NO_MEMORY;
+    }
+    *send = (WireSentMessage){.runtime = frame->connection->runtime, .process_id = wire_pid(frame),
+        .sender = request.thread_id, .receiver = input->id, .type = input->type, .deadline = deadline};
+    status = store_send_payload(send, frame->data);
+    WineBridgeNtStatus answer = wire_status(status);
+    if (status == RUNTIME_STATUS_OK)
+        answer = wire_call(frame, false, WINDOWING_SEND_MESSAGE, &request, sizeof(request), &send->token,
+                           sizeof(send->token), NULL);
+    if (answer == WINE_BRIDGE_STATUS_SUCCESS) {
+        send->next = sent_messages;
+        sent_messages = send;
+        ++send_count;
+    } else {
+        free_send_payload(send);
+        free(send);
+    }
+    unlock_sends();
+    return answer;
 }
 
 WineBridgeNtStatus wire_user_get_message(WireFrame *frame)
@@ -120,8 +521,12 @@ WineBridgeNtStatus wire_user_get_message(WireFrame *frame)
             return wire_status(status);
     }
     WindowingMessage result;
-    WineBridgeNtStatus answer = wire_call(frame, false, WINDOWING_GET_MESSAGE, &request, sizeof(request),
-                                          &result, sizeof(result), NULL);
+    bool sent;
+    lock_sends();
+    WineBridgeNtStatus answer = take_wire_message(frame, &request, &result, &sent);
+    unlock_sends();
+    if (sent)
+        return answer;
     if (answer == WINE_BRIDGE_STATUS_INVALID_HANDLE) {
         RuntimeStatus status = windowing_set_queue_mask(frame->connection->runtime, frame->connection->process,
             request.thread_id, input->wake_mask & WINDOWING_QUEUE_ALL, input->changed_mask & WINDOWING_QUEUE_ALL);
@@ -129,8 +534,6 @@ WineBridgeNtStatus wire_user_get_message(WireFrame *frame)
     }
     if (answer != WINE_BRIDGE_STATUS_SUCCESS)
         return answer;
-    if (result.send_token)
-        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
     WireGetMessageReply *output = &frame->output.get_message;
     RuntimeStatus status = wire_user_export_window(frame, result.window, &output->win);
     if (status != RUNTIME_STATUS_OK)

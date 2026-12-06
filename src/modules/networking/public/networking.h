@@ -187,6 +187,14 @@ RuntimeStatus network_socket_command(Networking *networking, NetworkSocketKey ke
                                      NetworkError *out_error);
 RuntimeStatus network_socket_accept(Networking *networking, NetworkSocketKey listener, ServerHandle handle,
                                     NetworkSocketKey *out_key, NetworkAddress *out_peer, NetworkError *out_error);
+/* Accepts onto an unbound socket in the same process, preserving its key and endpoint. */
+RuntimeStatus network_socket_accept_into(Networking *, NetworkSocketKey listener, NetworkSocketKey target,
+                                         NetworkError *out_error);
+RuntimeStatus network_socket_settings(Networking *, NetworkSocketKey, NetworkSocketParameters *out_parameters,
+                                       bool *out_nonblocking);
+RuntimeStatus network_socket_set_nonblocking(Networking *, NetworkSocketKey, bool nonblocking);
+/* Registers a queued async operation as a readiness interest until it completes. */
+RuntimeStatus network_socket_track_operation(Networking *, NetworkSocketKey, bool writing, uint64_t operation_id);
 /* An optional address is the send destination or the receive source. */
 RuntimeStatus network_socket_send(Networking *networking, NetworkSocketKey key,
                                   const void *buffer, size_t size, const NetworkAddress *address,
@@ -223,6 +231,33 @@ RuntimeStatus network_dns_servers(Networking *networking, uint16_t family, Netwo
                                   size_t capacity, size_t *out_count);
 
 enum { NETWORK_OPCODE_RECEIVE = 55, NETWORK_OPCODE_SEND = 56, NETWORK_OPCODE_GET_EVENTS = 57 };
+#define NETWORK_SOCKET_ASYNC_DEFER UINT32_MAX
+#define NETWORK_SOCKET_ASYNC_ACCEPT (UINT32_MAX - 1u)
+#define NETWORK_SOCKET_ASYNC_CONNECT (UINT32_MAX - 2u)
+
+typedef struct NetworkDeferredAccept {
+    NetworkSocketKey target;
+    uint32_t thread_id, receive_size, local_size;
+    uint64_t user;
+} NetworkDeferredAccept;
+
+typedef struct NetworkAcceptOutput {
+    NetworkAddress local, peer;
+    uint32_t status, receive_size, local_size;
+    size_t received;
+} NetworkAcceptOutput;
+
+/* A staged AcceptEx keeps both socket generations and is attached to a queued operation. */
+RuntimeStatus network_socket_stage_accept(Networking *, NetworkSocketKey listener, const NetworkDeferredAccept *);
+RuntimeStatus network_socket_attach_accept(Networking *, NetworkSocketKey listener, const NetworkDeferredAccept *,
+                                            uint64_t operation_id);
+RuntimeStatus network_socket_accept_result(Networking *, NetworkSocketKey listener, uint64_t operation_id,
+                                            void *buffer, size_t capacity, NetworkAcceptOutput *);
+/* A ConnectEx job keeps its initial data until the stream becomes connected and writable. */
+RuntimeStatus network_socket_stage_connect(Networking *, NetworkSocketKey, uint32_t thread_id, uint64_t user,
+                                            const void *data, size_t size);
+RuntimeStatus network_socket_attach_connect(Networking *, NetworkSocketKey, uint64_t user, uint64_t operation_id);
+RuntimeStatus network_socket_connect_result(Networking *, NetworkSocketKey, uint64_t operation_id, uint32_t *out_status);
 
 /* RECEIVE and SEND accept AsyncRegistration from async_io and return the submission and
  * socket incarnation for direct I/O. GET_EVENTS accepts a ServerHandle and returns NetworkAfdEvents. */

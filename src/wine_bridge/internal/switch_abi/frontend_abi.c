@@ -37,6 +37,9 @@ extern void horizon_pin_current_thread(ULONG_PTR requested_mask);
 extern int horizon_mprotect(void *base, size_t size, int protection);
 extern void horizon_trace(const char *format, ...);
 extern void wine_bridge_present_loading(RuntimeContext *runtime, bool start, bool wait_for_picture);
+extern void wine_bridge_set_window_output(const CarafeConfig *config);
+extern void wine_frontend_open_child_launches(void);
+extern void wine_frontend_drain_children(uint32_t exit_code);
 extern __thread int horizon_suspend_pending;
 extern void *wine_nx_syscall_dispatcher_ptr;
 extern NTSTATUS (WINAPI *wine_nx_unix_call_dispatcher_ptr)(unixlib_handle_t, unsigned int, void *);
@@ -470,8 +473,11 @@ static RuntimeStatus run_guest(void *context, const WineFrontendLaunch *launch)
     status = wine_bridge_display_settings_start(launch->runtime, launch->config);
     if (status != RUNTIME_STATUS_OK)
         return status;
+    wine_bridge_set_window_output(launch->config);
 #if CARAFE_ENABLE_CONFIG
     if (launch->config) {
+        if (launch->config->graphics.lsfg)
+            horizon_trace("[DISPLAY] LSFG requested but no LSFG backend is linked");
         const char *large_pages = config_option(launch->config, "large-pages");
         if (large_pages && setenv("CARAFE_LARGE_GUEST_PAGES", large_pages, 1))
             return RUNTIME_STATUS_IO_ERROR;
@@ -501,6 +507,7 @@ static RuntimeStatus run_guest(void *context, const WineFrontendLaunch *launch)
         return status;
     GuestObjectHandle process = {0}, thread = {0};
     WineBridgeConnection *connection = NULL;
+    wine_frontend_open_child_launches();
     status = connect_root(launch->runtime, machine, &nt_name, &process, &thread, &connection);
     if (status == RUNTIME_STATUS_OK) {
         wine_bridge_present_loading(launch->runtime, false, false);
@@ -509,7 +516,7 @@ static RuntimeStatus run_guest(void *context, const WineFrontendLaunch *launch)
 #if CARAFE_ENABLE_ORCHESTRATOR
     wine_bridge_untrack_lock_wait_thread();
 #endif
-    wine_frontend_stop_idle_child_reaper();
+    wine_frontend_drain_children(status == RUNTIME_STATUS_OK ? EXIT_SUCCESS : wine_bridge_runtime_to_ntstatus(status));
     int clock_error = carafe_wine_stop_user_shared_data_clock();
     if (clock_error) {
         horizon_trace("[BOOT] shared data clock stop: %d", clock_error);

@@ -1631,13 +1631,135 @@ static uint32_t raw_open_file(WineBridgeConnection *connection, const char *path
     return output[0];
 }
 
-static void test_wire_network_devices(RuntimeContext *runtime, const TestGuest *guest)
+static void raw_afd_ioctl(WineBridgeConnection *connection, uint32_t socket, uint32_t code,
+                          const void *input, size_t input_size, void *output, size_t output_size, size_t reply_size)
+{
+    uint32_t ioctl[11] = {code, socket};
+    uint32_t fixed[2];
+    WineBridgeBytes data = {input, input_size};
+    expect_raw(connection, PROTOCOL_IOCTL, ioctl, 11, input_size ? &data : NULL, input_size != 0, fixed, 2,
+               output, output_size, NT_SUCCESS, reply_size);
+}
+
+static uint32_t raw_afd_stream(WineBridgeConnection *connection)
+{
+    enum { AFD_CREATE_SOCKET = 0x00120320, AFD_OVERLAPPED = 1 };
+    uint32_t socket = raw_open_file(connection, "\\Device\\Afd\\Endpoint", 0, 0);
+    const uint32_t parameters[] = {NETWORK_FAMILY_IPV4, NETWORK_SOCKET_STREAM, 0, AFD_OVERLAPPED};
+    raw_afd_ioctl(connection, socket, AFD_CREATE_SOCKET, parameters, sizeof(parameters), NULL, 0, 0);
+    return socket;
+}
+
+static uint32_t take_wire_async_apc(WineBridgeConnection *connection, uint64_t user, uint64_t iosb,
+                                    uint32_t status, uint32_t information);
+static uint32_t wait_for_wire_async_apc(WineBridgeConnection *connection, uint64_t user, uint64_t iosb,
+                                        uint32_t status, uint32_t information, bool wait);
+static void finish_wire_async_apc(WineBridgeConnection *connection, uint32_t cookie, uint32_t information);
+
+static void test_wire_afd_tcp(RuntimeContext *runtime, WineBridgeConnection *connection, sem_t *ready)
+{
+    enum {
+        AFD_BIND = 0x00012003, AFD_LISTEN = 0x0001200b, AFD_GETSOCKNAME = 0x0001202f,
+        AFD_POLL = 0x00012024, AFD_ACCEPT = 0x00120324, AFD_ACCEPT_INTO = 0x00120328,
+        AFD_CONNECT = 0x0012032c, AFD_GETPEERNAME = 0x00120360, ACCEPT_ADDRESS_CAPACITY = 32
+    };
+    uint32_t listener = raw_afd_stream(connection);
+    uint32_t client = raw_afd_stream(connection);
+    uint32_t target = raw_afd_stream(connection);
+    const uint8_t binding[sizeof(uint32_t) + NETWORK_IPV4_SOCKADDR_SIZE] = {
+        0, 0, 0, 0, NETWORK_FAMILY_IPV4, 0, 0, 0, 127, 0, 0, 1
+    };
+    raw_afd_ioctl(connection, listener, AFD_BIND, binding, sizeof(binding), NULL, 0, 0);
+    const uint32_t backlog[] = {0, 2, 0};
+    raw_afd_ioctl(connection, listener, AFD_LISTEN, backlog, sizeof(backlog), NULL, 0, 0);
+    uint8_t address[NETWORK_IPV4_SOCKADDR_SIZE];
+    raw_afd_ioctl(connection, listener, AFD_GETSOCKNAME, NULL, 0, address, sizeof(address), sizeof(address));
+    CHECK(address[0] == NETWORK_FAMILY_IPV4 && (address[2] || address[3]));
+
+    uint32_t poll64[8] = {0, 0, 1, 0, listener, 0, NETWORK_AFD_ACCEPT};
+    uint32_t result64[8];
+    raw_afd_ioctl(connection, listener, AFD_POLL, poll64, sizeof(poll64), result64, sizeof(result64),
+                  sizeof(result64) / 2);
+    CHECK(result64[2] == 0);
+    struct {
+        uint32_t address_size, synchronous;
+        uint8_t address[NETWORK_IPV4_SOCKADDR_SIZE];
+    } connect = {sizeof(address), 1, {0}};
+    memcpy(connect.address, address, sizeof(address));
+    raw_afd_ioctl(connection, client, AFD_CONNECT, &connect, sizeof(connect), NULL, 0, 0);
+    raw_afd_ioctl(connection, listener, AFD_POLL, poll64, sizeof(poll64), result64, sizeof(result64), sizeof(result64));
+    CHECK(result64[2] == 1 && result64[4] == listener && result64[6] == NETWORK_AFD_ACCEPT && !result64[7]);
+    const uint32_t poll32[] = {0, 0, 1, 0, listener, NETWORK_AFD_ACCEPT, 0};
+    uint32_t result32[sizeof(poll32) / sizeof(*poll32)];
+    raw_afd_ioctl(connection, listener, AFD_POLL, poll32, sizeof(poll32), result32, sizeof(result32), sizeof(result32));
+    CHECK(result32[2] == 1 && result32[4] == listener && result32[5] == NETWORK_AFD_ACCEPT && !result32[6]);
+
+    uint32_t accepted;
+    raw_afd_ioctl(connection, listener, AFD_ACCEPT, NULL, 0, &accepted, sizeof(accepted), sizeof(accepted));
+    CHECK(accepted != listener && accepted != client && accepted != target);
+    uint8_t peer[NETWORK_IPV4_SOCKADDR_SIZE];
+    raw_afd_ioctl(connection, accepted, AFD_GETPEERNAME, NULL, 0, peer, sizeof(peer), sizeof(peer));
+    CHECK(peer[0] == NETWORK_FAMILY_IPV4 && peer[4] == 127);
+    uint32_t second_client = raw_afd_stream(connection);
+    const uint32_t accept_into[] = {target, 0, ACCEPT_ADDRESS_CAPACITY};
+    uint8_t addresses[2 * ACCEPT_ADDRESS_CAPACITY];
+    enum { ACCEPT_USER = 99, AFD_GET_ASYNC_RESULT = 134, READINESS_ATTEMPTS = 100, READINESS_INTERVAL_NS = 10000000 };
+    uint32_t ioctl[11] = {AFD_ACCEPT_INTO, listener, 0, 0, 0, ACCEPT_USER};
+    uint32_t fixed[2];
+    const WineBridgeBytes accept_request = {accept_into, sizeof(accept_into)};
+    expect_raw(connection, PROTOCOL_IOCTL, ioctl, 11, &accept_request, 1, fixed, 2, addresses, sizeof(addresses),
+               ASYNC_STATUS_PENDING, 0);
+    AsyncQueue *queue = async_io_runtime_queue(runtime);
+    CHECK(!async_io_any_ready(queue));
+    raw_afd_ioctl(connection, second_client, AFD_CONNECT, &connect, sizeof(connect), NULL, 0, 0);
+    const struct timespec interval = {.tv_nsec = READINESS_INTERVAL_NS};
+    for (unsigned attempt = 0; attempt < READINESS_ATTEMPTS && !async_io_any_ready(queue); ++attempt)
+        nanosleep(&interval, NULL);
+    CHECK(async_io_any_ready(queue));
+    wait_for_async_notification(ready);
+    uint32_t pending = wait_for_wire_async_apc(connection, ACCEPT_USER, 0, ASYNC_STATUS_ALERTED, 0, true);
+    const uint32_t user[] = {0, ACCEPT_USER, 0};
+    expect_raw(connection, AFD_GET_ASYNC_RESULT, user, 3, NULL, 0, NULL, 0, addresses, sizeof(addresses),
+               NT_SUCCESS, sizeof(addresses));
+    finish_wire_async_apc(connection, pending, 0);
+    CHECK(addresses[0] == NETWORK_IPV4_SOCKADDR_SIZE && addresses[ACCEPT_ADDRESS_CAPACITY] == NETWORK_IPV4_SOCKADDR_SIZE);
+    raw_afd_ioctl(connection, target, AFD_GETPEERNAME, NULL, 0, peer, sizeof(peer), sizeof(peer));
+    CHECK(peer[0] == NETWORK_FAMILY_IPV4 && peer[4] == 127);
+    enum { CONNECT_USER = 100, CONNECT_DATA_SIZE = 4 };
+    uint32_t third_client = raw_afd_stream(connection);
+    uint8_t connect_data[sizeof(connect) + CONNECT_DATA_SIZE];
+    connect.synchronous = 0;
+    memcpy(connect_data, &connect, sizeof(connect));
+    memcpy(connect_data + sizeof(connect), "test", CONNECT_DATA_SIZE);
+    const WineBridgeBytes connect_request = {connect_data, sizeof(connect_data)};
+    ioctl[0] = AFD_CONNECT;
+    ioctl[1] = third_client;
+    ioctl[5] = CONNECT_USER;
+    expect_raw(connection, PROTOCOL_IOCTL, ioctl, 11, &connect_request, 1, fixed, 2, NULL, 0, ASYNC_STATUS_PENDING, 0);
+    for (unsigned attempt = 0; attempt < READINESS_ATTEMPTS && !async_io_any_ready(queue); ++attempt)
+        nanosleep(&interval, NULL);
+    CHECK(async_io_any_ready(queue));
+    wait_for_async_notification(ready);
+    pending = wait_for_wire_async_apc(connection, CONNECT_USER, 0, ASYNC_STATUS_ALERTED, CONNECT_DATA_SIZE, true);
+    const uint32_t connect_user[] = {0, CONNECT_USER, 0};
+    expect_raw(connection, AFD_GET_ASYNC_RESULT, connect_user, 3, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    finish_wire_async_apc(connection, pending, CONNECT_DATA_SIZE);
+    raw_close(connection, third_client);
+    raw_close(connection, target);
+    raw_close(connection, second_client);
+    raw_close(connection, accepted);
+    raw_close(connection, client);
+    raw_close(connection, listener);
+}
+
+static void test_wire_network_devices(RuntimeContext *runtime, const TestGuest *guest, sem_t *ready)
 {
     enum {
         AFD_CREATE_SOCKET = 0x00120320, AFD_GET_EVENTS = 0x0001208b,
         NSI_ENUMERATE = 0x00121000, NSI_MODULE_SIZE = 24, NSI_GUID = 1, NSI_INDEX_LUID_TABLE = 2
     };
     WineBridgeConnection *connection = guest->connection;
+    test_wire_afd_tcp(runtime, connection, ready);
     uint32_t afd = raw_open_file(connection, "\\Device\\Afd\\Endpoint", 0, 0);
     uint32_t ioctl[11] = {AFD_CREATE_SOCKET, afd};
     const uint32_t create[] = {NETWORK_FAMILY_IPV4, NETWORK_SOCKET_DATAGRAM, 0, 0};
@@ -1679,10 +1801,19 @@ static void test_wire_network_devices(RuntimeContext *runtime, const TestGuest *
     raw_close(connection, nsi);
 }
 
-static uint32_t take_wire_async_apc(WineBridgeConnection *connection, uint64_t user, uint64_t iosb,
-                                    uint32_t status, uint32_t information)
+static uint32_t wait_for_wire_async_apc(WineBridgeConnection *connection, uint64_t user, uint64_t iosb,
+                                        uint32_t status, uint32_t information, bool wait)
 {
-    const uint32_t select[] = {2, 0, 0, 0, 0, 0, 0};
+    uint32_t select[] = {2, 0, 0, 0, 0, 0, 0};
+    if (wait) {
+        enum { TICKS_PER_SECOND = 10000000, NS_PER_TICK = 100 };
+        struct timespec now;
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+        uint64_t deadline = UINT64_C(0) - ((uint64_t)(now.tv_sec + 1) * TICKS_PER_SECOND +
+                                          (uint64_t)now.tv_nsec / NS_PER_TICK);
+        select[3] = (uint32_t)deadline;
+        select[4] = (uint32_t)(deadline >> 32);
+    }
     const uint32_t previous[10] = {0};
     const WineBridgeBytes data = {previous, sizeof(previous)};
     uint32_t output[2];
@@ -1696,6 +1827,12 @@ static uint32_t take_wire_async_apc(WineBridgeConnection *connection, uint64_t u
     CHECK(output[0] && output[1] == 1 && callback[0] == 2 && callback[1] == status &&
           callback_user == user && callback_iosb == iosb && callback[6] == information);
     return output[0];
+}
+
+static uint32_t take_wire_async_apc(WineBridgeConnection *connection, uint64_t user, uint64_t iosb,
+                                    uint32_t status, uint32_t information)
+{
+    return wait_for_wire_async_apc(connection, user, iosb, status, information, false);
 }
 
 static void finish_wire_async_apc(WineBridgeConnection *connection, uint32_t cookie, uint32_t information);
@@ -2639,6 +2776,59 @@ static void test_wire_completion_wait(RuntimeContext *runtime, const TestGuest *
     raw_close(connection, closing_wait[1]);
 }
 
+static void test_wire_send_message(RuntimeContext *runtime, const TestGuest *parent, const TestGuest *receiver,
+                                   uint32_t desktop, uint32_t window)
+{
+    enum { SEND_MESSAGE = 119, GET_MESSAGE = 122, REPLY_MESSAGE = 123, GET_MESSAGE_REPLY = 125,
+           MSG_OTHER_PROCESS = 5, WM_COPYDATA = 0x004a };
+    GuestObjectHandle sender_thread;
+    const GuestThreadCreateInfo thread = {.access = GUEST_THREAD_QUERY_LIMITED_ACCESS};
+    OK(processes_guest_thread_create(runtime, receiver->object.id, receiver->object.id, &thread, &sender_thread));
+    WineBridgeConnection *sender;
+    OK(wine_bridge_connect(runtime, parent->object.id, receiver->object.handle, sender_thread.id, &sender));
+    uint32_t scope[4];
+    expect_raw(sender, PROTOCOL_SET_DESKTOP, &desktop, 1, NULL, 0, scope, 4, NULL, 0, NT_SUCCESS, 0);
+    uint32_t send[] = {receiver->thread.id, MSG_OTHER_PROCESS, 0, window, WM_COPYDATA,
+                      0x01234567, 0x87654321, 0x76543210, 0xfedcba98, UINT32_MAX, INT32_MAX};
+    const char request_data[] = "marshaled WM_COPYDATA from a different thread";
+    const WineBridgeBytes body = {request_data, sizeof(request_data)};
+    expect_raw(sender, SEND_MESSAGE, send, 11, &body, 1, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+
+    enum { GET_REMOVE = 1, GET_QUEUE_SHIFT = 16 };
+    const uint32_t get[] = {GET_REMOVE | (WINDOWING_QUEUE_SENT << GET_QUEUE_SHIFT), 0, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t message[12];
+    char copy[sizeof(request_data)];
+    expect_raw(receiver->connection, GET_MESSAGE, get, 9, NULL, 0, message, 12, copy, sizeof(copy) - 1,
+               UINT32_C(0x80000005), 0);
+    CHECK(message[10] == sizeof(request_data));
+    expect_raw(receiver->connection, GET_MESSAGE, get, 9, NULL, 0, message, 12, copy, sizeof(copy),
+               NT_SUCCESS, sizeof(copy));
+    CHECK(message[0] == window && message[1] == WM_COPYDATA && message[6] == MSG_OTHER_PROCESS &&
+          !memcmp(message + 2, send + 5, 4 * sizeof(uint32_t)) && !memcmp(copy, request_data, sizeof(copy)));
+
+    const uint32_t reply[] = {0, 0x11223344, 0x55667788};
+    const char reply_data[] = "reply bytes";
+    const WineBridgeBytes payload = {reply_data, sizeof(reply_data)};
+    expect_raw(receiver->connection, REPLY_MESSAGE, reply, 3, &payload, 1, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    const uint32_t cancel = 1;
+    uint32_t result[2];
+    char returned[sizeof(reply_data)];
+    expect_raw(sender, GET_MESSAGE_REPLY, &cancel, 1, NULL, 0, result, 2, returned, sizeof(returned),
+               NT_SUCCESS, sizeof(returned));
+    CHECK(!memcmp(result, reply + 1, sizeof(result)) && !memcmp(returned, reply_data, sizeof(returned)));
+    const uint32_t remove[] = {1, 0, 0};
+    expect_raw(receiver->connection, REPLY_MESSAGE, remove, 3, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+
+    send[9] = 0;
+    send[10] = 0;
+    expect_raw(sender, SEND_MESSAGE, send, 11, &body, 1, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    expect_raw(sender, GET_MESSAGE_REPLY, &cancel, 1, NULL, 0, result, 2, NULL, 0, UINT32_C(0x102), 0);
+    expect_raw(receiver->connection, GET_MESSAGE, get, 9, NULL, 0, message, 12, copy, sizeof(copy),
+               ASYNC_STATUS_PENDING, 0);
+    OK(wine_bridge_disconnect(sender));
+    OK(processes_guest_thread_exit(runtime, sender_thread.id, 0));
+}
+
 static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
 {
     TestGuest guest = create_guest(runtime, parent->object.id, GUEST_MACHINE_ARM64, NULL, NULL);
@@ -2694,6 +2884,7 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     uint32_t window[6];
     RAW(connection, PROTOCOL_CREATE_WINDOW, create_window, window);
     CHECK(window[4] == 88);
+    test_wire_send_message(runtime, parent, &guest, desktop[0], window[0]);
     const uint32_t key_down[] = {window[0], 1, 0x0001001b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     uint32_t hardware_reply[6];
     RAW(connection, 121, key_down, hardware_reply);
@@ -3015,6 +3206,8 @@ static void shutdown_frontend(void *context, const WineFrontendLaunch *launch)
 typedef struct FrontendSettingsFixture {
     bool fex, dxvk_config, hud, environment;
     const char *compatibility[8];
+    const char *expected_dll_overrides;
+    bool dll_overrides_match;
 } FrontendSettingsFixture;
 
 static const char *const compatibility_names[] = {
@@ -3034,6 +3227,8 @@ static RuntimeStatus check_frontend_environment(void *context, const char *name,
         fixture->hud = !strcmp(value, "fps");
     else if (!strcmp(name, "WINEDEBUG"))
         fixture->environment = !strcmp(value, "-all");
+    else if (!strcmp(name, "WINEDLLOVERRIDES") && fixture->expected_dll_overrides)
+        fixture->dll_overrides_match = !strcmp(value, fixture->expected_dll_overrides);
     for (size_t index = 0; index < sizeof(compatibility_names) / sizeof(*compatibility_names); ++index)
         if (!strcmp(name, compatibility_names[index]))
             fixture->compatibility[index] = !strcmp(value, "1") ? "1" : !strcmp(value, "0") ? "0" : "other";
@@ -3062,6 +3257,18 @@ static void test_frontend_settings(RuntimeContext *runtime)
     }
     OK(wine_frontend_emit_environment(&config, check_frontend_environment, &settings));
     CHECK(settings.fex && settings.dxvk_config && settings.hud && settings.environment);
+    const struct { CarafeConfigRenderer renderer; const char *overrides; } renderers[] = {
+        {CARAFE_CONFIG_RENDERER_WINED3D, "d3d8,d3d9,d3d10core,d3d11,dxgi=b"},
+        {CARAFE_CONFIG_RENDERER_DXVK, "d3d8,d3d9,d3d10core,d3d11,dxgi=n;d3d12,d3d12core=b"},
+        {CARAFE_CONFIG_RENDERER_DXVK_VKD3D, "d3d8,d3d9,d3d10core,d3d11,dxgi,d3d12,d3d12core=n"}
+    };
+    for (size_t index = 0; index < sizeof(renderers) / sizeof(*renderers); ++index) {
+        config.graphics.renderer = renderers[index].renderer;
+        settings.expected_dll_overrides = renderers[index].overrides;
+        settings.dll_overrides_match = false;
+        OK(wine_frontend_emit_environment(&config, check_frontend_environment, &settings));
+        CHECK(settings.dll_overrides_match);
+    }
     for (size_t index = 0; index < count; ++index)
         CHECK(settings.compatibility[index] && !strcmp(settings.compatibility[index], index + 1 == count ? "0" : "1"));
     CHECK(setenv("FEX_X87FASTSTACK", "0", 1) == 0);
@@ -3323,7 +3530,7 @@ int main(void)
     test_overlapped_pipe(runtime, &root, &ready);
     test_file_backing(runtime, &root);
     test_device_routes(runtime, &root);
-    test_wire_network_devices(runtime, &root);
+    test_wire_network_devices(runtime, &root, &ready);
     test_wire_hid(runtime, &root, &ready);
     test_wire_sync(&root);
     test_wire_object_directories(runtime, &root);

@@ -5,6 +5,26 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if CARAFE_ENABLE_CONFIG
+static const char dll_overrides_variable[] = "WINEDLLOVERRIDES";
+
+static const char *renderer_dll_overrides(const CarafeConfig *config)
+{
+    if (!config)
+        return NULL;
+    for (uint32_t index = 0; index < config->environment_count; ++index) {
+        if (!strcmp(config->environment[index].name, dll_overrides_variable))
+            return config->environment[index].value;
+    }
+    switch (config->graphics.renderer) {
+    case CARAFE_CONFIG_RENDERER_WINED3D: return "d3d8,d3d9,d3d10core,d3d11,dxgi=b";
+    case CARAFE_CONFIG_RENDERER_DXVK: return "d3d8,d3d9,d3d10core,d3d11,dxgi=n;d3d12,d3d12core=b";
+    case CARAFE_CONFIG_RENDERER_DXVK_VKD3D: return "d3d8,d3d9,d3d10core,d3d11,dxgi,d3d12,d3d12core=n";
+    default: return NULL;
+    }
+}
+#endif
+
 static RuntimeStatus emit_compatibility_defaults(WineFrontendEnvironmentSetting emit, void *context)
 {
     static const struct { const char *name, *value; } defaults[] = {
@@ -40,6 +60,9 @@ RuntimeStatus wine_frontend_apply_compatibility_environment(const CarafeConfig *
 #endif
     RuntimeStatus status = emit_compatibility_defaults(set_compatibility_default, NULL);
 #if CARAFE_ENABLE_CONFIG
+    const char *overrides = renderer_dll_overrides(config);
+    if (status == RUNTIME_STATUS_OK && overrides && setenv(dll_overrides_variable, overrides, 1))
+        status = RUNTIME_STATUS_IO_ERROR;
     for (uint32_t index = 0; status == RUNTIME_STATUS_OK && config && index < config->environment_count; ++index) {
         const CarafeConfigEnvironmentOverride *entry = &config->environment[index];
         if ((!strncmp(entry->name, "FEX_", sizeof("FEX_") - 1) ||
@@ -117,14 +140,19 @@ RuntimeStatus wine_frontend_emit_environment(const CarafeConfig *config,
         .vsync = config->graphics.vsync
     };
     RuntimeStatus status = emit_compatibility_defaults(emit, context);
+    const char *overrides = renderer_dll_overrides(config);
+    if (status == RUNTIME_STATUS_OK && overrides)
+        status = emit(context, dll_overrides_variable, overrides);
     if (status == RUNTIME_STATUS_OK)
         status = graphics_emit_system_dxvk_options(&defaults, emit_dxvk_setting, &settings);
     if (status == RUNTIME_STATUS_OK)
         status = emit_catalog(config, &settings);
     if (status == RUNTIME_STATUS_OK && settings.used)
         status = emit(context, "DXVK_CONFIG", options);
-    for (uint32_t index = 0; status == RUNTIME_STATUS_OK && index < config->environment_count; ++index)
-        status = emit(context, config->environment[index].name, config->environment[index].value);
+    for (uint32_t index = 0; status == RUNTIME_STATUS_OK && index < config->environment_count; ++index) {
+        if (strcmp(config->environment[index].name, dll_overrides_variable))
+            status = emit(context, config->environment[index].name, config->environment[index].value);
+    }
     free(options);
     return status;
 #else

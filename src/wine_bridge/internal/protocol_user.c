@@ -27,7 +27,8 @@ WineBridgeNtStatus wine_wire_user(WireFrame *frame)
     case WIRE_SET_WINDOW_PROPERTY: return wire_user_window_property(frame, WINDOWING_SET_PROPERTY);
     case WIRE_GET_WINDOW_PROPERTY: return wire_user_window_property(frame, WINDOWING_GET_PROPERTY);
     case WIRE_REMOVE_WINDOW_PROPERTY: return wire_user_window_property(frame, WINDOWING_REMOVE_PROPERTY);
-    case WIRE_SEND_MESSAGE: return wire_user_post_message(frame);
+    case WIRE_SEND_MESSAGE: return wire_user_send_message(frame);
+    case WIRE_REPLY_MESSAGE: return wire_user_reply_message(frame);
     case WIRE_SEND_HARDWARE_MESSAGE: return wire_user_send_hardware_message(frame);
     case WIRE_GET_RAWINPUT_BUFFER: return wire_user_get_rawinput_buffer(frame);
     case WIRE_UPDATE_RAWINPUT_DEVICES: return wire_user_update_rawinput_devices(frame);
@@ -100,6 +101,7 @@ WineBridgeNtStatus wine_wire_user(WireFrame *frame)
     case WIRE_SET_QUEUE_MASK: return wire_user_queue_status(frame, true);
     case WIRE_GET_QUEUE_STATUS: return wire_user_queue_status(frame, false);
     case WIRE_GET_MESSAGE: return wire_user_get_message(frame);
+    case WIRE_GET_MESSAGE_REPLY: return wire_user_get_message_result(frame);
     case WIRE_ACCEPT_HARDWARE_MESSAGE:
         return wire_status(windowing_accept_input(frame->connection->runtime, frame->connection->process,
             frame->connection->thread_id, frame->input.accept_hardware_message.id));

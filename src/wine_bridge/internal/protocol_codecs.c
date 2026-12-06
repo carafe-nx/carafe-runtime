@@ -2,6 +2,9 @@
 #include <string.h>
 
 #include "protocol_codec_internal.h"
+#include "protocol_user_internal.h"
+
+WineBridgeNtStatus wire_io_get_result(WireFrame *frame);
 
 enum { WIRE_INLINE_DATA_SIZE = 512 };
 
@@ -27,6 +30,9 @@ CHECK_THREAD_WIRE_LAYOUT(send_hardware_message, WireSendHardwareMessageRequest, 
                          WIRE_SEND_HARDWARE_MESSAGE);
 CHECK_THREAD_WIRE_LAYOUT(accept_hardware_message, WireAcceptHardwareMessageRequest, WineBridgeReplyHeader,
                          WIRE_ACCEPT_HARDWARE_MESSAGE);
+CHECK_THREAD_WIRE_LAYOUT(reply_message, WireReplyMessageRequest, WineBridgeReplyHeader, WIRE_REPLY_MESSAGE);
+CHECK_THREAD_WIRE_LAYOUT(get_message_reply, WireGetMessageResultRequest, WireGetMessageResultReply,
+                         WIRE_GET_MESSAGE_REPLY);
 CHECK_THREAD_WIRE_LAYOUT(set_parent, WireSetParentRequest, WireSetParentReply, WIRE_SET_PARENT);
 CHECK_THREAD_WIRE_LAYOUT(get_window_parents, WireGetWindowParentsRequest, WireUserHandleListReply, WIRE_GET_WINDOW_PARENTS);
 CHECK_THREAD_WIRE_LAYOUT(get_class_windows, WireGetClassWindowsRequest, WireUserHandleListReply, WIRE_GET_CLASS_WINDOWS);
@@ -141,7 +147,7 @@ static const WireLayout wire_layouts[] = {
     [WIRE_REGISTER_ASYNC] = {sizeof(WireRegisterAsyncRequest), sizeof(WireRegisterAsyncReply), wine_wire_io},
     [WIRE_CANCEL_ASYNC] = {sizeof(WireCancelAsyncRequest), sizeof(WireCancelAsyncReply), wine_wire_io},
     [WIRE_READ] = {sizeof(WireReadRequest), sizeof(WireReadReply), wine_wire_io},
-    [WIRE_GET_ASYNC_RESULT] = {sizeof(WireGetAsyncResultRequest), sizeof(WineBridgeReplyHeader), wine_wire_io},
+    [WIRE_GET_ASYNC_RESULT] = {sizeof(WireGetAsyncResultRequest), sizeof(WineBridgeReplyHeader), wire_io_get_result},
     [WIRE_WRITE] = {sizeof(WireWriteRequest), sizeof(WireWriteReply), wine_wire_io},
     [WIRE_IOCTL] = {sizeof(WireIoctlRequest), sizeof(WireIoctlReply), wine_wire_io},
     [WIRE_SET_FD_DISPOSITION] = {sizeof(WireSetFdDispositionRequest), sizeof(WineBridgeReplyHeader), wine_wire_io},
@@ -174,6 +180,8 @@ static const WireLayout wire_layouts[] = {
     [WIRE_GET_QUEUE_STATUS] = {sizeof(WireGetQueueStatusRequest), sizeof(WireGetQueueStatusReply), wine_wire_user},
     [WIRE_SEND_MESSAGE] = {sizeof(WireSendMessageRequest), sizeof(WireSendMessageReply), wine_wire_user},
     [WIRE_GET_MESSAGE] = {sizeof(WireGetMessageRequest), sizeof(WireGetMessageReply), wine_wire_user},
+    [WIRE_REPLY_MESSAGE] = {sizeof(WireReplyMessageRequest), sizeof(WineBridgeReplyHeader), wine_wire_user},
+    [WIRE_GET_MESSAGE_REPLY] = {sizeof(WireGetMessageResultRequest), sizeof(WireGetMessageResultReply), wine_wire_user},
     [WIRE_POST_QUIT_MESSAGE] = {sizeof(WirePostQuitMessageRequest), sizeof(WirePostQuitMessageReply), wine_wire_user},
     [WIRE_CREATE_WINDOW] = {sizeof(WireCreateWindowRequest), sizeof(WireCreateWindowReply), wine_wire_user},
     [WIRE_DESTROY_WINDOW] = {sizeof(WireDestroyWindowRequest), sizeof(WireDestroyWindowReply), wine_wire_user},
@@ -308,8 +316,15 @@ static WineBridgeNtStatus dispatch_wire(WineBridgeConnection *connection, const 
     frame.reply = reply;
     if (fixed.size)
         memcpy((unsigned char *)&frame.input + sizeof(*header), fixed.data, fixed.size);
+    bool send_wait_limited = header->opcode == WIRE_SELECT && wire_user_limit_send_wait(&frame);
     wire_expire_mapping_fd(&frame);
     WineBridgeNtStatus status = layout->dispatch(&frame);
+    if (send_wait_limited && status == WIRE_STATUS_TIMEOUT) {
+        RuntimeStatus cleared = windowing_set_queue_mask(connection->runtime, connection->process,
+                                                         connection->thread_id, 0, 0);
+        if (cleared != RUNTIME_STATUS_OK)
+            status = wire_status(cleared);
+    }
     if (fixed_reply_size)
         memcpy(reply->fixed, (const unsigned char *)&frame.output + sizeof(WineBridgeReplyHeader), fixed_reply_size);
     free(allocation);
