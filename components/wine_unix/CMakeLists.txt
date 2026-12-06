@@ -15,6 +15,15 @@ function(add_wine_unix_archive target)
     target_compile_definitions(${target} PRIVATE
         __WINESRC__ WINE_UNIX_LIB _WIN64 _NTSYSTEM_ _ACRTIMP= WINBASEAPI=
         WINE_NO_TRACE_MSGS WINE_NO_DEBUG_MSGS
+        wine_nx_runtime_child_checkpoint=carafe_runtime_child_checkpoint
+        wine_nx_runtime_child_exception_dispatcher=carafe_runtime_child_exception_dispatcher
+        wine_nx_runtime_exit_guest_child=carafe_runtime_exit_guest_child
+        wine_nx_runtime_exit_guest_thread=carafe_runtime_exit_guest_thread
+        wine_nx_runtime_image_info=carafe_runtime_image_info
+        wine_nx_runtime_image_machine=carafe_runtime_image_machine
+        wine_nx_runtime_spawn_guest_child=carafe_runtime_spawn_guest_child
+        wine_nx_runtime_trace=carafe_runtime_trace
+        wine_nx_runtime_worker_entry_points=carafe_runtime_worker_entry_points
     )
     target_compile_options(${target} PRIVATE -Werror=implicit-function-declaration)
     target_include_directories(${target} PRIVATE

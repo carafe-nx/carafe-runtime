@@ -2,9 +2,13 @@
 
 This is the Carafe loader from `runtime/loader` in Carafe revision
 `d75bca202afe710125577f5e3e9131d3b273a459`. It starts the runtime NRO from
-`romfs:/switch/wine/wine-nx-runtime.nro`. The loader uses the unmodified ISC
+`romfs:/switch/wine/carafe-runtime.nro`. The loader uses the unmodified ISC
 trampoline from nx-hbloader revision `82b95122c5ae8dc059bf23893ba7623c72c86773`.
 No upstream patches are applied.
+
+The loader also accepts the legacy `sdmc:/switch/wine/wine-nx-runtime.nro`
+launch path in `romfs:/carafe/argv` and resolves it to the new NRO without
+changing the game arguments.
 
 Build in the Linux devkitPro container with devkitA64, libnx, `elf2nso`,
 and `npdmtool` available:

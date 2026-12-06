@@ -7,8 +7,9 @@
 #include "fixed_image.h"
 #include "romfs_reader.h"
 
-#define RUNTIME_NRO "sdmc:/switch/wine/wine-nx-runtime.nro"
 #define SD_RUNTIME_PREFIX "sdmc:/switch/wine/"
+#define RUNTIME_NRO SD_RUNTIME_PREFIX "carafe-runtime.nro"
+#define LEGACY_RUNTIME_NRO SD_RUNTIME_PREFIX "wine-nx-runtime.nro"
 #define ROMFS_RUNTIME_PREFIX "/switch/wine/"
 #define ROMFS_ARGV "/carafe/argv"
 #define RUN_NEXT_PATH "/switch/wine/run-next.txt"
@@ -307,6 +308,24 @@ static bool isBareRuntimeRestart(void) {
     return strcmp(g_nextNroPath, RUNTIME_NRO) == 0 && strcmp(g_nextArgv, RUNTIME_NRO) == 0;
 }
 
+static void normalizeRuntimeLaunch(void) {
+    if (strcmp(g_nextNroPath, LEGACY_RUNTIME_NRO) == 0) {
+        strcpy(g_nextNroPath, RUNTIME_NRO);
+    }
+
+    const size_t legacy_length = sizeof(LEGACY_RUNTIME_NRO) - 1;
+    if (strncmp(g_nextArgv, LEGACY_RUNTIME_NRO, legacy_length) != 0) {
+        return;
+    }
+    const char* arguments = g_nextArgv + legacy_length;
+    if (*arguments != '\0' && *arguments != ' ' && *arguments != '\t') {
+        return;
+    }
+    const size_t runtime_length = sizeof(RUNTIME_NRO) - 1;
+    memmove(g_nextArgv + runtime_length, arguments, strlen(arguments) + 1);
+    memcpy(g_nextArgv, RUNTIME_NRO, runtime_length);
+}
+
 static void setDefaultLaunch(void) {
     strcpy(g_nextNroPath, RUNTIME_NRO);
     strcpy(g_nextArgv, RUNTIME_NRO);
@@ -324,6 +343,7 @@ static void setDefaultLaunch(void) {
             fail(LoaderError_Romfs);
         }
         trimLineEnd(g_nextArgv);
+        normalizeRuntimeLaunch();
         g_launchesGame = strcmp(g_nextArgv, RUNTIME_NRO) != 0;
     }
 
@@ -388,6 +408,7 @@ void NX_NORETURN loadNro(void) {
         unmapNro();
     }
 
+    normalizeRuntimeLaunch();
     if (!g_started) {
         g_started = true;
     } else if (g_nextNroPath[0] == '\0' || (g_launchesGame && isBareRuntimeRestart() && !runNextPending())) {

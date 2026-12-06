@@ -145,20 +145,20 @@ void carafe_wine_cancel_worker(DWORD thread_id, NTSTATUS exit_code)
         horizon_trace("[THREAD] cancel worker %u: %s", (unsigned int)thread_id, runtime_status_to_string(status));
 }
 
-USHORT wine_nx_runtime_image_machine(void)
+USHORT carafe_runtime_image_machine(void)
 {
     WineChildLaunch *child = current_child();
     GuestMachine bootstrap = wine_frontend_bootstrap_machine();
     return bootstrap ? bootstrap : child ? child->machine : main_image_info.Machine;
 }
 
-const SECTION_IMAGE_INFORMATION *wine_nx_runtime_image_info(void)
+const SECTION_IMAGE_INFORMATION *carafe_runtime_image_info(void)
 {
     WineChildLaunch *child = current_child();
     return child ? &child->image_info : &main_image_info;
 }
 
-void wine_nx_runtime_worker_entry_points(void **loader, void **start)
+void carafe_runtime_worker_entry_points(void **loader, void **start)
 {
     WineChildLaunch *child = current_child();
     if (child && child->mode == GUEST_EXECUTION_ARM64EC_X64) {
@@ -385,7 +385,7 @@ static void *finish_child_thread(WineChildLaunch *child, uint32_t exit_code)
     return UIntToPtr(exit_code);
 }
 
-BOOL wine_nx_runtime_exit_guest_thread(NTSTATUS exit_code)
+BOOL carafe_runtime_exit_guest_thread(NTSTATUS exit_code)
 {
     if (!active_child || !child_executing)
         return FALSE;
@@ -411,7 +411,7 @@ void wine_frontend_stop_idle_child_reaper(void)
     unlock_child_reaper();
 }
 
-BOOL wine_nx_runtime_exit_guest_child(HANDLE handle, NTSTATUS exit_code, NTSTATUS *out_status)
+BOOL carafe_runtime_exit_guest_child(HANDLE handle, NTSTATUS exit_code, NTSTATUS *out_status)
 {
     WineChildLaunch *child = current_child();
     if (!child || (!child_executing && !worker_connection)) {
@@ -433,16 +433,16 @@ BOOL wine_nx_runtime_exit_guest_child(HANDLE handle, NTSTATUS exit_code, NTSTATU
         *out_status = NtTerminateThread(GetCurrentThread(), exit_code);
         return TRUE;
     }
-    return wine_nx_runtime_exit_guest_thread(exit_code);
+    return carafe_runtime_exit_guest_thread(exit_code);
 }
 
-void *wine_nx_runtime_child_exception_dispatcher(void)
+void *carafe_runtime_child_exception_dispatcher(void)
 {
     WineChildLaunch *child = current_child();
     return child ? child->exception_dispatcher : NULL;
 }
 
-void wine_nx_runtime_child_checkpoint(void)
+void carafe_runtime_child_checkpoint(void)
 {
     WineChildLaunch *child = active_child;
     if (!child || !child_executing)
@@ -451,7 +451,7 @@ void wine_nx_runtime_child_checkpoint(void)
     RuntimeStatus status = processes_guest_thread_wait_until_runnable(child->runtime, child->client.thread_id, &exit_code);
     if (status == RUNTIME_STATUS_PERMISSION_DENIED) {
         NTSTATUS exit_status;
-        wine_nx_runtime_exit_guest_child(NtCurrentProcess(), (NTSTATUS)exit_code, &exit_status);
+        carafe_runtime_exit_guest_child(NtCurrentProcess(), (NTSTATUS)exit_code, &exit_status);
     }
 }
 

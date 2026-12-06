@@ -240,7 +240,7 @@ static EXCEPTION_RECORD describe_fex_exception(const ThreadExceptionDump *dump)
         return record;
     case ARM_EXCEPTION_BREAKPOINT:
         if ((dump->esr & ARM_EXCEPTION_ISS_MASK) == ARM64EC_SUSPEND_BREAKPOINT &&
-            wine_nx_runtime_image_machine() == GUEST_MACHINE_X64) {
+            carafe_runtime_image_machine() == GUEST_MACHINE_X64) {
             horizon_suspend_pending = 1;
             record.ExceptionCode = STATUS_ILLEGAL_INSTRUCTION;
         } else {
@@ -313,7 +313,7 @@ static RuntimeStatus allocate_fex_engine_view(void *bridge, TranslationFexEngine
     if (view->commit)
         type |= MEM_COMMIT;
     uint64_t previous_context = 0;
-    const bool shared_engine = wine_nx_runtime_image_machine() == GUEST_MACHINE_X86;
+    const bool shared_engine = carafe_runtime_image_machine() == GUEST_MACHINE_X86;
     if (shared_engine)
         previous_context = wine_frontend_switch_fex_memory_context(bridge, 0);
     NTSTATUS status;

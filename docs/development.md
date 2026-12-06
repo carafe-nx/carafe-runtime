@@ -27,14 +27,16 @@ explicitly for Carafe releases:
 
 ## Output artifacts
 
-The build preserves full compatibility with `carafe` and `carafe-lab`:
+The build preserves the layout and archive formats used by `carafe` and
+`carafe-lab`. The loader accepts the legacy runtime name in `carafe/argv`.
+Symbolization tools should use the renamed ELF.
 
 - `out/layout/` — ready-to-pack NSP runtime tree:
   - `exefs/` (`main`, `main.npdm`)
-  - `romfs/` (`wine-nx-runtime.nro`, system DLLs, DXVK, dxwrapper, fonts, loading assets)
+  - `romfs/` (`switch/wine/carafe-runtime.nro`, system DLLs, DXVK, dxwrapper, fonts, loading assets)
   - `control/`, `logo/` (default Switch icon and logo)
   - `mono/` (optional Wine Mono archive)
-- `out/symbols/` — `wine-nx-runtime.elf` with debug symbols (never packed into NSP; used on PC
+- `out/symbols/` — `carafe-runtime.elf` with debug symbols (never packed into NSP; used on PC
   and in `Carafe Lab` to symbolize crash addresses).
 - `out/carafe-runtime.bin` — packed runtime archive consumed by the desktop `carafe` app.
 
@@ -43,7 +45,7 @@ or `romfs:/carafe/carafe.json`. A standalone launch can also use `carafe.json` i
 directory. The startup path writes its runtime log to
 `sdmc:/switch/carafe/<title-id>/logs/autorun_runtime.log` when Horizon reports a title ID.
 Without a title ID it uses `sdmc:/switch/wine/logs/autorun_runtime.log`.
-The Switch CMake build writes `wine-nx-runtime.map` alongside its ELF in the build volume.
+The Switch CMake build writes `carafe-runtime.map` alongside its ELF in the build volume.
 
 ## Testing strategy
 

@@ -333,7 +333,7 @@ int render_console_previews(int argc, char **argv)
     report.native_failure = true;
     report.code = UINT32_C(0x96000004);
     report.native_pc = UINT32_C(0x71460140);
-    report.module = "wine-nx-runtime.nro+0x00010140";
+    report.module = "carafe-runtime.nro+0x00010140";
     assert(overlay_render_error_report(&surface, font, NULL, &report, 0) == RUNTIME_STATUS_OK);
     save_preview(directory, "error-native-1to1-preview", &surface);
 

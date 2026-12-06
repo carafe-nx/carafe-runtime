@@ -52,7 +52,7 @@ static RuntimeStatus connect_child(WineBridgeConnection *parent, WineChildLaunch
     return status;
 }
 
-NTSTATUS wine_nx_runtime_spawn_guest_child(const char *unix_path, const UNICODE_STRING *name, USHORT machine,
+NTSTATUS carafe_runtime_spawn_guest_child(const char *unix_path, const UNICODE_STRING *name, USHORT machine,
                                           RTL_USER_PROCESS_PARAMETERS *parameters, ACCESS_MASK process_access,
                                           ACCESS_MASK thread_access, ULONG process_flags, ULONG thread_flags,
                                           const obj_handle_t *cookies, size_t count, HANDLE *process_out,

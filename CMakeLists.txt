@@ -55,32 +55,32 @@ if(CARAFE_ENABLE_LOADER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/loader/CMakeList
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main.c")
-    add_executable(wine-nx-runtime src/main.c)
-    target_link_libraries(wine-nx-runtime PRIVATE carafe_core)
-    carafe_link_modules(wine-nx-runtime)
+    add_executable(carafe-runtime src/main.c)
+    target_link_libraries(carafe-runtime PRIVATE carafe_core)
+    carafe_link_modules(carafe-runtime)
     if(TARGET carafe_wine_bridge)
-        target_link_libraries(wine-nx-runtime PRIVATE carafe_wine_bridge)
-        target_compile_definitions(wine-nx-runtime PRIVATE CARAFE_WINE_BRIDGE_STARTUP=wine_bridge_start)
+        target_link_libraries(carafe-runtime PRIVATE carafe_wine_bridge)
+        target_compile_definitions(carafe-runtime PRIVATE CARAFE_WINE_BRIDGE_STARTUP=wine_bridge_start)
     endif()
 
     if(CARAFE_SWITCH)
-        target_link_libraries(wine-nx-runtime PRIVATE nx)
-        target_link_options(wine-nx-runtime PRIVATE "LINKER:-Map,${CMAKE_CURRENT_BINARY_DIR}/wine-nx-runtime.map")
+        target_link_libraries(carafe-runtime PRIVATE nx)
+        target_link_options(carafe-runtime PRIVATE "LINKER:-Map,${CMAKE_CURRENT_BINARY_DIR}/carafe-runtime.map")
         if(CARAFE_ENABLE_WINE_UNIX)
-            target_link_libraries(wine-nx-runtime PRIVATE carafe_wine_unix::frontend)
+            target_link_libraries(carafe-runtime PRIVATE carafe_wine_unix::frontend)
         endif()
-        set_target_properties(wine-nx-runtime PROPERTIES SUFFIX ".elf")
+        set_target_properties(carafe-runtime PROPERTIES SUFFIX ".elf")
         find_program(ELF2NRO elf2nro HINTS "${DEVKITPRO}/tools/bin" REQUIRED)
-        set(runtime_nro "${CMAKE_CURRENT_BINARY_DIR}/wine-nx-runtime.nro")
+        set(runtime_nro "${CMAKE_CURRENT_BINARY_DIR}/carafe-runtime.nro")
         add_custom_command(
             OUTPUT "${runtime_nro}"
-            COMMAND "${ELF2NRO}" "$<TARGET_FILE:wine-nx-runtime>" "${runtime_nro}"
-            DEPENDS wine-nx-runtime
+            COMMAND "${ELF2NRO}" "$<TARGET_FILE:carafe-runtime>" "${runtime_nro}"
+            DEPENDS carafe-runtime
             VERBATIM
         )
-        add_custom_target(wine-nx-runtime-nro ALL DEPENDS "${runtime_nro}")
+        add_custom_target(carafe-runtime-nro ALL DEPENDS "${runtime_nro}")
         install(FILES "${runtime_nro}" DESTINATION layout/romfs/switch/wine)
-        install(FILES "$<TARGET_FILE:wine-nx-runtime>" DESTINATION symbols)
+        install(FILES "$<TARGET_FILE:carafe-runtime>" DESTINATION symbols)
     endif()
 endif()
 

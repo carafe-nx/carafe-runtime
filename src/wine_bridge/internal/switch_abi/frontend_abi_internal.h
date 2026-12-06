@@ -120,6 +120,6 @@ __attribute__((visibility("hidden")))
 const char *wine_frontend_runtime_log_path(void);
 
 extern int wine_nx_fex_active;
-USHORT wine_nx_runtime_image_machine(void);
+USHORT carafe_runtime_image_machine(void);
 
 #endif

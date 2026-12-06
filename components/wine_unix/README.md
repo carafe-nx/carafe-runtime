@@ -71,7 +71,7 @@ header-only target to the bridge codec target if compiled separately.
 
 ```cmake
 include("${wine_unix_build_directory}/wine_unix_exports.cmake")
-target_link_libraries(wine-nx-runtime PRIVATE carafe_wine_unix::frontend)
+target_link_libraries(carafe-runtime PRIVATE carafe_wine_unix::frontend)
 target_link_libraries(carafe_wine_bridge PRIVATE carafe_wine_unix::abi)
 ```
 
@@ -79,6 +79,8 @@ The frontend target groups the four static archives and explicitly retains
 the three Unix-call table providers, even when the bridge looks them up via
 weak references. It does not link system portlibs or provide a substitute for
 `wine_bridge_run_frontend`, the protocol codecs, or native platform hooks.
+The frontend build maps the pinned patches' legacy runtime hook names to
+the corresponding `carafe_runtime_*` symbols without editing the patches.
 
 The bridge still needs these provider groups:
 

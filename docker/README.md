@@ -26,7 +26,7 @@ the source snapshot, native object files and the component build trees, so subse
 runs reuse the content-hash stamps without compiling on a Windows bind mount.
 `JOBS` defaults to two.
 
-A successful build publishes `out/layout/`, `out/symbols/wine-nx-runtime.elf` and
+A successful build publishes `out/layout/`, `out/symbols/carafe-runtime.elf` and
 `out/carafe-runtime.bin` (the desktop `CRFRUN01` archive). Enable the loader for an
 NSP-ready ExeFS and Wine Mono if the archive must support .NET games. The layout and
 archive format do not establish that the Wine bridge is usable on hardware.

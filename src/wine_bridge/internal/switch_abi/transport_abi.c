@@ -427,7 +427,7 @@ int horizon_server_sync_call(unsigned int thread_id, const void *request, const 
     return 1;
 }
 
-void wine_nx_runtime_trace(const char *message)
+void carafe_runtime_trace(const char *message)
 {
     if (!message)
         return;
@@ -450,7 +450,7 @@ void horizon_trace(const char *format, ...)
     int written = vsnprintf(message, sizeof(message), format, arguments);
     va_end(arguments);
     if (written >= 0)
-        wine_nx_runtime_trace(message);
+        carafe_runtime_trace(message);
     errno = saved_error;
 }
 

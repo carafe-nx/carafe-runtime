@@ -146,8 +146,8 @@ def stage_layout(args):
     for name in ARCHIVE_DIRECTORIES:
         (layout / name).mkdir(parents=True, exist_ok=True)
     wine_root = layout / "romfs" / "switch" / "wine"
-    check_header(wine_root / "wine-nx-runtime.nro", 16, b"NRO0")
-    elf = pending / "symbols" / "wine-nx-runtime.elf"
+    check_header(wine_root / "carafe-runtime.nro", 16, b"NRO0")
+    elf = pending / "symbols" / "carafe-runtime.elf"
     check_header(elf, 0, b"\x7fELF\x02\x01")
     check_header(elf, 18, b"\xb7\x00")
 
