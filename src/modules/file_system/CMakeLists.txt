@@ -6,6 +6,7 @@ carafe_add_module(
         internal/directory_enum.c
         internal/file_locks.c
         internal/sd_cache.c
+        internal/save_commit.c
         internal/title_save.c
         internal/device_router.c
         internal/file_operations.c

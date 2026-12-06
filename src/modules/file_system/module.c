@@ -25,6 +25,22 @@ void file_system_unlock_state(void)
         abort();
 }
 
+#ifdef __SWITCH__
+FileSystemState *file_system_title_states_locked(void)
+{
+    return states;
+}
+
+RuntimeStatus file_system_run_title_save_action(FileSystemSaveCommit action, void *context)
+{
+    if (pthread_mutex_lock(&state_mutex))
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    RuntimeStatus status = file_system_run_title_save_action_locked(states, action, context, true);
+    file_system_unlock_state();
+    return status;
+}
+#endif
+
 static char *copy_root(const char *path)
 {
     size_t length = strlen(path);
@@ -136,6 +152,13 @@ void file_system_stop(RuntimeContext *runtime)
     FileSystemState *state = file_system_lock_state(runtime);
     if (!state)
         return;
+#ifdef __SWITCH__
+    file_system_unlock_state();
+    file_system_stop_save_worker(state);
+    state = file_system_lock_state(runtime);
+    if (!state)
+        return;
+#endif
     FileSystemState **slot = &states;
     while (*slot != state)
         slot = &(*slot)->next;
@@ -189,6 +212,10 @@ RuntimeStatus file_system_start(RuntimeContext *runtime)
     RuntimeStatus status = file_system_status_to_runtime(file_system_register_builtin_devices(runtime));
     if (status == RUNTIME_STATUS_OK)
         status = file_system_register_backing(runtime);
+#ifdef __SWITCH__
+    if (status == RUNTIME_STATUS_OK)
+        status = file_system_start_save_worker(state);
+#endif
     if (status != RUNTIME_STATUS_OK)
         file_system_stop(runtime);
     return status;

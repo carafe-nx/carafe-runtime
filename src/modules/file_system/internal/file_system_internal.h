@@ -9,6 +9,8 @@
 #include "file_system.h"
 
 #ifdef __SWITCH__
+#include <stdatomic.h>
+#include <switch.h>
 #define FILE_SYSTEM_SWITCH_SD_DRIVE_C "sdmc:/switch/wine/drive_c"
 #define FILE_SYSTEM_SWITCH_ROMFS_DRIVE_C "romfs:/switch/wine/drive_c"
 #define FILE_SYSTEM_SWITCH_RESOURCE_ROOT "romfs:/switch/wine/share/wine"
@@ -47,6 +49,9 @@ typedef struct FileSystemOpenFile {
     uint32_t share;
     uint32_t options;
     int descriptor;
+    int descriptor_mode;
+    bool writer_suspended;
+    off_t writer_offset;
     char *path;
     char *pending_delete;
     FileSystemIdentity identity;
@@ -100,6 +105,16 @@ typedef struct FileSystemState {
     size_t write_size;
     unsigned char *write_data;
     bool save_dirty;
+    uint64_t save_dirty_since;
+    uint64_t save_last_change;
+    uint64_t save_dirty_bytes;
+#ifdef __SWITCH__
+    AppletHookCookie applet_hook;
+    pthread_t save_worker;
+    atomic_bool save_worker_stop;
+    atomic_bool save_exit_locked;
+    bool save_worker_started;
+#endif
     FileSystemSectionBacking *sections;
 } FileSystemState;
 
@@ -164,7 +179,19 @@ int file_system_cached_stat(FileSystemState *state, const char *path, struct sta
 void file_system_invalidate_stats(FileSystemState *state);
 void file_system_invalidate_reads(FileSystemState *state, const FileSystemOpenFile *file);
 void file_system_note_mutation(FileSystemState *state, const char *path);
+void file_system_note_write(FileSystemState *state, const char *path, uint64_t bytes);
+typedef RuntimeStatus (*FileSystemSaveCommit)(void *context);
+FileSystemStatus file_system_commit_save_locked(FileSystemState *state, FileSystemSaveCommit commit, void *context);
 FileSystemStatus file_system_commit_mutations(FileSystemState *state);
+#ifdef __SWITCH__
+RuntimeStatus file_system_start_save_worker(FileSystemState *state);
+void file_system_stop_save_worker(FileSystemState *state);
+RuntimeStatus file_system_commit_save_device(void *context);
+RuntimeStatus file_system_run_title_save_action(FileSystemSaveCommit action, void *context);
+RuntimeStatus file_system_run_title_save_action_locked(FileSystemState *first, FileSystemSaveCommit action,
+                                                      void *context, bool force);
+FileSystemState *file_system_title_states_locked(void);
+#endif
 void file_system_destroy_cache(FileSystemState *state);
 FileSystemStatus file_system_native_read(int descriptor, uint64_t offset, void *buffer, size_t size,
                                           size_t *out_count);

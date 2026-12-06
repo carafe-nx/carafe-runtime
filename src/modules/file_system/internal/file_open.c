@@ -111,7 +111,8 @@ static FileSystemStatus open_existing(FileSystemState *state, FileSystemOpenFile
         return FILE_SYSTEM_SUCCESS;
 
     bool overwrite = overwrites(disposition);
-    file->descriptor = open(file->path, host_open_mode(file, overwrite));
+    file->descriptor_mode = host_open_mode(file, overwrite);
+    file->descriptor = open(file->path, file->descriptor_mode);
     if (file->descriptor < 0 || fstat(file->descriptor, info))
         return file_system_status_from_errno(errno);
     status = check_existing(state, file, disposition, info);
@@ -140,7 +141,8 @@ static FileSystemStatus create_new(FileSystemState *state, FileSystemOpenFile *f
         if (!file->directory || stat(file->path, &info))
             return file_system_status_from_errno(errno);
     } else {
-        file->descriptor = open(file->path, host_open_mode(file, false) | O_CREAT | O_EXCL,
+        file->descriptor_mode = host_open_mode(file, false);
+        file->descriptor = open(file->path, file->descriptor_mode | O_CREAT | O_EXCL,
                                 FILE_SYSTEM_FILE_PERMISSIONS);
         if (file->descriptor < 0)
             return file_system_status_from_errno(errno);

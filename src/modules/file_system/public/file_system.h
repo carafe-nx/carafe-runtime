@@ -41,6 +41,9 @@ enum {
 
 typedef uint32_t FileSystemStatus;
 
+/* Commit dirty NAND writes after draining and reopening the runtime's save writers. */
+FileSystemStatus file_system_commit_save_quiesced(RuntimeContext *runtime);
+
 #define FILE_SYSTEM_SUCCESS UINT32_C(0)
 #define FILE_SYSTEM_PENDING UINT32_C(0x00000103)
 #define FILE_SYSTEM_NO_MORE_FILES UINT32_C(0x80000006)
