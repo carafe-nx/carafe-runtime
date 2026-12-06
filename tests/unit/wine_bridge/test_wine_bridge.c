@@ -3237,6 +3237,7 @@ static void shutdown_frontend(void *context, const WineFrontendLaunch *launch)
 #if CARAFE_ENABLE_CONFIG
 typedef struct FrontendSettingsFixture {
     bool fex, dxvk_config, hud, environment;
+    bool raw_fex, raw_dxvk;
     const char *compatibility[8];
     const char *expected_dll_overrides;
     bool dll_overrides_match;
@@ -3252,10 +3253,13 @@ static RuntimeStatus check_frontend_environment(void *context, const char *name,
     FrontendSettingsFixture *fixture = context;
     if (!strcmp(name, "FEX_MAXINST"))
         fixture->fex = !strcmp(value, "5000");
-    else if (!strcmp(name, "DXVK_CONFIG"))
+    else if (!strcmp(name, "FEX_MANUALSETTING"))
+        fixture->raw_fex = !strcmp(value, "3");
+    else if (!strcmp(name, "DXVK_CONFIG")) {
         fixture->dxvk_config = strstr(value, "d3d9.presentInterval = 0;") &&
             strstr(value, "d3d9.maxFrameRate = 45;") && strstr(value, "d3d9.floatEmulation = Strict;");
-    else if (!strcmp(name, "DXVK_HUD"))
+        fixture->raw_dxvk = strstr(value, "dxvk.manualSetting = True;") != NULL;
+    } else if (!strcmp(name, "DXVK_HUD"))
         fixture->hud = !strcmp(value, "fps");
     else if (!strcmp(name, "WINEDEBUG"))
         fixture->environment = !strcmp(value, "-all");
@@ -3271,7 +3275,8 @@ static void test_frontend_settings(RuntimeContext *runtime)
 {
     static const char document[] =
         "{\"lang\":\"ru\",\"graphics\":{\"vsync\":false,\"frameLimit\":45,\"hud\":\"fps\"},"
-        "\"options\":{\"fex-maxinst\":\"5000\",\"d3d9-floatEmulation\":\"Strict\"},"
+        "\"options\":{\"fex-maxinst\":\"5000\",\"d3d9-floatEmulation\":\"Strict\","
+        "\"FEX_MANUALSETTING\":\"3\",\"dxvk.manualSetting\":\"True\",\"orchestrator\":\"0\"},"
         "\"environment\":{\"WINEDEBUG\":\"-all\"},\"input\":{\"mode\":\"keyboardMouse\","
         "\"keys\":[{\"button\":\"PLUS\",\"codes\":[27,81]}]}}";
     CarafeConfig config;
@@ -3289,6 +3294,7 @@ static void test_frontend_settings(RuntimeContext *runtime)
     }
     OK(wine_frontend_emit_environment(&config, check_frontend_environment, &settings));
     CHECK(settings.fex && settings.dxvk_config && settings.hud && settings.environment);
+    CHECK(settings.raw_fex && settings.raw_dxvk && !strcmp(config_option(&config, "orchestrator"), "0"));
     const struct { CarafeConfigRenderer renderer; const char *overrides; } renderers[] = {
         {CARAFE_CONFIG_RENDERER_WINED3D, "d3d8,d3d9,d3d10core,d3d11,dxgi=b"},
         {CARAFE_CONFIG_RENDERER_DXVK, "d3d8,d3d9,d3d10core,d3d11,dxgi=n;d3d12,d3d12core=b"},

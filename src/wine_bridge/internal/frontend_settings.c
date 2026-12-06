@@ -8,6 +8,43 @@
 #if CARAFE_ENABLE_CONFIG
 static const char dll_overrides_variable[] = "WINEDLLOVERRIDES";
 
+static bool is_fex_option(const char *name)
+{
+    return !strncmp(name, "FEX_", sizeof("FEX_") - 1);
+}
+
+static RuntimeStatus emit_fex_options(const CarafeConfig *config, WineFrontendEnvironmentSetting emit, void *context)
+{
+    size_t count;
+    const CarafeConfigOptionSpec *catalog = config_option_catalog(&count);
+    for (size_t index = 0; index < count; ++index) {
+        const char *key = catalog[index].runtime_key;
+        if (!is_fex_option(key) || config_option(config, key))
+            continue;
+        const char *value = config_option(config, catalog[index].name);
+        if (value) {
+            RuntimeStatus status = emit(context, key, value);
+            if (status != RUNTIME_STATUS_OK)
+                return status;
+        }
+    }
+    for (uint32_t index = 0; index < config->option_count; ++index) {
+        const CarafeConfigOption *option = &config->options[index];
+        if (is_fex_option(option->name)) {
+            RuntimeStatus status = emit(context, option->name, option->value);
+            if (status != RUNTIME_STATUS_OK)
+                return status;
+        }
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus set_environment_option(void *context, const char *name, const char *value)
+{
+    (void)context;
+    return setenv(name, value, 1) ? RUNTIME_STATUS_IO_ERROR : RUNTIME_STATUS_OK;
+}
+
 static const char *renderer_dll_overrides(const CarafeConfig *config)
 {
     if (!config)
@@ -55,7 +92,8 @@ static RuntimeStatus set_compatibility_default(void *context, const char *name, 
 RuntimeStatus wine_frontend_apply_compatibility_environment(const CarafeConfig *config)
 {
 #if CARAFE_ENABLE_CONFIG
-    if (config && config->environment_count > CARAFE_CONFIG_MAX_ENVIRONMENT_OVERRIDES)
+    if (config && (config->environment_count > CARAFE_CONFIG_MAX_ENVIRONMENT_OVERRIDES ||
+                   config->option_count > CARAFE_CONFIG_MAX_OPTIONS))
         return RUNTIME_STATUS_INVALID_ARGUMENT;
 #endif
     RuntimeStatus status = emit_compatibility_defaults(set_compatibility_default, NULL);
@@ -63,9 +101,11 @@ RuntimeStatus wine_frontend_apply_compatibility_environment(const CarafeConfig *
     const char *overrides = renderer_dll_overrides(config);
     if (status == RUNTIME_STATUS_OK && overrides && setenv(dll_overrides_variable, overrides, 1))
         status = RUNTIME_STATUS_IO_ERROR;
+    if (status == RUNTIME_STATUS_OK && config)
+        status = emit_fex_options(config, set_environment_option, NULL);
     for (uint32_t index = 0; status == RUNTIME_STATUS_OK && config && index < config->environment_count; ++index) {
         const CarafeConfigEnvironmentOverride *entry = &config->environment[index];
-        if ((!strncmp(entry->name, "FEX_", sizeof("FEX_") - 1) ||
+        if ((is_fex_option(entry->name) ||
              !strcmp(entry->name, "NVK_SWITCH_CPU_WRITE_MEM_UNCACHED")) && setenv(entry->name, entry->value, 1))
             status = RUNTIME_STATUS_IO_ERROR;
     }
@@ -97,20 +137,24 @@ static RuntimeStatus emit_dxvk_setting(void *context, GraphicsDxvkTarget target,
     return RUNTIME_STATUS_OK;
 }
 
-static RuntimeStatus emit_catalog(const CarafeConfig *config, WineDxvkSettings *settings)
+static RuntimeStatus emit_dxvk_options(const CarafeConfig *config, WineDxvkSettings *settings)
 {
     size_t count;
     const CarafeConfigOptionSpec *catalog = config_option_catalog(&count);
     for (size_t index = 0; index < count; ++index) {
         const char *key = catalog[index].runtime_key;
         const char *value = config_option(config, catalog[index].name);
-        if (!value)
+        if (!value || !strchr(key, '.') || config_option(config, key))
             continue;
-        RuntimeStatus status = RUNTIME_STATUS_OK;
-        if (!strncmp(key, "FEX_", sizeof("FEX_") - 1))
-            status = settings->emit(settings->context, key, value);
-        else if (strchr(key, '.'))
-            status = emit_dxvk_setting(settings, GRAPHICS_DXVK_CONFIG, key, value);
+        RuntimeStatus status = emit_dxvk_setting(settings, GRAPHICS_DXVK_CONFIG, key, value);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+    }
+    for (uint32_t index = 0; index < config->option_count; ++index) {
+        const CarafeConfigOption *option = &config->options[index];
+        if (!strchr(option->name, '.'))
+            continue;
+        RuntimeStatus status = emit_dxvk_setting(settings, GRAPHICS_DXVK_CONFIG, option->name, option->value);
         if (status != RUNTIME_STATUS_OK)
             return status;
     }
@@ -126,9 +170,12 @@ RuntimeStatus wine_frontend_emit_environment(const CarafeConfig *config,
 #if CARAFE_ENABLE_CONFIG
     if (!config)
         return emit_compatibility_defaults(emit, context);
-    if (config->environment_count > CARAFE_CONFIG_MAX_ENVIRONMENT_OVERRIDES)
+    if (config->environment_count > CARAFE_CONFIG_MAX_ENVIRONMENT_OVERRIDES ||
+        config->option_count > CARAFE_CONFIG_MAX_OPTIONS)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
-    enum { DXVK_OPTIONS_CAPACITY = CARAFE_CONFIG_MAX_OPTIONS * (2 * CARAFE_CONFIG_NAME_CAPACITY + 4) };
+    enum { DXVK_SYSTEM_OPTIONS_RESERVE = 8,
+           DXVK_OPTIONS_CAPACITY = (CARAFE_CONFIG_MAX_OPTIONS + DXVK_SYSTEM_OPTIONS_RESERVE) *
+               (CARAFE_CONFIG_NAME_CAPACITY + sizeof(((CarafeConfigOption *)0)->value) + sizeof(" = ;")) };
     char *options = malloc(DXVK_OPTIONS_CAPACITY);
     if (!options)
         return RUNTIME_STATUS_OUT_OF_MEMORY;
@@ -146,7 +193,9 @@ RuntimeStatus wine_frontend_emit_environment(const CarafeConfig *config,
     if (status == RUNTIME_STATUS_OK)
         status = graphics_emit_system_dxvk_options(&defaults, emit_dxvk_setting, &settings);
     if (status == RUNTIME_STATUS_OK)
-        status = emit_catalog(config, &settings);
+        status = emit_fex_options(config, emit, context);
+    if (status == RUNTIME_STATUS_OK)
+        status = emit_dxvk_options(config, &settings);
     if (status == RUNTIME_STATUS_OK && settings.used)
         status = emit(context, "DXVK_CONFIG", options);
     for (uint32_t index = 0; status == RUNTIME_STATUS_OK && index < config->environment_count; ++index) {
