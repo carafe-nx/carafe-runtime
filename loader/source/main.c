@@ -8,8 +8,10 @@
 #include "romfs_reader.h"
 
 #define SD_RUNTIME_PREFIX "sdmc:/switch/wine/"
-#define RUNTIME_NRO SD_RUNTIME_PREFIX "carafe-runtime.nro"
-#define LEGACY_RUNTIME_NRO SD_RUNTIME_PREFIX "wine-nx-runtime.nro"
+#define RUNTIME_NRO_NAME "carafe-runtime.nro"
+#define LEGACY_RUNTIME_NRO_NAME "wine-nx-runtime.nro"
+#define RUNTIME_NRO SD_RUNTIME_PREFIX RUNTIME_NRO_NAME
+#define LEGACY_RUNTIME_NRO SD_RUNTIME_PREFIX LEGACY_RUNTIME_NRO_NAME
 #define ROMFS_RUNTIME_PREFIX "/switch/wine/"
 #define ROMFS_ARGV "/carafe/argv"
 #define RUN_NEXT_PATH "/switch/wine/run-next.txt"
@@ -358,7 +360,12 @@ static NroHeader* readNro(const char* romfs_path) {
 
     u64 offset = 0;
     u64 file_size = 0;
-    if (R_FAILED(romfsReaderFind(&reader, romfs_path, &offset, &file_size))) {
+    Result result = romfsReaderFind(&reader, romfs_path, &offset, &file_size);
+    if (R_VALUE(result) == MAKERESULT(Module_Libnx, LibnxError_NotFound) &&
+        strcmp(romfs_path, ROMFS_RUNTIME_PREFIX RUNTIME_NRO_NAME) == 0) {
+        result = romfsReaderFind(&reader, ROMFS_RUNTIME_PREFIX LEGACY_RUNTIME_NRO_NAME, &offset, &file_size);
+    }
+    if (R_FAILED(result)) {
         fail(LoaderError_Path);
     }
 

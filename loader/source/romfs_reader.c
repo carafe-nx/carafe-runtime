@@ -29,7 +29,7 @@ static Result readEntry(
     const u32* name_len
 ) {
     if (offset >= table_size || table_size - offset < fixed_size) {
-        return notFound();
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     }
 
     Result rc = fsStorageRead(&reader->storage, table_offset + offset, out, fixed_size);
@@ -38,7 +38,7 @@ static Result readEntry(
     }
 
     if (*name_len > ROMFS_NAME_MAX || table_size - offset - fixed_size < *name_len) {
-        return notFound();
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     }
 
     return fsStorageRead(&reader->storage, table_offset + offset + fixed_size, (u8*)out + fixed_size, *name_len);
