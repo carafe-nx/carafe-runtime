@@ -963,6 +963,7 @@ static void test_trial_without_legacy_storage(void)
     CHECK_OK(registry_trial_snapshot(store));
     CHECK_OK(registry_editor_set_value(store, user, name("Choice"), REGISTRY_REG_DWORD, edited, sizeof(edited)));
     CHECK_OK(registry_trial_rollback(store));
+    user = open_key(store, 0, title_user_software);
     expect_value(store, user, name("Choice"), REGISTRY_REG_DWORD, original, sizeof(original));
     CHECK(fopen(title_rollback_path, "rb") == NULL && errno == ENOENT);
     check_title_fixture(title_retired_rollback_path, "");
