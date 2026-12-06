@@ -4,7 +4,6 @@
 #include <unistd.h>
 
 #include "file_system_internal.h"
-#include "logging.h"
 
 static bool is_save_path(const char *path)
 {
@@ -189,40 +188,28 @@ FileSystemStatus file_system_commit_save_quiesced(RuntimeContext *runtime)
     return status;
 }
 
+bool file_system_exit_requested(RuntimeContext *runtime)
+{
 #ifdef __SWITCH__
-enum {
-    SAVE_POLL_NS = 250 * 1000 * 1000,
-    SAVE_QUIET_NS = 1000 * 1000 * 1000,
-    SAVE_JOURNAL_THRESHOLD = 32 * 1024 * 1024
-};
-
-static void release_exit_lock(FileSystemState *state)
-{
-    if (atomic_exchange(&state->save_exit_locked, false) && R_FAILED(appletUnlockExit()))
-        (void)logging_write(state->runtime, "file_system: could not unlock applet exit");
-}
-
-static void report_commit_error(RuntimeContext *runtime, FileSystemStatus status)
-{
-    if (status != FILE_SYSTEM_SUCCESS)
-        (void)logging_write(runtime, "file_system: quiesced NAND commit failed");
-}
-
-static void save_applet_hook(AppletHookType hook, void *context)
-{
-    FileSystemState *state = context;
-    if (hook == AppletHookType_OnExitRequest || hook == AppletHookType_OnOperationMode ||
-        (hook == AppletHookType_OnFocusState && appletGetFocusState() != AppletFocusState_InFocus))
-        report_commit_error(state->runtime, file_system_commit_save_quiesced(state->runtime));
-    if (hook == AppletHookType_OnExitRequest)
-        release_exit_lock(state);
-}
-
-static void commit_when_due(RuntimeContext *runtime)
-{
     FileSystemState *state = file_system_lock_state(runtime);
     if (!state)
-        return;
+        return false;
+    bool requested = atomic_load(&state->save_worker.exit_requested);
+    file_system_unlock_state();
+    return requested;
+#else
+    (void)runtime;
+    return false;
+#endif
+}
+
+#ifdef __SWITCH__
+FileSystemStatus file_system_commit_save_when_due(RuntimeContext *runtime)
+{
+    enum { SAVE_QUIET_NS = 1000 * 1000 * 1000, SAVE_JOURNAL_THRESHOLD = 32 * 1024 * 1024 };
+    FileSystemState *state = file_system_lock_state(runtime);
+    if (!state)
+        return FILE_SYSTEM_INVALID_PARAMETER;
     uint64_t now = armGetSystemTick();
     const uint64_t max_delay_ns = UINT64_C(10000000000);
     FileSystemStatus status = FILE_SYSTEM_SUCCESS;
@@ -231,55 +218,6 @@ static void commit_when_due(RuntimeContext *runtime)
         now - state->save_dirty_since >= armNsToTicks(max_delay_ns)))
         status = file_system_commit_mutations(state);
     file_system_unlock_state();
-    report_commit_error(runtime, status);
-}
-
-static void *save_commit_worker(void *context)
-{
-    FileSystemState *state = context;
-    Event *messages = appletGetMessageEvent();
-    while (!atomic_load(&state->save_worker_stop)) {
-        if (messages && eventActive(messages)) {
-            if (R_SUCCEEDED(eventWait(messages, SAVE_POLL_NS)) && !appletMainLoop())
-                messages = NULL;
-        } else {
-            svcSleepThread(SAVE_POLL_NS);
-        }
-        commit_when_due(state->runtime);
-    }
-    return NULL;
-}
-
-RuntimeStatus file_system_start_save_worker(FileSystemState *state)
-{
-    atomic_init(&state->save_worker_stop, false);
-    atomic_init(&state->save_exit_locked, false);
-    Event *messages = appletGetMessageEvent();
-    if (messages && eventActive(messages)) {
-        if (R_SUCCEEDED(appletLockExit()))
-            atomic_store(&state->save_exit_locked, true);
-        else
-            (void)logging_write(state->runtime, "file_system: could not lock applet exit");
-    }
-    appletHook(&state->applet_hook, save_applet_hook, state);
-    if (pthread_create(&state->save_worker, NULL, save_commit_worker, state)) {
-        appletUnhook(&state->applet_hook);
-        release_exit_lock(state);
-        return RUNTIME_STATUS_INTERNAL_ERROR;
-    }
-    state->save_worker_started = true;
-    return RUNTIME_STATUS_OK;
-}
-
-void file_system_stop_save_worker(FileSystemState *state)
-{
-    if (!state->save_worker_started)
-        return;
-    atomic_store(&state->save_worker_stop, true);
-    if (pthread_join(state->save_worker, NULL))
-        abort();
-    appletUnhook(&state->applet_hook);
-    report_commit_error(state->runtime, file_system_commit_save_quiesced(state->runtime));
-    release_exit_lock(state);
+    return status;
 }
 #endif

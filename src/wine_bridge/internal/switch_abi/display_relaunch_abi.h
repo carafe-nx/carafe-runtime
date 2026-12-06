@@ -1,7 +1,7 @@
 #ifndef CARAFE_WINE_DISPLAY_RELAUNCH_ABI_H
 #define CARAFE_WINE_DISPLAY_RELAUNCH_ABI_H
 
-#include "display_settings_abi.h"
+#include <stdint.h>
 
 #define WINE_DISPLAY_RELAUNCH_MAGIC UINT32_C(0x43524645)
 

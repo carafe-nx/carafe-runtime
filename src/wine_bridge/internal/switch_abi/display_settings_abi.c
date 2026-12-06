@@ -1,12 +1,10 @@
 #include "display_settings_abi.h"
-#include "display_relaunch_abi.h"
 
 #include "windowing.h"
 #include "registry.h"
 
 #if CARAFE_ENABLE_OVERLAY
 #include "logging.h"
-#include <switch/services/applet.h>
 #endif
 
 #if CARAFE_ENABLE_CONFIG
@@ -582,33 +580,6 @@ bool wine_bridge_display_settings_menu_visible(void)
     return atomic_load_explicit(&menu_visible, memory_order_acquire);
 #else
     return false;
-#endif
-}
-
-RuntimeStatus wine_bridge_display_restart(RuntimeContext *runtime)
-{
-#if CARAFE_ENABLE_OVERLAY
-    RuntimeStatus status = logging_flush(runtime);
-    if (status != RUNTIME_STATUS_OK && status != RUNTIME_STATUS_NOT_FOUND)
-        (void)logging_write(runtime, "wine_bridge: could not flush runtime log before restart");
-    return R_SUCCEEDED(appletRestartProgram(NULL, 0)) ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
-#else
-    (void)runtime;
-    return RUNTIME_STATUS_NOT_SUPPORTED;
-#endif
-}
-
-RuntimeStatus wine_bridge_display_trial_restart(RuntimeContext *runtime)
-{
-#if CARAFE_ENABLE_OVERLAY
-    RuntimeStatus status = logging_flush(runtime);
-    if (status != RUNTIME_STATUS_OK && status != RUNTIME_STATUS_NOT_FOUND)
-        (void)logging_write(runtime, "wine_bridge: could not flush runtime log before trial restart");
-    const WineDisplayRelaunch launch = {.magic = WINE_DISPLAY_RELAUNCH_MAGIC, .kind = WINE_DISPLAY_RELAUNCH_TRIAL};
-    return R_SUCCEEDED(appletRestartProgram(&launch, sizeof(launch))) ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
-#else
-    (void)runtime;
-    return RUNTIME_STATUS_NOT_SUPPORTED;
 #endif
 }
 

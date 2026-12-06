@@ -795,6 +795,11 @@ static void test_quiesced_save_commit(Fixture *runtime_fixture)
         CHECK(!rmdir("save:"));
 }
 
+#ifdef CARAFE_TEST_SAVE_LIFECYCLE
+void test_save_lifecycle(RuntimeContext *runtime);
+void test_restart_save_commit(RuntimeContext *runtime);
+#endif
+
 int main(void)
 {
     Fixture fixture = {0};
@@ -808,6 +813,10 @@ int main(void)
     test_namespace_handle_without_data_access(&fixture);
     test_cache_and_mutation(&fixture);
     test_quiesced_save_commit(&fixture);
+#ifdef CARAFE_TEST_SAVE_LIFECYCLE
+    test_save_lifecycle(fixture.runtime);
+    test_restart_save_commit(fixture.runtime);
+#endif
     test_directory_mutation_invalidates_cached_names(&fixture);
     test_file_section(&fixture);
     test_export_descriptor(&fixture);

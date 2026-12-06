@@ -20,6 +20,9 @@ carafe_add_module(
 )
 
 target_compile_definitions(carafe_module_file_system PRIVATE _POSIX_C_SOURCE=200809L _FILE_OFFSET_BITS=64)
+if(CARAFE_SWITCH)
+    target_sources(carafe_module_file_system PRIVATE internal/save_worker.c)
+endif()
 if(NOT CARAFE_SWITCH)
     find_package(Threads REQUIRED)
     target_link_libraries(carafe_module_file_system PRIVATE Threads::Threads)

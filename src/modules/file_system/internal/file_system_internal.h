@@ -9,8 +9,8 @@
 #include "file_system.h"
 
 #ifdef __SWITCH__
-#include <stdatomic.h>
 #include <switch.h>
+#include "save_worker.h"
 #define FILE_SYSTEM_SWITCH_SD_DRIVE_C "sdmc:/switch/wine/drive_c"
 #define FILE_SYSTEM_SWITCH_ROMFS_DRIVE_C "romfs:/switch/wine/drive_c"
 #define FILE_SYSTEM_SWITCH_RESOURCE_ROOT "romfs:/switch/wine/share/wine"
@@ -109,11 +109,7 @@ typedef struct FileSystemState {
     uint64_t save_last_change;
     uint64_t save_dirty_bytes;
 #ifdef __SWITCH__
-    AppletHookCookie applet_hook;
-    pthread_t save_worker;
-    atomic_bool save_worker_stop;
-    atomic_bool save_exit_locked;
-    bool save_worker_started;
+    FileSystemSaveWorker save_worker;
 #endif
     FileSystemSectionBacking *sections;
 } FileSystemState;
@@ -185,8 +181,6 @@ FileSystemStatus file_system_commit_save_locked(FileSystemState *state, FileSyst
 FileSystemStatus file_system_commit_mutations(FileSystemState *state);
 #ifdef __SWITCH__
 bool file_system_native_path_fits(const char *path);
-RuntimeStatus file_system_start_save_worker(FileSystemState *state);
-void file_system_stop_save_worker(FileSystemState *state);
 RuntimeStatus file_system_commit_save_device(void *context);
 RuntimeStatus file_system_run_title_save_action(FileSystemSaveCommit action, void *context);
 RuntimeStatus file_system_run_title_save_action_locked(FileSystemState *first, FileSystemSaveCommit action,

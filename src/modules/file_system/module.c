@@ -154,7 +154,7 @@ void file_system_stop(RuntimeContext *runtime)
         return;
 #ifdef __SWITCH__
     file_system_unlock_state();
-    file_system_stop_save_worker(state);
+    file_system_stop_save_worker(&state->save_worker);
     state = file_system_lock_state(runtime);
     if (!state)
         return;
@@ -214,7 +214,7 @@ RuntimeStatus file_system_start(RuntimeContext *runtime)
         status = file_system_register_backing(runtime);
 #ifdef __SWITCH__
     if (status == RUNTIME_STATUS_OK)
-        status = file_system_start_save_worker(state);
+        status = file_system_start_save_worker(&state->save_worker, runtime);
 #endif
     if (status != RUNTIME_STATUS_OK)
         file_system_stop(runtime);

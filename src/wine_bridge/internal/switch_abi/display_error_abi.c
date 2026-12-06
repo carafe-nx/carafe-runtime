@@ -12,6 +12,7 @@
 #include <switch/runtime/pad.h>
 #include <switch/services/applet.h>
 
+#include "file_system.h"
 #include "logging.h"
 #include "overlay.h"
 #include "windowing.h"
@@ -112,7 +113,7 @@ static void run_error_panel(RuntimeContext *runtime, RuntimeStatus failure, Wine
     PadState pad;
     padInitializeDefault(&pad);
     padUpdate(&pad);
-    while (appletMainLoop()) {
+    while (!file_system_exit_requested(runtime)) {
         padUpdate(&pad);
         bool in_settings = wine_bridge_display_settings_menu_visible();
         if (in_settings) {

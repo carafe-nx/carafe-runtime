@@ -1,4 +1,5 @@
 #include "display_relaunch_abi.h"
+#include "display_settings_abi.h"
 
 #if CARAFE_ENABLE_OVERLAY
 #include <pthread.h>

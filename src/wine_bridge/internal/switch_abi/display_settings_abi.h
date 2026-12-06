@@ -2,6 +2,7 @@
 #define CARAFE_WINE_DISPLAY_SETTINGS_ABI_H
 
 #include "wine_bridge.h"
+#include "display_restart_abi.h"
 
 RuntimeStatus wine_bridge_display_settings_start(RuntimeContext *runtime, const CarafeConfig *config);
 void wine_bridge_display_settings_stop(RuntimeContext *runtime);
@@ -15,9 +16,6 @@ __attribute__((visibility("hidden")))
 bool wine_bridge_display_settings_error_menu(RuntimeContext *runtime, RuntimeStatus failure);
 __attribute__((visibility("hidden")))
 bool wine_bridge_display_settings_menu_visible(void);
-__attribute__((visibility("hidden")))
-RuntimeStatus wine_bridge_display_restart(RuntimeContext *runtime);
-RuntimeStatus wine_bridge_display_trial_restart(RuntimeContext *runtime);
 RuntimeStatus wine_bridge_native_error_start(void);
 void wine_bridge_native_error_stop(void);
 void wine_bridge_native_error_report(uint32_t code, uintptr_t pc);
