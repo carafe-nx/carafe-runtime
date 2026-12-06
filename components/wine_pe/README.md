@@ -11,8 +11,9 @@ applies `patches/*.patch` and then optional
 the replacement DLLs from that patched tree. The configured PE build and its
 generated headers remain in `<build-root>/wine_pe/obj`.
 
-The staging directory receives six DLLs in `aarch64-windows/` (ARM64/ARM64X)
-and five in `i386-windows/` (x86). The pinned prebuilt package in
+The staging directory receives sixteen DLLs in `aarch64-windows/` (ARM64/ARM64X)
+and fifteen in `i386-windows/` (x86), including all ten XAudio2 variants that
+share the mastering-voice implementation. The pinned prebuilt package in
 `revision.txt` supplies the base `switch/` tree. The layout builder copies
 that tree first, then overlays these DLLs into `drive_c/windows/system32/`
 and `drive_c/windows/syswow64/` respectively and refreshes the replaced files'

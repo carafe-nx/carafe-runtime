@@ -48,7 +48,7 @@ prepare_source() {
 }
 
 dll_targets=(dlls/wow64/aarch64-windows/wow64.dll)
-for module in ntdll kernelbase kernel32 dinput dinput8; do
+for module in ntdll kernelbase kernel32 dinput dinput8 xaudio2_{0..9}; do
     for architecture in aarch64-windows i386-windows; do
         dll_targets+=("dlls/$module/$architecture/$module.dll")
     done
