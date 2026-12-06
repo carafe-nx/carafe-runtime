@@ -30,5 +30,8 @@ FileSystemStatus file_system_prepare_open_locked(FileSystemState *state, GuestPr
                                                  FileSystemOpenFile **out_file, uint64_t *out_action);
 __attribute__((visibility("hidden")))
 FileSystemStatus file_system_destroy_open_file_locked(FileSystemOpenFile *file);
+__attribute__((visibility("hidden")))
+FileSystemStatus file_system_rename_file_locked(FileSystemState *state, FileSystemOpenFile *file,
+                                                const FileSystemRequest *request);
 
 #endif
