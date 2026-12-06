@@ -1,8 +1,12 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "graphics_internal.h"
 #include "logging.h"
 
 #include <pthread.h>
+#include <errno.h>
 #include <stdlib.h>
+#include <time.h>
 
 static GraphicsEngine active_graphics;
 static pthread_mutex_t graphics_lock_state = PTHREAD_MUTEX_INITIALIZER;
@@ -59,6 +63,24 @@ RuntimeStatus graphics_wait_for_framebuffer(GraphicsEngine *engine)
     return RUNTIME_STATUS_OK;
 }
 
+static int wait_for_display_frame(const GraphicsDisplayOverlay *overlay)
+{
+    uint32_t milliseconds = overlay->refresh_interval_ms ? overlay->refresh_interval_ms(overlay->context) : 0;
+    if (!milliseconds)
+        return pthread_cond_wait(&graphics_frame_requested, &graphics_lock_state);
+    enum { MILLISECONDS_PER_SECOND = 1000, NANOSECONDS_PER_MILLISECOND = 1000000, NANOSECONDS_PER_SECOND = 1000000000 };
+    struct timespec deadline;
+    if (clock_gettime(CLOCK_REALTIME, &deadline) != 0)
+        return errno;
+    deadline.tv_sec += milliseconds / MILLISECONDS_PER_SECOND;
+    deadline.tv_nsec += (long)(milliseconds % MILLISECONDS_PER_SECOND) * NANOSECONDS_PER_MILLISECOND;
+    if (deadline.tv_nsec >= NANOSECONDS_PER_SECOND) {
+        ++deadline.tv_sec;
+        deadline.tv_nsec -= NANOSECONDS_PER_SECOND;
+    }
+    return pthread_cond_timedwait(&graphics_frame_requested, &graphics_lock_state, &deadline);
+}
+
 static void *present_display_frames(void *context)
 {
     GraphicsEngine *engine = context;
@@ -67,7 +89,10 @@ static void *present_display_frames(void *context)
         abort();
     while (!display->presenter_stopping) {
         while (!display->frame_requested && !display->presenter_stopping) {
-            if (pthread_cond_wait(&graphics_frame_requested, &graphics_lock_state) != 0)
+            int error = wait_for_display_frame(&display->overlay);
+            if (error == ETIMEDOUT)
+                break;
+            if (error != 0)
                 abort();
         }
         if (display->presenter_stopping)

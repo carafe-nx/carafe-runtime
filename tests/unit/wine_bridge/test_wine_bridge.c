@@ -18,6 +18,7 @@
 #include "synchronization.h"
 #include "windowing.h"
 #include "wine_bridge.h"
+#include "../../../src/wine_bridge/internal/hid_devices.h"
 #include "../../../src/wine_bridge/internal/protocol_internal.h"
 
 #if CARAFE_ENABLE_CONFIG
@@ -449,14 +450,14 @@ static void test_device_routes(RuntimeContext *runtime, const TestGuest *guest)
     const WindowingSwitchPad pad = {.buttons = WINDOWING_SWITCH_A, .connected = true};
     OK(windowing_submit_pad(runtime, &pad));
     ServerHandle hid = open_file(guest->connection, "\\Device\\CarafeHid", FILE_SYSTEM_READ_DATA);
-    WindowingGamepad state, expected;
-    OK(windowing_get_gamepad(runtime, 0, &expected));
+    uint8_t report[15];
     const FileSystemRequest input = {.handle = hid, .arguments.read = {
-        .buffer = &state, .size = sizeof(state), .offset = FILE_SYSTEM_USE_FILE_POSITION
+        .buffer = report, .size = sizeof(report), .offset = FILE_SYSTEM_USE_FILE_POSITION
     }};
     FileSystemReply read = execute_file(guest->connection, FILE_SYSTEM_OP_READ, &input);
-    CHECK(read.io.status == FILE_SYSTEM_SUCCESS && read.io.information == sizeof(state));
-    CHECK(state.connected && state.buttons == expected.buttons && state.packet == expected.packet);
+    CHECK(read.io.status == FILE_SYSTEM_SUCCESS && read.io.information == sizeof(report));
+    CHECK(report[0] == 0 && report[11] == 2);
+    CHECK(execute_file(guest->connection, FILE_SYSTEM_OP_READ, &input).io.status == FILE_SYSTEM_PENDING);
     close_file(guest->connection, hid);
 }
 
@@ -1642,6 +1643,86 @@ static uint32_t take_wire_async_apc(WineBridgeConnection *connection, uint64_t u
     return output[0];
 }
 
+static void finish_wire_async_apc(WineBridgeConnection *connection, uint32_t cookie, uint32_t information);
+
+static void test_wire_hid(RuntimeContext *runtime, const TestGuest *guest, sem_t *ready)
+{
+    WineBridgeConnection *connection = guest->connection;
+    WindowingSwitchPad pad = {.connected = true, .buttons = WINDOWING_SWITCH_B};
+    OK(windowing_submit_pad(runtime, &pad));
+    uint32_t hid = raw_open_file(connection, "\\??\\" WINE_HID_LEGACY_LINK, FILE_SYSTEM_READ_DATA, 0);
+    uint32_t xbox = raw_open_file(connection, "\\??\\" WINE_HID_XBOX_LINK, FILE_SYSTEM_READ_DATA, 0);
+    uint32_t fd_metadata[4];
+    expect_raw(connection, PROTOCOL_GET_FD, &hid, 1, NULL, 0, fd_metadata, 4, NULL, 0, WIRE_STATUS_BAD_DEVICE_TYPE, 0);
+    uint32_t ioctl[11] = {WINE_HID_IOCTL_GET_COLLECTION_INFORMATION};
+    wire_async_fields(ioctl + 1, hid, NULL, 0);
+    uint32_t response[2], info[3];
+    expect_raw(connection, PROTOCOL_IOCTL, ioctl, 11, NULL, 0, response, 2, info, sizeof(info), NT_SUCCESS, sizeof(info));
+    CHECK(info[1] >> 16 == 0x045e && (info[2] & 0xffff) == 0x028e);
+    uint8_t preparsed[1600];
+    CHECK(info[0] < sizeof(preparsed));
+    ioctl[0] = WINE_HID_IOCTL_GET_COLLECTION_DESCRIPTOR;
+    expect_raw(connection, PROTOCOL_IOCTL, ioctl, 11, NULL, 0, response, 2, preparsed, sizeof(preparsed), NT_SUCCESS, info[0]);
+    CHECK(!memcmp(preparsed, "HidP KDR\5\0\1\0", 12) && preparsed[22] == 15);
+    ioctl[0] = WINE_HID_IOCTL_GET_DEVICE_DESCRIPTOR;
+    uint8_t descriptor[9];
+    expect_raw(connection, PROTOCOL_IOCTL, ioctl, 11, NULL, 0, response, 2, descriptor, sizeof(descriptor),
+               NT_SUCCESS, sizeof(descriptor));
+    CHECK(descriptor[0] == sizeof(descriptor) && descriptor[1] == 0x21 && descriptor[6] == 0x22);
+    ioctl[0] = WINE_HID_IOCTL_GET_REPORT_DESCRIPTOR;
+    uint8_t report_descriptor[128];
+    expect_raw(connection, PROTOCOL_IOCTL, ioctl, 11, NULL, 0, response, 2, report_descriptor, sizeof(report_descriptor),
+               NT_SUCCESS, descriptor[7]);
+    CHECK(report_descriptor[0] == 5 && report_descriptor[1] == 1 && report_descriptor[descriptor[7] - 1] == 0xc0);
+    ioctl[0] = WINE_HID_IOCTL_GET_RAWINPUT_HANDLE;
+    uint32_t raw_handle;
+    expect_raw(connection, PROTOCOL_IOCTL, ioctl, 11, NULL, 0, response, 2, &raw_handle, sizeof(raw_handle),
+               NT_SUCCESS, sizeof(raw_handle));
+    CHECK(raw_handle == wine_hid_rawinput_handle);
+    ioctl[0] = WINE_HID_IOCTL_GET_INPUT_REPORT;
+    wire_async_fields(ioctl + 1, xbox, NULL, 0);
+    uint8_t report[17];
+    expect_raw(connection, PROTOCOL_IOCTL, ioctl, 11, NULL, 0, response, 2, report, sizeof(report), NT_SUCCESS, 17);
+    CHECK(report[0] == 1 && report[14] == 1);
+    ioctl[0] = WINE_HID_IOCTL_GET_FEATURE;
+    expect_raw(connection, PROTOCOL_IOCTL, ioctl, 11, NULL, 0, response, 2, report, sizeof(report),
+               WINE_BRIDGE_STATUS_INVALID_PARAMETER, 0);
+
+    uint32_t read[13] = {0};
+    AsyncResult iosb = {0};
+    wire_async_fields(read + 1, hid, &iosb, 0);
+    expect_raw(connection, PROTOCOL_READ, read, 13, NULL, 0, response, 2, report, 15, NT_SUCCESS, 15);
+    CHECK(report[0] == 0 && report[11] == 1);
+    enum { USER_READ = 0x4648 };
+    read[5] = USER_READ;
+    expect_raw(connection, PROTOCOL_READ, read, 13, NULL, 0, response, 2, report, 15, ASYNC_STATUS_PENDING, 0);
+    pad.buttons = WINDOWING_SWITCH_A;
+    OK(windowing_submit_pad(runtime, &pad));
+    wait_for_async_notification(ready);
+    uint32_t apc = take_wire_async_apc(connection, USER_READ, (uintptr_t)&iosb, ASYNC_STATUS_ALERTED, 0);
+    const uint32_t result[] = {0, USER_READ, 0};
+    expect_raw(connection, WIRE_GET_ASYNC_RESULT, result, 3, NULL, 0, NULL, 0, report, 15, NT_SUCCESS, 15);
+    CHECK(report[11] == 2);
+    finish_wire_async_apc(connection, apc, 15);
+    raw_close(connection, xbox);
+    raw_close(connection, hid);
+
+    RegistryStore *store;
+    OK(registry_store_create(NULL, &store));
+    OK(wine_hid_register_interfaces(store));
+    static const char interface_path[] = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\DeviceClasses\\"
+        WINE_HID_LEGACY_CLASS "\\##?#" WINE_HID_LEGACY_LINK "\\#";
+    RegistryKeyInfo key;
+    OK(registry_open_key(store, REGISTRY_ABSOLUTE_PATH,
+        (RegistryName){interface_path, sizeof(interface_path) - 1, REGISTRY_UTF8}, 0, &key));
+    CHECK(key.flags & REGISTRY_KEY_VOLATILE);
+    RegistryValueBuffer value = {0};
+    CHECK(registry_query_value(store, key.key, (RegistryName){"SymbolicLink", sizeof("SymbolicLink") - 1, REGISTRY_UTF8},
+                               &value) == RUNTIME_STATUS_LIMIT_REACHED);
+    CHECK(value.type == REGISTRY_REG_SZ && value.size == sizeof(u"\\\\?\\" WINE_HID_LEGACY_LINK));
+    registry_store_release(store);
+}
+
 static uint32_t create_wire_mapping(WineBridgeConnection *connection, uint32_t file, uint32_t access,
                                     uint32_t flags, uint32_t size, const WineBridgeBytes *name)
 {
@@ -2046,6 +2127,27 @@ static void test_wire_file_and_fd(RuntimeContext *runtime, const TestGuest *gues
     char nt_path[FILE_SYSTEM_PATH_CAPACITY];
     CHECK(file_system_host_to_nt(runtime, directory, nt_path, sizeof(nt_path)) == FILE_SYSTEM_SUCCESS);
     uint32_t folder = raw_open_file(connection, nt_path, FILE_SYSTEM_READ_DATA, FILE_SYSTEM_OPEN_DIRECTORY);
+    const uint32_t open_relative[] = {FILE_SYSTEM_READ_DATA, 0, folder, FILE_SYSTEM_SHARE_READ,
+                                     FILE_SYSTEM_OPEN_NON_DIRECTORY, 0, 0};
+    uint16_t relative_name[16];
+    WineBridgeBytes relative_data = path_data("asset.dat", relative_name, 16);
+    expect_raw(connection, PROTOCOL_OPEN_FILE, open_relative, 7, &relative_data, 1, file, 2, NULL, 0, NT_SUCCESS, 0);
+    raw_close(connection, file[0]);
+    uint8_t relative_attributes[64];
+    relative_data = make_attributes(relative_attributes, sizeof(relative_attributes), folder, 0, "asset.dat");
+    const uint32_t security_descriptor[] = {0x01000080, 0, 0, 0, 0};
+    memmove(relative_attributes + sizeof(empty_attributes) + sizeof(security_descriptor),
+            relative_attributes + sizeof(empty_attributes), relative_data.size - sizeof(empty_attributes));
+    memcpy(relative_attributes + sizeof(empty_attributes), security_descriptor, sizeof(security_descriptor));
+    uint32_t descriptor_size = sizeof(security_descriptor);
+    memcpy(relative_attributes + 2 * sizeof(uint32_t), &descriptor_size, sizeof(descriptor_size));
+    relative_data.size += descriptor_size;
+    expect_raw(connection, PROTOCOL_CREATE_FILE, create, 5, &relative_data, 1, file, 2, NULL, 0, NT_SUCCESS, 0);
+    raw_close(connection, file[0]);
+    descriptor_size = (uint32_t)relative_data.size;
+    memcpy(relative_attributes + 2 * sizeof(uint32_t), &descriptor_size, sizeof(descriptor_size));
+    expect_raw(connection, PROTOCOL_CREATE_FILE, create, 5, &relative_data, 1, file, 2, NULL, 0,
+               WINE_BRIDGE_STATUS_INVALID_PARAMETER, 0);
     uint32_t unix_name_reply[2];
     char host_directory[FILE_SYSTEM_PATH_CAPACITY];
     expect_raw(connection, PROTOCOL_GET_FD, &folder, 1, NULL, 0, fd_metadata, 4, NULL, 0,
@@ -2124,11 +2226,16 @@ static void test_wire_pipe(RuntimeContext *runtime, const TestGuest *server, sem
     WineBridgeConnection *connection = server->connection;
     const char name[] = "\\Device\\NamedPipe\\protocol963";
     uint8_t attributes[128];
-    WineBridgeBytes pipe_name = make_attributes(attributes, sizeof(attributes), 0, 0, name);
+    uint32_t directory = open_object_directory(connection, 0, "\\Device\\NamedPipe", NT_SUCCESS);
+    uint32_t directory_fd[4];
+    expect_raw(connection, PROTOCOL_GET_FD, &directory, 1, NULL, 0, directory_fd, 4, NULL, 0,
+               WIRE_STATUS_OBJECT_TYPE_MISMATCH, 0);
+    WineBridgeBytes pipe_name = make_attributes(attributes, sizeof(attributes), directory, 0, "protocol963");
     const uint32_t create[] = {FILE_SYSTEM_READ_DATA, 0, FILE_SYSTEM_SHARE_WRITE, FILE_SYSTEM_OPEN_OR_CREATE,
                                1, 0, WIRE_PIPE_CAPACITY, 0, 0, 0, 0};
     uint32_t pipe[2];
     expect_raw(connection, PROTOCOL_CREATE_PIPE, create, 11, &pipe_name, 1, pipe, 2, NULL, 0, NT_SUCCESS, 0);
+    raw_close(connection, directory);
     CHECK(pipe[0] && pipe[1] == 1);
     const uint32_t pipe_fd_request[] = {pipe[0]};
     const uint32_t bad_device_type = UINT32_C(0xc00000cb);
@@ -2720,6 +2827,36 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     CHECK(received[0] == child[0] && received[1] == message[4] && received[2] == message[5] &&
           received[3] == message[6] && received[4] == message[7] && received[5] == message[8] && received[6] == 6);
 
+    const WireRawInputRegistration raw_gamepad = {.usage = 0x00010005, .flags = 0x100, .target = child[0]};
+    const uint32_t raw_registration[] = {0};
+    const WineBridgeBytes registration_data = {&raw_gamepad, sizeof(raw_gamepad)};
+    expect_raw(connection, WIRE_UPDATE_RAWINPUT_DEVICES, raw_registration, 1, &registration_data, 1,
+               NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    WindowingSwitchPad pad = {.connected = true, .buttons = WINDOWING_SWITCH_B, .left_x = 25};
+    OK(windowing_submit_pad(runtime, &pad));
+    const uint32_t get_raw[] = {1, child[0], WINDOWING_WM_INPUT, WINDOWING_WM_INPUT, 0, 0, 0, 0, 0};
+    uint8_t raw_message[sizeof(WireHardwareMessageData) + 8 + 15];
+    expect_raw(connection, PROTOCOL_GET_MESSAGE, get_raw, 9, NULL, 0, received, 12,
+               raw_message, sizeof(raw_message), NT_SUCCESS, sizeof(raw_message));
+    WireHardwareMessageData hardware;
+    memcpy(&hardware, raw_message, sizeof(hardware));
+    CHECK(received[0] == child[0] && received[1] == WINDOWING_WM_INPUT && received[6] == 7);
+    CHECK(hardware.raw_input[0] == 2 && hardware.raw_input[1] == wine_hid_rawinput_handle &&
+          hardware.raw_input[3] == raw_gamepad.usage && raw_message[sizeof(hardware) + 8 + 11] == 1);
+    expect_raw(connection, WIRE_ACCEPT_HARDWARE_MESSAGE, &hardware.id, 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    pad.buttons = WINDOWING_SWITCH_A;
+    OK(windowing_submit_pad(runtime, &pad));
+    uint32_t get_buffer[] = {24, 0, 0}, buffer_reply[4];
+    expect_raw(connection, WIRE_GET_RAWINPUT_BUFFER, get_buffer, 3, NULL, 0, buffer_reply, 4, NULL, 0, NT_SUCCESS, 0);
+    CHECK(buffer_reply[0] == 47 && buffer_reply[2] == 0);
+    get_buffer[1] = 1;
+    uint8_t buffered_raw[48];
+    expect_raw(connection, WIRE_GET_RAWINPUT_BUFFER, get_buffer, 3, NULL, 0, buffer_reply, 4,
+               buffered_raw, sizeof(buffered_raw), NT_SUCCESS, sizeof(buffered_raw));
+    CHECK(buffer_reply[2] == 1 && buffered_raw[0] == 2 && buffered_raw[4] == 47 && buffered_raw[24 + 8 + 11] == 2);
+    expect_raw(connection, WIRE_UPDATE_RAWINPUT_DEVICES, raw_registration, 1, NULL, 0,
+               NULL, 0, NULL, 0, NT_SUCCESS, 0);
+
     uint32_t clipboard[2];
     expect_raw(connection, PROTOCOL_OPEN_CLIPBOARD, window, 1, NULL, 0, clipboard, 2, NULL, 0, NT_SUCCESS, 0);
     const uint32_t empty[] = {0};
@@ -2822,7 +2959,13 @@ static void shutdown_frontend(void *context, const WineFrontendLaunch *launch)
 #if CARAFE_ENABLE_CONFIG
 typedef struct FrontendSettingsFixture {
     bool fex, dxvk_config, hud, environment;
+    const char *compatibility[8];
 } FrontendSettingsFixture;
+
+static const char *const compatibility_names[] = {
+    "FEX_X87CONVERSIONROUNDING", "FEX_X87FASTSTACK", "FEX_FLAGSWITHOUTFLAGM", "FEX_BRIDGERETURN",
+    "FEX_JUMPTABLES", "FEX_COMPACTRETURNS", "FEX_SLIMRETURNPOINTS", "NVK_SWITCH_CPU_WRITE_MEM_UNCACHED"
+};
 
 static RuntimeStatus check_frontend_environment(void *context, const char *name, const char *value)
 {
@@ -2836,6 +2979,9 @@ static RuntimeStatus check_frontend_environment(void *context, const char *name,
         fixture->hud = !strcmp(value, "fps");
     else if (!strcmp(name, "WINEDEBUG"))
         fixture->environment = !strcmp(value, "-all");
+    for (size_t index = 0; index < sizeof(compatibility_names) / sizeof(*compatibility_names); ++index)
+        if (!strcmp(name, compatibility_names[index]))
+            fixture->compatibility[index] = !strcmp(value, "1") ? "1" : !strcmp(value, "0") ? "0" : "other";
     return RUNTIME_STATUS_OK;
 }
 
@@ -2849,8 +2995,35 @@ static void test_frontend_settings(RuntimeContext *runtime)
     CarafeConfig config;
     OK(config_parse(document, sizeof(document) - 1, &config));
     FrontendSettingsFixture settings = {0};
+    char *original[sizeof(compatibility_names) / sizeof(*compatibility_names)] = {0};
+    size_t count = sizeof(original) / sizeof(*original);
+    for (size_t index = 0; index < count; ++index) {
+        const char *value = getenv(compatibility_names[index]);
+        if (value) {
+            original[index] = strdup(value);
+            CHECK(original[index]);
+        }
+        CHECK(unsetenv(compatibility_names[index]) == 0);
+    }
     OK(wine_frontend_emit_environment(&config, check_frontend_environment, &settings));
     CHECK(settings.fex && settings.dxvk_config && settings.hud && settings.environment);
+    for (size_t index = 0; index < count; ++index)
+        CHECK(settings.compatibility[index] && !strcmp(settings.compatibility[index], index + 1 == count ? "0" : "1"));
+    CHECK(setenv("FEX_X87FASTSTACK", "0", 1) == 0);
+    static const char overrides[] = "{\"environment\":{\"FEX_JUMPTABLES\":\"0\",\"NVK_SWITCH_CPU_WRITE_MEM_UNCACHED\":\"1\"}}";
+    CarafeConfig override_config;
+    OK(config_parse(overrides, sizeof(overrides) - 1, &override_config));
+    OK(wine_frontend_apply_compatibility_environment(&override_config));
+    CHECK(!strcmp(getenv("FEX_X87FASTSTACK"), "0") && !strcmp(getenv("FEX_JUMPTABLES"), "0") &&
+          !strcmp(getenv("NVK_SWITCH_CPU_WRITE_MEM_UNCACHED"), "1"));
+    OK(wine_frontend_emit_environment(&override_config, check_frontend_environment, &settings));
+    CHECK(!strcmp(settings.compatibility[1], "0") && !strcmp(settings.compatibility[4], "0") &&
+          !strcmp(settings.compatibility[7], "1"));
+    for (size_t index = 0; index < count; ++index) {
+        CHECK((original[index] ? setenv(compatibility_names[index], original[index], 1) :
+                                 unsetenv(compatibility_names[index])) == 0);
+        free(original[index]);
+    }
     CHECK(!strcmp(wine_frontend_locale(config.language), "ru-RU") && !wine_frontend_locale("auto"));
 
     WindowingPadProfile profile;
@@ -2943,6 +3116,7 @@ int main(void)
     test_overlapped_pipe(runtime, &root, &ready);
     test_file_backing(runtime, &root);
     test_device_routes(runtime, &root);
+    test_wire_hid(runtime, &root, &ready);
     test_wire_sync(&root);
     test_wire_object_directories(runtime, &root);
     test_wire_next_thread(&root);

@@ -53,8 +53,11 @@ typedef struct WindowingInputNotification {
     WindowingInputObserver observer;
     WindowingGamepad gamepad;
     WindowingOskState osk;
+    RuntimeStatus raw_input_status;
     bool pad_changed, osk_changed;
 } WindowingInputNotification;
+
+static RuntimeStatus queue_raw_gamepad_input(WindowingState *state, const WindowingGamepad *gamepad);
 
 static void map_gamepad(WindowingState *state, WindowingGamepad *out_pad)
 {
@@ -100,10 +103,15 @@ static void update_gamepad(WindowingState *state, WindowingInputNotification *no
     WindowingGamepad gamepad;
     map_gamepad(state, &gamepad);
     if (gamepad_changed(&state->gamepad, &gamepad)) {
+        bool publish_raw = state->gamepad.connected || gamepad.connected;
         ++gamepad.packet;
         state->gamepad = gamepad;
+        ++state->hid_sequence;
+        state->hid_history[state->hid_sequence % WINDOWING_HID_QUEUE_MAX] = gamepad;
         notification->gamepad = gamepad;
         notification->pad_changed = true;
+        if (publish_raw)
+            notification->raw_input_status = queue_raw_gamepad_input(state, &gamepad);
     }
 }
 
@@ -116,6 +124,8 @@ static void publish_notification(const WindowingInputNotification *notification)
     if (notification->pad_changed && observer->gamepad_changed) {
         observer->gamepad_changed(observer->context, &notification->gamepad);
     }
+    if (notification->raw_input_status != RUNTIME_STATUS_OK && observer->raw_input_failed)
+        observer->raw_input_failed(observer->context, notification->raw_input_status);
 }
 
 static void publish_gamepad(WindowingState *state)
@@ -267,6 +277,220 @@ RuntimeStatus windowing_get_gamepad(RuntimeContext *context, uint32_t player_ind
         *out_gamepad = player_index ? (WindowingGamepad){0} : state->gamepad;
         windowing_unlock_state(state);
     }
+    return status;
+}
+
+enum {
+    HID_REPORT_LEGACY_SIZE = 15,
+    HID_REPORT_XBOX_SIZE = WINDOWING_HID_MAX_INPUT_SIZE,
+    HID_REPORT_XBOX_ID = 1,
+    HID_SIGNED_AXIS_CENTER = 32768,
+    HID_LEGACY_TRIGGER_STEP = 128,
+    HID_XBOX_TRIGGER_SCALE = 257,
+    HID_LEGACY_HAT_SHIFT = 10,
+    HID_XBOX_HAT_OFFSET = 13,
+    HID_XBOX_BUTTON_OFFSET = 14
+};
+
+static const uint8_t legacy_report_descriptor[] = {
+    0x05, 0x01, 0x09, 0x05, 0xa1, 0x01,
+    0xa1, 0x00, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xff, 0xff,
+    0x46, 0xff, 0xff, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0xc0,
+    0xa1, 0x00, 0x09, 0x33, 0x09, 0x34, 0x81, 0x02, 0xc0,
+    0xa1, 0x00, 0x09, 0x32, 0x95, 0x01, 0x81, 0x02, 0xc0,
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x0a, 0x25, 0x01, 0x45, 0x01,
+    0x95, 0x0a, 0x75, 0x01, 0x81, 0x02,
+    0x05, 0x01, 0x09, 0x39, 0x15, 0x01, 0x25, 0x08, 0x46, 0x3b, 0x10,
+    0x75, 0x04, 0x95, 0x01, 0x65, 0x0e, 0x81, 0x42,
+    0x95, 0x12, 0x75, 0x01, 0x81, 0x03, 0xc0
+};
+
+static const uint8_t xbox_report_descriptor[] = {
+    0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x09, 0x05, 0xa1, 0x00, 0x85, HID_REPORT_XBOX_ID,
+    0xa1, 0x00, 0x09, 0x30, 0x09, 0x31, 0x16, 0x00, 0x80, 0x26, 0xff, 0x7f,
+    0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0xc0,
+    0xa1, 0x00, 0x09, 0x33, 0x09, 0x34, 0x81, 0x02, 0xc0,
+    0xa1, 0x00, 0x09, 0x32, 0x15, 0x00, 0x95, 0x01, 0x81, 0x02, 0xc0,
+    0xa1, 0x00, 0x09, 0x35, 0x81, 0x02, 0xc0,
+    0x09, 0x39, 0x15, 0x01, 0x25, 0x08, 0x75, 0x04, 0x81, 0x42,
+    0x75, 0x01, 0x95, 0x04, 0x81, 0x01,
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x0e, 0x15, 0x00, 0x25, 0x01, 0x95, 0x0e, 0x81, 0x02,
+    0x95, 0x02, 0x81, 0x03,
+    0x06, 0x00, 0xff, 0x19, 0x01, 0x29, 0x08, 0x95, 0x08, 0x81, 0x02, 0xc0, 0xc0
+};
+
+const WindowingHidDescription *windowing_hid_description(WindowingHidProfile profile)
+{
+    enum { XBOX_VENDOR_ID = 0x045e, XBOX_360_PRODUCT_ID = 0x028e, XBOX_360_VERSION = 0x0114 };
+    static const WindowingHidDescription profiles[] = {
+        [WINDOWING_HID_LEGACY_GAMEPAD] = {legacy_report_descriptor, sizeof(legacy_report_descriptor),
+            HID_REPORT_LEGACY_SIZE, XBOX_VENDOR_ID, XBOX_360_PRODUCT_ID, XBOX_360_VERSION},
+        [WINDOWING_HID_XBOX_GAMEPAD] = {xbox_report_descriptor, sizeof(xbox_report_descriptor),
+            HID_REPORT_XBOX_SIZE, XBOX_VENDOR_ID, XBOX_360_PRODUCT_ID, XBOX_360_VERSION}
+    };
+    return (unsigned)profile < sizeof(profiles) / sizeof(*profiles) ? &profiles[profile] : NULL;
+}
+
+static void store_report_word(uint8_t *report, uint16_t value)
+{
+    report[0] = (uint8_t)value;
+    report[1] = (uint8_t)(value >> 8);
+}
+
+static void encode_hid_report(WindowingHidProfile profile, const WindowingGamepad *pad, uint8_t *report, size_t size)
+{
+    static const uint16_t buttons[] = {
+        WINDOWING_XINPUT_A, WINDOWING_XINPUT_B, WINDOWING_XINPUT_X, WINDOWING_XINPUT_Y,
+        WINDOWING_XINPUT_SHOULDER_LEFT, WINDOWING_XINPUT_SHOULDER_RIGHT, WINDOWING_XINPUT_BACK,
+        WINDOWING_XINPUT_START, WINDOWING_XINPUT_STICK_LEFT, WINDOWING_XINPUT_STICK_RIGHT,
+        WINDOWING_XINPUT_UP, WINDOWING_XINPUT_RIGHT, WINDOWING_XINPUT_DOWN, WINDOWING_XINPUT_LEFT
+    };
+    static const uint8_t hats[3][3] = {{8, 1, 2}, {7, 0, 3}, {6, 5, 4}};
+    int horizontal = !!(pad->buttons & WINDOWING_XINPUT_RIGHT) - !!(pad->buttons & WINDOWING_XINPUT_LEFT);
+    int vertical = !!(pad->buttons & WINDOWING_XINPUT_DOWN) - !!(pad->buttons & WINDOWING_XINPUT_UP);
+    uint8_t hat = hats[vertical + 1][horizontal + 1];
+    bool legacy = profile == WINDOWING_HID_LEGACY_GAMEPAD;
+    uint16_t pressed = 0;
+    size_t button_count = legacy ? HID_LEGACY_HAT_SHIFT : sizeof(buttons) / sizeof(*buttons);
+    for (size_t index = 0; index < button_count; ++index)
+        if (pad->buttons & buttons[index])
+            pressed |= (uint16_t)(1u << index);
+    memset(report, 0, size);
+    int32_t axes[] = {pad->left_x, pad->left_y, pad->right_x, pad->right_y};
+    for (size_t index = 0; index < sizeof(axes) / sizeof(*axes); ++index) {
+        int32_t axis = axes[index];
+        if (legacy)
+            axis = index % 2 ? INT16_MAX - axis : axis + HID_SIGNED_AXIS_CENTER;
+        store_report_word(report + 1 + index * sizeof(uint16_t), (uint16_t)axis);
+    }
+    if (legacy) {
+        int32_t trigger = HID_SIGNED_AXIS_CENTER + (pad->left_trigger - pad->right_trigger) * HID_LEGACY_TRIGGER_STEP;
+        store_report_word(report + 9, (uint16_t)trigger);
+        store_report_word(report + 11, (uint16_t)(pressed | (hat << HID_LEGACY_HAT_SHIFT)));
+    } else {
+        report[0] = HID_REPORT_XBOX_ID;
+        store_report_word(report + 9, (uint16_t)(pad->left_trigger * HID_XBOX_TRIGGER_SCALE / 2));
+        store_report_word(report + 11, (uint16_t)(pad->right_trigger * HID_XBOX_TRIGGER_SCALE / 2));
+        report[HID_XBOX_HAT_OFFSET] = hat;
+        store_report_word(report + HID_XBOX_BUTTON_OFFSET, pressed);
+    }
+}
+
+RuntimeStatus windowing_register_raw_gamepad(RuntimeContext *runtime, GuestProcess *process, uint32_t device,
+                                              uint32_t target, bool input_sink)
+{
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(runtime, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingWindow *window = target ? lookup_user_window(guest, target) : NULL;
+    if ((target && (!window || window->object.guest != guest)) || (input_sink && !window)) {
+        status = RUNTIME_STATUS_INVALID_ARGUMENT;
+    } else {
+        guest->raw_gamepad_target = window ? window->object.handle : 0;
+        guest->raw_gamepad_device = device;
+        guest->raw_gamepad_sink = input_sink;
+    }
+    windowing_unlock_state(guest->state);
+    return status;
+}
+
+static RuntimeStatus queue_raw_gamepad_input(WindowingState *state, const WindowingGamepad *gamepad)
+{
+    enum { RAW_GAMEPAD_FOREGROUND = 0, RAW_GAMEPAD_INPUT_SINK = 1 };
+    WindowingMessage message = {.time_ms = state->clock_ms, .code = WINDOWING_WM_INPUT,
+        .category = WINDOWING_QUEUE_RAW_INPUT, .input_origin = WINDOWING_INPUT_HARDWARE,
+        .raw_size = HID_REPORT_LEGACY_SIZE};
+    RuntimeStatus result = RUNTIME_STATUS_OK;
+    bool encoded = false;
+    for (WindowingGuest *guest = state->guests; guest; guest = guest->next) {
+        if (!guest->raw_gamepad_device)
+            continue;
+        WindowingWindow *target = guest->raw_gamepad_target ?
+            windowing_lookup_handle(guest, guest->raw_gamepad_target, WINDOWING_OBJECT_WINDOW) : NULL;
+        if (!guest->raw_gamepad_target) {
+            for (WindowingThread *thread = guest->threads; thread; thread = thread->next) {
+                WindowingWindow *foreground = thread->desktop->foreground;
+                if (foreground && foreground->object.guest == guest) {
+                    target = foreground;
+                    break;
+                }
+            }
+        }
+        if (!target)
+            continue;
+        WindowingWindow *foreground = target->thread->desktop->foreground;
+        bool focused = foreground && foreground->object.guest == guest;
+        if (!focused && !guest->raw_gamepad_sink)
+            continue;
+        if (!encoded) {
+            encode_hid_report(WINDOWING_HID_LEGACY_GAMEPAD, gamepad, message.raw_report, message.raw_size);
+            encoded = true;
+        }
+        message.window = target->object.handle;
+        message.parameter = focused ? RAW_GAMEPAD_FOREGROUND : RAW_GAMEPAD_INPUT_SINK;
+        message.raw_device = guest->raw_gamepad_device;
+        RuntimeStatus status = windowing_queue_raw_input(target, &message);
+        if (result == RUNTIME_STATUS_OK && status != RUNTIME_STATUS_OK)
+            result = status;
+    }
+    return result;
+}
+
+RuntimeStatus windowing_hid_start_reader(RuntimeContext *runtime, uint64_t *cursor)
+{
+    if (!cursor)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingState *state;
+    RuntimeStatus status = windowing_lock_state(runtime, &state);
+    if (status == RUNTIME_STATUS_OK) {
+        *cursor = state->hid_sequence;
+        windowing_unlock_state(state);
+    }
+    return status;
+}
+
+bool windowing_hid_report_ready(RuntimeContext *runtime, uint64_t cursor)
+{
+    uint64_t latest;
+    return windowing_hid_start_reader(runtime, &latest) == RUNTIME_STATUS_OK && cursor <= latest;
+}
+
+bool windowing_hid_presented(RuntimeContext *runtime)
+{
+    WindowingState *state;
+    if (windowing_lock_state(runtime, &state) != RUNTIME_STATUS_OK)
+        return false;
+    bool presented = !state->keyboard_mouse_mode;
+    windowing_unlock_state(state);
+    return presented;
+}
+
+RuntimeStatus windowing_hid_read(RuntimeContext *runtime, WindowingHidProfile profile, uint64_t *cursor,
+                                size_t queue_depth, void *report, size_t capacity)
+{
+    const WindowingHidDescription *description = windowing_hid_description(profile);
+    if (!description || !report || (cursor && (queue_depth < WINDOWING_HID_QUEUE_MIN ||
+                                                queue_depth > WINDOWING_HID_QUEUE_MAX)))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (capacity < description->input_size)
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    WindowingState *state;
+    RuntimeStatus status = windowing_lock_state(runtime, &state);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingGamepad gamepad = state->gamepad;
+    if (cursor && *cursor > state->hid_sequence) {
+        status = RUNTIME_STATUS_BUSY;
+    } else if (cursor) {
+        if (state->hid_sequence - *cursor >= queue_depth)
+            *cursor = state->hid_sequence - queue_depth + 1;
+        gamepad = state->hid_history[*cursor % WINDOWING_HID_QUEUE_MAX];
+        ++*cursor;
+    }
+    windowing_unlock_state(state);
+    if (status == RUNTIME_STATUS_OK)
+        encode_hid_report(profile, &gamepad, report, description->input_size);
     return status;
 }
 

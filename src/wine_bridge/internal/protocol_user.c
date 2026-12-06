@@ -3,6 +3,7 @@
 
 #include "protocol_internal.h"
 #include "windowing.h"
+#include "hid_devices.h"
 
 enum {
     WIRE_MESSAGE_POSTED = 6,
@@ -13,6 +14,12 @@ enum {
     WIRE_INPUT_KEYBOARD = 1,
     WIRE_INPUT_DEVICE_KEYBOARD = 1,
     WIRE_INPUT_DEVICE_MOUSE = 2,
+    WIRE_RAW_INPUT_HID = 2,
+    WIRE_HID_GENERIC_PAGE = 0x00010000,
+    WIRE_HID_GAMEPAD_USAGE = 0x00010005,
+    WIRE_RAW_INPUT_EXCLUDE = 0x10,
+    WIRE_RAW_INPUT_PAGE_ONLY = 0x20,
+    WIRE_RAW_INPUT_SINK = 0x100,
     WIRE_HWMSG_INJECTED = 1,
     WIRE_KEY_EXTENDED = 1,
     WIRE_KEY_UP = 2,
@@ -468,13 +475,104 @@ static WineBridgeNtStatus get_message(WireFrame *frame)
             .device = result.category == WINDOWING_QUEUE_KEY ? WIRE_INPUT_DEVICE_KEYBOARD : WIRE_INPUT_DEVICE_MOUSE,
             .origin = result.input_origin
         };
-        output->total = sizeof(hardware);
-        if (frame->reply->capacity < sizeof(hardware))
+        uint32_t hid[2] = {result.raw_size, 1};
+        if (result.raw_size) {
+            hardware.size += sizeof(hid) + result.raw_size;
+            hardware.device = 0;
+            hardware.raw_input[0] = WIRE_RAW_INPUT_HID;
+            hardware.raw_input[1] = result.raw_device;
+            hardware.raw_input[2] = (uint32_t)result.parameter;
+            hardware.raw_input[3] = WIRE_HID_GAMEPAD_USAGE;
+        }
+        output->total = hardware.size;
+        if (frame->reply->capacity < hardware.size)
             return WIRE_STATUS_BUFFER_OVERFLOW;
         memcpy(frame->reply->data, &hardware, sizeof(hardware));
-        frame->reply->size = sizeof(hardware);
+        if (result.raw_size) {
+            uint8_t *payload = (uint8_t *)frame->reply->data + sizeof(hardware);
+            memcpy(payload, hid, sizeof(hid));
+            memcpy(payload + sizeof(hid), result.raw_report, result.raw_size);
+        }
+        frame->reply->size = hardware.size;
     }
     return WINE_BRIDGE_STATUS_SUCCESS;
+}
+
+static WineBridgeNtStatus update_rawinput_devices(WireFrame *frame)
+{
+    if (frame->data.size % sizeof(WireRawInputRegistration))
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    WireRawInputRegistration selected = {0};
+    for (size_t offset = 0; offset < frame->data.size; offset += sizeof(selected)) {
+        WireRawInputRegistration entry;
+        memcpy(&entry, (const uint8_t *)frame->data.data + offset, sizeof(entry));
+        if (entry.usage == WIRE_HID_GAMEPAD_USAGE) {
+            selected = entry;
+            break;
+        }
+        if (entry.usage == WIRE_HID_GENERIC_PAGE && (entry.flags & WIRE_RAW_INPUT_PAGE_ONLY))
+            selected = entry;
+    }
+    if (selected.flags & WIRE_RAW_INPUT_EXCLUDE)
+        selected = (WireRawInputRegistration){0};
+    WineBridgeConnection *connection = frame->connection;
+    return wire_status(windowing_register_raw_gamepad(connection->runtime, connection->process,
+                       selected.usage ? wine_hid_rawinput_handle : 0, selected.target,
+                       (selected.flags & WIRE_RAW_INPUT_SINK) != 0));
+}
+
+static void pack_raw_input(uint8_t *output, const WindowingMessage *message, uint32_t size, uint32_t header_size)
+{
+    uint32_t header[] = {WIRE_RAW_INPUT_HID, size};
+    const uint64_t parameters[] = {message->raw_device, message->parameter};
+    const uint32_t hid[] = {message->raw_size, 1};
+    memcpy(output, header, sizeof(header));
+    size_t handle_size = (header_size - sizeof(header)) / 2;
+    for (size_t index = 0; index < sizeof(parameters) / sizeof(*parameters); ++index)
+        memcpy(output + sizeof(header) + index * handle_size, &parameters[index], handle_size);
+    memcpy(output + header_size, hid, sizeof(hid));
+    memcpy(output + header_size + sizeof(hid), message->raw_report, message->raw_size);
+}
+
+static WineBridgeNtStatus get_rawinput_buffer(WireFrame *frame)
+{
+    enum { RAWINPUT_HEADER_32 = 16, RAWINPUT_HEADER_64 = 24, RAWHID_HEADER = 8 };
+    const WireGetRawInputBufferRequest *input = &frame->input.get_rawinput_buffer;
+    if (frame->data.size || (input->header_size != RAWINPUT_HEADER_32 && input->header_size != RAWINPUT_HEADER_64))
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    WineBridgeConnection *connection = frame->connection;
+    const WindowingMessageFilter filter = {.thread_id = connection->thread_id, .categories = WINDOWING_QUEUE_RAW_INPUT,
+        .first_code = WINDOWING_WM_INPUT, .last_code = WINDOWING_WM_INPUT};
+    size_t alignment = input->header_size == RAWINPUT_HEADER_32 ? 4 : 8;
+    size_t capacity = frame->reply->capacity & ~(alignment - 1);
+    WireGetRawInputBufferReply *reply = &frame->output.get_rawinput_buffer;
+    for (;;) {
+        WindowingMessage message;
+        RuntimeStatus status = windowing_get_message(connection->runtime, connection->process, &filter, &message);
+        if (status == RUNTIME_STATUS_NOT_FOUND)
+            return WINE_BRIDGE_STATUS_SUCCESS;
+        if (status != RUNTIME_STATUS_OK)
+            return wire_status(status);
+        uint32_t size = input->header_size + RAWHID_HEADER + message.raw_size;
+        if (!input->read_data) {
+            reply->next_size = size;
+            return WINE_BRIDGE_STATUS_SUCCESS;
+        }
+        size_t padded_size = (size + alignment - 1) & ~(alignment - 1);
+        if (padded_size > capacity - frame->reply->size) {
+            reply->next_size = size;
+            return reply->count ? WINE_BRIDGE_STATUS_SUCCESS : WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL;
+        }
+        status = windowing_accept_input(connection->runtime, connection->process, connection->thread_id, message.input_id);
+        if (status != RUNTIME_STATUS_OK)
+            return wire_status(status);
+        uint8_t *destination = (uint8_t *)frame->reply->data + frame->reply->size;
+        pack_raw_input(destination, &message, size, input->header_size);
+        memset(destination + size, 0, padded_size - size);
+        frame->reply->size += padded_size;
+        reply->time = (uint32_t)message.time_ms;
+        ++reply->count;
+    }
 }
 
 static WineBridgeNtStatus send_hardware_message(WireFrame *frame)
@@ -1146,6 +1244,8 @@ WineBridgeNtStatus wine_wire_user(WireFrame *frame)
     case WIRE_REMOVE_WINDOW_PROPERTY: return window_property(frame, WINDOWING_REMOVE_PROPERTY);
     case WIRE_SEND_MESSAGE: return post_message(frame);
     case WIRE_SEND_HARDWARE_MESSAGE: return send_hardware_message(frame);
+    case WIRE_GET_RAWINPUT_BUFFER: return get_rawinput_buffer(frame);
+    case WIRE_UPDATE_RAWINPUT_DEVICES: return update_rawinput_devices(frame);
     case WIRE_GET_CLASS_WINDOWS: return window_search(frame, true);
     case WIRE_SET_CLIPBOARD_DATA: return clipboard_request(frame);
     default: break;

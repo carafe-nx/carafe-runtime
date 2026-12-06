@@ -48,6 +48,8 @@ typedef struct GraphicsDisplayOverlay {
     void (*draw)(void *context, const GraphicsFramebuffer *frame, GraphicsDisplayBounds *out_bounds);
     void *context;
     void (*presented)(void *context);
+    /* Returns milliseconds to the next idle refresh, or zero to wait for an explicit frame request. */
+    uint32_t (*refresh_interval_ms)(void *context);
 } GraphicsDisplayOverlay;
 
 typedef struct GraphicsPublication {

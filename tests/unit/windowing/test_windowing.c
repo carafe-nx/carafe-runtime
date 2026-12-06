@@ -552,7 +552,8 @@ static void observe_osk(void *argument, const WindowingOskState *osk)
 static void test_input(RuntimeContext *context)
 {
     InputObserverState observer = { .context = context };
-    WindowingInputObserver input_observer = { observe_gamepad, observe_osk, &observer };
+    WindowingInputObserver input_observer = {.gamepad_changed = observe_gamepad, .osk_changed = observe_osk,
+                                              .context = &observer};
     OK(windowing_observe_input(context, &input_observer));
     WindowingSwitchPad pad = { .buttons = WINDOWING_SWITCH_B | WINDOWING_SWITCH_Y | WINDOWING_SWITCH_UP |
         WINDOWING_SWITCH_ZL | WINDOWING_SWITCH_MINUS | WINDOWING_SWITCH_STICK_RIGHT,
@@ -597,6 +598,45 @@ static void test_input(RuntimeContext *context)
     CHECK(take_message(context, &guest, FIRST_THREAD).code == WINDOWING_WM_LEFT_DOWN);
     CHECK(take_message(context, &guest, FIRST_THREAD).code == WINDOWING_WM_MOUSEWHEEL);
     OK(runtime_notify_process_exited(context, &guest));
+}
+
+static void test_hid_reports(RuntimeContext *context)
+{
+    const WindowingHidDescription *legacy = windowing_hid_description(WINDOWING_HID_LEGACY_GAMEPAD);
+    const WindowingHidDescription *xbox = windowing_hid_description(WINDOWING_HID_XBOX_GAMEPAD);
+    CHECK(legacy->input_size == 15 && xbox->input_size == 17);
+    CHECK(legacy->descriptor_size && xbox->descriptor_size && legacy->vendor_id == xbox->vendor_id);
+    OK(windowing_set_keyboard_mouse_mode(context, false));
+    WindowingSwitchPad pad = {.connected = true, .left_x = INT16_MIN, .right_y = INT16_MAX,
+        .buttons = WINDOWING_SWITCH_B | WINDOWING_SWITCH_ZL | WINDOWING_SWITCH_UP | WINDOWING_SWITCH_RIGHT};
+    OK(windowing_submit_pad(context, &pad));
+    uint64_t legacy_cursor, xbox_cursor;
+    OK(windowing_hid_start_reader(context, &legacy_cursor));
+    OK(windowing_hid_start_reader(context, &xbox_cursor));
+    uint8_t report[17];
+    OK(windowing_hid_read(context, WINDOWING_HID_LEGACY_GAMEPAD, &legacy_cursor, 32, report, sizeof(report)));
+    CHECK(report[0] == 0 && report[1] == 0 && report[2] == 0 && report[7] == 0 && report[8] == 0 &&
+          report[9] == 0x80 && report[10] == 0xff && report[11] == 1 && report[12] == 8);
+    OK(windowing_hid_read(context, WINDOWING_HID_XBOX_GAMEPAD, &xbox_cursor, 32, report, sizeof(report)));
+    CHECK(report[0] == 1 && report[1] == 0 && report[2] == 0x80 && report[7] == 0xff && report[8] == 0x7f &&
+          report[9] == 0xff && report[10] == 0x7f && report[13] == 2 && report[14] == 1 && report[15] == 12);
+    CHECK(windowing_hid_read(context, WINDOWING_HID_XBOX_GAMEPAD, &xbox_cursor, 32, report, sizeof(report)) ==
+          RUNTIME_STATUS_BUSY);
+    for (int16_t index = 1; index <= 3; ++index) {
+        pad.left_x = index;
+        OK(windowing_submit_pad(context, &pad));
+    }
+    OK(windowing_hid_read(context, WINDOWING_HID_XBOX_GAMEPAD, &xbox_cursor, 2, report, sizeof(report)));
+    CHECK(report[1] == 2);
+    OK(windowing_hid_read(context, WINDOWING_HID_LEGACY_GAMEPAD, &legacy_cursor, 32, report, sizeof(report)));
+    CHECK(report[1] == 1 && report[2] == 0x80);
+    OK(windowing_hid_read(context, WINDOWING_HID_XBOX_GAMEPAD, NULL, 0, report, sizeof(report)));
+    CHECK(report[1] == 3);
+    OK(windowing_set_keyboard_mouse_mode(context, true));
+    CHECK(!windowing_hid_presented(context));
+    OK(windowing_hid_read(context, WINDOWING_HID_XBOX_GAMEPAD, NULL, 0, report, sizeof(report)));
+    CHECK(report[1] == 0 && report[13] == 0 && report[14] == 0);
+    OK(windowing_set_keyboard_mouse_mode(context, false));
 }
 
 static void test_display_input(RuntimeContext *context)
@@ -754,6 +794,7 @@ int main(void)
     test_clipboard_and_hooks(context);
     test_surface_selection(context);
     test_input(context);
+    test_hid_reports(context);
     test_display_input(context);
     test_pointer_clamps_to_scaled_display(context);
     OK(runtime_destroy(context));
