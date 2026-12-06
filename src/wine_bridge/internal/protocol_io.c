@@ -80,6 +80,27 @@ static WineBridgeNtStatus open_file_object(WireFrame *frame)
     return answer;
 }
 
+static WineBridgeNtStatus get_socket_fd(WireFrame *frame, const WireHandle *handle, uint32_t cookie)
+{
+    Networking *networking = networking_runtime(frame->connection->runtime);
+    NetworkSocketKey key;
+    RuntimeStatus status = network_socket_lookup(networking, wire_pid(frame), handle->native, &key);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    int descriptor;
+    NetworkError error = {0};
+    status = network_socket_export_descriptor(networking, key, &descriptor, &error);
+    if (status != RUNTIME_STATUS_OK)
+        return error.ntstatus ? error.ntstatus : wire_status(status);
+    status = wine_bridge_queue_fd(frame->connection, cookie, descriptor);
+    if (status != RUNTIME_STATUS_OK)
+        return close(descriptor) ? WINE_BRIDGE_STATUS_IO_DEVICE_ERROR : wire_status(status);
+    frame->output.get_handle_fd = (WireGetHandleFdReply){.type = WINE_BRIDGE_FD_SOCKET,
+        .access = FILE_SYSTEM_READ_DATA | FILE_SYSTEM_WRITE_DATA | FILE_SYSTEM_APPEND_DATA,
+        .options = handle->options};
+    return WINE_BRIDGE_STATUS_SUCCESS;
+}
+
 static WineBridgeNtStatus get_handle_fd(WireFrame *frame)
 {
     uint32_t cookie = frame->input.get_handle_fd.handle;
@@ -94,8 +115,9 @@ static WineBridgeNtStatus get_handle_fd(WireFrame *frame)
         if (!frame->connection->resolve_fd && !frame->connection->resolve_queued_fd)
             return WIRE_STATUS_BAD_DEVICE_TYPE;
         break;
-    case WIRE_HANDLE_FILE:
     case WIRE_HANDLE_AFD:
+        return get_socket_fd(frame, &handle, cookie);
+    case WIRE_HANDLE_FILE:
     case WIRE_HANDLE_NSI:
         break;
     case WIRE_HANDLE_OBJECT_DIRECTORY:
@@ -116,7 +138,7 @@ static WineBridgeNtStatus get_handle_fd(WireFrame *frame)
         return status == RUNTIME_STATUS_OK ? WINE_BRIDGE_STATUS_UNSUCCESSFUL : wire_status(status);
     }
     frame->output.get_handle_fd.type = (int32_t)output.type;
-    frame->output.get_handle_fd.cacheable = output.cacheable && handle.kind != WIRE_HANDLE_AFD;
+    frame->output.get_handle_fd.cacheable = output.cacheable;
     frame->output.get_handle_fd.access = output.access & handle.access;
     frame->output.get_handle_fd.options = output.options;
     return WINE_BRIDGE_STATUS_SUCCESS;

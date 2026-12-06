@@ -787,6 +787,49 @@ RuntimeStatus network_socket_cancel(Networking *networking, NetworkSocketKey key
     return status == RUNTIME_STATUS_OK ? release_status : status;
 }
 
+RuntimeStatus network_socket_export_descriptor(Networking *networking, NetworkSocketKey key, int *out_descriptor,
+                                               NetworkError *out_error)
+{
+    if (!networking || !out_descriptor)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *out_descriptor = -1;
+    network_transport_status(0, out_error);
+    if (!networking->backend.duplicate_descriptor)
+        return RUNTIME_STATUS_NOT_SUPPORTED;
+    if (pthread_mutex_lock(&networking->lock))
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    NetworkSocket *socket = network_find_socket(networking, key);
+    RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
+    if (socket) {
+        int error = networking->backend.duplicate_descriptor(networking->backend_context, socket->transport,
+                                                               out_descriptor);
+        status = network_transport_status(error, out_error);
+    }
+    pthread_mutex_unlock(&networking->lock);
+    return status;
+}
+
+RuntimeStatus network_socket_boolean_option(Networking *networking, NetworkSocketKey key, NetworkSocketOption option,
+                                            bool writing, bool *enabled, NetworkError *out_error)
+{
+    if (!networking || !enabled)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    network_transport_status(0, out_error);
+    if (!networking->backend.boolean_option)
+        return RUNTIME_STATUS_NOT_SUPPORTED;
+    if (pthread_mutex_lock(&networking->lock))
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    NetworkSocket *socket = network_find_socket(networking, key);
+    RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
+    if (socket) {
+        int error = networking->backend.boolean_option(networking->backend_context, socket->transport, option,
+                                                       writing, enabled);
+        status = network_transport_status(error, out_error);
+    }
+    pthread_mutex_unlock(&networking->lock);
+    return status;
+}
+
 RuntimeStatus network_socket_command(Networking *networking, NetworkSocketKey key,
                                      NetworkSocketCommand command, NetworkAddress *address, int backlog,
                                      NetworkError *out_error)

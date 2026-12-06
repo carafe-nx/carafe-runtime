@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -7,7 +8,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1785,6 +1788,50 @@ static void test_wire_afd_tcp(RuntimeContext *runtime, WineBridgeConnection *con
     raw_close(connection, listener);
 }
 
+static void test_udp_descriptor(WineBridgeConnection *connection, uint32_t socket_handle)
+{
+    enum { AFD_GET_REUSE_ADDRESS = 0x001203a4, AFD_SET_REUSE_ADDRESS = 0x001203a8 };
+    const uint32_t reuse_address = 1;
+    uint32_t returned_option = 0;
+    raw_afd_ioctl(connection, socket_handle, AFD_SET_REUSE_ADDRESS, &reuse_address, sizeof(reuse_address), NULL, 0, 0);
+    raw_afd_ioctl(connection, socket_handle, AFD_GET_REUSE_ADDRESS, NULL, 0, &returned_option,
+                   sizeof(returned_option), sizeof(returned_option));
+    CHECK(returned_option == reuse_address);
+    const uint32_t request[] = {socket_handle};
+    uint32_t metadata[4];
+    RAW(connection, PROTOCOL_GET_FD, request, metadata);
+    CHECK(metadata[0] == WINE_BRIDGE_FD_SOCKET && !metadata[1]);
+    uint32_t transferred_handle;
+    int descriptor;
+    OK(wine_bridge_server_receive_fd(connection, &transferred_handle, &descriptor));
+    CHECK(transferred_handle == socket_handle);
+    int enabled = 0;
+    socklen_t option_size = sizeof(enabled);
+    CHECK(getsockopt(descriptor, SOL_SOCKET, SO_REUSEADDR, &enabled, &option_size) == 0 && enabled);
+    CHECK(setsockopt(descriptor, SOL_SOCKET, SO_BROADCAST, &enabled, sizeof(enabled)) == 0);
+    CHECK(close(descriptor) == 0);
+
+    RAW(connection, PROTOCOL_GET_FD, request, metadata);
+    OK(wine_bridge_server_receive_fd(connection, &transferred_handle, &descriptor));
+    CHECK(transferred_handle == socket_handle);
+    option_size = sizeof(enabled);
+    enabled = 0;
+    CHECK(getsockopt(descriptor, SOL_SOCKET, SO_BROADCAST, &enabled, &option_size) == 0 && enabled);
+    struct sockaddr_in local = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    CHECK(bind(descriptor, (struct sockaddr *)&local, sizeof(local)) == 0);
+    socklen_t local_size = sizeof(local);
+    CHECK(getsockname(descriptor, (struct sockaddr *)&local, &local_size) == 0);
+    char received;
+    CHECK(recvfrom(descriptor, &received, sizeof(received), 0, NULL, NULL) == -1 && errno == EWOULDBLOCK);
+    int available = -1;
+    CHECK(ioctl(descriptor, FIONREAD, &available) == 0 && available == 0);
+    const char payload = 'A';
+    CHECK(sendto(descriptor, &payload, sizeof(payload), 0, (struct sockaddr *)&local, local_size) == sizeof(payload));
+    CHECK(ioctl(descriptor, FIONREAD, &available) == 0 && available == sizeof(payload));
+    CHECK(recvfrom(descriptor, &received, sizeof(received), 0, NULL, NULL) == sizeof(received) && received == payload);
+    CHECK(close(descriptor) == 0);
+}
+
 static void test_wire_network_devices(RuntimeContext *runtime, const TestGuest *guest, sem_t *ready)
 {
     enum {
@@ -1803,6 +1850,7 @@ static void test_wire_network_devices(RuntimeContext *runtime, const TestGuest *
                NT_INVALID_PARAMETER, 0);
     expect_raw(connection, PROTOCOL_IOCTL, ioctl, 11, &socket, 1, reply, 2, NULL, 0, NT_SUCCESS, 0);
     CHECK(reply[0] == 0 && reply[1] == 0);
+    test_udp_descriptor(connection, afd);
 
     ioctl[0] = AFD_GET_EVENTS;
     uint32_t events[1 + NETWORK_AFD_STATUS_COUNT];

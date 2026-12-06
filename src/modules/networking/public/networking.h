@@ -88,6 +88,10 @@ typedef enum NetworkSocketCommand {
     NETWORK_SOCKET_PEER_ADDRESS
 } NetworkSocketCommand;
 
+typedef enum NetworkSocketOption {
+    NETWORK_SOCKET_REUSE_ADDRESS
+} NetworkSocketOption;
+
 enum { NETWORK_INTERFACE_NAME_SIZE = 64, NETWORK_HARDWARE_ADDRESS_SIZE = 32 };
 
 typedef struct NetworkInterface {
@@ -162,6 +166,9 @@ typedef struct NetworkBackendOps {
                                NetworkAddress *addresses, size_t capacity, size_t *out_count);
     RuntimeStatus (*dns_servers)(void *context, uint16_t family,
                                  NetworkAddress *addresses, size_t capacity, size_t *out_count);
+    int (*duplicate_descriptor)(void *context, NetworkTransport socket, int *out_descriptor);
+    int (*boolean_option)(void *context, NetworkTransport socket, NetworkSocketOption option,
+                          bool writing, bool *enabled);
 } NetworkBackendOps;
 
 /* Copies backend ops and borrows queue, backend context and optional event ops until destroy.
@@ -180,6 +187,12 @@ RuntimeStatus network_socket_open(Networking *networking, uint32_t process_id, S
                                   NetworkError *out_error);
 RuntimeStatus network_socket_lookup(Networking *networking, uint32_t process_id, ServerHandle handle,
                                     NetworkSocketKey *out_key);
+/* Returns an owned descriptor for this incarnation. Close after use without caching it. */
+RuntimeStatus network_socket_export_descriptor(Networking *, NetworkSocketKey, int *out_descriptor,
+                                               NetworkError *out_error);
+/* Sets the option from enabled or reads its current value into enabled. */
+RuntimeStatus network_socket_boolean_option(Networking *, NetworkSocketKey, NetworkSocketOption option,
+                                            bool writing, bool *enabled, NetworkError *out_error);
 /* Retires the socket and its endpoint. BUSY during async submission or cancellation permits retry. */
 RuntimeStatus network_socket_close(Networking *networking, NetworkSocketKey key);
 RuntimeStatus network_socket_command(Networking *networking, NetworkSocketKey key,

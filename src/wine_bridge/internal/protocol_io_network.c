@@ -19,6 +19,8 @@ enum {
     WIRE_AFD_WINE_CONNECT = 0x0012032c,
     WIRE_AFD_WINE_FIONBIO = 0x00120344,
     WIRE_AFD_WINE_GETPEERNAME = 0x00120360,
+    WIRE_AFD_WINE_GET_SO_REUSEADDR = 0x001203a4,
+    WIRE_AFD_WINE_SET_SO_REUSEADDR = 0x001203a8,
     WIRE_SOCKET_FLAG_OVERLAPPED = 1,
     WIRE_NSI_MODULE_GUID = 1,
     WIRE_NSI_INDEX_LUID_TABLE = 2,
@@ -622,6 +624,31 @@ static WineBridgeNtStatus afd_select_event(WireFrame *frame, Networking *network
     return wire_status(status);
 }
 
+static WineBridgeNtStatus afd_reuse_address(WireFrame *frame, Networking *networking, NetworkSocketKey key,
+                                           bool writing)
+{
+    uint32_t value = 0;
+    if (writing) {
+        if (frame->data.size < sizeof(value))
+            return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+        memcpy(&value, frame->data.data, sizeof(value));
+    } else if (frame->reply->capacity < sizeof(value)) {
+        return WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL;
+    }
+    bool enabled = value != 0;
+    NetworkError error = {0};
+    RuntimeStatus status = network_socket_boolean_option(networking, key, NETWORK_SOCKET_REUSE_ADDRESS, writing,
+                                                         &enabled, &error);
+    if (status != RUNTIME_STATUS_OK)
+        return error.ntstatus ? error.ntstatus : wire_status(status);
+    if (!writing) {
+        value = enabled;
+        memcpy(frame->reply->data, &value, sizeof(value));
+        frame->reply->size = sizeof(value);
+    }
+    return WINE_BRIDGE_STATUS_SUCCESS;
+}
+
 WineBridgeNtStatus wire_io_afd_ioctl(WireFrame *frame, const WireHandle *handle)
 {
     switch (frame->input.ioctl.code) {
@@ -645,6 +672,8 @@ WineBridgeNtStatus wire_io_afd_ioctl(WireFrame *frame, const WireHandle *handle)
         return wire_status(status);
     switch (frame->input.ioctl.code) {
     case WIRE_AFD_WINE_CONNECT: return afd_connect(frame, networking, key);
+    case WIRE_AFD_WINE_GET_SO_REUSEADDR: return afd_reuse_address(frame, networking, key, false);
+    case WIRE_AFD_WINE_SET_SO_REUSEADDR: return afd_reuse_address(frame, networking, key, true);
     case WIRE_AFD_WINE_ACCEPT: return afd_accept(frame, handle, networking, key);
     case WIRE_AFD_WINE_ACCEPT_INTO: return afd_accept_into(frame, networking, key);
     case WIRE_AFD_EVENT_SELECT: return afd_select_event(frame, networking, key);

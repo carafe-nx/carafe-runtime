@@ -209,6 +209,37 @@ static int backend_close(void *context, NetworkTransport transport)
     return close((int)transport) < 0 ? errno : 0;
 }
 
+static int backend_duplicate_descriptor(void *context, NetworkTransport transport, int *out_descriptor)
+{
+    (void)context;
+#ifdef __SWITCH__
+    int descriptor = dup((int)transport);
+#else
+    int descriptor = fcntl((int)transport, F_DUPFD_CLOEXEC, 0);
+#endif
+    if (descriptor < 0)
+        return errno;
+    *out_descriptor = descriptor;
+    return 0;
+}
+
+static int backend_boolean_option(void *context, NetworkTransport transport, NetworkSocketOption option,
+                                  bool writing, bool *enabled)
+{
+    (void)context;
+    if (option != NETWORK_SOCKET_REUSE_ADDRESS)
+        return ENOPROTOOPT;
+    int descriptor = (int)transport;
+    int value = writing && *enabled;
+    socklen_t size = sizeof(value);
+    if (writing)
+        return setsockopt(descriptor, SOL_SOCKET, SO_REUSEADDR, &value, size) ? errno : 0;
+    if (getsockopt(descriptor, SOL_SOCKET, SO_REUSEADDR, &value, &size))
+        return errno;
+    *enabled = value != 0;
+    return 0;
+}
+
 static int backend_command(void *context, NetworkTransport transport, const NetworkSocketParameters *parameters,
                            NetworkSocketCommand command, NetworkAddress *address, int backlog)
 {
@@ -494,6 +525,8 @@ static RuntimeStatus backend_dns_servers(void *context, uint16_t family, Network
 #endif
 
 const NetworkBackendOps network_backend_operations = {
+    .duplicate_descriptor = backend_duplicate_descriptor,
+    .boolean_option = backend_boolean_option,
     .open = backend_open,
     .close = backend_close,
     .command = backend_command,
