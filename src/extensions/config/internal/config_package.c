@@ -13,10 +13,7 @@
 enum {
     PACKAGE_LINE_CAPACITY = 4096,
     PACKAGE_STICK_LIMIT = 25,
-    PACKAGE_LAST_KEYBOARD_MOUSE_CODE = 0x10c,
-    LEGACY_PROGRAM_CHANGED = 1,
-    LEGACY_INPUT_CHANGED = 2,
-    LEGACY_SETTINGS_CHANGED = LEGACY_PROGRAM_CHANGED | LEGACY_INPUT_CHANGED
+    PACKAGE_LAST_KEYBOARD_MOUSE_CODE = 0x10c
 };
 
 static const char packaged_drive[] = "sdmc:/switch/wine/drive_c/";
@@ -217,17 +214,25 @@ static uint32_t choice_index(const char *value, const char *const *choices, uint
     return fallback;
 }
 
-static void set_program_option(CarafeConfig *config, const char *key, const char *value)
+static void set_program_option(CarafeConfig *config, const CarafeConfig *base, const char *key, const char *value)
 {
     size_t count;
     const CarafeConfigOptionSpec *catalog = config_option_catalog(&count);
     for (size_t index = 0; index < count; ++index) {
-        if (same_setting_name(catalog[index].runtime_key, key) &&
-            (!value || config_option_value_valid(&catalog[index], value))) {
-            (void)config_set_option(config, catalog[index].name, value);
+        if (!same_setting_name(catalog[index].runtime_key, key))
+            continue;
+        key = catalog[index].runtime_key;
+        const char *selected = base ? config_option(base, catalog[index].name) : value;
+        bool catalog_value = !selected || config_option_value_valid(&catalog[index], selected);
+        if (!catalog_value && !config_backend_option_valid(key, selected))
             return;
-        }
+        (void)config_set_option(config, catalog[index].name, catalog_value ? selected : NULL);
+        if (!base && catalog_value)
+            value = NULL;
+        break;
     }
+    if (config_backend_option_valid(key, value))
+        (void)config_set_option(config, key, base ? config_option(base, key) : value);
 }
 
 static void assign_program_setting(CarafeConfig *config, const char *key, const char *value)
@@ -267,7 +272,7 @@ static void assign_program_setting(CarafeConfig *config, const char *key, const 
         graphics->renderer = (CarafeConfigRenderer)choice_index(value, renderers,
             sizeof(renderers) / sizeof(renderers[0]), graphics->renderer);
     } else {
-        set_program_option(config, key, value);
+        set_program_option(config, NULL, key, value);
         uint32_t flag;
         if (!parse_number(value, 1, &flag))
             return;
@@ -473,11 +478,11 @@ static void remove_legacy_setting(CarafeConfig *config, const CarafeConfig *defa
     else if (strcmp(key, "profile") == 0)
         config->profile = defaults->profile;
     else
-        set_program_option(config, key, NULL);
+        set_program_option(config, defaults, key, NULL);
 }
 
-static RuntimeStatus read_legacy_changes(FILE *file, CarafeConfig *config, const CarafeConfig *defaults,
-                                        bool empty_valid, unsigned *changed)
+static RuntimeStatus read_legacy_changes(FILE *file, CarafeConfig *config, const CarafeConfig *base,
+                                        bool empty_valid)
 {
     char line[PACKAGE_LINE_CAPACITY];
     RuntimeStatus status = read_line(file, line, sizeof(line));
@@ -497,19 +502,13 @@ static RuntimeStatus read_legacy_changes(FILE *file, CarafeConfig *config, const
             continue;
         *key++ = '\0';
         *value++ = '\0';
-        for (char *character = key; *character; ++character) {
-            if (*character >= 'A' && *character <= 'Z')
-                *character += 'a' - 'A';
-        }
         bool input = strcmp(line, "keys") == 0;
         if (!*key || (!input && strcmp(line, "program") != 0))
             continue;
-        if (changed)
-            *changed |= input ? LEGACY_INPUT_CHANGED : LEGACY_PROGRAM_CHANGED;
         if (!config)
             continue;
         if (strcmp(value, "-") == 0)
-            remove_legacy_setting(config, defaults, input, key);
+            remove_legacy_setting(config, base, input, key);
         else if (input)
             assign_input_setting(config, key, value);
         else
@@ -519,7 +518,7 @@ static RuntimeStatus read_legacy_changes(FILE *file, CarafeConfig *config, const
 }
 
 static RuntimeStatus load_legacy_changes(const char *root, const char *path, CarafeConfig *config,
-                                         const CarafeConfig *defaults, bool trial, unsigned *changed)
+                                         const CarafeConfig *base, bool trial)
 {
     FILE *file;
     RuntimeStatus status = open_package_file(root, path, &file);
@@ -531,31 +530,28 @@ static RuntimeStatus load_legacy_changes(const char *root, const char *path, Car
     else if (initial == '{')
         status = config ? config_read_document(file, config, false) : RUNTIME_STATUS_OK;
     else
-        status = read_legacy_changes(file, config, defaults, trial, changed);
+        status = read_legacy_changes(file, config, base, trial);
     return fclose(file) == 0 ? status : RUNTIME_STATUS_IO_ERROR;
 }
 
 static RuntimeStatus load_legacy_active(const char *root, const char *game, CarafeConfig *config,
-                                        const CarafeConfig *defaults)
+                                        CarafeConfig *staged, const CarafeConfig *base)
 {
-    unsigned changed = 0;
-    RuntimeStatus status = load_legacy_changes(root, "switch/wine/carafe/changes.txt", config, defaults, false, &changed);
-    if (status != RUNTIME_STATUS_OK && status != RUNTIME_STATUS_NOT_FOUND)
-        return status;
-    if (changed == LEGACY_SETTINGS_CHANGED)
-        return RUNTIME_STATUS_OK;
-    FILE *marker;
-    status = open_package_file(root, "switch/wine/carafe/merged", &marker);
-    if (status == RUNTIME_STATUS_OK)
-        return fclose(marker) == 0 ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
-    if (status != RUNTIME_STATUS_NOT_FOUND)
-        return status;
-    status = RUNTIME_STATUS_OK;
-    if (game && !(changed & LEGACY_PROGRAM_CHANGED))
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+    if (game)
         status = read_companion(root, game, ".wine-nx.txt", config, assign_program_setting);
-    if (game && status == RUNTIME_STATUS_OK && !(changed & LEGACY_INPUT_CHANGED))
+    if (game && status == RUNTIME_STATUS_OK)
         status = read_companion(root, game, ".keys.txt", config, assign_input_setting);
-    return status;
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    static const char changes_path[] = "switch/wine/carafe/changes.txt";
+    *staged = *config;
+    status = load_legacy_changes(root, changes_path, staged, base, false);
+    if (status == RUNTIME_STATUS_OK)
+        *config = *staged;
+    else if (status != RUNTIME_STATUS_NOT_FOUND)
+        fprintf(stderr, "carafe config: ignoring legacy file %s/%s (status %d)\n", root, changes_path, status);
+    return RUNTIME_STATUS_OK;
 }
 
 #ifdef __SWITCH__
@@ -570,18 +566,18 @@ bool config_volatile_title_root(char *root, size_t capacity)
 #endif
 
 static RuntimeStatus import_legacy(const char *root, const char *game, CarafeConfig *config, CarafeConfig *trial,
-                                   const CarafeConfig *defaults)
+                                   CarafeConfig *staged, const CarafeConfig *base)
 {
     static const char trial_path[] = "switch/wine/carafe/trial.txt";
     static const char failures_path[] = "switch/wine/carafe/failures.txt";
     char failures[sizeof("4294967295\r\n")];
-    RuntimeStatus trial_status = load_legacy_changes(root, trial_path, trial, defaults, true, NULL);
+    RuntimeStatus trial_status = load_legacy_changes(root, trial_path, trial, base, true);
     RuntimeStatus failure_status = package_first_line(root, failures_path, failures, sizeof(failures));
 #ifdef __SWITCH__
     char volatile_root[sizeof("sdmc:/switch/carafe/ffffffffffffffff")];
     if (strcmp(root, "save:") == 0 && config_volatile_title_root(volatile_root, sizeof(volatile_root))) {
         if (trial_status == RUNTIME_STATUS_NOT_FOUND)
-            trial_status = load_legacy_changes(volatile_root, "trial.txt", trial, defaults, true, NULL);
+            trial_status = load_legacy_changes(volatile_root, "trial.txt", trial, base, true);
         if (failure_status == RUNTIME_STATUS_NOT_FOUND)
             failure_status = package_first_line(volatile_root, "failures.txt", failures, sizeof(failures));
     }
@@ -595,7 +591,7 @@ static RuntimeStatus import_legacy(const char *root, const char *game, CarafeCon
     if (failure_status == RUNTIME_STATUS_OK &&
         !parse_number(trim(failures), UINT32_MAX, &config->legacy_failure_count))
         return RUNTIME_STATUS_INVALID_ARGUMENT;
-    return load_legacy_active(root, game, config, defaults);
+    return load_legacy_active(root, game, config, staged, base);
 }
 
 RuntimeStatus config_import_legacy(const char *save_root, CarafeConfig *config, CarafeConfig *trial_config)
@@ -622,14 +618,13 @@ RuntimeStatus config_import_legacy(const char *save_root, CarafeConfig *config, 
     CarafeConfig *copies = malloc(copy_count * sizeof(*copies));
     if (!copies)
         return RUNTIME_STATUS_OUT_OF_MEMORY;
-    CarafeConfig *defaults = &copies[0];
+    CarafeConfig *staged = &copies[0];
     CarafeConfig *candidate = &copies[1];
     CarafeConfig *trial = trial_config ? &copies[2] : NULL;
-    config_defaults(defaults);
     *candidate = *config;
     if (trial)
         *trial = *config;
-    RuntimeStatus status = import_legacy(save_root, game, candidate, trial, defaults);
+    RuntimeStatus status = import_legacy(save_root, game, candidate, trial, staged, config);
     if (status == RUNTIME_STATUS_OK) {
         *config = *candidate;
         if (trial_config)
