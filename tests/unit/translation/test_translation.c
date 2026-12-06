@@ -40,6 +40,7 @@ typedef struct BridgeFixture {
     unsigned int published_ranges;
     unsigned int removed_ranges;
     uint64_t removed_pid;
+    TranslationFexEngineView teardown_view;
     int fail_wow64_initialize;
     int fail_attach;
     int fail_code_map;
@@ -146,6 +147,8 @@ static RuntimeStatus handle_exception(void *data, GuestProcess *process, void *e
     return RUNTIME_STATUS_OK;
 }
 
+static void check_mapping_permissions(uintptr_t address, const char *expected);
+
 static RuntimeStatus set_code_range(void *data, const TranslationGuest *guest, uintptr_t address,
                                     size_t size, uint32_t enable)
 {
@@ -161,6 +164,8 @@ static RuntimeStatus set_code_range(void *data, const TranslationGuest *guest, u
     } else {
         if (fixture->fail_code_unmap)
             return RUNTIME_STATUS_IO_ERROR;
+        if (fixture->teardown_view.address)
+            check_mapping_permissions(fixture->teardown_view.address, "rw-");
         ++fixture->removed_ranges;
         fixture->removed_pid = guest->pid;
     }
@@ -360,12 +365,12 @@ static void check_mapping_permissions(uintptr_t address, const char *expected)
         char permissions[5];
         if (sscanf(line, "%llx-%llx %4s", &first, &limit, permissions) == 3 &&
             address >= first && address < limit) {
-            CHECK(strncmp(permissions, expected, strlen(expected)) == 0);
+            CHECK(expected && strncmp(permissions, expected, strlen(expected)) == 0);
             found = 1;
             break;
         }
     }
-    CHECK(fclose(maps) == 0 && found);
+    CHECK(fclose(maps) == 0 && found == (expected != NULL));
 }
 
 static void test_protection(BridgeFixture *fixture, GuestProcess *process)
@@ -482,6 +487,70 @@ static void test_jit_lifetime(BridgeFixture *fixture, GuestProcess *wow64, Guest
     CHECK(fixture->removed_ranges == 2 && fixture->removed_pid == second_guest.pid);
     MemoryNativeHeapStats stats;
     CHECK(memory_native_heap_stats(runtime, &stats) == RUNTIME_STATUS_OK && !stats.backing_bytes);
+}
+
+static void test_arm64ec_child_pe_jit_cycles(BridgeFixture *fixture)
+{
+    enum { CHILD_CYCLES = 8, CHILD_RANGES = 3, FIRST_CHILD_PID = 401 };
+    RuntimeContext *runtime = fixture->runtime;
+    const TranslationJitHotPath *jit = translation_get_jit_hot_path(runtime);
+    MemoryNativeHeapStats baseline;
+    CHECK(memory_native_heap_stats(runtime, &baseline) == RUNTIME_STATUS_OK);
+    for (unsigned int cycle = 0; cycle < CHILD_CYCLES; ++cycle) {
+        GuestProcess child = {FIRST_CHILD_PID + cycle, TRANSLATION_MACHINE_ARM64EC};
+        CHECK(runtime_notify_process_created(runtime, &child) == RUNTIME_STATUS_OK);
+        select_guest(fixture, &child);
+        const unsigned int published_before = fixture->published_ranges;
+        const unsigned int removed_before = fixture->removed_ranges;
+        fixture->teardown_view = (TranslationFexEngineView){.size = TEST_PAGE_SIZE, .commit = 1, .wide = 1};
+        CHECK(translation_fex_unix_call(TRANSLATION_FEX_ALLOCATE_ENGINE_VIEW, &fixture->teardown_view) == 0);
+        TranslationFexMemory code[CHILD_RANGES];
+        for (size_t range = 0; range < CHILD_RANGES; ++range) {
+            code[range] = (TranslationFexMemory){.size = TEST_PAGE_SIZE};
+            CHECK(translation_fex_unix_call(TRANSLATION_FEX_ALLOCATE, &code[range]) == 0);
+            CHECK(code[range].rx && code[range].rw && code[range].rx != code[range].rw);
+            *(unsigned char *)(uintptr_t)code[range].rw = (unsigned char)(range + 1);
+            CHECK(translation_fex_unix_call(TRANSLATION_FEX_FLUSH, &code[range]) == 0);
+            CHECK(*(const unsigned char *)(uintptr_t)code[range].rx == range + 1);
+        }
+        CHECK(fixture->published_ranges == published_before + CHILD_RANGES);
+        CHECK(translation_fex_unix_call(TRANSLATION_FEX_RELEASE, &code[0]) == 0);
+        CHECK(fixture->removed_ranges == removed_before + 1);
+        if (cycle % 2) {
+            fixture->fail_code_unmap = 1;
+            CHECK(translation_release_guest_jit(runtime, &child) == RUNTIME_STATUS_IO_ERROR);
+            fixture->fail_code_unmap = 0;
+            CHECK(fixture->removed_ranges == removed_before + 1);
+            check_mapping_permissions(code[1].rx, "r-x");
+            CHECK(translation_release_guest_jit(runtime, &child) == RUNTIME_STATUS_OK);
+            CHECK(translation_release_guest_jit(runtime, &child) == RUNTIME_STATUS_OK);
+            CHECK(fixture->removed_ranges == removed_before + CHILD_RANGES);
+            for (size_t range = 0; range < CHILD_RANGES; ++range) {
+                check_mapping_permissions(code[range].rx, NULL);
+                check_mapping_permissions(code[range].rw, NULL);
+            }
+            GuestMemoryContext *context = memory_context(runtime, &child);
+            CHECK(memory_release(context, engine_memory(&fixture->teardown_view)) == RUNTIME_STATUS_OK);
+        }
+        CHECK(runtime_notify_process_exited(runtime, &child) == RUNTIME_STATUS_OK);
+        CHECK(fixture->removed_ranges == removed_before + CHILD_RANGES && fixture->removed_pid == child.pid);
+        check_mapping_permissions(fixture->teardown_view.address, NULL);
+        fixture->teardown_view = (TranslationFexEngineView){0};
+        select_guest(fixture, NULL);
+
+        GuestMemoryContext *context;
+        CHECK(memory_context_get(runtime, &child, &context) == RUNTIME_STATUS_NOT_FOUND);
+        TranslationGuest guest = guest_identity(&child);
+        for (size_t range = 0; range < CHILD_RANGES; ++range) {
+            TranslationCodeRange found;
+            CHECK(jit->find_code_range(runtime, &guest, code[range].rx, &found) == RUNTIME_STATUS_NOT_FOUND);
+            check_mapping_permissions(code[range].rx, NULL);
+            check_mapping_permissions(code[range].rw, NULL);
+        }
+        MemoryNativeHeapStats stats;
+        CHECK(memory_native_heap_stats(runtime, &stats) == RUNTIME_STATUS_OK);
+        CHECK(stats.backing_bytes == baseline.backing_bytes);
+    }
 }
 
 static void test_failed_exit_unregister_preserves_slot(BridgeFixture *fixture)
@@ -615,6 +684,7 @@ int main(void)
     test_protection(&fixture, &first_arm64ec);
     test_engine_views(&fixture, &wow64, &first_arm64ec);
     test_jit_lifetime(&fixture, &wow64, &first_arm64ec, &second_arm64ec);
+    test_arm64ec_child_pe_jit_cycles(&fixture);
     test_failed_exit_unregister_preserves_slot(&fixture);
     test_thread_offsets();
     test_fex_options();

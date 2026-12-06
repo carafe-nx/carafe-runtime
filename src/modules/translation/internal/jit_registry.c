@@ -121,8 +121,9 @@ static RuntimeStatus find_free_range(TranslationState *state, size_t size, Trans
     return RUNTIME_STATUS_OK;
 }
 
-static void release_idle_arenas(TranslationState *state)
+static RuntimeStatus release_idle_arenas(TranslationState *state)
 {
+    RuntimeStatus result = RUNTIME_STATUS_OK;
     TranslationJitArena **position = &state->arenas;
     while (*position) {
         TranslationJitArena *arena = *position;
@@ -134,12 +135,14 @@ static void release_idle_arenas(TranslationState *state)
                 free(arena);
                 continue;
             }
-            translation_report_cleanup(state->runtime, status);
+            if (result == RUNTIME_STATUS_OK)
+                result = status;
         }
         position = &arena->next;
     }
     if (!state->arenas)
         state->next_arena_size = 0;
+    return result;
 }
 
 static RuntimeStatus validate_owner(TranslationState *state, const TranslationGuest *guest,
@@ -182,7 +185,7 @@ static RuntimeStatus allocate_range(RuntimeContext *runtime, const TranslationGu
             *location.position = mapping;
             *out_range = range;
         } else {
-            release_idle_arenas(state);
+            translation_report_cleanup(runtime, release_idle_arenas(state));
         }
     }
     translation_unlock(&state->registry_mutex);
@@ -288,7 +291,7 @@ static RuntimeStatus release_range(RuntimeContext *runtime, const TranslationGue
         status = publish_range(state, &owner, code_range(location.arena, *location.position), 0);
         if (status == RUNTIME_STATUS_OK) {
             unlink_mapping(location.position);
-            release_idle_arenas(state);
+            translation_report_cleanup(runtime, release_idle_arenas(state));
         }
     }
     translation_unlock(&state->registry_mutex);
@@ -310,8 +313,9 @@ static RuntimeStatus protect_code(RuntimeContext *runtime, const TranslationGues
     return state->operations.protect_code(state->bridge, guest, address, enable);
 }
 
-static void release_owned_ranges(TranslationState *state, GuestProcess *process)
+static RuntimeStatus release_owned_ranges(TranslationState *state, GuestProcess *process, bool finalizing)
 {
+    RuntimeStatus result = RUNTIME_STATUS_OK;
     translation_lock(&state->registry_mutex);
     for (TranslationJitArena *arena = state->arenas; arena; arena = arena->next) {
         TranslationJitMapping **position = &arena->mappings;
@@ -323,28 +327,40 @@ static void release_owned_ranges(TranslationState *state, GuestProcess *process)
             }
             RuntimeStatus status = mapping->owner_exited ? RUNTIME_STATUS_OK :
                 publish_range(state, &mapping->owner, code_range(arena, mapping), 0);
-            translation_report_cleanup(state->runtime, status);
+            if (result == RUNTIME_STATUS_OK)
+                result = status;
             if (!process || status == RUNTIME_STATUS_OK) {
                 unlink_mapping(position);
             } else {
-                mapping->owner_exited = true;
+                mapping->owner_exited = finalizing;
                 position = &mapping->next;
             }
         }
     }
-    release_idle_arenas(state);
+    RuntimeStatus cleanup = release_idle_arenas(state);
     translation_unlock(&state->registry_mutex);
+    return result == RUNTIME_STATUS_OK ? cleanup : result;
+}
+
+RuntimeStatus translation_release_guest_jit(RuntimeContext *runtime, GuestProcess *process)
+{
+    if (!runtime || !process)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    TranslationState *state = translation_active_state(runtime);
+    if (!state)
+        return RUNTIME_STATUS_NOT_FOUND;
+    return release_owned_ranges(state, process, false);
 }
 
 void translation_jit_release_guest(TranslationState *state, GuestProcess *process)
 {
     if (process)
-        release_owned_ranges(state, process);
+        translation_report_cleanup(state->runtime, release_owned_ranges(state, process, true));
 }
 
 void translation_jit_release_all(TranslationState *state)
 {
-    release_owned_ranges(state, NULL);
+    translation_report_cleanup(state->runtime, release_owned_ranges(state, NULL, true));
 }
 
 const TranslationJitHotPath translation_jit_hot_path = {

@@ -81,6 +81,11 @@ typedef struct TranslationJitHotPath {
 /* Returns the direct JIT port or NULL if this runtime is inactive. */
 const TranslationJitHotPath *translation_get_jit_hot_path(const RuntimeContext *runtime);
 
+/* Releases an exiting guest's owned JIT ranges after its threads stop and before releasing its views.
+ * The caller must bind the guest context. Shared WoW64 code is not released.
+ * Failed releases can be retried while the guest views remain live. */
+RuntimeStatus translation_release_guest_jit(RuntimeContext *runtime, GuestProcess *process);
+
 enum {
     TRANSLATION_FEX_ABI_VERSION = 3,
     TRANSLATION_FEX_STATS_AREA = 4,
