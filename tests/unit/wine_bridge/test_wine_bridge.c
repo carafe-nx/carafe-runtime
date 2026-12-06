@@ -3423,14 +3423,19 @@ static void test_native_file_lookup(RuntimeContext *runtime)
     char physical[FILE_SYSTEM_PATH_CAPACITY];
     CHECK(!wine_native_file_lookup(runtime, logical_font, false, false, NULL, physical));
     CHECK(!strcmp(physical, font));
-    FILE *opened = fopen(physical, "rb");
+    CHECK(!fopen(logical_font, "rb") && errno == ENOENT);
+    FILE *opened = wine_native_open_read_file(runtime, logical_font);
     CHECK(opened && fgetc(opened) == 'f' && !fclose(opened));
     write_layer_file(sd_font, "sd");
     CHECK(!wine_native_file_lookup(runtime, logical_font, false, false, NULL, physical));
     CHECK(!strcmp(physical, sd_font));
+    opened = wine_native_open_read_file(runtime, logical_font);
+    CHECK(opened && fgetc(opened) == 's' && fgetc(opened) == 'd' && !fclose(opened));
     write_layer_file(logical_font, "save");
     CHECK(!wine_native_file_lookup(runtime, logical_font, false, false, NULL, physical));
     CHECK(!strcmp(physical, logical_font));
+    opened = wine_native_open_read_file(runtime, logical_font);
+    CHECK(opened && fgetc(opened) == 's' && fgetc(opened) == 'a' && !fclose(opened));
     CHECK(!wine_native_file_lookup(runtime, sd_font, true, false, NULL, physical));
     CHECK(!strcmp(physical, sd_font));
 

@@ -17,6 +17,7 @@
 
 #include "frontend_abi_internal.h"
 #include "display_settings_abi.h"
+#include "../native_file_lookup.h"
 
 extern void horizon_trace(const char *format, ...);
 
@@ -56,7 +57,7 @@ const char *wine_frontend_resolve_guest_path(const char *path, char *buffer, siz
 
 NTSTATUS wine_frontend_read_guest_machine(const char *path, GuestMachine *machine, GuestExecutionMode *mode)
 {
-    FILE *image = fopen(path, "rb");
+    FILE *image = wine_native_open_read_file(wine_bridge_active_runtime(), path);
     if (!image)
         return STATUS_OBJECT_NAME_NOT_FOUND;
     IMAGE_DOS_HEADER dos_header;

@@ -54,6 +54,17 @@ int wine_native_file_lookup(RuntimeContext *runtime, const char *path, bool from
     }
 }
 
+FILE *wine_native_open_read_file(RuntimeContext *runtime, const char *path)
+{
+    FILE *file = fopen(path, "rb");
+    if (file || errno != ENOENT)
+        return file;
+    char physical_path[FILE_SYSTEM_PATH_CAPACITY];
+    if (wine_native_file_lookup(runtime, path, false, false, NULL, physical_path))
+        return NULL;
+    return fopen(physical_path, "rb");
+}
+
 DIR *wine_native_open_directory(RuntimeContext *runtime, const char *path, unsigned *next_layer)
 {
     char resolved[FILE_SYSTEM_PATH_CAPACITY];
