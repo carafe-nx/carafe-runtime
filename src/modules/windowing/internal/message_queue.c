@@ -1,21 +1,5 @@
 #include "message_queue_internal.h"
 
-enum { WINDOWING_QUEUE_LIMIT = 4096 };
-
-struct WindowingQueuedMessage {
-    WindowingQueuedMessage *next;
-    WindowingMessage message;
-    WindowingSend *send;
-};
-
-struct WindowingSend {
-    WindowingSend *next;
-    WindowingThread *receiver;
-    WindowingHandle window;
-    uint64_t token, result;
-    bool delivered, completed, cancelled;
-};
-
 static void initialize_list(WindowingMessageList *list)
 {
     list->head = NULL;
@@ -37,7 +21,8 @@ static void append_message(WindowingMessageList *list, WindowingQueuedMessage *e
     list->tail = &entry->next;
 }
 
-static void remove_message(WindowingThread *thread, WindowingMessageList *list, WindowingQueuedMessage **link)
+void windowing_queue_remove_locked(WindowingThread *thread, WindowingMessageList *list,
+                                   WindowingQueuedMessage **link)
 {
     WindowingQueuedMessage *entry = *link;
     *link = entry->next;
@@ -132,11 +117,8 @@ static uint32_t queue_bits(const WindowingThread *thread)
     if (thread->sent.head) {
         bits |= WINDOWING_QUEUE_SENT;
     }
-    for (const WindowingSend *send = thread->sends; send; send = send->next) {
-        if (send->completed) {
-            bits |= WINDOWING_QUEUE_SEND_RESULT;
-            break;
-        }
+    if (windowing_queue_has_send_result_locked(thread)) {
+        bits |= WINDOWING_QUEUE_SEND_RESULT;
     }
     if (thread->window_count && windowing_find_paint(thread, 0)) {
         bits |= WINDOWING_QUEUE_PAINT;
@@ -170,8 +152,8 @@ static void acknowledge_changes(WindowingThread *thread, uint32_t mask)
     }
 }
 
-static RuntimeStatus enqueue(WindowingThread *thread, WindowingMessageList *list,
-                             const WindowingMessage *messages, size_t count, WindowingSend *send)
+RuntimeStatus windowing_queue_enqueue_locked(WindowingThread *thread, WindowingMessageList *list,
+                                             const WindowingMessage *messages, size_t count, WindowingSend *send)
 {
     if (count > WINDOWING_QUEUE_LIMIT - thread->pending_count) {
         return RUNTIME_STATUS_LIMIT_REACHED;
@@ -208,7 +190,7 @@ static RuntimeStatus enqueue(WindowingThread *thread, WindowingMessageList *list
 
 RuntimeStatus windowing_queue_input(WindowingWindow *window, const WindowingMessage *messages, size_t count)
 {
-    return enqueue(window->thread, &window->thread->input, messages, count, NULL);
+    return windowing_queue_enqueue_locked(window->thread, &window->thread->input, messages, count, NULL);
 }
 
 RuntimeStatus windowing_queue_raw_input(WindowingWindow *window, const WindowingMessage *message)
@@ -220,7 +202,7 @@ RuntimeStatus windowing_queue_raw_input(WindowingWindow *window, const Windowing
             oldest = &(*oldest)->next;
         if (!*oldest)
             return RUNTIME_STATUS_INTERNAL_ERROR;
-        remove_message(thread, &thread->input, oldest);
+        windowing_queue_remove_locked(thread, &thread->input, oldest);
     }
     RuntimeStatus status = windowing_queue_input(window, message, 1);
     if (status == RUNTIME_STATUS_OK)
@@ -233,27 +215,9 @@ static void drop_messages(WindowingThread *thread, WindowingMessageList *list, W
     WindowingQueuedMessage **link = &list->head;
     while (*link) {
         if (!handle || (*link)->message.window == handle) {
-            remove_message(thread, list, link);
+            windowing_queue_remove_locked(thread, list, link);
         } else {
             link = &(*link)->next;
-        }
-    }
-}
-
-static void cancel_sends_to(WindowingThread *receiver, WindowingHandle handle)
-{
-    for (WindowingThread *sender = receiver->guest->threads; sender; sender = sender->next) {
-        bool cancelled = false;
-        for (WindowingSend *send = sender->sends; send; send = send->next) {
-            if (send->receiver == receiver && (!handle || send->window == handle) && !send->completed) {
-                send->receiver = NULL;
-                send->completed = true;
-                send->cancelled = true;
-                cancelled = true;
-            }
-        }
-        if (cancelled) {
-            windowing_queue_refresh(sender, WINDOWING_QUEUE_SEND_RESULT);
         }
     }
 }
@@ -266,28 +230,8 @@ void windowing_queue_drop_window(WindowingWindow *window)
     drop_messages(thread, &thread->input, handle);
     drop_messages(thread, &thread->sent, handle);
     windowing_queue_drop_timers_locked(thread, handle);
-    cancel_sends_to(thread, handle);
+    windowing_queue_cancel_sends_to_locked(thread, handle);
     windowing_queue_refresh(thread, 0);
-}
-
-static void discard_outgoing_sends(WindowingThread *thread)
-{
-    while (thread->sends) {
-        WindowingSend *send = thread->sends;
-        thread->sends = send->next;
-        if (send->receiver && !send->delivered) {
-            WindowingThread *receiver = send->receiver;
-            WindowingQueuedMessage **link = &receiver->sent.head;
-            while (*link && (*link)->send != send) {
-                link = &(*link)->next;
-            }
-            if (*link) {
-                remove_message(receiver, &receiver->sent, link);
-                windowing_queue_refresh(receiver, 0);
-            }
-        }
-        free(send);
-    }
 }
 
 void windowing_thread_destroy(WindowingThread *thread)
@@ -301,8 +245,8 @@ void windowing_thread_destroy(WindowingThread *thread)
     drop_messages(thread, &thread->input, 0);
     drop_messages(thread, &thread->sent, 0);
     windowing_queue_drop_timers_locked(thread, 0);
-    cancel_sends_to(thread, 0);
-    discard_outgoing_sends(thread);
+    windowing_queue_cancel_sends_to_locked(thread, 0);
+    windowing_queue_discard_outgoing_sends_locked(thread);
     windowing_clipboard_drop_thread(thread);
     windowing_hooks_drop_thread(thread);
     windowing_release_session_object(thread->guest->state, &thread->queue_locator);
@@ -354,7 +298,7 @@ RuntimeStatus windowing_queue_target_thread_locked(WindowingGuest *guest, uint32
     return RUNTIME_STATUS_OK;
 }
 
-static bool valid_message(const WindowingMessage *message)
+bool windowing_queue_valid_message(const WindowingMessage *message)
 {
     return message && message->code != WINDOWING_WM_QUIT && !message->category && !message->send_token;
 }
@@ -362,7 +306,7 @@ static bool valid_message(const WindowingMessage *message)
 RuntimeStatus windowing_post_message(RuntimeContext *context, GuestProcess *process, uint32_t thread_id,
                                     const WindowingMessage *message)
 {
-    if (!valid_message(message)) {
+    if (!windowing_queue_valid_message(message)) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }
     WindowingGuest *guest;
@@ -375,7 +319,7 @@ RuntimeStatus windowing_post_message(RuntimeContext *context, GuestProcess *proc
     if (status == RUNTIME_STATUS_OK) {
         WindowingMessage posted = *message;
         posted.category = WINDOWING_QUEUE_POSTED;
-        status = enqueue(thread, &thread->posted, &posted, 1, NULL);
+        status = windowing_queue_enqueue_locked(thread, &thread->posted, &posted, 1, NULL);
     }
     windowing_unlock_state(guest->state);
     return status;
@@ -394,136 +338,6 @@ RuntimeStatus windowing_post_quit(RuntimeContext *context, GuestProcess *process
         thread->quit_pending = true;
         thread->quit_code = exit_code;
         windowing_queue_refresh(thread, WINDOWING_QUEUE_POSTED | WINDOWING_QUEUE_ALL_POSTED);
-    }
-    windowing_unlock_state(guest->state);
-    return status;
-}
-
-static RuntimeStatus enqueue_send(WindowingThread *sender, WindowingThread *receiver, const WindowingMessage *message,
-                                  uint64_t *out_token)
-{
-    WindowingState *state = sender->guest->state;
-    if (sender == receiver || sender->desktop != receiver->desktop) {
-        return RUNTIME_STATUS_INVALID_ARGUMENT;
-    }
-    size_t count = 0;
-    for (const WindowingSend *send = sender->sends; send; send = send->next) {
-        ++count;
-    }
-    if (count >= WINDOWING_QUEUE_LIMIT || state->next_send == UINT64_MAX) {
-        return RUNTIME_STATUS_LIMIT_REACHED;
-    }
-    WindowingSend *send = calloc(1, sizeof(*send));
-    if (!send) {
-        return RUNTIME_STATUS_OUT_OF_MEMORY;
-    }
-    WindowingMessage sent = *message;
-    sent.send_token = state->next_send + 1;
-    sent.category = WINDOWING_QUEUE_SENT;
-    RuntimeStatus status = enqueue(receiver, &receiver->sent, &sent, 1, send);
-    if (status != RUNTIME_STATUS_OK) {
-        free(send);
-        return status;
-    }
-    send->receiver = receiver;
-    send->window = message->window;
-    send->token = ++state->next_send;
-    send->next = sender->sends;
-    sender->sends = send;
-    *out_token = send->token;
-    return RUNTIME_STATUS_OK;
-}
-
-RuntimeStatus windowing_send_message(RuntimeContext *context, GuestProcess *process, uint32_t sender_thread_id,
-                                    const WindowingMessage *message, uint64_t *out_token)
-{
-    if (!valid_message(message) || !message->window || !out_token) {
-        return RUNTIME_STATUS_INVALID_ARGUMENT;
-    }
-    WindowingGuest *guest;
-    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
-    if (status != RUNTIME_STATUS_OK) {
-        return status;
-    }
-    WindowingThread *receiver, *sender;
-    status = windowing_queue_target_thread_locked(guest, 0, message->window, &receiver);
-    if (status == RUNTIME_STATUS_OK) {
-        status = windowing_thread_get(guest, sender_thread_id, &sender);
-        if (status == RUNTIME_STATUS_OK) {
-            status = enqueue_send(sender, receiver, message, out_token);
-        }
-    }
-    windowing_unlock_state(guest->state);
-    return status;
-}
-
-static WindowingSend **send_link(WindowingThread *sender, uint64_t token)
-{
-    WindowingSend **link = &sender->sends;
-    while (*link && (*link)->token != token) {
-        link = &(*link)->next;
-    }
-    return link;
-}
-
-static RuntimeStatus reply_send(WindowingGuest *guest, uint32_t receiver_thread_id, uint64_t token, uint64_t result)
-{
-    for (WindowingThread *sender = guest->threads; sender; sender = sender->next) {
-        WindowingSend *send = *send_link(sender, token);
-        if (!send) {
-            continue;
-        }
-        if (send->completed || !send->receiver || send->receiver->thread_id != receiver_thread_id) {
-            return RUNTIME_STATUS_NOT_FOUND;
-        }
-        if (!send->delivered) {
-            return RUNTIME_STATUS_BUSY;
-        }
-        send->completed = true;
-        send->receiver = NULL;
-        send->result = result;
-        windowing_queue_refresh(sender, WINDOWING_QUEUE_SEND_RESULT);
-        return RUNTIME_STATUS_OK;
-    }
-    return RUNTIME_STATUS_NOT_FOUND;
-}
-
-RuntimeStatus windowing_reply_message(RuntimeContext *context, GuestProcess *process, uint32_t receiver_thread_id,
-                                     uint64_t token, uint64_t result)
-{
-    WindowingGuest *guest;
-    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
-    if (status == RUNTIME_STATUS_OK) {
-        status = reply_send(guest, receiver_thread_id, token, result);
-        windowing_unlock_state(guest->state);
-    }
-    return status;
-}
-
-RuntimeStatus windowing_take_send_result(RuntimeContext *context, GuestProcess *process, uint32_t sender_thread_id,
-                                        uint64_t token, uint64_t *out_result)
-{
-    if (!out_result) {
-        return RUNTIME_STATUS_INVALID_ARGUMENT;
-    }
-    WindowingGuest *guest;
-    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
-    if (status != RUNTIME_STATUS_OK) {
-        return status;
-    }
-    WindowingThread *sender = windowing_thread_find(guest, sender_thread_id);
-    WindowingSend **link = sender ? send_link(sender, token) : NULL;
-    WindowingSend *send = link ? *link : NULL;
-    if (!send) {
-        status = RUNTIME_STATUS_NOT_FOUND;
-    } else if (!send->completed) {
-        status = RUNTIME_STATUS_BUSY;
-    } else {
-        *link = send->next;
-        status = send->cancelled ? RUNTIME_STATUS_NOT_FOUND : RUNTIME_STATUS_OK;
-        *out_result = send->result;
-        free(send);
-        windowing_queue_refresh(sender, 0);
     }
     windowing_unlock_state(guest->state);
     return status;
@@ -566,7 +380,7 @@ static bool take_queued_message(WindowingThread *thread, WindowingMessageList *l
             window_matches(thread->guest, filter->window, message->window)) {
             *out_message = *message;
             if (filter->remove && !(filter->acknowledge_input && message->input_id)) {
-                remove_message(thread, list, link);
+                windowing_queue_remove_locked(thread, list, link);
             }
             return true;
         }
@@ -589,7 +403,7 @@ RuntimeStatus windowing_accept_input(RuntimeContext *context, GuestProcess *proc
         while (*link && (*link)->message.input_id != id)
             link = &(*link)->next;
         if (*link) {
-            remove_message(thread, &thread->input, link);
+            windowing_queue_remove_locked(thread, &thread->input, link);
             windowing_queue_refresh(thread, 0);
         }
     }
@@ -601,10 +415,7 @@ static bool read_message(WindowingThread *thread, const WindowingMessageFilter *
 {
     uint64_t now = thread->guest->state->clock_ms;
     if (thread->sent.head) {
-        WindowingQueuedMessage *sent = thread->sent.head;
-        *out_message = sent->message;
-        sent->send->delivered = true;
-        remove_message(thread, &thread->sent, &thread->sent.head);
+        windowing_queue_take_sent_locked(thread, out_message);
         return true;
     }
     uint32_t observed = filter->categories & ~(WINDOWING_QUEUE_SENT | WINDOWING_QUEUE_SEND_RESULT);
