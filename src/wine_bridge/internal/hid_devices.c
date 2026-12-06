@@ -6,7 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <uchar.h>
 
 #include "async_io.h"
 #include "logging.h"
@@ -39,8 +38,8 @@ enum { HID_REGISTRY_PATH_CAPACITY = 256, HID_ENDPOINT_BATCH = 16 };
 
 static pthread_mutex_t endpoints_lock = PTHREAD_MUTEX_INITIALIZER;
 static WineHidFile *endpoints;
-static const char16_t product[] = u"Controller (XBOX 360 For Windows)";
-static const char16_t manufacturer[] = u"Microsoft";
+static const uint16_t product[] = u"Controller (XBOX 360 For Windows)";
+static const uint16_t manufacturer[] = u"Microsoft";
 const uint32_t wine_hid_rawinput_handle = 0x10000;
 
 _Static_assert(sizeof(WineHidCollectionInfo) == 12, "HID collection information width");
@@ -359,7 +358,7 @@ static RuntimeStatus open_hid_registry_key(RegistryStore *store, RegistryKey par
 
 static RuntimeStatus set_hid_registry_text(RegistryStore *store, RegistryKey key, const char *name, const char *value)
 {
-    char16_t wide[HID_REGISTRY_PATH_CAPACITY];
+    uint16_t wide[HID_REGISTRY_PATH_CAPACITY];
     size_t size = strlen(value) + 1;
     if (size > sizeof(wide) / sizeof(*wide))
         return RUNTIME_STATUS_LIMIT_REACHED;

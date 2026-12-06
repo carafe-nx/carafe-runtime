@@ -6,6 +6,7 @@
 #include "file_system.h"
 #include "synchronization.h"
 #include "wine_bridge.h"
+#include "protocol_963_ports.h"
 
 enum {
     WINE_BRIDGE_DEVICE_COUNT = 6,
@@ -66,12 +67,6 @@ struct WineBridgeConnection {
 };
 
 extern const WineBridgeProtocolCodec wine_bridge_protocol_963;
-RuntimeContext *wine_bridge_active_runtime(void);
-GuestProcess *wine_bridge_current_process(void);
-WineBridgeConnection *wine_bridge_current_connection(void);
-RuntimeStatus wine_bridge_bind_current_connection(WineBridgeConnection *connection);
-RuntimeStatus wine_bridge_set_bootstrap_descriptor(WineBridgeConnection *connection, int descriptor);
-int wine_bridge_take_bootstrap_descriptor(WineBridgeConnection *connection);
 size_t wine_bridge_protocol_request_size(uint32_t opcode);
 void wine_bridge_bind_session(WineBridgeConnection *connection);
 void wine_bridge_release_completion(WineBridgeConnection *connection);

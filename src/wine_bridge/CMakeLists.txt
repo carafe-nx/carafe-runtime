@@ -7,11 +7,27 @@ add_library(carafe_wine_bridge OBJECT
     internal/frontend_settings.c
     internal/hid_devices.c
     internal/hid_preparsed.c
+    internal/protocol_async_delivery.c
     internal/protocol_codecs.c
+    internal/protocol_directory_entries.c
     internal/protocol_io.c
+    internal/protocol_io_async.c
+    internal/protocol_io_completion.c
+    internal/protocol_io_file.c
+    internal/protocol_io_network.c
+    internal/protocol_io_pipe.c
     internal/protocol_mapping.c
+    internal/protocol_object_directory.c
     internal/protocol_objects.c
+    internal/protocol_objects_handles.c
+    internal/protocol_objects_process.c
+    internal/protocol_objects_registry.c
+    internal/protocol_objects_security.c
+    internal/protocol_objects_select.c
+    internal/protocol_objects_waitables.c
+    internal/protocol_payload.c
     internal/protocol_user.c
+    internal/protocol_wire_handles.c
     internal/server_transport.c
     internal/static_unix_libs.c
 )
@@ -26,7 +42,16 @@ if(CARAFE_SWITCH AND CARAFE_ENABLE_WINE_UNIX)
         target_link_options(carafe_wine_bridge INTERFACE "LINKER:--wrap=svcArbitrateLock")
     endif()
     target_include_directories(carafe_wine_bridge SYSTEM PRIVATE "${CARAFE_WINE_UNIX_DIR}/source/dlls/ntdll")
-    set_source_files_properties(internal/switch_abi/frontend_abi.c PROPERTIES
+    set_source_files_properties(
+        internal/switch_abi/frontend_abi.c
+        internal/switch_abi/frontend_child_abi.c
+        internal/switch_abi/frontend_child_process_abi.c
+        internal/switch_abi/frontend_guest_io_abi.c
+        internal/switch_abi/frontend_image_abi.c
+        internal/switch_abi/frontend_parameters_abi.c
+        internal/switch_abi/frontend_profile_abi.c
+        internal/switch_abi/frontend_wow64_abi.c
+        PROPERTIES
         COMPILE_DEFINITIONS "__WINESRC__;WINE_UNIX_LIB;_WIN64;_NTSYSTEM_;_ACRTIMP=;WINBASEAPI="
     )
 endif()

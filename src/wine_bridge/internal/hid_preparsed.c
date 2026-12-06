@@ -205,7 +205,7 @@ RuntimeStatus wine_hid_preparsed(const WindowingHidDescription *description, voi
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     size_t fields_size = layout.field_count * sizeof(*layout.fields);
     size_t collections_size = layout.collection_count * sizeof(*layout.collections);
-    WineHidPreparsedHeader header = {.magic = "HidP KDR", .usage = layout.collections[0].usage,
+    WineHidPreparsedHeader header = {.magic = {'H', 'i', 'd', 'P', ' ', 'K', 'D', 'R'}, .usage = layout.collections[0].usage,
         .usage_page = layout.collections[0].usage_page, .input_count = layout.field_count, .input_end = layout.field_count,
         .input_size = (uint16_t)description->input_size, .output_start = layout.field_count,
         .output_end = layout.field_count, .feature_start = layout.field_count, .feature_end = layout.field_count,
