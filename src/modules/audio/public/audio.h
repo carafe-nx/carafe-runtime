@@ -52,6 +52,7 @@ typedef struct AudioStreamConfig {
     AudioFormat format;
     uint32_t source_capacity_frames;
     AudioResamplingQuality resampling_quality;
+    uint32_t event_driven;
 } AudioStreamConfig;
 
 typedef struct AudioStreamState {
@@ -97,6 +98,14 @@ RuntimeStatus audio_validate_format(const AudioFormat *format);
  */
 RuntimeStatus audio_stream_open(RuntimeContext *runtime, GuestProcess *owner,
                                 const AudioStreamConfig *config, AudioStreamHandle *out_stream);
+
+/* Registers one event for an event-driven stream and takes ownership on success.
+ * The cadence callback and release must not reenter audio. Close and stop serialize with notification.
+ */
+RuntimeStatus audio_stream_set_event(RuntimeContext *runtime, AudioStreamHandle stream,
+                                    void (*signal_ready)(void *), void (*release_event)(void *), void *event);
+
+/* Returns INVALID_ARGUMENT if an event-driven stream has no registered event. */
 RuntimeStatus audio_stream_start(RuntimeContext *runtime, AudioStreamHandle stream);
 
 /* Stops new submissions. Already mixed periods may complete while other streams run.

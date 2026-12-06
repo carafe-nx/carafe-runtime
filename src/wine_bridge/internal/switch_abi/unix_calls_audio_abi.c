@@ -1,7 +1,6 @@
 #include "unix_calls_audio_internal.h"
 
 #define AUDIO_NOT_STOPPED AUDIO_CLIENT_ERROR(0x05)
-#define AUDIO_EVENT_NOT_EXPECTED AUDIO_CLIENT_ERROR(0x11)
 
 typedef struct AudioEndpoint {
     uint32_t name, device;
@@ -432,20 +431,13 @@ static NTSTATUS audio_get_position32(void *arguments)
     return STATUS_SUCCESS;
 }
 
-static HRESULT audio_event_unavailable(WineAudioStream stream)
-{
-    const WineAudioBuffer *buffer = audio_buffer(stream);
-    if (!buffer)
-        return AUDIO_DEVICE_INVALIDATED;
-    return buffer->flags & AUDIO_EVENT_CALLBACK ? E_NOTIMPL : AUDIO_EVENT_NOT_EXPECTED;
-}
-
 static NTSTATUS audio_set_event(void *arguments)
 {
     AudioEventArguments *request = arguments;
     if (!request)
         return STATUS_INVALID_PARAMETER;
-    request->result = audio_event_unavailable(request->stream);
+    request->result = (uintptr_t)request->event > UINT32_MAX ? E_HANDLE :
+                      audio_bind_event(request->stream, (uint32_t)(uintptr_t)request->event);
     return STATUS_SUCCESS;
 }
 
@@ -454,7 +446,7 @@ static NTSTATUS audio_set_event32(void *arguments)
     AudioEventArguments32 *request = arguments;
     if (!request)
         return STATUS_INVALID_PARAMETER;
-    request->result = audio_event_unavailable(request->stream);
+    request->result = audio_bind_event(request->stream, request->event);
     return STATUS_SUCCESS;
 }
 

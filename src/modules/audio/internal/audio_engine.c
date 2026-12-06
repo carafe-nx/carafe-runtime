@@ -9,10 +9,17 @@
 #if defined(_WIN32)
 #include <windows.h>
 #else
+#include <errno.h>
 #include <pthread.h>
+#include <time.h>
 #endif
 
-enum { AUDIO_MAX_STREAMS = 64 };
+enum {
+    AUDIO_MAX_STREAMS = 64,
+    AUDIO_PUMP_INTERVAL_MS = 5,
+    AUDIO_NANOSECONDS_PER_MILLISECOND = 1000000,
+    AUDIO_NANOSECONDS_PER_SECOND = 1000000000
+};
 
 typedef struct AudioStream {
     struct AudioStream *next;
@@ -30,6 +37,10 @@ typedef struct AudioStream {
     uint64_t output_played;
     uint64_t underruns;
     uint64_t overruns;
+    void (*signal_ready)(void *);
+    void (*release_event)(void *);
+    void *event;
+    bool event_driven;
     bool running;
     bool fed_since_underrun;
 } AudioStream;
@@ -45,6 +56,15 @@ typedef struct AudioEngine {
     uint32_t running_count;
     uint32_t period_head;
     uint32_t period_count;
+    bool worker_started;
+    bool worker_stopping;
+#ifdef _WIN32
+    HANDLE worker;
+    CONDITION_VARIABLE wake_worker;
+#else
+    pthread_t worker;
+    pthread_cond_t wake_worker;
+#endif
 } AudioEngine;
 
 static AudioEngine *engines;
@@ -76,6 +96,105 @@ static void unlock_audio(void)
     pthread_mutex_unlock(&audio_lock);
 }
 #endif
+
+static RuntimeStatus pump_output(AudioEngine *engine);
+static uint64_t played_source_frames(const AudioStream *stream);
+
+static void wake_audio_worker(AudioEngine *engine)
+{
+#ifdef _WIN32
+    WakeConditionVariable(&engine->wake_worker);
+#else
+    if (pthread_cond_signal(&engine->wake_worker))
+        abort();
+#endif
+}
+
+static void wait_for_start(AudioEngine *engine)
+{
+#ifdef _WIN32
+    if (!SleepConditionVariableSRW(&engine->wake_worker, &audio_lock, INFINITE, 0))
+        abort();
+#else
+    if (pthread_cond_wait(&engine->wake_worker, &audio_lock))
+        abort();
+#endif
+}
+
+static void wait_for_cadence(AudioEngine *engine)
+{
+#ifdef _WIN32
+    if (!SleepConditionVariableSRW(&engine->wake_worker, &audio_lock, AUDIO_PUMP_INTERVAL_MS, 0) &&
+        GetLastError() != ERROR_TIMEOUT)
+        abort();
+#else
+    struct timespec deadline;
+    if (timespec_get(&deadline, TIME_UTC) != TIME_UTC)
+        abort();
+    deadline.tv_nsec += AUDIO_PUMP_INTERVAL_MS * AUDIO_NANOSECONDS_PER_MILLISECOND;
+    if (deadline.tv_nsec >= AUDIO_NANOSECONDS_PER_SECOND) {
+        deadline.tv_nsec -= AUDIO_NANOSECONDS_PER_SECOND;
+        ++deadline.tv_sec;
+    }
+    int status;
+    do {
+        status = pthread_cond_timedwait(&engine->wake_worker, &audio_lock, &deadline);
+    } while (!status && engine->running_count && !engine->worker_stopping);
+    if (status && status != ETIMEDOUT)
+        abort();
+#endif
+}
+
+static void run_audio_worker(AudioEngine *engine)
+{
+    if (lock_audio() != RUNTIME_STATUS_OK)
+        abort();
+    while (!engine->worker_stopping) {
+        if (!engine->running_count) {
+            wait_for_start(engine);
+            continue;
+        }
+        if (pump_output(engine) == RUNTIME_STATUS_OK) {
+            for (AudioStream *stream = engine->streams; stream; stream = stream->next) {
+                if (stream->running && stream->signal_ready &&
+                    stream->source_written - played_source_frames(stream) < stream->source_capacity)
+                    stream->signal_ready(stream->event);
+            }
+        }
+        wait_for_cadence(engine);
+    }
+    unlock_audio();
+}
+
+#ifdef _WIN32
+static DWORD WINAPI audio_worker_entry(void *context)
+{
+    run_audio_worker(context);
+    return 0;
+}
+#else
+static void *audio_worker_entry(void *context)
+{
+    run_audio_worker(context);
+    return NULL;
+}
+#endif
+
+static RuntimeStatus start_audio_worker(AudioEngine *engine)
+{
+    if (!engine->worker_started) {
+#ifdef _WIN32
+        engine->worker = CreateThread(NULL, 0, audio_worker_entry, engine, 0, NULL);
+        if (!engine->worker)
+            return RUNTIME_STATUS_INTERNAL_ERROR;
+#else
+        if (pthread_create(&engine->worker, NULL, audio_worker_entry, engine))
+            return RUNTIME_STATUS_INTERNAL_ERROR;
+#endif
+        engine->worker_started = true;
+    }
+    return RUNTIME_STATUS_OK;
+}
 
 static AudioEngine **find_engine_link(RuntimeContext *runtime)
 {
@@ -151,6 +270,15 @@ RuntimeStatus audio_engine_initialize(RuntimeContext *runtime)
         free(engine);
         return RUNTIME_STATUS_ALREADY_EXISTS;
     }
+#ifdef _WIN32
+    InitializeConditionVariable(&engine->wake_worker);
+#else
+    if (pthread_cond_init(&engine->wake_worker, NULL)) {
+        unlock_audio();
+        free(engine);
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    }
+#endif
     engine->next = engines;
     engines = engine;
     unlock_audio();
@@ -159,6 +287,8 @@ RuntimeStatus audio_engine_initialize(RuntimeContext *runtime)
 
 static void free_stream(AudioStream *stream)
 {
+    if (stream->release_event)
+        stream->release_event(stream->event);
     audio_resampler_destroy(&stream->resampler);
     free(stream->ring);
     free(stream);
@@ -223,6 +353,8 @@ static void close_output(AudioEngine *engine)
 
 static RuntimeStatus stop_idle_output(AudioEngine *engine)
 {
+    if (!engine->running_count && engine->worker_started)
+        wake_audio_worker(engine);
     if (!engine->device || engine->running_count) {
         return RUNTIME_STATUS_OK;
     }
@@ -257,6 +389,9 @@ void audio_engine_shutdown(RuntimeContext *runtime)
     AudioEngine **link = find_engine_link(runtime);
     AudioEngine *engine = *link;
     if (engine) {
+        engine->worker_stopping = true;
+        if (engine->worker_started)
+            wake_audio_worker(engine);
         if (engine->device) {
             close_output(engine);
         }
@@ -264,9 +399,20 @@ void audio_engine_shutdown(RuntimeContext *runtime)
             unlink_stream(engine, &engine->streams);
         }
         *link = engine->next;
-        free(engine);
     }
     unlock_audio();
+    if (!engine)
+        return;
+#ifdef _WIN32
+    if (engine->worker_started) {
+        if (WaitForSingleObject(engine->worker, INFINITE) != WAIT_OBJECT_0 || !CloseHandle(engine->worker))
+            abort();
+    }
+#else
+    if ((engine->worker_started && pthread_join(engine->worker, NULL)) || pthread_cond_destroy(&engine->wake_worker))
+        abort();
+#endif
+    free(engine);
 }
 
 RuntimeStatus audio_set_backend(RuntimeContext *runtime, const AudioBackendOps *operations,
@@ -324,6 +470,7 @@ static RuntimeStatus create_stream(AudioEngine *engine, GuestProcess *owner,
         return status;
     }
     stream->source_capacity = config->source_capacity_frames;
+    stream->event_driven = config->event_driven != 0;
     stream->output_capacity = (uint32_t)audio_resampler_output_count(&stream->resampler, stream->source_capacity);
     stream->ring = malloc(stream->output_capacity * sizeof(*stream->ring));
     if (!stream->ring) {
@@ -382,6 +529,29 @@ static RuntimeStatus start_output(AudioEngine *engine)
     return RUNTIME_STATUS_OK;
 }
 
+RuntimeStatus audio_stream_set_event(RuntimeContext *runtime, AudioStreamHandle handle,
+                                    void (*signal_ready)(void *), void (*release_event)(void *), void *event)
+{
+    if (!signal_ready || !release_event || !event)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    AudioEngine *engine;
+    AudioStream *stream;
+    RuntimeStatus status = lock_stream(runtime, handle, &engine, &stream);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    if (!stream->event_driven)
+        status = RUNTIME_STATUS_NOT_SUPPORTED;
+    else if (stream->event)
+        status = RUNTIME_STATUS_ALREADY_EXISTS;
+    else {
+        stream->signal_ready = signal_ready;
+        stream->release_event = release_event;
+        stream->event = event;
+    }
+    unlock_audio();
+    return status;
+}
+
 RuntimeStatus audio_stream_start(RuntimeContext *runtime, AudioStreamHandle handle)
 {
     AudioEngine *engine;
@@ -390,11 +560,26 @@ RuntimeStatus audio_stream_start(RuntimeContext *runtime, AudioStreamHandle hand
     if (status != RUNTIME_STATUS_OK) {
         return status;
     }
-    status = stream->running ? RUNTIME_STATUS_ALREADY_EXISTS : start_output(engine);
+    if (stream->running)
+        status = RUNTIME_STATUS_ALREADY_EXISTS;
+    else if (stream->event_driven && !stream->event)
+        status = RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (status == RUNTIME_STATUS_OK) {
+#ifdef __SWITCH__
+        status = start_audio_worker(engine);
+#else
+        if (stream->event_driven)
+            status = start_audio_worker(engine);
+#endif
+    }
+    if (status == RUNTIME_STATUS_OK)
+        status = start_output(engine);
     if (status == RUNTIME_STATUS_OK) {
         stream->running = true;
         stream->fed_since_underrun = false;
         ++engine->running_count;
+        if (engine->worker_started && engine->running_count == 1)
+            wake_audio_worker(engine);
     }
     unlock_audio();
     return status;
@@ -619,13 +804,9 @@ static void record_underruns(AudioEngine *engine)
     }
 }
 
-RuntimeStatus audio_pump(RuntimeContext *runtime)
+static RuntimeStatus pump_output(AudioEngine *engine)
 {
-    AudioEngine *engine;
-    RuntimeStatus status = lock_engine(runtime, &engine);
-    if (status != RUNTIME_STATUS_OK) {
-        return status;
-    }
+    RuntimeStatus status = RUNTIME_STATUS_OK;
     if (engine->running_count) {
         status = start_output(engine);
     }
@@ -638,6 +819,16 @@ RuntimeStatus audio_pump(RuntimeContext *runtime)
             close_output(engine);
         }
     }
-    unlock_audio();
+    return status;
+}
+
+RuntimeStatus audio_pump(RuntimeContext *runtime)
+{
+    AudioEngine *engine;
+    RuntimeStatus status = lock_engine(runtime, &engine);
+    if (status == RUNTIME_STATUS_OK) {
+        status = pump_output(engine);
+        unlock_audio();
+    }
     return status;
 }

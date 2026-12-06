@@ -2,9 +2,16 @@
 #include "runtime.h"
 
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <threads.h>
+#endif
 
 #define CHECK(condition) do { \
     if (!(condition)) { \
@@ -34,6 +41,7 @@ typedef struct MockOutput {
     uint32_t closes;
     RuntimeStatus start_status;
     RuntimeStatus submit_status;
+    atomic_bool release_background_periods;
 } MockOutput;
 
 typedef struct AudioFixture {
@@ -74,6 +82,8 @@ static RuntimeStatus mock_submit(void *device, const AudioOutputFrame *frames, u
 static RuntimeStatus mock_reclaim(void *device, uint32_t *out_periods)
 {
     MockOutput *output = device;
+    if (atomic_load(&output->release_background_periods))
+        output->completed_periods = output->queued_periods;
     CHECK(output->completed_periods <= output->queued_periods);
     *out_periods = output->completed_periods;
     output->queued_periods -= output->completed_periods;
@@ -198,6 +208,75 @@ static void test_lifecycle_and_retry(void)
     CHECK(audio_stream_start(fixture.runtime, stream) == RUNTIME_STATUS_NOT_FOUND);
     CHECK(audio_stream_close(fixture.runtime, stream) == RUNTIME_STATUS_NOT_FOUND);
     CHECK_OK(runtime_destroy(fixture.runtime));
+}
+
+typedef struct RenderEvent {
+    atomic_uint signals;
+    atomic_uint releases;
+} RenderEvent;
+
+static void signal_render_ready(void *context)
+{
+    RenderEvent *event = context;
+    atomic_fetch_add(&event->signals, 1);
+}
+
+static void release_render_event(void *context)
+{
+    RenderEvent *event = context;
+    atomic_fetch_add(&event->releases, 1);
+}
+
+static void wait_for_render_cadence(void)
+{
+#ifdef _WIN32
+    Sleep(5);
+#else
+    const struct timespec delay = {.tv_nsec = 5000000};
+    thrd_sleep(&delay, NULL);
+#endif
+}
+
+static void test_event_driven_render(void)
+{
+    AudioFixture fixture = {0};
+    initialize_audio_fixture(&fixture);
+    GuestProcess owner = {1};
+    CHECK_OK(runtime_notify_process_created(fixture.runtime, &owner));
+    const AudioStreamConfig config = {
+        .format = {.sample_rate = AUDIO_OUTPUT_RATE, .channels = 1, .sample_format = AUDIO_SAMPLE_S16},
+        .source_capacity_frames = 2 * AUDIO_OUTPUT_PERIOD_FRAMES, .event_driven = 1
+    };
+    AudioStreamHandle stream;
+    RenderEvent event = {0};
+    CHECK_OK(audio_stream_open(fixture.runtime, &owner, &config, &stream));
+    CHECK(audio_stream_start(fixture.runtime, stream) == RUNTIME_STATUS_INVALID_ARGUMENT);
+    CHECK_OK(audio_stream_set_event(fixture.runtime, stream, signal_render_ready, release_render_event, &event));
+    CHECK(audio_stream_set_event(fixture.runtime, stream, signal_render_ready, release_render_event, &event) ==
+          RUNTIME_STATUS_ALREADY_EXISTS);
+    CHECK_OK(audio_stream_write(fixture.runtime, stream, NULL, config.source_capacity_frames));
+    CHECK_OK(audio_stream_start(fixture.runtime, stream));
+    for (unsigned attempt = 0; attempt < 400 && !stream_state(&fixture, stream).output_submitted_frames; ++attempt)
+        wait_for_render_cadence();
+    CHECK(stream_state(&fixture, stream).output_submitted_frames == config.source_capacity_frames);
+    CHECK(!atomic_load(&event.signals));
+    atomic_store(&fixture.output.release_background_periods, true);
+    for (unsigned attempt = 0; attempt < 400 && !atomic_load(&event.signals); ++attempt)
+        wait_for_render_cadence();
+    CHECK(atomic_load(&event.signals) != 0);
+    CHECK(stream_state(&fixture, stream).source_available_frames == config.source_capacity_frames);
+    CHECK_OK(audio_stream_stop(fixture.runtime, stream));
+    unsigned signals = atomic_load(&event.signals);
+    wait_for_render_cadence();
+    wait_for_render_cadence();
+    CHECK(atomic_load(&event.signals) == signals);
+    CHECK(!atomic_load(&event.releases));
+    CHECK_OK(audio_stream_start(fixture.runtime, stream));
+    CHECK_OK(runtime_notify_process_exited(fixture.runtime, &owner));
+    CHECK(atomic_load(&event.releases) == 1);
+    CHECK(audio_stream_start(fixture.runtime, stream) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK_OK(runtime_destroy(fixture.runtime));
+    CHECK(atomic_load(&event.releases) == 1);
 }
 
 static uint32_t expected_output_frames(uint32_t source_frames, uint32_t rate)
@@ -679,6 +758,7 @@ static void test_demuxer_stream(void)
 int main(void)
 {
     test_lifecycle_and_retry();
+    test_event_driven_render();
     test_resampling(44100, AUDIO_RESAMPLING_LINEAR);
     test_resampling(48000, AUDIO_RESAMPLING_LINEAR);
     test_resampling(22050, AUDIO_RESAMPLING_LINEAR);
