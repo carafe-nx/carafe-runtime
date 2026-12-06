@@ -340,7 +340,7 @@ RuntimeStatus registry_load_key(RegistryStore *store, RegistryKey parent, Regist
     return status;
 }
 
-static RuntimeStatus save_hive(RegistryStore *store, RegistryNode *hive)
+RuntimeStatus registry_save_hive_locked(RegistryStore *store, RegistryNode *hive)
 {
     if (hive->revision == hive->saved_revision) {
         return RUNTIME_STATUS_OK;
@@ -376,7 +376,7 @@ RuntimeStatus registry_flush_key(RegistryStore *store, RegistryKey key)
     RegistryNode *hive = registry_backing_hive(node);
     RuntimeStatus status = node ? RUNTIME_STATUS_OK : RUNTIME_STATUS_NOT_FOUND;
     if (hive && !(node->flags & REGISTRY_KEY_VOLATILE)) {
-        status = save_hive(store, hive);
+        status = registry_save_hive_locked(store, hive);
     }
     registry_mutex_unlock(&store->tree_mutex);
     registry_mutex_unlock(&store->persistence_mutex);
@@ -389,7 +389,7 @@ RuntimeStatus registry_store_flush_all(RegistryStore *store)
     registry_mutex_lock(&store->tree_mutex);
     RuntimeStatus status = RUNTIME_STATUS_OK;
     for (RegistryNode *hive = store->hives; hive; hive = hive->next_mount) {
-        RuntimeStatus saved = save_hive(store, hive);
+        RuntimeStatus saved = registry_save_hive_locked(store, hive);
         if (status == RUNTIME_STATUS_OK)
             status = saved;
     }
@@ -411,7 +411,7 @@ RuntimeStatus registry_unload_key(RegistryStore *store, RegistryKey key)
         if (!node->hive_name || node->protected_key) {
             status = RUNTIME_STATUS_INVALID_ARGUMENT;
         } else {
-            status = save_hive(store, node);
+        status = registry_save_hive_locked(store, node);
             if (status == RUNTIME_STATUS_OK && node->revision != node->saved_revision) {
                 status = RUNTIME_STATUS_BUSY;
             }

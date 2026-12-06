@@ -15,6 +15,10 @@ typedef struct RegistryTitleStorage RegistryTitleStorage;
 RuntimeStatus registry_title_read(RegistryTitleStorage *storage, bool bundled, const char *relative,
                                   size_t limit, char **data, size_t *size);
 RuntimeStatus registry_title_write(RegistryTitleStorage *storage, const char *relative, const void *data, size_t size);
+RuntimeStatus registry_title_remove(RegistryTitleStorage *storage, const char *relative);
+RuntimeStatus registry_title_read_legacy_rollback(RegistryTitleStorage *storage, size_t limit,
+                                                 char **data, size_t *size);
+RuntimeStatus registry_title_remove_legacy_rollback(RegistryTitleStorage *storage);
 bool registry_title_hive_loaded(const RegistryTitleStorage *storage, RegistryTitleHive hive);
 RuntimeStatus registry_title_apply_package(RegistryTitleStorage *storage, RegistryStore *store);
 

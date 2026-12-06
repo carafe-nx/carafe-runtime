@@ -111,6 +111,23 @@ typedef struct RegistryTitlePaths {
  */
 RuntimeStatus registry_store_open_title(const RegistryTitlePaths *paths, RegistryStore **out_store);
 
+/* Apply an editor change. A title store persists the change and remembers deletes across package restores.
+ * The operations borrow the supplied name and bytes for the call.
+ */
+RuntimeStatus registry_editor_set_value(RegistryStore *store, RegistryKey key, RegistryName name,
+                                        uint32_t type, const void *data, size_t size);
+RuntimeStatus registry_editor_delete_value(RegistryStore *store, RegistryKey key, RegistryName name);
+RuntimeStatus registry_editor_delete_key(RegistryStore *store, RegistryKey key);
+
+/* Preserve the current HKLM/HKCU and package state before trial edits. An existing snapshot is kept. */
+RuntimeStatus registry_trial_snapshot(RegistryStore *store);
+/* Restore a trial snapshot and retire it only after persistence succeeds. Missing snapshots are a no-op.
+ * Reopen keys below HKLM and HKCU after replacing their contents.
+ */
+RuntimeStatus registry_trial_rollback(RegistryStore *store);
+/* Keep trial changes and retire their snapshot. Missing snapshots are a no-op. */
+RuntimeStatus registry_trial_commit(RegistryStore *store);
+
 /* Bind once per process before dispatch. Bind the same store for a shared guest namespace or distinct
  * stores for isolation. A NULL process is an explicit system binding, never a fallback for guests.
  * The runtime retains the store until process exit or runtime shutdown.
