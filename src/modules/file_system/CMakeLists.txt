@@ -10,6 +10,7 @@ carafe_add_module(
         internal/device_router.c
         internal/file_operations.c
         internal/file_transfer.c
+        internal/file_open.c
         internal/section_backing.c
         internal/server_handlers.c
         internal/unicode.c

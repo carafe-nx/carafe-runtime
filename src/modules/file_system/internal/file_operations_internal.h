@@ -24,5 +24,11 @@ FileSystemStatus file_system_seek_file_locked(FileSystemState *state, FileSystem
                                               const FileSystemRequest *request, uint64_t *output);
 __attribute__((visibility("hidden")))
 FileSystemStatus file_system_truncate_file_locked(FileSystemState *state, FileSystemOpenFile *file, uint64_t size);
+__attribute__((visibility("hidden")))
+FileSystemStatus file_system_prepare_open_locked(FileSystemState *state, GuestProcess *process,
+                                                 const FileSystemOpenRequest *request,
+                                                 FileSystemOpenFile **out_file, uint64_t *out_action);
+__attribute__((visibility("hidden")))
+FileSystemStatus file_system_destroy_open_file_locked(FileSystemOpenFile *file);
 
 #endif
