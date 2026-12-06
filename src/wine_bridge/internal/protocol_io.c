@@ -3,6 +3,7 @@
 #include <strings.h>
 #include <unistd.h>
 
+#include "hid_devices.h"
 #include "named_pipes.h"
 #include "protocol_internal.h"
 
@@ -137,6 +138,48 @@ static bool path_prefix(const char *path, const char *prefix)
     return !strncasecmp(path, prefix, length) && (!path[length] || path[length] == '\\' || path[length] == '/');
 }
 
+static WineBridgeNtStatus relative_disk_path(WireFrame *frame, const WireHandle *root, const char *name,
+                                             char *out_path, size_t capacity)
+{
+    if (name[0] == '\\' || name[0] == '/' || strchr(name, ':'))
+        return WIRE_STATUS_OBJECT_PATH_SYNTAX_BAD;
+    RuntimeContext *runtime = frame->connection->runtime;
+    GuestProcess *process = frame->connection->process;
+    const FileSystemRequest query = {.handle = root->native};
+    FileSystemReply reply;
+    FileSystemStatus status = file_system_execute(runtime, process, FILE_SYSTEM_OP_QUERY, &query, &reply);
+    if (status != FILE_SYSTEM_SUCCESS)
+        return status;
+    if (!reply.value.info.directory)
+        return FILE_SYSTEM_NOT_A_DIRECTORY;
+    char host_path[FILE_SYSTEM_PATH_CAPACITY];
+    size_t length;
+    status = file_system_copy_host_path(runtime, process, root->native, host_path, sizeof(host_path) - 1, &length);
+    if (status != FILE_SYSTEM_SUCCESS)
+        return status;
+    host_path[length] = '\0';
+    status = file_system_host_to_nt(runtime, host_path, out_path, capacity);
+    if (status != FILE_SYSTEM_SUCCESS)
+        return status;
+    size_t root_length = strlen(out_path), name_length = strlen(name);
+    bool separator = name_length && out_path[root_length - 1] != '\\';
+    if (name_length >= capacity - root_length - separator)
+        return FILE_SYSTEM_NAME_INVALID;
+    if (separator)
+        out_path[root_length++] = '\\';
+    memcpy(out_path + root_length, name, name_length + 1);
+    return WINE_BRIDGE_STATUS_SUCCESS;
+}
+
+static WineBridgeNtStatus lookup_io_root(WireFrame *frame, uint32_t cookie, WireHandle *out_root)
+{
+    RuntimeStatus status = wire_lookup(frame, cookie, WIRE_HANDLE_ANY, out_root);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    return out_root->kind == WIRE_HANDLE_FILE || out_root->kind == WIRE_HANDLE_OBJECT_DIRECTORY ?
+        WINE_BRIDGE_STATUS_SUCCESS : WIRE_STATUS_OBJECT_TYPE_MISMATCH;
+}
+
 static WineBridgeNtStatus open_wire_path(WireFrame *frame, const char *path, uint32_t access, uint32_t sharing,
                                         uint32_t options, FileSystemDisposition disposition, uint32_t attributes,
                                         uint32_t *out_handle)
@@ -158,7 +201,7 @@ static WineBridgeNtStatus open_wire_path(WireFrame *frame, const char *path, uin
     if (status != FILE_SYSTEM_SUCCESS)
         return status;
     WireHandle handle = {.native = reply.value.handle, .kind = kind, .access = request.arguments.open.access,
-                         .options = options, .flags = wire_flags_from_attributes(attributes)};
+                         .options = options, .flags = wire_flags_from_attributes(attributes), .hid = wine_hid_is_path(path)};
     return publish_io_handle(frame, handle, out_handle);
 }
 
@@ -185,18 +228,39 @@ static WineBridgeNtStatus open_pipe_client(WireFrame *frame, WineBridgeBytes nam
 static WineBridgeNtStatus open_file_object(WireFrame *frame)
 {
     const WireOpenFileObjectRequest *input = &frame->input.open_file_object;
-    if (input->rootdir)
-        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
+    WineBridgeBytes name = frame->data;
+    WireHandle root = {0};
+    uint16_t *qualified = NULL;
+    if (input->rootdir) {
+        WineBridgeNtStatus status = lookup_io_root(frame, input->rootdir, &root);
+        if (status != WINE_BRIDGE_STATUS_SUCCESS)
+            return status;
+        if (root.kind == WIRE_HANDLE_OBJECT_DIRECTORY) {
+            size_t units;
+            status = wire_qualify_object_name(frame, input->rootdir, name, &qualified, &units);
+            if (status != WINE_BRIDGE_STATUS_SUCCESS)
+                return status;
+            name = (WineBridgeBytes){qualified, units * sizeof(*qualified)};
+        }
+    }
     char *path;
-    RuntimeStatus status = wire_utf8(frame->data, &path);
-    if (status != RUNTIME_STATUS_OK || !path)
-        return status == RUNTIME_STATUS_OK ? WINE_BRIDGE_STATUS_INVALID_PARAMETER : wire_status(status);
+    RuntimeStatus status = wire_utf8(name, &path);
     uint32_t *handle = &frame->output.open_file_object.handle;
-    WineBridgeNtStatus answer = path_prefix(path, "\\Device\\NamedPipe") || path_prefix(path, "\\??\\PIPE") ?
-        open_pipe_client(frame, frame->data, input->access, input->options, input->attributes, handle) :
-        open_wire_path(frame, path, input->access, input->sharing, input->options, FILE_SYSTEM_OPEN_EXISTING,
-                       input->attributes, handle);
+    WineBridgeNtStatus answer = wire_status(status);
+    char resolved[FILE_SYSTEM_PATH_CAPACITY];
+    if (answer == WINE_BRIDGE_STATUS_SUCCESS && root.kind == WIRE_HANDLE_FILE)
+        answer = relative_disk_path(frame, &root, path ? path : "", resolved, sizeof(resolved));
+    else if (answer == WINE_BRIDGE_STATUS_SUCCESS && !path)
+        answer = WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    if (answer == WINE_BRIDGE_STATUS_SUCCESS) {
+        const char *open_path = root.kind == WIRE_HANDLE_FILE ? resolved : path;
+        answer = path_prefix(open_path, "\\Device\\NamedPipe") || path_prefix(open_path, "\\??\\PIPE") ?
+            open_pipe_client(frame, name, input->access, input->options, input->attributes, handle) :
+            open_wire_path(frame, open_path, input->access, input->sharing, input->options,
+                           FILE_SYSTEM_OPEN_EXISTING, input->attributes, handle);
+    }
     free(path);
+    free(qualified);
     return answer;
 }
 
@@ -209,8 +273,12 @@ static WineBridgeNtStatus create_file(WireFrame *frame)
     RuntimeStatus status = wire_attributes(frame->data, &attributes);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
-    if (attributes.value.rootdir)
-        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
+    WireHandle root = {0};
+    if (attributes.value.rootdir) {
+        WineBridgeNtStatus answer = lookup_io_root(frame, attributes.value.rootdir, &root);
+        if (answer != WINE_BRIDGE_STATUS_SUCCESS)
+            return answer;
+    }
     uint32_t *handle = &frame->output.create_file.handle;
     char *path;
     if (attributes.remaining.size) {
@@ -223,11 +291,34 @@ static WineBridgeNtStatus create_file(WireFrame *frame)
         memcpy(path, attributes.remaining.data, attributes.remaining.size);
         path[attributes.remaining.size] = '\0';
     } else {
-        status = wire_utf8(attributes.name, &path);
-        if (status != RUNTIME_STATUS_OK || !path)
+        uint16_t *qualified = NULL;
+        WineBridgeBytes name = attributes.name;
+        if (root.kind == WIRE_HANDLE_OBJECT_DIRECTORY) {
+            size_t units;
+            WineBridgeNtStatus answer = wire_qualify_object_name(frame, attributes.value.rootdir, name,
+                                                                &qualified, &units);
+            if (answer != WINE_BRIDGE_STATUS_SUCCESS)
+                return answer;
+            name = (WineBridgeBytes){qualified, units * sizeof(*qualified)};
+        }
+        status = wire_utf8(name, &path);
+        free(qualified);
+        if (status != RUNTIME_STATUS_OK || (!path && root.kind != WIRE_HANDLE_FILE))
             return status == RUNTIME_STATUS_OK ? WINE_BRIDGE_STATUS_INVALID_PARAMETER : wire_status(status);
     }
     char nt_path[FILE_SYSTEM_PATH_CAPACITY];
+    if (root.kind == WIRE_HANDLE_FILE) {
+        WineBridgeNtStatus answer = relative_disk_path(frame, &root, path ? path : "", nt_path, sizeof(nt_path));
+        free(path);
+        if (answer != WINE_BRIDGE_STATUS_SUCCESS)
+            return answer;
+        return open_wire_path(frame, nt_path, input->access, input->sharing, input->options,
+                              (FileSystemDisposition)input->create, attributes.value.attributes, handle);
+    }
+    if (root.kind == WIRE_HANDLE_OBJECT_DIRECTORY && attributes.remaining.size) {
+        free(path);
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    }
     bool host_path = path[0] == '/';
 #ifdef __SWITCH__
     const char *device_separator = strchr(path, ':');
@@ -257,13 +348,14 @@ static WineBridgeNtStatus create_pipe(WireFrame *frame)
         return wire_status(status);
     if (attributes.remaining.size || !attributes.name.size)
         return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
-    if (attributes.value.rootdir || input->flags & ~(WIRE_PIPE_MESSAGE_WRITE | WIRE_PIPE_MESSAGE_READ))
+    if (input->flags & ~(WIRE_PIPE_MESSAGE_WRITE | WIRE_PIPE_MESSAGE_READ))
         return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
     uint16_t *name;
     size_t length;
-    status = wire_utf16(attributes.name, &name, &length);
-    if (status != RUNTIME_STATUS_OK)
-        return wire_status(status);
+    WineBridgeNtStatus answer = wire_qualify_object_name(frame, attributes.value.rootdir, attributes.name,
+                                                        &name, &length);
+    if (answer != WINE_BRIDGE_STATUS_SUCCESS)
+        return answer;
     const NamedPipeCreateRequest request = {
         .name = {name, length}, .server_access = pipe_access(input->access),
         .maximum_instances = input->maxinstances == UINT32_MAX ? WIRE_PIPE_UNLIMITED_INSTANCES : input->maxinstances,
@@ -273,8 +365,7 @@ static WineBridgeNtStatus create_pipe(WireFrame *frame)
         .overlapped = !(input->options & WIRE_FILE_SYNCHRONOUS_IO)
     };
     NamedPipeOpenReply reply;
-    WineBridgeNtStatus answer = wire_call(frame, false, NAMED_PIPE_OPCODE_CREATE, &request, sizeof(request),
-                                          &reply, sizeof(reply), NULL);
+    answer = wire_call(frame, false, NAMED_PIPE_OPCODE_CREATE, &request, sizeof(request), &reply, sizeof(reply), NULL);
     free(name);
     if (answer != WINE_BRIDGE_STATUS_SUCCESS)
         return answer;
@@ -333,6 +424,8 @@ static WineBridgeNtStatus get_handle_fd(WireFrame *frame)
     RuntimeStatus status = wire_lookup(frame, cookie, WIRE_HANDLE_ANY, &handle);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
+    if (handle.hid)
+        return WIRE_STATUS_BAD_DEVICE_TYPE;
     switch (handle.kind) {
     case WIRE_HANDLE_PIPE:
         if (!frame->connection->resolve_fd && !frame->connection->resolve_queued_fd)
@@ -342,6 +435,8 @@ static WineBridgeNtStatus get_handle_fd(WireFrame *frame)
     case WIRE_HANDLE_AFD:
     case WIRE_HANDLE_NSI:
         break;
+    case WIRE_HANDLE_OBJECT_DIRECTORY:
+        return WIRE_STATUS_OBJECT_TYPE_MISMATCH;
     default:
         return WINE_BRIDGE_STATUS_INVALID_HANDLE;
     }
@@ -474,13 +569,49 @@ static WineBridgeNtStatus get_async_result(WireFrame *frame)
         return WIRE_STATUS_NOT_FOUND;
     if (frame->reply->capacity < registration->count)
         return WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL;
-    AsyncResult result = named_pipes_read(connection->runtime, connection->process, registration->handle,
-                                          frame->reply->data, registration->count);
+    AsyncResult result;
+    if (wine_hid_has_endpoint(connection->runtime, wire_pid(frame), registration->handle)) {
+        const FileSystemRequest read = {.handle = registration->handle, .arguments.read = {
+            .buffer = frame->reply->data, .size = registration->count, .offset = FILE_SYSTEM_USE_FILE_POSITION
+        }};
+        FileSystemReply output = {0};
+        FileSystemStatus status = file_system_execute(connection->runtime, connection->process, FILE_SYSTEM_OP_READ,
+                                                       &read, &output);
+        result = (AsyncResult){status, output.io.information};
+    } else {
+        result = named_pipes_read(connection->runtime, connection->process, registration->handle,
+                                 frame->reply->data, registration->count);
+    }
     connection->async_read_delivered = true;
     if (result.information > registration->count)
         return WINE_BRIDGE_STATUS_UNSUCCESSFUL;
     frame->reply->size = (size_t)result.information;
     return result.status;
+}
+
+static FileSystemStatus arm_hid_reads_on_handle(WireFrame *frame, const WireHandle *handle)
+{
+    uint32_t synchronous = (handle->options & WIRE_FILE_SYNCHRONOUS_IO) != 0;
+    const FileSystemRequest control = {.handle = handle->native, .arguments.control = {
+        .code = WINE_HID_IOCTL_ARM_READ, .input = &synchronous, .input_size = sizeof(synchronous)
+    }};
+    FileSystemReply reply;
+    return file_system_execute(frame->connection->runtime, frame->connection->process, FILE_SYSTEM_OP_CONTROL,
+                               &control, &reply);
+}
+
+static WineBridgeNtStatus submit_hid_read(WireFrame *frame, const WireHandle *handle, AsyncRegistration registration,
+                                         size_t capacity, uint32_t *wait)
+{
+    FileSystemStatus armed = arm_hid_reads_on_handle(frame, handle);
+    if (armed != FILE_SYSTEM_SUCCESS)
+        return armed;
+    registration.direction = ASYNC_READ;
+    registration.count = (uint32_t)capacity;
+    bool synchronous = (handle->options & WIRE_FILE_SYNCHRONOUS_IO) != 0;
+    AsyncSubmission submission;
+    RuntimeStatus status = wire_submit_pipe_io(frame, &registration, synchronous, wait, &submission);
+    return status == RUNTIME_STATUS_OK ? submission.result.status : wire_status(status);
 }
 
 static WineBridgeNtStatus read_write(WireFrame *frame, bool writing)
@@ -509,6 +640,8 @@ static WineBridgeNtStatus read_write(WireFrame *frame, bool writing)
         frame->output.write.size = (uint32_t)result.information;
         return continue_pipe_write(frame, registration, (size_t)result.information, synchronous);
     }
+    if (result.status == WIRE_STATUS_PENDING && !writing && handle.hid)
+        return submit_hid_read(frame, &handle, registration, limit, &frame->output.read.wait);
     if (result.status == WIRE_STATUS_PENDING && handle.kind == WIRE_HANDLE_PIPE) {
         registration.direction = writing ? ASYNC_WRITE : ASYNC_READ;
         registration.count = (uint32_t)limit;
@@ -836,6 +969,16 @@ static WineBridgeNtStatus ioctl_request(WireFrame *frame)
     WineBridgeNtStatus answer = WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
     if (handle.kind == WIRE_HANDLE_AFD) {
         answer = afd_ioctl(frame, &handle);
+    } else if (handle.hid && input->code != WINE_HID_IOCTL_ARM_READ) {
+        const FileSystemRequest request = {.handle = handle.native, .arguments.control = {
+            .code = input->code, .input = frame->data.data, .input_size = frame->data.size,
+            .output = frame->reply->data, .output_size = frame->reply->capacity
+        }};
+        FileSystemReply output = {0};
+        answer = file_system_execute(frame->connection->runtime, frame->connection->process, FILE_SYSTEM_OP_CONTROL,
+                                     &request, &output);
+        if (answer == FILE_SYSTEM_SUCCESS)
+            frame->reply->size = (size_t)output.io.information;
     } else if (handle.kind == WIRE_HANDLE_FILE && input->code == FILE_SYSTEM_COMPARE_FILE_IDENTITY) {
         answer = compare_file_identity(frame, &handle);
     } else if (handle.kind == WIRE_HANDLE_NSI) {
@@ -847,6 +990,8 @@ static WineBridgeNtStatus ioctl_request(WireFrame *frame)
         }
     }
     frame->output.ioctl.options = handle.options;
+    if (answer == WIRE_STATUS_PENDING && handle.hid && input->code == WINE_HID_IOCTL_READ_REPORT)
+        return submit_hid_read(frame, &handle, registration, frame->reply->capacity, &frame->output.ioctl.wait);
     return finish_io(frame, &registration, (AsyncResult){answer, frame->reply->size});
 }
 

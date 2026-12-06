@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "hid_devices.h"
 #include "logging.h"
 #include "named_pipes.h"
 #include "windowing.h"
@@ -18,7 +19,7 @@ typedef struct AfdDevice {
 
 typedef struct DeviceRegistration {
     const char *path;
-    FileSystemDeviceOps operations;
+    const FileSystemDeviceOps *operations;
 } DeviceRegistration;
 
 static RuntimeStatus decode_utf8(const unsigned char **cursor, uint32_t *out_codepoint)
@@ -304,37 +305,20 @@ static FileSystemStatus dispatch_nsi(void *context, void *device, FileSystemOper
     return wine_bridge_runtime_to_ntstatus(status);
 }
 
-static FileSystemStatus dispatch_hid(void *context, void *device, FileSystemOperation operation,
-                                     const FileSystemRequest *request, FileSystemReply *reply)
-{
-    (void)device;
-    if (operation != FILE_SYSTEM_OP_READ)
-        return FILE_SYSTEM_INVALID_DEVICE_REQUEST;
-    if (!request->arguments.read.buffer)
-        return FILE_SYSTEM_INVALID_PARAMETER;
-    WindowingGamepad state;
-    if (request->arguments.read.size < sizeof(state))
-        return FILE_SYSTEM_BUFFER_TOO_SMALL;
-    RuntimeStatus status = windowing_get_gamepad(context, 0, &state);
-    if (status == RUNTIME_STATUS_OK) {
-        memcpy(request->arguments.read.buffer, &state, sizeof(state));
-        reply->io.information = sizeof(state);
-    }
-    return wine_bridge_runtime_to_ntstatus(status);
-}
-
 static const DeviceRegistration devices[] = {
-    {"\\Device\\NamedPipe", {open_pipe, dispatch_pipe, close_pipe}},
-    {"\\Device\\Afd", {open_afd, dispatch_afd, close_afd}},
-    {"\\Device\\Nsi", {open_control_device, dispatch_nsi, close_control_device}},
-    {"\\Device\\CarafeHid", {open_control_device, dispatch_hid, close_control_device}}
+    {"\\Device\\NamedPipe", &(const FileSystemDeviceOps){open_pipe, dispatch_pipe, close_pipe}},
+    {"\\Device\\Afd", &(const FileSystemDeviceOps){open_afd, dispatch_afd, close_afd}},
+    {"\\Device\\Nsi", &(const FileSystemDeviceOps){open_control_device, dispatch_nsi, close_control_device}},
+    {WINE_HID_NATIVE_PATH, &wine_hid_device_ops},
+    {"\\??\\" WINE_HID_LEGACY_LINK, &wine_hid_device_ops},
+    {"\\??\\" WINE_HID_XBOX_LINK, &wine_hid_xbox_device_ops}
 };
 
 _Static_assert(sizeof(devices) / sizeof(*devices) == WINE_BRIDGE_DEVICE_COUNT, "bridge device count");
 
 FileSystemStatus wine_bridge_register_device(RuntimeContext *runtime, size_t index)
 {
-    return file_system_register_device(runtime, devices[index].path, &devices[index].operations, runtime);
+    return file_system_register_device(runtime, devices[index].path, devices[index].operations, runtime);
 }
 
 FileSystemStatus wine_bridge_unregister_device(RuntimeContext *runtime, size_t index)

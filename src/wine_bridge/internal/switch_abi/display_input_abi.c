@@ -17,6 +17,7 @@
 #include "windowing.h"
 #include "wine_bridge.h"
 #include "display_settings_abi.h"
+#include "lock_wait_abi.h"
 #if CARAFE_ENABLE_OVERLAY
 #include "overlay.h"
 #endif
@@ -36,6 +37,7 @@ static atomic_uintptr_t picture_event_handle;
 static atomic_bool picture_pending;
 #if CARAFE_ENABLE_OVERLAY
 static uint64_t loading_start_tick;
+extern void wine_bridge_loading_reads_begin(RuntimeContext *runtime);
 static atomic_bool loading_drawn;
 static atomic_bool loading_surface_drawn;
 enum { LOADING_NANOSECONDS_PER_SECOND = 1000000000, LOADING_MARKER_CAPACITY = 128 };
@@ -130,16 +132,28 @@ void *wine_nx_fb_lock(int *width, int *height, int *stride_pixels)
 
 static uint64_t overlay_generation(void *context)
 {
+#if CARAFE_ENABLE_OVERLAY
+    if (overlay_loading_active(context))
+        return (overlay_loading_generation(context) << 1) | 1;
+#endif
     uint64_t generation = 0;
     RuntimeStatus status = windowing_display_generation(context, &generation);
     report_display_error(context, status, "wine_bridge: display overlay generation unavailable");
 #if CARAFE_ENABLE_OVERLAY
     uint64_t settings = wine_bridge_display_settings_generation();
-    return (generation << 34) | (settings << 2) | overlay_loading_step(context);
+    return (generation << 33) | ((settings & UINT32_MAX) << 1);
 #else
     return generation;
 #endif
 }
+
+#if CARAFE_ENABLE_OVERLAY
+static uint32_t loading_refresh_interval(void *context)
+{
+    enum { LOADING_REFRESH_MILLISECONDS = 100 };
+    return overlay_loading_active(context) ? LOADING_REFRESH_MILLISECONDS : 0;
+}
+#endif
 
 static void draw_overlay(void *context, const GraphicsFramebuffer *frame, GraphicsDisplayBounds *out_bounds)
 {
@@ -173,7 +187,11 @@ static void draw_overlay(void *context, const GraphicsFramebuffer *frame, Graphi
 static GraphicsDisplayOverlay display_overlay(RuntimeContext *runtime)
 {
     return (GraphicsDisplayOverlay){.generation = overlay_generation, .draw = draw_overlay, .context = runtime,
-                                    .presented = display_frame_presented};
+                                    .presented = display_frame_presented,
+#if CARAFE_ENABLE_OVERLAY
+                                    .refresh_interval_ms = loading_refresh_interval
+#endif
+    };
 }
 
 void wine_bridge_present_loading(RuntimeContext *runtime, bool start, bool wait_for_picture)
@@ -181,6 +199,7 @@ void wine_bridge_present_loading(RuntimeContext *runtime, bool start, bool wait_
 #if CARAFE_ENABLE_OVERLAY
     if (start) {
         loading_start_tick = armGetSystemTick();
+        wine_bridge_loading_reads_begin(runtime);
         atomic_store_explicit(&loading_drawn, false, memory_order_relaxed);
         atomic_store_explicit(&loading_surface_drawn, false, memory_order_relaxed);
         const GraphicsDisplayOverlay overlay = display_overlay(runtime);
@@ -625,7 +644,9 @@ unsigned int wine_nx_thread_pipeline_begin(void)
 #if CARAFE_ENABLE_ORCHESTRATOR
     RuntimeContext *runtime = wine_bridge_active_runtime();
     uint32_t token = 0;
+    bool suppressed = wine_bridge_suppress_lock_wait_tracking(true);
     RuntimeStatus status = orchestrator_current_pipeline_begin(runtime, &token);
+    (void)wine_bridge_suppress_lock_wait_tracking(suppressed);
     report_display_error(runtime, status, "wine_bridge: pipeline affinity acquisition failed");
     return token;
 #else
@@ -637,8 +658,10 @@ void wine_nx_thread_pipeline_end(unsigned int token)
 {
 #if CARAFE_ENABLE_ORCHESTRATOR
     RuntimeContext *runtime = wine_bridge_active_runtime();
-    report_display_error(runtime, orchestrator_current_pipeline_end(runtime, token),
-                         "wine_bridge: pipeline affinity restoration failed");
+    bool suppressed = wine_bridge_suppress_lock_wait_tracking(true);
+    RuntimeStatus status = orchestrator_current_pipeline_end(runtime, token);
+    (void)wine_bridge_suppress_lock_wait_tracking(suppressed);
+    report_display_error(runtime, status, "wine_bridge: pipeline affinity restoration failed");
 #else
     (void)token;
 #endif

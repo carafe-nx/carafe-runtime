@@ -5,6 +5,7 @@
 #include "synchronization.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -744,6 +745,41 @@ static void test_presenter_schedules_layer_and_fallback_frames(void)
     CHECK(backend->framebuffer_opens == 3 && backend->framebuffer_closes == 3);
 }
 
+static uint64_t timed_overlay_generation(void *context)
+{
+    return atomic_load_explicit((atomic_uint *)context, memory_order_relaxed);
+}
+
+static void draw_timed_overlay(void *context, const GraphicsFramebuffer *frame, GraphicsDisplayBounds *bounds)
+{
+    if (timed_overlay_generation(context)) {
+        frame->pixels[0] = UINT32_MAX;
+        if (bounds)
+            *bounds = (GraphicsDisplayBounds){0, 0, 1, 1};
+    }
+}
+
+static uint32_t timed_overlay_interval(void *context)
+{
+    (void)context;
+    return 10;
+}
+
+static void test_presenter_refreshes_idle_overlay(void)
+{
+    Fixture fixture;
+    initialize_fixture(&fixture);
+    FakeGraphics *backend = &fixture.backend;
+    atomic_uint revision = 0;
+    const GraphicsDisplayOverlay overlay = {.generation = timed_overlay_generation, .draw = draw_timed_overlay,
+        .context = &revision, .refresh_interval_ms = timed_overlay_interval};
+    CHECK_OK(graphics_compositor_start(backend->runtime, &overlay));
+    unsigned int frame = wait_for_display(backend, 0, UINT32_C(0xff000000));
+    atomic_store_explicit(&revision, 1, memory_order_relaxed);
+    (void)wait_for_display(backend, frame, UINT32_MAX);
+    finish_fixture(&fixture);
+}
+
 int main(void)
 {
     test_reservation_and_swapchain_lifecycle();
@@ -754,5 +790,6 @@ int main(void)
     test_direct_submission_mesa_observer_and_config();
     test_display_layers_framebuffer_and_exclusive_gl();
     test_presenter_schedules_layer_and_fallback_frames();
+    test_presenter_refreshes_idle_overlay();
     return EXIT_SUCCESS;
 }

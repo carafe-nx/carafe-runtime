@@ -8,7 +8,7 @@
 #include "wine_bridge.h"
 
 enum {
-    WINE_BRIDGE_DEVICE_COUNT = 4,
+    WINE_BRIDGE_DEVICE_COUNT = 6,
     WINE_BRIDGE_STATUS_SUCCESS = 0
 };
 

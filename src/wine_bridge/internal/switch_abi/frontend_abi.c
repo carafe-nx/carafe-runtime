@@ -5,9 +5,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "display_settings_abi.h"
-#if CARAFE_ENABLE_CONFIG
+#include "lock_wait_abi.h"
 #include "../frontend_settings.h"
-#endif
+#include "../hid_devices.h"
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -242,12 +242,18 @@ NTSTATUS carafe_wine_attach_worker(DWORD thread_id)
         uint32_t memory_pid = processes_guest_memory_pid(worker_connection->process);
         if (memory_pid != (worker_child ? worker_child->client.process_id : 0))
             return STATUS_INVALID_CID;
+#if CARAFE_ENABLE_ORCHESTRATOR
+        wine_bridge_track_lock_wait_thread(worker_connection->runtime, worker_connection->process, false);
+#endif
     }
     return (NTSTATUS)wine_bridge_runtime_to_ntstatus(status);
 }
 
 void carafe_wine_finish_worker(NTSTATUS exit_code)
 {
+#if CARAFE_ENABLE_ORCHESTRATOR
+    wine_bridge_untrack_lock_wait_thread();
+#endif
     if (worker_connection) {
         if (wine_nx_fex_active)
             wine_nx_fex_exception_detach();
@@ -515,7 +521,10 @@ static RuntimeStatus bind_root_registry(RuntimeContext *runtime, GuestProcess *g
     RegistryStore *store;
     RuntimeStatus status = registry_store_create(&options, &store);
     if (status == RUNTIME_STATUS_OK) {
-        status = registry_bind_guest(runtime, guest, store);
+        if (windowing_hid_presented(runtime))
+            status = wine_hid_register_interfaces(store);
+        if (status == RUNTIME_STATUS_OK)
+            status = registry_bind_guest(runtime, guest, store);
         if (status == RUNTIME_STATUS_OK)
             session_registry = store;
         else
@@ -750,7 +759,6 @@ static void set_parameter_string(WCHAR **cursor, UNICODE_STRING *output, const W
     set_parameter_string_capacity(cursor, output, value, length, length + 1);
 }
 
-#if CARAFE_ENABLE_CONFIG
 typedef struct WineGuestEnvironment {
     WCHAR *data;
     size_t length, capacity;
@@ -773,7 +781,12 @@ static void remove_guest_environment_key(WineGuestEnvironment *environment, cons
 static RuntimeStatus set_guest_environment(void *context, const char *name, const char *value)
 {
     WineGuestEnvironment *environment = context;
+#if CARAFE_ENABLE_CONFIG
     WCHAR key[CARAFE_CONFIG_NAME_CAPACITY];
+#else
+    enum { WINE_COMPAT_ENVIRONMENT_NAME_CAPACITY = 64 };
+    WCHAR key[WINE_COMPAT_ENVIRONMENT_NAME_CAPACITY];
+#endif
     size_t name_bytes = strlen(name), value_bytes = strlen(value);
     if (!name_bytes || name_bytes >= sizeof(key) / sizeof(*key))
         return RUNTIME_STATUS_INVALID_ARGUMENT;
@@ -794,7 +807,6 @@ static RuntimeStatus set_guest_environment(void *context, const char *name, cons
     environment->length += key_length + 2 + converted;
     return RUNTIME_STATUS_OK;
 }
-#endif
 
 static RuntimeStatus configure_peb(const WineFrontendLaunch *launch, TEB *teb, const WCHAR *path)
 {
@@ -830,8 +842,7 @@ static RuntimeStatus configure_peb(const WineFrontendLaunch *launch, TEB *teb, c
     const WCHAR *guest_environment = environment;
     size_t environment_bytes = sizeof(environment);
     WCHAR *configured_environment = NULL;
-#if CARAFE_ENABLE_CONFIG
-    if (launch->config) {
+    {
         enum { GUEST_ENVIRONMENT_CAPACITY = 64 * 1024 };
         configured_environment = malloc(GUEST_ENVIRONMENT_CAPACITY * sizeof(*configured_environment));
         if (!configured_environment) {
@@ -849,7 +860,6 @@ static RuntimeStatus configure_peb(const WineFrontendLaunch *launch, TEB *teb, c
         guest_environment = configured_environment;
         environment_bytes = settings.length * sizeof(*configured_environment);
     }
-#endif
     SIZE_T size = sizeof(RTL_USER_PROCESS_PARAMETERS) + environment_bytes + sizeof(system_dll_path) +
                   directory_length * sizeof(WCHAR) +
                   (2 * path_length + command_length + directory_capacity + 3) * sizeof(WCHAR);
@@ -1512,6 +1522,9 @@ static void signal_child_reaper(void)
 
 static void *finish_child_thread(WineChildLaunch *child, uint32_t exit_code)
 {
+#if CARAFE_ENABLE_ORCHESTRATOR
+    wine_bridge_untrack_lock_wait_thread();
+#endif
     lock_child_reaper();
     child->next_finished = child_reaper.finished;
     child_reaper.finished = child;
@@ -1604,6 +1617,9 @@ static void *run_child_thread(void *argument)
         return finish_child_thread(child, (ULONG)bound);
     wine_nx_set_active_pe_teb(child->thread->teb);
     horizon_pin_current_thread(0);
+#if CARAFE_ENABLE_ORCHESTRATOR
+    wine_bridge_track_lock_wait_thread(child->runtime, child->connection->process, true);
+#endif
     child_executing = true;
     horizon_trace("[CHILD] enter PE %p pid=%u", child->entry, child->client.process_id);
     status = wine_bridge_fex_enter(child->runtime, child->connection->process, (uintptr_t)child->entry);
@@ -2121,6 +2137,9 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
     if (mode == GUEST_EXECUTION_WOW64_X86)
         wine_nx_wow64_thread_start = start_x86_thread;
     horizon_pin_current_thread(0);
+#if CARAFE_ENABLE_ORCHESTRATOR
+    wine_bridge_track_lock_wait_thread(launch->runtime, wine_bridge_current_process(), true);
+#endif
     SERVER_START_REQ(init_process_done)
     {
         req->teb = wine_server_client_ptr(teb);
@@ -2202,7 +2221,10 @@ static RuntimeStatus open_runtime_log(RuntimeContext *runtime)
 static RuntimeStatus run_frontend(void *context, const WineFrontendLaunch *launch)
 {
     (void)context;
-    RuntimeStatus status = open_runtime_log(launch->runtime);
+    RuntimeStatus status = wine_frontend_apply_compatibility_environment(launch->config);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    status = open_runtime_log(launch->runtime);
     if (status != RUNTIME_STATUS_OK)
         return status;
     status = file_system_mount_title_save(true);
@@ -2249,6 +2271,9 @@ static RuntimeStatus run_frontend(void *context, const WineFrontendLaunch *launc
         wine_bridge_present_loading(launch->runtime, false, false);
         status = launch_wine(launch, path, nt_name, machine, mode);
     }
+#if CARAFE_ENABLE_ORCHESTRATOR
+    wine_bridge_untrack_lock_wait_thread();
+#endif
     stop_idle_child_reaper();
     int clock_error = carafe_wine_stop_user_shared_data_clock();
     if (clock_error) {

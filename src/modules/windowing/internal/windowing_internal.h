@@ -96,6 +96,8 @@ struct WindowingState {
     WindowingSwitchPad raw_pad;
     WindowingPadProfile pad_profile;
     WindowingGamepad gamepad;
+    WindowingGamepad hid_history[WINDOWING_HID_QUEUE_MAX];
+    uint64_t hid_sequence;
     WindowingOskState osk;
     WindowingDisplayState display;
     bool keyboard_mouse_mode, pad_profile_configured;
@@ -128,6 +130,9 @@ struct WindowingGuest {
     WindowingWindow *windows;
     WindowingHookEntry *hooks;
     WindowingClass *classes;
+    WindowingHandle raw_gamepad_target;
+    uint32_t raw_gamepad_device;
+    bool raw_gamepad_sink;
 };
 
 struct WindowingStation {
@@ -167,6 +172,7 @@ struct WindowingThread {
     WindowingGuest *guest;
     WindowingDesktop *desktop;
     uint32_t thread_id, pending_count, window_count, hook_count;
+    uint32_t pending_raw_input;
     uint32_t wake_mask, changed_mask, wake_bits, changed_bits;
     uint32_t cursor_handle;
     int32_t cursor_count;
@@ -244,6 +250,7 @@ RuntimeStatus windowing_create_window_locked(WindowingGuest *, const WindowingCr
 void windowing_queue_refresh(WindowingThread *, uint32_t fresh_bits);
 void windowing_queue_drop_window(WindowingWindow *);
 RuntimeStatus windowing_queue_input(WindowingWindow *, const WindowingMessage *, size_t);
+RuntimeStatus windowing_queue_raw_input(WindowingWindow *, const WindowingMessage *);
 RuntimeStatus windowing_reparent_locked(WindowingWindow *, WindowingWindow *);
 WindowingWindow *windowing_pointer_target(WindowingDesktop *, int32_t, int32_t);
 WindowingWindow *lookup_user_window(WindowingGuest *, uint32_t);

@@ -51,6 +51,8 @@ static void remove_message(WindowingThread *thread, WindowingMessageList *list, 
         list->tail = link;
     }
     --thread->pending_count;
+    if (entry->message.raw_size)
+        --thread->pending_raw_input;
     free(entry);
 }
 
@@ -224,6 +226,23 @@ static RuntimeStatus enqueue(WindowingThread *thread, WindowingMessageList *list
 RuntimeStatus windowing_queue_input(WindowingWindow *window, const WindowingMessage *messages, size_t count)
 {
     return enqueue(window->thread, &window->thread->input, messages, count, NULL);
+}
+
+RuntimeStatus windowing_queue_raw_input(WindowingWindow *window, const WindowingMessage *message)
+{
+    WindowingThread *thread = window->thread;
+    if (thread->pending_raw_input == WINDOWING_HID_QUEUE_DEFAULT) {
+        WindowingQueuedMessage **oldest = &thread->input.head;
+        while (*oldest && !(*oldest)->message.raw_size)
+            oldest = &(*oldest)->next;
+        if (!*oldest)
+            return RUNTIME_STATUS_INTERNAL_ERROR;
+        remove_message(thread, &thread->input, oldest);
+    }
+    RuntimeStatus status = windowing_queue_input(window, message, 1);
+    if (status == RUNTIME_STATUS_OK)
+        ++thread->pending_raw_input;
+    return status;
 }
 
 static void drop_messages(WindowingThread *thread, WindowingMessageList *list, WindowingHandle handle)

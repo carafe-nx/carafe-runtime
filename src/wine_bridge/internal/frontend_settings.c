@@ -5,6 +5,54 @@
 #include <stdlib.h>
 #include <string.h>
 
+static RuntimeStatus emit_compatibility_defaults(WineFrontendEnvironmentSetting emit, void *context)
+{
+    static const struct { const char *name, *value; } defaults[] = {
+        {"FEX_X87CONVERSIONROUNDING", "1"},
+        {"FEX_X87FASTSTACK", "1"},
+        {"FEX_FLAGSWITHOUTFLAGM", "1"},
+        {"FEX_BRIDGERETURN", "1"},
+        {"FEX_JUMPTABLES", "1"},
+        {"FEX_COMPACTRETURNS", "1"},
+        {"FEX_SLIMRETURNPOINTS", "1"},
+        {"NVK_SWITCH_CPU_WRITE_MEM_UNCACHED", "0"}
+    };
+    for (size_t index = 0; index < sizeof(defaults) / sizeof(*defaults); ++index) {
+        const char *value = getenv(defaults[index].name);
+        RuntimeStatus status = emit(context, defaults[index].name, value ? value : defaults[index].value);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus set_compatibility_default(void *context, const char *name, const char *value)
+{
+    (void)context;
+    return setenv(name, value, 0) ? RUNTIME_STATUS_IO_ERROR : RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus wine_frontend_apply_compatibility_environment(const CarafeConfig *config)
+{
+#if CARAFE_ENABLE_CONFIG
+    if (config && config->environment_count > CARAFE_CONFIG_MAX_ENVIRONMENT_OVERRIDES)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+#endif
+    RuntimeStatus status = emit_compatibility_defaults(set_compatibility_default, NULL);
+#if CARAFE_ENABLE_CONFIG
+    for (uint32_t index = 0; status == RUNTIME_STATUS_OK && config && index < config->environment_count; ++index) {
+        const CarafeConfigEnvironmentOverride *entry = &config->environment[index];
+        if ((!strncmp(entry->name, "FEX_", sizeof("FEX_") - 1) ||
+             !strcmp(entry->name, "NVK_SWITCH_CPU_WRITE_MEM_UNCACHED")) && setenv(entry->name, entry->value, 1))
+            status = RUNTIME_STATUS_IO_ERROR;
+    }
+#else
+    (void)config;
+#endif
+    return status;
+}
+
+#if CARAFE_ENABLE_CONFIG
 typedef struct WineDxvkSettings {
     char *options;
     size_t used, capacity;
@@ -45,11 +93,17 @@ static RuntimeStatus emit_catalog(const CarafeConfig *config, WineDxvkSettings *
     }
     return RUNTIME_STATUS_OK;
 }
+#endif
 
 RuntimeStatus wine_frontend_emit_environment(const CarafeConfig *config,
                                              WineFrontendEnvironmentSetting emit, void *context)
 {
-    if (!config || !emit || config->environment_count > CARAFE_CONFIG_MAX_ENVIRONMENT_OVERRIDES)
+    if (!emit)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+#if CARAFE_ENABLE_CONFIG
+    if (!config)
+        return emit_compatibility_defaults(emit, context);
+    if (config->environment_count > CARAFE_CONFIG_MAX_ENVIRONMENT_OVERRIDES)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     enum { DXVK_OPTIONS_CAPACITY = CARAFE_CONFIG_MAX_OPTIONS * (2 * CARAFE_CONFIG_NAME_CAPACITY + 4) };
     char *options = malloc(DXVK_OPTIONS_CAPACITY);
@@ -62,7 +116,9 @@ RuntimeStatus wine_frontend_emit_environment(const CarafeConfig *config,
         .frame_rate_limit = config->graphics.frame_rate_limit,
         .vsync = config->graphics.vsync
     };
-    RuntimeStatus status = graphics_emit_system_dxvk_options(&defaults, emit_dxvk_setting, &settings);
+    RuntimeStatus status = emit_compatibility_defaults(emit, context);
+    if (status == RUNTIME_STATUS_OK)
+        status = graphics_emit_system_dxvk_options(&defaults, emit_dxvk_setting, &settings);
     if (status == RUNTIME_STATUS_OK)
         status = emit_catalog(config, &settings);
     if (status == RUNTIME_STATUS_OK && settings.used)
@@ -71,8 +127,13 @@ RuntimeStatus wine_frontend_emit_environment(const CarafeConfig *config,
         status = emit(context, config->environment[index].name, config->environment[index].value);
     free(options);
     return status;
+#else
+    (void)config;
+    return emit_compatibility_defaults(emit, context);
+#endif
 }
 
+#if CARAFE_ENABLE_CONFIG
 const char *wine_frontend_locale(const char *language)
 {
     static const struct { const char *configured, *locale; } languages[] = {
@@ -135,3 +196,4 @@ RuntimeStatus wine_frontend_pad_profile(const CarafeConfigInput *input, Windowin
         *out_profile = profile;
     return status;
 }
+#endif

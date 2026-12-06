@@ -8,6 +8,7 @@
 #include "named_pipes.h"
 #include "protocol_internal.h"
 #include "windowing.h"
+#include "hid_devices.h"
 #include "wine_bridge_internal.h"
 
 typedef struct WineBridgeState {
@@ -15,6 +16,7 @@ typedef struct WineBridgeState {
     size_t device_count;
     bool surface_observer;
     bool diagnostic_provider;
+    bool input_observer;
     GuestProcess *surface_owner;
     WindowingSurface surface;
 #if CARAFE_ENABLE_OVERLAY
@@ -161,6 +163,8 @@ static void report_cleanup(RuntimeContext *runtime, RuntimeStatus status, const 
 WineBridgeNtStatus wine_bridge_file_descriptor(WineBridgeConnection *connection, const WireHandle *handle,
                                                 uint32_t cookie, WireGetHandleFdReply *reply)
 {
+    if (handle->hid)
+        return WIRE_STATUS_BAD_DEVICE_TYPE;
     FileSystemDescriptor file;
     FileSystemStatus status = file_system_export_descriptor(connection->runtime, connection->process,
                                                             handle->native, 0, false, &file);
@@ -338,6 +342,8 @@ static void disconnect_modules(RuntimeContext *runtime)
 {
     atomic_store_explicit(&active_runtime, NULL, memory_order_release);
     atomic_store_explicit(&root_process, NULL, memory_order_release);
+    if (bridge.input_observer)
+        report_cleanup(runtime, windowing_observe_input(runtime, NULL), "detach HID input observer");
     report_cleanup(runtime, wine_bridge_fd_shutdown(runtime), "close runtime descriptors");
     wine_bridge_protocol_shutdown(runtime);
 #if CARAFE_ENABLE_OVERLAY
@@ -361,6 +367,11 @@ static void disconnect_modules(RuntimeContext *runtime)
     bridge = (WineBridgeState){0};
 }
 
+static void report_raw_input_error(void *runtime, RuntimeStatus status)
+{
+    report_cleanup(runtime, status, "queue raw gamepad input");
+}
+
 static RuntimeStatus connect_modules(RuntimeContext *runtime)
 {
     for (; bridge.device_count < WINE_BRIDGE_DEVICE_COUNT; ++bridge.device_count) {
@@ -368,8 +379,14 @@ static RuntimeStatus connect_modules(RuntimeContext *runtime)
         if (status != RUNTIME_STATUS_OK)
             return status;
     }
+    const WindowingInputObserver input_observer = {.gamepad_changed = wine_hid_observe_pad, .context = runtime,
+                                                   .raw_input_failed = report_raw_input_error};
+    RuntimeStatus status = windowing_observe_input(runtime, &input_observer);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    bridge.input_observer = true;
     const GraphicsWindowSurfaceObserver surface_observer = {.published = publish_window_surface, .context = &bridge};
-    RuntimeStatus status = graphics_set_window_surface_observer(runtime, &surface_observer);
+    status = graphics_set_window_surface_observer(runtime, &surface_observer);
     if (status != RUNTIME_STATUS_OK)
         return status;
     bridge.surface_observer = true;

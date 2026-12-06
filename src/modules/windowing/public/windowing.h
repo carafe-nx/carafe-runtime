@@ -377,6 +377,7 @@ enum WindowingQueueBits {
 enum WindowingMessageCode {
     WINDOWING_WM_PAINT = 0x000f,
     WINDOWING_WM_QUIT = 0x0012,
+    WINDOWING_WM_INPUT = 0x00ff,
     WINDOWING_WM_KEYDOWN = 0x0100,
     WINDOWING_WM_KEYUP = 0x0101,
     WINDOWING_WM_TIMER = 0x0113,
@@ -391,6 +392,8 @@ enum WindowingMessageCode {
     WINDOWING_WM_MOUSEHWHEEL = 0x020e
 };
 
+enum { WINDOWING_HID_MAX_INPUT_SIZE = 17 };
+
 typedef struct WindowingMessage {
     WindowingHandle window;
     uint64_t parameter, detail;
@@ -400,7 +403,13 @@ typedef struct WindowingMessage {
     int32_t x, y;
     uint64_t input_info;
     uint32_t input_id, input_flags, input_origin;
+    uint32_t raw_device;
+    uint8_t raw_size, raw_report[WINDOWING_HID_MAX_INPUT_SIZE];
 } WindowingMessage;
+
+/* Subscribes the process to its virtual gamepad. A zero device clears the subscription. */
+RuntimeStatus windowing_register_raw_gamepad(RuntimeContext *, GuestProcess *, uint32_t device,
+                                              uint32_t target, bool input_sink);
 
 typedef struct WindowingMessageFilter {
     uint32_t thread_id;
@@ -554,6 +563,32 @@ typedef struct WindowingGamepad {
     bool connected;
 } WindowingGamepad;
 
+typedef enum WindowingHidProfile {
+    WINDOWING_HID_LEGACY_GAMEPAD,
+    WINDOWING_HID_XBOX_GAMEPAD
+} WindowingHidProfile;
+
+enum { WINDOWING_HID_QUEUE_DEFAULT = 32, WINDOWING_HID_QUEUE_MIN = 2, WINDOWING_HID_QUEUE_MAX = 512 };
+
+typedef struct WindowingHidDescription {
+    const uint8_t *report_descriptor;
+    size_t descriptor_size;
+    size_t input_size;
+    uint16_t vendor_id, product_id, version;
+} WindowingHidDescription;
+
+/* Returns the profile's immutable report descriptor and input length, including the report ID byte. */
+const WindowingHidDescription *windowing_hid_description(WindowingHidProfile);
+/* Starts an independent reader at the current gamepad report. */
+RuntimeStatus windowing_hid_start_reader(RuntimeContext *, uint64_t *cursor);
+/* Reports whether the active input profile exposes a gamepad. */
+bool windowing_hid_presented(RuntimeContext *);
+/* Checks whether the reader's next report is available without consuming it. */
+bool windowing_hid_report_ready(RuntimeContext *, uint64_t cursor);
+/* Reads the next retained report, or the current snapshot when cursor is NULL. */
+RuntimeStatus windowing_hid_read(RuntimeContext *, WindowingHidProfile, uint64_t *cursor,
+                                 size_t queue_depth, void *report, size_t capacity);
+
 typedef struct WindowingOskState {
     uint64_t generation;
     bool visible;
@@ -563,6 +598,7 @@ typedef struct WindowingInputObserver {
     void (*gamepad_changed)(void *context, const WindowingGamepad *);
     void (*osk_changed)(void *context, const WindowingOskState *);
     void *context;
+    void (*raw_input_failed)(void *context, RuntimeStatus status);
 } WindowingInputObserver;
 
 /* The input pump serializes submissions and observer changes. Callback arguments

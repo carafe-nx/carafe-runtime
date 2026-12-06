@@ -87,6 +87,8 @@ static WireObjectDirectory builtin_object_directories[] = {
     OBJECT_DIRECTORY(u"\\??", false),
     OBJECT_DIRECTORY(u"\\DosDevices", false),
     OBJECT_DIRECTORY(u"\\GLOBAL??", false),
+    OBJECT_DIRECTORY(u"\\Device", false),
+    OBJECT_DIRECTORY(u"\\Device\\NamedPipe", false),
     OBJECT_DIRECTORY(u"\\BaseNamedObjects", true),
     OBJECT_DIRECTORY(u"\\Sessions", false),
     OBJECT_DIRECTORY(u"\\Sessions\\0", false),
@@ -273,6 +275,8 @@ static const WireLayout wire_layouts[] = {
     [WIRE_GET_WINDOWS_OFFSET] = {sizeof(WireGetWindowsOffsetRequest), sizeof(WireGetWindowsOffsetReply), wine_wire_user},
     [WIRE_GET_WINDOW_RECTANGLES] = {sizeof(WireGetWindowRectanglesRequest), sizeof(WireGetWindowRectanglesReply), wine_wire_user},
     [WIRE_SEND_HARDWARE_MESSAGE] = {sizeof(WireSendHardwareMessageRequest), sizeof(WireSendHardwareMessageReply), wine_wire_user},
+    [WIRE_GET_RAWINPUT_BUFFER] = {sizeof(WireGetRawInputBufferRequest), sizeof(WireGetRawInputBufferReply), wine_wire_user},
+    [WIRE_UPDATE_RAWINPUT_DEVICES] = {sizeof(WireUpdateRawInputDevicesRequest), sizeof(WineBridgeReplyHeader), wine_wire_user},
     [WIRE_ACCEPT_HARDWARE_MESSAGE] = {sizeof(WireAcceptHardwareMessageRequest), sizeof(WineBridgeReplyHeader), wine_wire_user},
     [WIRE_SET_CURSOR] = {sizeof(WireSetCursorRequest), sizeof(WireSetCursorReply), wine_wire_user},
     [WIRE_SET_CARET_WINDOW] = {sizeof(WireSetCaretWindowRequest), sizeof(WireCaretReply), wine_wire_user},
@@ -979,6 +983,32 @@ WineBridgeNtStatus wire_scoped_name(WireFrame *frame, uint32_t root, uint32_t at
     return status;
 }
 
+WineBridgeNtStatus wire_qualify_object_name(WireFrame *frame, uint32_t root, WineBridgeBytes name,
+                                           uint16_t **out_name, size_t *out_units)
+{
+    if (name.size >= WIRE_OBJECT_NAME_LIMIT)
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    RuntimeStatus parsed = wire_utf16(name, out_name, out_units);
+    if (parsed != RUNTIME_STATUS_OK)
+        return wire_status(parsed);
+    lock_handles();
+    WireObjectDirectory *directory;
+    WineBridgeNtStatus status = root_object_directory(frame, root, &directory);
+    if (status == WINE_BRIDGE_STATUS_SUCCESS && directory) {
+        if (!*out_units || (*out_name)[0] == '\\' || !valid_object_path(*out_name, *out_units))
+            status = WIRE_STATUS_OBJECT_PATH_SYNTAX_BAD;
+        else
+            status = prepend_directory(directory, out_name, out_units);
+    }
+    unlock_handles();
+    if (status != WINE_BRIDGE_STATUS_SUCCESS) {
+        free(*out_name);
+        *out_name = NULL;
+        *out_units = 0;
+    }
+    return status;
+}
+
 static RuntimeStatus resolve_wire_slot(WireFrame *frame, uint32_t handle, WireHandleKind kind,
                                        WireHandle *out_handle, bool remove)
 {
@@ -1196,18 +1226,18 @@ RuntimeStatus wire_attributes(WineBridgeBytes data, WireAttributes *out_attribut
     WireObjectAttributes *attributes = &out_attributes->value;
     memcpy(attributes, data.data, sizeof(*attributes));
     size_t remaining = data.size - sizeof(*attributes);
-    if (attributes->name_len >= WIRE_OBJECT_NAME_LIMIT || (attributes->name_len & 1u) || (attributes->sd_len & 3u) ||
+    if (attributes->name_len >= WIRE_OBJECT_NAME_LIMIT || (attributes->name_len & 1u) ||
         attributes->sd_len > remaining || attributes->name_len > remaining - attributes->sd_len)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     const unsigned char *name = (const unsigned char *)data.data + sizeof(*attributes) + attributes->sd_len;
     out_attributes->name = (WineBridgeBytes){name, attributes->name_len};
     size_t trailing = remaining - attributes->sd_len - attributes->name_len;
-    size_t padding = (4u - (attributes->name_len & 3u)) & 3u;
+    size_t padding = (4u - ((attributes->name_len + attributes->sd_len) & 3u)) & 3u;
     if (trailing > padding)
         out_attributes->remaining = (WineBridgeBytes){name + attributes->name_len + padding, trailing - padding};
     else if (trailing && trailing != padding)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
-    return attributes->sd_len ? RUNTIME_STATUS_NOT_SUPPORTED : RUNTIME_STATUS_OK;
+    return RUNTIME_STATUS_OK;
 }
 
 RuntimeStatus wire_utf16(WineBridgeBytes input, uint16_t **out_name, size_t *out_units)

@@ -4,6 +4,9 @@ add_library(carafe_wine_bridge OBJECT
     internal/direct_bridge.c
     internal/fd_transport.c
     internal/frontend_entry.c
+    internal/frontend_settings.c
+    internal/hid_devices.c
+    internal/hid_preparsed.c
     internal/protocol_codecs.c
     internal/protocol_io.c
     internal/protocol_mapping.c
@@ -16,15 +19,18 @@ if(CARAFE_SWITCH AND CARAFE_ENABLE_WINE_UNIX)
     file(GLOB switch_abi_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/internal/switch_abi/*.c")
     target_sources(carafe_wine_bridge PRIVATE ${switch_abi_sources})
     target_compile_definitions(carafe_wine_bridge PRIVATE CARAFE_SWITCH_WINE_FRONTEND=1)
+    if(CARAFE_ENABLE_OVERLAY)
+        target_link_options(carafe_wine_bridge INTERFACE "LINKER:--wrap=_read_r")
+    endif()
+    if(CARAFE_ENABLE_ORCHESTRATOR)
+        target_link_options(carafe_wine_bridge INTERFACE "LINKER:--wrap=svcArbitrateLock")
+    endif()
     target_include_directories(carafe_wine_bridge SYSTEM PRIVATE "${CARAFE_WINE_UNIX_DIR}/source/dlls/ntdll")
     set_source_files_properties(internal/switch_abi/frontend_abi.c PROPERTIES
         COMPILE_DEFINITIONS "__WINESRC__;WINE_UNIX_LIB;_WIN64;_NTSYSTEM_;_ACRTIMP=;WINBASEAPI="
     )
 endif()
 target_compile_definitions(carafe_wine_bridge PRIVATE _POSIX_C_SOURCE=200809L)
-if(CARAFE_ENABLE_CONFIG)
-    target_sources(carafe_wine_bridge PRIVATE internal/frontend_settings.c)
-endif()
 
 target_include_directories(carafe_wine_bridge PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/public")
 target_link_libraries(carafe_wine_bridge PUBLIC

@@ -17,6 +17,43 @@
 #include "registry.h"
 #include "../protocol_internal.h"
 
+#if CARAFE_ENABLE_OVERLAY
+#include <reent.h>
+#include "overlay.h"
+
+static atomic_uint_fast64_t loading_bytes_read;
+static _Atomic(RuntimeContext *) loading_read_runtime;
+
+void wine_bridge_loading_reads_begin(RuntimeContext *runtime)
+{
+    atomic_store_explicit(&loading_bytes_read, 0, memory_order_relaxed);
+    atomic_store_explicit(&loading_read_runtime, runtime, memory_order_release);
+}
+
+ssize_t __real__read_r(struct _reent *reentrancy, int descriptor, void *buffer, size_t size);
+
+ssize_t __wrap__read_r(struct _reent *reentrancy, int descriptor, void *buffer, size_t size)
+{
+    ssize_t transferred = __real__read_r(reentrancy, descriptor, buffer, size);
+    RuntimeContext *runtime = transferred > 0 ? overlay_active_loading_runtime() : NULL;
+    if (runtime && runtime == atomic_load_explicit(&loading_read_runtime, memory_order_acquire)) {
+        int saved_errno = errno;
+        struct stat information;
+        bool file_read = fstat(descriptor, &information) == 0 && S_ISREG(information.st_mode);
+        errno = saved_errno;
+        if (!file_read)
+            return transferred;
+        uint64_t total = atomic_fetch_add_explicit(&loading_bytes_read, (uint64_t)transferred,
+                                                   memory_order_relaxed) + (uint64_t)transferred;
+        RuntimeStatus status = overlay_loading_set_bytes_read(runtime, total);
+        if (status != RUNTIME_STATUS_OK && status != RUNTIME_STATUS_NOT_FOUND)
+            (void)logging_write(runtime, "wine_bridge: loading read progress update failed");
+        errno = saved_errno;
+    }
+    return transferred;
+}
+#endif
+
 enum { WINE_MODE_PERMISSION_BITS = 0777, WINE_DEFAULT_CREATION_MASK = 0022 };
 
 typedef struct WineDirectoryDescriptor {

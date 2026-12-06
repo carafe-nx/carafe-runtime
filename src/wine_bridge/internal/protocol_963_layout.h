@@ -149,6 +149,8 @@ enum {
     WIRE_ALLOC_USER_HANDLE = 278,
     WIRE_FREE_USER_HANDLE = 279,
     WIRE_SET_CURSOR = 280,
+    WIRE_GET_RAWINPUT_BUFFER = 282,
+    WIRE_UPDATE_RAWINPUT_DEVICES = 283,
     WIRE_QUERY_DIRECTORY_FILE = 308
 };
 
@@ -262,6 +264,31 @@ typedef struct WireHardwareMessageData {
     uint64_t info;
     uint32_t size, padding, id, flags, device, origin, raw_input[4];
 } WireHardwareMessageData;
+
+typedef struct WireGetRawInputBufferRequest {
+    WineBridgeRequestHeader header;
+    uint32_t header_size;
+    int32_t read_data;
+    uint32_t padding;
+} WireGetRawInputBufferRequest;
+
+typedef struct WireGetRawInputBufferReply {
+    WineBridgeReplyHeader header;
+    uint32_t next_size, time, count, padding;
+} WireGetRawInputBufferReply;
+
+typedef struct WireUpdateRawInputDevicesRequest {
+    WineBridgeRequestHeader header;
+    uint32_t padding;
+} WireUpdateRawInputDevicesRequest;
+
+typedef struct WireRawInputRegistration {
+    uint32_t usage, flags, target;
+} WireRawInputRegistration;
+
+_Static_assert(sizeof(WireGetRawInputBufferRequest) == 24 && sizeof(WireGetRawInputBufferReply) == 24 &&
+               sizeof(WireUpdateRawInputDevicesRequest) == 16 && sizeof(WireRawInputRegistration) == 12,
+               "raw input wire sizes");
 
 typedef struct WireSetCursorRequest {
     WineBridgeRequestHeader header;
@@ -2272,6 +2299,7 @@ typedef union WireFixedRequest {
     WireSendHardwareMessageRequest send_hardware_message;
     WireAcceptHardwareMessageRequest accept_hardware_message;
     WireSetCursorRequest set_cursor;
+    WireGetRawInputBufferRequest get_rawinput_buffer;
     WireGetWindowTextRequest get_window_text;
     WireSetWindowTextRequest set_window_text;
     WireGetWindowRegionRequest get_window_region;
@@ -2409,6 +2437,7 @@ typedef union WireFixedReply {
     WireGetDirectoryEntriesReply get_directory_entries;
     WireSendHardwareMessageReply send_hardware_message;
     WireSetCursorReply set_cursor;
+    WireGetRawInputBufferReply get_rawinput_buffer;
     WireGetWindowTextReply get_window_text;
     WireSetWindowTextReply set_window_text;
     WireGetWindowRegionReply get_window_region;
