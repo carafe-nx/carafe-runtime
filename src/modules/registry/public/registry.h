@@ -96,6 +96,21 @@ typedef struct RegistryStoreOptions {
 RuntimeStatus registry_store_create(const RegistryStoreOptions *options, RegistryStore **out_store);
 void registry_store_release(RegistryStore *store);
 
+typedef struct RegistryTitlePaths {
+    const char *save_root;
+    const char *romfs_root;
+} RegistryTitlePaths;
+
+/* Opens the title hives and applies the package before exposing the store.
+ * NULL paths select save: and romfs:. Alternate roots must name existing directories.
+ * Reads switch/wine/registry from the save root before switch/wine/horizon-dlls
+ * from the RomFS root. Recovers from .tmp and copies legacy snapshots to the
+ * canonical registry directory without removing the originals.
+ * Package and pending changes are flushed before their completion markers are written.
+ * On failure no store is returned. Serialize opens for the same title.
+ */
+RuntimeStatus registry_store_open_title(const RegistryTitlePaths *paths, RegistryStore **out_store);
+
 /* Bind once per process before dispatch. Bind the same store for a shared guest namespace or distinct
  * stores for isolation. A NULL process is an explicit system binding, never a fallback for guests.
  * The runtime retains the store until process exit or runtime shutdown.

@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -608,6 +609,188 @@ static void test_server_and_guest_isolation(void)
     free_snapshots(&provider);
 }
 
+static void write_title_fixture(const char *path, const char *text)
+{
+    FILE *file = fopen(path, "wb");
+    CHECK(file);
+    CHECK(fputs(text, file) >= 0);
+    CHECK(fclose(file) == 0);
+}
+
+static void check_title_fixture(const char *path, const char *text)
+{
+    FILE *file = fopen(path, "rb");
+    CHECK(file);
+    for (const char *character = text; *character; ++character)
+        CHECK(fgetc(file) == (unsigned char)*character);
+    CHECK(fgetc(file) == EOF && !ferror(file));
+    CHECK(fclose(file) == 0);
+}
+
+static void clear_title_fixture(const char *path)
+{
+    if (remove(path) != 0)
+        CHECK(errno == ENOENT);
+}
+
+static void expect_missing_key(RegistryStore *store, RegistryKey base, const char *path)
+{
+    RegistryKeyInfo info;
+    CHECK_STATUS(registry_open_key(store, base, name(path), 0, &info), RUNTIME_STATUS_NOT_FOUND);
+}
+
+static void expect_missing_value(RegistryStore *store, RegistryKey key, const char *value)
+{
+    RegistryValueBuffer output = {0};
+    CHECK_STATUS(registry_query_value(store, key, name(value), &output), RUNTIME_STATUS_NOT_FOUND);
+}
+
+static const char title_system_path[] = "save/switch/wine/registry/system.reg";
+static const char title_user_path[] = "save/switch/wine/registry/user.reg";
+static const char title_old_system_path[] = "save/switch/wine/system.reg.tmp";
+static const char title_old_user_path[] = "save/switch/wine/user.reg";
+static const char title_user_temp_path[] = "save/switch/wine/registry/user.reg.tmp";
+static const char title_package_path[] = "romfs/carafe/registry.txt";
+static const char title_marker_path[] = "save/switch/wine/carafe/registry-applied";
+static const char title_pending_path[] = "save/switch/wine/carafe/registry-pending.txt";
+static const char title_removed_path[] = "save/switch/wine/carafe/registry-removed.txt";
+static const RegistryTitlePaths title_paths = {"save", "romfs"};
+static const char title_user_software[] = "\\Registry\\User\\S-1-5-21-0-0-0-1000\\Software";
+static const char title_machine_software[] = "\\Registry\\Machine\\Software";
+
+static void reset_title_fixtures(void)
+{
+    clear_title_fixture(title_system_path);
+    clear_title_fixture(title_user_path);
+    clear_title_fixture(title_old_system_path);
+    clear_title_fixture(title_old_user_path);
+    clear_title_fixture(title_user_temp_path);
+    clear_title_fixture(title_package_path);
+    clear_title_fixture(title_marker_path);
+    clear_title_fixture(title_pending_path);
+    clear_title_fixture(title_removed_path);
+}
+
+static void test_title_hive_migration(void)
+{
+    reset_title_fixtures();
+    write_title_fixture("romfs/switch/wine/horizon-dlls/classes.reg", classes_hive);
+    write_title_fixture("romfs/switch/wine/horizon-dlls/system.reg", mounted_hive);
+    write_title_fixture(title_old_system_path, system_hive);
+    write_title_fixture(title_old_user_path, default_user_hive);
+    write_title_fixture(title_user_temp_path, user_hive);
+
+    RegistryStore *store;
+    CHECK_OK(registry_store_open_title(&title_paths, &store));
+    RegistryKey user = open_key(store, 0, title_user_software);
+    static const char current_user[] = "c\0u\0r\0r\0e\0n\0t\0 \0u\0s\0e\0r\0\0";
+    expect_value(store, user, name(""), REGISTRY_REG_SZ, current_user, sizeof(current_user));
+    RegistryKey machine = open_key(store, 0, title_machine_software);
+    RegistryKey classes = open_key(store, machine, "Classes");
+    static const unsigned char built_in[] = {4, 3, 2, 1};
+    expect_value(store, classes, name("BuiltIn"), REGISTRY_REG_DWORD, built_in, sizeof(built_in));
+    open_key(store, classes, "wide\xc3\xa9]");
+    expect_missing_key(store, 0, "\\Registry\\Machine\\Child");
+    registry_store_release(store);
+
+    check_title_fixture(title_system_path, system_hive);
+    check_title_fixture(title_user_path, user_hive);
+    check_title_fixture(title_old_system_path, system_hive);
+    check_title_fixture(title_old_user_path, default_user_hive);
+    check_title_fixture(title_user_temp_path, user_hive);
+    write_title_fixture(title_old_system_path, damaged_hive);
+    CHECK_OK(registry_store_open_title(&title_paths, &store));
+    open_key(store, 0, "\\Registry\\Machine\\Software\\OnlyInSystem");
+    registry_store_release(store);
+    reset_title_fixtures();
+}
+
+static void test_title_package(void)
+{
+    reset_title_fixtures();
+    static const char once[] = "carafe-registry\t1\nmode\tonce\n"
+        "set\tHKLM\tSoftware\\Example\tChoice\t4\t01000000\n"
+        "set\tHKCU\tSoftware\\Example\tChoice\t4\t02000000\n";
+    static const char saved_system[] = "WINE REGISTRY Version 2\n[Software\\\\Example]\n\"Choice\"=dword:00000009\n";
+    write_title_fixture(title_package_path, once);
+    write_title_fixture(title_marker_path, "d899ee2f1f0dcd98");
+    RegistryStore *store;
+    write_title_fixture(title_old_system_path, damaged_hive);
+    CHECK_STATUS(registry_store_open_title(&title_paths, &store), RUNTIME_STATUS_INVALID_ARGUMENT);
+    CHECK(store == NULL);
+    check_title_fixture(title_marker_path, "d899ee2f1f0dcd98");
+    check_title_fixture(title_old_system_path, damaged_hive);
+    FILE *invalid_migration = fopen(title_system_path, "rb");
+    CHECK(!invalid_migration && errno == ENOENT);
+    write_title_fixture(title_old_system_path, saved_system);
+    CHECK_OK(registry_store_open_title(&title_paths, &store));
+    const unsigned char saved[] = {9, 0, 0, 0};
+    const unsigned char second[] = {2, 0, 0, 0};
+    RegistryKey machine = open_key(store, 0, title_machine_software);
+    RegistryKey user = open_key(store, 0, title_user_software);
+    expect_value(store, open_key(store, machine, "Example"), name("Choice"), REGISTRY_REG_DWORD, saved, sizeof(saved));
+    expect_value(store, open_key(store, user, "Example"), name("Choice"), REGISTRY_REG_DWORD, second, sizeof(second));
+    registry_store_release(store);
+    check_title_fixture(title_old_system_path, saved_system);
+    check_title_fixture(title_marker_path, "d899ee2f1f0dcd98");
+
+    static const char always[] = "carafe-registry\t1\r\nmode\talways\n"
+        "row\tPreset\tHint\n"
+        "set\tHKEY_LOCAL_MACHINE\tSoftware\\Example\tChoice\t4\t03000000\n"
+        "set\tHKLM\tSoftware\\Example\tDuplicate\t4\t04000000\n"
+        "set\tHKLM\tSoftware\\Example\\Node\\Child\tValue\t3\t0040\n"
+        "delete\tHKLM\tSoftware\\Example\tDuplicate\n"
+        "deletekey\tHKLM\tSoftware\\Example\\Node\n"
+        "restore\tHKCU\tSoftware\\Example\tChoice\t4\t06000000\n"
+        "restore\tHKCU\tSoftware\\Example\tRetired\t4\t07000000\n"
+        "restore\tHKCU\tSoftware\\Example\\Removed\\Subkey\tChild\t3\tab\n"
+        "restore\tHKCU\tSoftware\\Example\\RestoreMe\t\t1\te9000000\n"
+        "restorekey\tHKCU\tSoftware\\Example\\Empty\n"
+        "restorekey\tHKCU\tSoftware\\Example\\Removed";
+    static const char pending[] = "carafe-registry-pending\t1\r\n"
+        "set\tHKLM\tSoftware\\Example\tChoice\t4\t09000000\n"
+        "set\tHKCU\tSoftware\\Example\tReinstated\t4\t01000000\n"
+        "delete\tHKCU\tSoftware\\Example\tRetired\n"
+        "deletekey\tHKCU\t\\Software\\Example\\Removed\\\n";
+    static const char previously_removed[] = "carafe-registry-removed\t1\r\n"
+        "delete\tHKCU\tsoftware\\example\treinstated\r\n";
+    write_title_fixture(title_package_path, always);
+    write_title_fixture(title_pending_path, pending);
+    write_title_fixture(title_removed_path, previously_removed);
+    CHECK_OK(registry_store_open_title(&title_paths, &store));
+    RegistryKey scope = open_key(store, 0, "\\Registry\\Machine\\Software\\Example");
+    expect_value(store, scope, name("Choice"), REGISTRY_REG_DWORD, saved, sizeof(saved));
+    expect_missing_value(store, scope, "Duplicate");
+    expect_missing_key(store, scope, "Node");
+    scope = open_key(store, 0, "\\Registry\\User\\S-1-5-21-0-0-0-1000\\Software\\Example");
+    expect_value(store, scope, name("Choice"), REGISTRY_REG_DWORD, second, sizeof(second));
+    expect_missing_value(store, scope, "Retired");
+    expect_missing_key(store, scope, "Removed");
+    open_key(store, scope, "Empty");
+    const unsigned char restored[] = {0xe9, 0, 0, 0};
+    expect_value(store, open_key(store, scope, "RestoreMe"), name(""), REGISTRY_REG_SZ, restored, sizeof(restored));
+    registry_store_release(store);
+    check_title_fixture(title_pending_path, "carafe-registry-pending\t1");
+    check_title_fixture(title_removed_path, "carafe-registry-removed\t1\n"
+        "delete\tHKCU\tSoftware\\Example\tRetired\n"
+        "deletekey\tHKCU\tSoftware\\Example\\Removed\n");
+
+    CHECK_OK(registry_store_open_title(&title_paths, &store));
+    scope = open_key(store, 0, "\\Registry\\Machine\\Software\\Example");
+    const unsigned char third[] = {3, 0, 0, 0};
+    expect_value(store, scope, name("Choice"), REGISTRY_REG_DWORD, third, sizeof(third));
+    scope = open_key(store, 0, "\\Registry\\User\\S-1-5-21-0-0-0-1000\\Software\\Example");
+    expect_missing_value(store, scope, "Retired");
+    expect_missing_key(store, scope, "Removed");
+    registry_store_release(store);
+
+    write_title_fixture(title_pending_path, "carafe-registry-pending\t1\nset\tHKLM\tSoftware\tInvalid\t4\t0z\n");
+    CHECK_STATUS(registry_store_open_title(&title_paths, &store), RUNTIME_STATUS_INVALID_ARGUMENT);
+    CHECK(store == NULL);
+    check_title_fixture(title_pending_path, "carafe-registry-pending\t1\nset\tHKLM\tSoftware\tInvalid\t4\t0z\n");
+    reset_title_fixtures();
+}
+
 int main(void)
 {
     test_keys_and_names();
@@ -616,5 +799,7 @@ int main(void)
     test_hive_persistence();
     test_mount_unmount();
     test_server_and_guest_isolation();
+    test_title_hive_migration();
+    test_title_package();
     return EXIT_SUCCESS;
 }
