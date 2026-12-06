@@ -35,6 +35,7 @@ add_library(carafe_wine_bridge OBJECT
     internal/protocol_user_windows.c
     internal/protocol_wire_handles.c
     internal/server_transport.c
+    internal/settings_chord.c
     internal/static_unix_libs.c
 )
 if(CARAFE_SWITCH AND CARAFE_ENABLE_WINE_UNIX)

@@ -25,6 +25,7 @@
 #include "protocol_963_layout.h"
 #include "protocol_963_ports.h"
 #include "protocol_objects_internal.h"
+#include "settings_chord.h"
 #include "../../../src/modules/file_system/internal/file_system_internal.h"
 
 #if CARAFE_ENABLE_CONFIG
@@ -3530,6 +3531,52 @@ static void test_address_wait_termination(RuntimeContext *runtime, const TestGue
     OK(processes_handle_close(runtime, guest->object.id, thread.handle));
 }
 
+static bool filter_test_menu_chord(void *context, WindowingSwitchPad *pad, uint64_t now_ns)
+{
+    const uint64_t held = pad->buttons;
+    const bool chord = (held & SETTINGS_MENU_CHORD) == SETTINGS_MENU_CHORD;
+    pad->buttons = wine_bridge_filter_menu_chord(context, held, chord, now_ns);
+    return chord;
+}
+
+static void check_menu_chord_sample(RuntimeContext *runtime, uint64_t held, uint64_t now_ns, uint64_t expected)
+{
+    const WindowingDisplaySample sample = {.pad = {.buttons = held, .connected = true}, .now_ns = now_ns};
+    OK(windowing_submit_display_sample(runtime, &sample));
+    WindowingSwitchPad game_pad;
+    OK(windowing_get_switch_pad(runtime, &game_pad));
+    CHECK(game_pad.buttons == expected);
+    WindowingGamepad xinput;
+    OK(windowing_get_gamepad(runtime, 0, &xinput));
+    CHECK((xinput.buttons & WINDOWING_XINPUT_START) ==
+          ((expected & WINDOWING_SWITCH_PLUS) ? WINDOWING_XINPUT_START : 0));
+}
+
+static void test_menu_chord(RuntimeContext *runtime)
+{
+    enum { FRAME_NS = 16 * 1000 * 1000 };
+    const uint64_t plus = WINDOWING_SWITCH_PLUS;
+    const uint64_t prefix = WINDOWING_SWITCH_MINUS | WINDOWING_SWITCH_L | WINDOWING_SWITCH_R;
+    SettingsChord state = {0};
+    OK(windowing_capture_pad(runtime, filter_test_menu_chord, &state));
+    check_menu_chord_sample(runtime, plus | WINDOWING_SWITCH_A, FRAME_NS, WINDOWING_SWITCH_A);
+    check_menu_chord_sample(runtime, plus | WINDOWING_SWITCH_MINUS, 2 * FRAME_NS, WINDOWING_SWITCH_MINUS);
+    check_menu_chord_sample(runtime, plus | WINDOWING_SWITCH_MINUS | WINDOWING_SWITCH_L, 3 * FRAME_NS,
+                            WINDOWING_SWITCH_MINUS | WINDOWING_SWITCH_L);
+    check_menu_chord_sample(runtime, SETTINGS_MENU_CHORD, 4 * FRAME_NS, 0);
+    check_menu_chord_sample(runtime, 0, 5 * FRAME_NS, 0);
+
+    check_menu_chord_sample(runtime, prefix, 6 * FRAME_NS, prefix);
+    check_menu_chord_sample(runtime, SETTINGS_MENU_CHORD, 7 * FRAME_NS, 0);
+    check_menu_chord_sample(runtime, 0, 8 * FRAME_NS, 0);
+
+    check_menu_chord_sample(runtime, plus, 9 * FRAME_NS, 0);
+    check_menu_chord_sample(runtime, 0, 10 * FRAME_NS, plus);
+    check_menu_chord_sample(runtime, 0, 11 * FRAME_NS, plus);
+    check_menu_chord_sample(runtime, 0, 13 * FRAME_NS, 0);
+    OK(windowing_capture_pad(runtime, NULL, NULL));
+}
+
 int main(void)
 {
     CHECK(!wine_bridge_active_runtime() && !wine_bridge_current_process());
@@ -3540,6 +3587,7 @@ int main(void)
     if (initialized != RUNTIME_STATUS_OK)
         fprintf(stderr, "runtime initialization: %s\n", runtime_status_to_string(initialized));
     OK(initialized);
+    test_menu_chord(runtime);
     CHECK(wine_bridge_active_runtime() == runtime && !wine_bridge_current_process());
     OK(wine_bridge_start(runtime, 0, NULL));
     test_native_file_lookup(runtime);

@@ -164,8 +164,10 @@ RuntimeStatus windowing_submit_pad(RuntimeContext *context, const WindowingSwitc
 static void publish_display_sample(WindowingState *state, const WindowingDisplaySample *sample)
 {
     WindowingDisplaySample filtered;
-    if (state->pad_capture && state->pad_capture(state->pad_capture_context, &sample->pad)) {
-        filtered = (WindowingDisplaySample){.now_ns = sample->now_ns, .pad = {.connected = sample->pad.connected}};
+    if (state->pad_capture) {
+        filtered = *sample;
+        if (state->pad_capture(state->pad_capture_context, &filtered.pad, sample->now_ns))
+            filtered = (WindowingDisplaySample){.now_ns = sample->now_ns, .pad = {.connected = sample->pad.connected}};
         sample = &filtered;
     }
     bool previously_visible = state->osk.visible;

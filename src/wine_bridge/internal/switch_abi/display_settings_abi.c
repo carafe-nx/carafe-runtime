@@ -29,6 +29,7 @@ static RuntimeStatus apply_display_settings(RuntimeContext *runtime, const Caraf
 #endif
 
 #ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
+#include "../settings_chord.h"
 #include "overlay.h"
 
 #include <errno.h>
@@ -43,7 +44,6 @@ enum { SETTINGS_HUD_INTERVAL_NS = 1000000000, SETTINGS_HUD_SAMPLE_CAPACITY = 120
        SETTINGS_NANOSECONDS_PER_MICROSECOND = 1000, SETTINGS_FPS_TENTHS = 10,
        SETTINGS_CATALOG_LIMIT = 1024 * 1024, SETTINGS_TRIAL_SECONDS = 300 };
 #define SETTINGS_OSK_CHORD (WINDOWING_SWITCH_MINUS | WINDOWING_SWITCH_STICK_RIGHT)
-#define SETTINGS_MENU_CHORD (WINDOWING_SWITCH_PLUS | WINDOWING_SWITCH_MINUS | WINDOWING_SWITCH_L | WINDOWING_SWITCH_R)
 
 static pthread_mutex_t settings_lock = PTHREAD_MUTEX_INITIALIZER;
 static CarafeConfig *current_settings;
@@ -53,6 +53,7 @@ static OverlaySettingsMenu *settings_menu;
 static OverlaySettingsMenu *deferred_settings_menu;
 static OverlayFont *settings_font;
 static uint64_t previous_buttons;
+static SettingsChord menu_chord;
 static bool consume_until_release;
 static bool redraw_pending, osk_pending, touching, menu_open_pending;
 static OverlayMenuAction pending_action;
@@ -249,10 +250,12 @@ static bool chord_pressed(uint64_t held, uint64_t chord)
     return (held & chord) == chord && (previous_buttons & chord) != chord;
 }
 
-static bool settings_capture(void *context, const WindowingSwitchPad *pad)
+static bool settings_capture(void *context, WindowingSwitchPad *pad, uint64_t now_ns)
 {
-    if (pthread_mutex_lock(&settings_lock))
+    if (pthread_mutex_lock(&settings_lock)) {
+        pad->buttons &= ~(uint64_t)WINDOWING_SWITCH_PLUS;
         return false;
+    }
     RuntimeContext *runtime = context;
     uint64_t held = pad->connected ? pad->buttons : 0;
     if (!held)
@@ -272,6 +275,7 @@ static bool settings_capture(void *context, const WindowingSwitchPad *pad)
     }
     previous_buttons = held;
     bool capture = settings_menu || consume_until_release;
+    pad->buttons = wine_bridge_filter_menu_chord(&menu_chord, held, capture || !pad->connected, now_ns);
     unlock_settings();
     return capture;
 }
@@ -342,6 +346,7 @@ void wine_bridge_display_settings_stop(RuntimeContext *runtime)
     atomic_store_explicit(&dxvk_hud_visible, false, memory_order_relaxed);
     vulkan_presenting = false;
     previous_buttons = 0;
+    menu_chord = (SettingsChord){0};
     consume_until_release = redraw_pending = osk_pending = touching = menu_open_pending = false;
     pending_action = OVERLAY_MENU_CONTINUE;
     healthy_launch_recorded = false;

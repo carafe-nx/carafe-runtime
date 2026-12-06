@@ -610,7 +610,8 @@ RuntimeStatus windowing_poll_switch_pad(RuntimeContext *);
 RuntimeStatus windowing_set_keyboard_mouse_mode(RuntimeContext *, bool enabled);
 /* Called on each pad sample before guest delivery. Return true to suppress pad and touch
  * input for this sample. The callback must not reenter windowing. */
-typedef bool (*WindowingPadCapture)(void *context, const WindowingSwitchPad *);
+/* Filters the pad in place. Return true to suppress the complete display sample. */
+typedef bool (*WindowingPadCapture)(void *context, WindowingSwitchPad *, uint64_t now_ns);
 RuntimeStatus windowing_capture_pad(RuntimeContext *, WindowingPadCapture, void *context);
 enum { WINDOWING_PAD_SOURCES = 24, WINDOWING_PAD_CHORD_CAPACITY = 4 };
 
