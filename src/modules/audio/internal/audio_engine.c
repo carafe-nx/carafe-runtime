@@ -57,6 +57,8 @@ typedef struct AudioEngine {
     uint32_t running_count;
     uint32_t period_head;
     uint32_t period_count;
+    uint32_t period_frames[AUDIO_OUTPUT_PERIOD_COUNT];
+    uint64_t device_played_frames;
     bool worker_started;
     bool worker_stopping;
 #ifdef _WIN32
@@ -309,6 +311,7 @@ static void unlink_stream(AudioEngine *engine, AudioStream **link)
 static void reclaim_period(AudioEngine *engine)
 {
     uint32_t head = engine->period_head;
+    engine->device_played_frames += engine->period_frames[head];
     for (AudioStream *stream = engine->streams; stream; stream = stream->next) {
         uint32_t finished = stream->period_frames[head];
         if (!finished) {
@@ -719,6 +722,7 @@ RuntimeStatus audio_stream_get_state(RuntimeContext *runtime, AudioStreamHandle 
         .output_pending_frames = stream->output_pending,
         .output_submitted_frames = stream->output_submitted,
         .output_played_frames = stream->output_played,
+        .device_played_frames = engine->device_played_frames,
         .underruns = stream->underruns,
         .overruns = stream->overruns
     };
@@ -784,6 +788,7 @@ static RuntimeStatus submit_pending_output(AudioEngine *engine)
         if (status != RUNTIME_STATUS_OK) {
             return status;
         }
+        engine->period_frames[slot] = frames;
         ++engine->period_count;
         for (AudioStream *stream = engine->streams; stream; stream = stream->next) {
             uint32_t submitted = stream->period_frames[slot];

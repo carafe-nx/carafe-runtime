@@ -65,6 +65,7 @@ typedef struct AudioStreamState {
     uint32_t output_pending_frames;
     uint32_t output_submitted_frames;
     uint64_t output_played_frames;
+    uint64_t device_played_frames;
     uint64_t underruns;
     uint64_t overruns;
 } AudioStreamState;
@@ -125,7 +126,9 @@ RuntimeStatus audio_stream_close(RuntimeContext *runtime, AudioStreamHandle stre
 RuntimeStatus audio_stream_write(RuntimeContext *runtime, AudioStreamHandle stream,
                                  const void *samples, uint32_t source_frames);
 
-/* Returns counts as of the most recent pump. Source counts always use the source rate. */
+/* Returns counts as of the most recent pump. Source counts use the source rate.
+ * The device count uses AUDIO_OUTPUT_RATE and is shared by all streams.
+ */
 RuntimeStatus audio_stream_get_state(RuntimeContext *runtime, AudioStreamHandle stream,
                                      AudioStreamState *out_state);
 

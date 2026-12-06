@@ -1,4 +1,5 @@
 #include "audio.h"
+#include "audio_endpoint.h"
 #include "runtime.h"
 
 #include <stdbool.h>
@@ -847,6 +848,72 @@ static void test_builtin_media_provider(void)
     media_demuxer_close(demuxer);
 }
 
+static void test_device_clock(void)
+{
+    AudioFixture fixture = {0};
+    initialize_audio_fixture(&fixture);
+    AudioStreamHandle first = open_mono_stream(&fixture, NULL, AUDIO_OUTPUT_RATE, 8, AUDIO_RESAMPLING_LINEAR);
+    AudioStreamHandle second = open_mono_stream(&fixture, NULL, AUDIO_OUTPUT_RATE, 8, AUDIO_RESAMPLING_LINEAR);
+    CHECK_OK(audio_stream_write(fixture.runtime, first, NULL, 3));
+    CHECK_OK(audio_stream_write(fixture.runtime, second, NULL, 5));
+    CHECK_OK(audio_stream_start(fixture.runtime, first));
+    CHECK_OK(audio_stream_start(fixture.runtime, second));
+    AudioStreamState before = stream_state(&fixture, first);
+    CHECK(!wine_audio_clock_position(&before, true));
+    drain_audio(&fixture);
+    AudioStreamState first_state = stream_state(&fixture, first);
+    AudioStreamState second_state = stream_state(&fixture, second);
+    CHECK(wine_audio_clock_position(&first_state, true) == fixture.output.written);
+    CHECK(wine_audio_clock_position(&second_state, true) == fixture.output.written);
+    CHECK(wine_audio_clock_position(&first_state, false) == 3 * sizeof(AudioOutputFrame));
+    CHECK(wine_audio_clock_position(&second_state, false) == 5 * sizeof(AudioOutputFrame));
+    CHECK_OK(audio_stream_stop(fixture.runtime, first));
+    CHECK_OK(audio_stream_reset(fixture.runtime, first));
+    AudioStreamState reset = stream_state(&fixture, first);
+    CHECK(wine_audio_clock_position(&reset, true) == fixture.output.written);
+    CHECK(!wine_audio_clock_position(&reset, false));
+    CHECK_OK(runtime_destroy(fixture.runtime));
+}
+
+static void test_endpoint_properties(void)
+{
+    WineAudioPropertyKey endpoint = {0x1da5d803, 0xd492, 0x4edd,
+        {0x8c, 0x23, 0xe0, 0xc0, 0xff, 0xee, 0x7f, 0x0e}, 3};
+    WineAudioPropertyValue value;
+    WineAudioPropertyValue32 value32;
+    const char *device = wine_audio_render_device;
+    CHECK_OK(wine_audio_endpoint_property(device, AUDIO_RENDER_FLOW, &endpoint, &value, NULL, NULL));
+    CHECK(value.type == WINE_AUDIO_PROPERTY_UINT32 && value.value.number == 3);
+    wine_audio_endpoint_property_to_32(&value, 0, &value32);
+    CHECK(value32.type == WINE_AUDIO_PROPERTY_UINT32 && value32.value.number == 3);
+    endpoint.property_id = 0;
+    CHECK_OK(wine_audio_endpoint_property(device, AUDIO_RENDER_FLOW, &endpoint, &value, NULL, NULL));
+    CHECK(value.type == WINE_AUDIO_PROPERTY_UINT32 && value.value.number == 1);
+    endpoint.property_id = 999;
+    CHECK(wine_audio_endpoint_property(device, AUDIO_RENDER_FLOW, &endpoint, &value, NULL, NULL) ==
+          RUNTIME_STATUS_NOT_FOUND);
+    CHECK(value.type == WINE_AUDIO_PROPERTY_EMPTY);
+    CHECK(wine_audio_endpoint_property("missing", AUDIO_RENDER_FLOW, &endpoint, &value, NULL, NULL) ==
+          RUNTIME_STATUS_NOT_FOUND);
+    CHECK(wine_audio_endpoint_property(device, AUDIO_RENDER_FLOW, NULL, &value, NULL, NULL) ==
+          RUNTIME_STATUS_INVALID_ARGUMENT);
+
+    const WineAudioPropertyKey friendly_name = {0xa45c254e, 0xdf1c, 0x4efd,
+        {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}, 14};
+    uint16_t name[WINE_AUDIO_ENDPOINT_NAME_UNITS] = {0};
+    uint32_t size = sizeof(name) - 1;
+    CHECK(wine_audio_endpoint_property(device, AUDIO_RENDER_FLOW, &friendly_name, &value, name, &size) ==
+          RUNTIME_STATUS_LIMIT_REACHED);
+    CHECK(size == sizeof(name) && value.type == WINE_AUDIO_PROPERTY_EMPTY && !name[0]);
+    CHECK_OK(wine_audio_endpoint_property(device, AUDIO_RENDER_FLOW, &friendly_name, &value, name, &size));
+    CHECK(value.type == WINE_AUDIO_PROPERTY_STRING && value.value.string == name);
+    CHECK(memcmp(name, wine_audio_render_name, sizeof(name)) == 0 && !name[WINE_AUDIO_ENDPOINT_NAME_UNITS - 1]);
+    const uint32_t guest_buffer = UINT32_C(0xb1230000);
+    wine_audio_endpoint_property_to_32(&value, guest_buffer, &value32);
+    CHECK(value32.type == WINE_AUDIO_PROPERTY_STRING && value32.value.string == guest_buffer);
+    CHECK(!value32.reserved[0] && !value32.reserved[1] && !value32.reserved[2]);
+}
+
 int main(void)
 {
     test_lifecycle_and_retry();
@@ -860,6 +927,8 @@ int main(void)
     test_downsampling_small_writes();
     test_pcm_formats();
     test_shared_output_and_process_exit();
+    test_device_clock();
+    test_endpoint_properties();
     test_decoder_framing();
     test_demuxer_stream();
     test_builtin_media_provider();

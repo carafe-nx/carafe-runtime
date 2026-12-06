@@ -1,5 +1,6 @@
 add_library(carafe_wine_bridge OBJECT
     internal/address_wait_exit.c
+    internal/audio_endpoint.c
     internal/bridge_lifecycle.c
     internal/device_adapters.c
     internal/direct_bridge.c

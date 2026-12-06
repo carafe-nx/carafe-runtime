@@ -1,5 +1,8 @@
 #include "unix_calls_audio_internal.h"
 
+#include "propidl.h"
+#include "propkeydef.h"
+
 #define AUDIO_NOT_STOPPED AUDIO_CLIENT_ERROR(0x05)
 
 typedef struct AudioEndpoint {
@@ -124,6 +127,16 @@ _Static_assert(sizeof(WAVEFORMATEX) == 18 && sizeof(WAVEFORMATEXTENSIBLE) == 40,
 _Static_assert(offsetof(AudioQueryArguments, value) == 16 && offsetof(AudioQueryArguments32, value) == 12 &&
                offsetof(AudioEventArguments, result) == 16 && offsetof(AudioEventArguments32, result) == 12,
                "Pinned Wine audio query and event offsets");
+_Static_assert(offsetof(AudioPropertyArguments, value) == 40 && offsetof(AudioPropertyArguments32, value) == 20,
+               "Pinned Wine audio property argument offsets");
+_Static_assert(sizeof(WineAudioPropertyKey) == sizeof(PROPERTYKEY) &&
+               offsetof(WineAudioPropertyKey, property_id) == offsetof(PROPERTYKEY, pid) &&
+               sizeof(WineAudioPropertyValue) == sizeof(PROPVARIANT) &&
+               offsetof(WineAudioPropertyValue, value) == offsetof(PROPVARIANT, ulVal) &&
+               sizeof(WineAudioPropertyValue32) == 16 && offsetof(WineAudioPropertyValue32, value) == 8,
+               "Wine property key and native/WoW64 variant layouts");
+_Static_assert((int)WINE_AUDIO_PROPERTY_UINT32 == VT_UI4 && (int)WINE_AUDIO_PROPERTY_STRING == VT_LPWSTR,
+               "Wine property variant types");
 
 static const GUID pcm_subformat = {1, 0, 0x10, {0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71}};
 static const GUID float_subformat = {3, 0, 0x10, {0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71}};
@@ -186,9 +199,9 @@ static NTSTATUS audio_endpoints(void *arguments)
     AudioEndpointArguments *request = arguments;
     if (!request)
         return STATUS_INVALID_PARAMETER;
-    static const WCHAR name[] = {'N','i','n','t','e','n','d','o',' ','S','w','i','t','c','h',0};
-    static const char device[] = "audout";
-    const uint32_t required = sizeof(AudioEndpoint) + sizeof(name) + sizeof(device);
+    const uint32_t name_size = sizeof(wine_audio_render_name);
+    const uint32_t device_size = strlen(wine_audio_render_device) + 1;
+    const uint32_t required = sizeof(AudioEndpoint) + name_size + device_size;
     request->default_index = 0;
     request->count = request->flow == AUDIO_RENDER_FLOW;
     if (!request->count) {
@@ -199,10 +212,10 @@ static NTSTATUS audio_endpoints(void *arguments)
     if (!request->endpoints || request->size < required) {
         request->result = HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
     } else {
-        *request->endpoints = (AudioEndpoint){sizeof(AudioEndpoint), sizeof(AudioEndpoint) + sizeof(name)};
+        *request->endpoints = (AudioEndpoint){sizeof(AudioEndpoint), sizeof(AudioEndpoint) + name_size};
         BYTE *output = (void *)request->endpoints;
-        memcpy(output + request->endpoints->name, name, sizeof(name));
-        memcpy(output + request->endpoints->device, device, sizeof(device));
+        memcpy(output + request->endpoints->name, wine_audio_render_name, name_size);
+        memcpy(output + request->endpoints->device, wine_audio_render_device, device_size);
         request->result = S_OK;
     }
     request->size = required;
@@ -390,8 +403,6 @@ AUDIO_QUERY_ENTRY(audio_get_frequency, AUDIO_QUERY_FREQUENCY)
 
 static HRESULT audio_position(WineAudioStream stream, BOOL device, uint64_t *position, uint64_t *counter)
 {
-    if (device)
-        return E_NOTIMPL;
     if (!position)
         return E_INVALIDARG;
     RuntimeContext *runtime = wine_bridge_active_runtime();
@@ -408,7 +419,7 @@ static HRESULT audio_position(WineAudioStream stream, BOOL device, uint64_t *pos
             return E_FAIL;
         *counter = now.QuadPart;
     }
-    *position = state.output_played_frames * sizeof(AudioOutputFrame);
+    *position = wine_audio_clock_position(&state, device != FALSE);
     return S_OK;
 }
 
@@ -489,12 +500,31 @@ static NTSTATUS audio_is_started(void *arguments)
     return STATUS_SUCCESS;
 }
 
+static HRESULT query_endpoint_property(const char *device, uint32_t flow, const void *property,
+                                       WineAudioPropertyValue *out, void *buffer, uint32_t *size)
+{
+    WineAudioPropertyKey key;
+    if (property)
+        memcpy(&key, property, sizeof(key));
+    RuntimeStatus status = wine_audio_endpoint_property(device, flow, property ? &key : NULL, out, buffer, size);
+    switch (status) {
+    case RUNTIME_STATUS_OK: return S_OK;
+    case RUNTIME_STATUS_NOT_FOUND: return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    case RUNTIME_STATUS_LIMIT_REACHED: return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    default: return E_INVALIDARG;
+    }
+}
+
 static NTSTATUS audio_get_property(void *arguments)
 {
     AudioPropertyArguments *request = arguments;
     if (!request)
         return STATUS_INVALID_PARAMETER;
-    request->result = E_NOTIMPL;
+    WineAudioPropertyValue value;
+    request->result = query_endpoint_property(request->device, request->flow, request->property,
+                                              request->value ? &value : NULL, request->buffer, request->size);
+    if (request->value)
+        memcpy(request->value, &value, sizeof(value));
     return STATUS_SUCCESS;
 }
 
@@ -503,7 +533,15 @@ static NTSTATUS audio_get_property32(void *arguments)
     AudioPropertyArguments32 *request = arguments;
     if (!request)
         return STATUS_INVALID_PARAMETER;
-    request->result = E_NOTIMPL;
+    WineAudioPropertyValue value;
+    request->result = query_endpoint_property(GUEST_POINTER(request->device), request->flow,
+                                              GUEST_POINTER(request->property), request->value ? &value : NULL,
+                                              GUEST_POINTER(request->buffer), GUEST_POINTER(request->size));
+    if (request->value) {
+        WineAudioPropertyValue32 value32;
+        wine_audio_endpoint_property_to_32(&value, request->buffer, &value32);
+        memcpy(GUEST_POINTER(request->value), &value32, sizeof(value32));
+    }
     return STATUS_SUCCESS;
 }
 

@@ -1,3 +1,6 @@
 add_executable(test_audio test_audio.c)
+set(audio_endpoint_dir "${PROJECT_SOURCE_DIR}/src/wine_bridge/internal")
+target_sources(test_audio PRIVATE "${audio_endpoint_dir}/audio_endpoint.c")
+target_include_directories(test_audio PRIVATE "${audio_endpoint_dir}")
 target_link_libraries(test_audio PRIVATE carafe_module_audio carafe_core)
 add_test(NAME carafe_audio COMMAND test_audio)
