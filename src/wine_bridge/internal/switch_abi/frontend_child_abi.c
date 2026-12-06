@@ -572,18 +572,20 @@ static void *reap_child_threads(void *argument)
     }
 }
 
-static int try_start_child_thread(WineChildLaunch *child, WineLiveChild *live, const pthread_attr_t *attributes)
+static int try_start_child_thread(WineChildLaunch *child, WineLiveChild *live, const pthread_attr_t *attributes,
+                                  bool *quota_exhausted)
 {
+    *quota_exhausted = false;
     if (!child_reaper.accepting || child_reaper.stopping)
         return EBUSY;
     if (!child_reaper.started) {
-        int error = wine_bridge_try_thread_create(&child_reaper.thread, NULL, reap_child_threads, NULL);
+        int error = wine_bridge_try_thread_create(&child_reaper.thread, NULL, reap_child_threads, NULL, quota_exhausted);
         if (error)
             return error;
         child_reaper.started = true;
     }
     pthread_t worker;
-    int error = wine_bridge_try_thread_create(&worker, attributes, run_child_thread, child);
+    int error = wine_bridge_try_thread_create(&worker, attributes, run_child_thread, child, quota_exhausted);
     if (!error) {
         *live = (WineLiveChild){.next = child_reaper.live, .runtime = child->runtime,
                                 .process_id = child->client.process_id};
@@ -607,11 +609,13 @@ NTSTATUS wine_frontend_start_child_thread(WineChildLaunch *child)
     error = pthread_attr_setstacksize(&attributes, kernel_stack_size);
     if (!error) {
         WineThreadCreationRetry retry = {0};
+        bool quota_exhausted;
         do {
             lock_child_reaper();
-            error = try_start_child_thread(child, live, &attributes);
+            error = try_start_child_thread(child, live, &attributes, &quota_exhausted);
             unlock_child_reaper();
-        } while (wine_bridge_wait_for_thread_slot(&retry, error));
+        } while (wine_bridge_wait_for_thread_slot(&retry, quota_exhausted));
+        wine_bridge_report_thread_wait(&retry, !error);
     }
     pthread_attr_destroy(&attributes);
     if (error)

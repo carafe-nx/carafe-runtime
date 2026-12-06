@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include "display_settings_abi.h"
 #include "lock_wait_abi.h"
+#include "thread_creation_abi.h"
 #if CARAFE_ENABLE_ORCHESTRATOR
 #include "orchestrator.h"
 #endif
@@ -449,6 +450,7 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
         return wine_frontend_report_startup_status("complete initial process", nt_status);
     wine_bridge_present_loading(launch->runtime, false, true);
     horizon_trace("[BOOT] enter PE %p", main_image_info.TransferAddress);
+    wine_bridge_set_guest_thread_wait_active(true);
     if (mode != GUEST_EXECUTION_NATIVE_ARM64)
         return wine_bridge_fex_enter(launch->runtime, wine_bridge_current_process(),
                                      (uintptr_t)main_image_info.TransferAddress);
@@ -521,6 +523,7 @@ static RuntimeStatus run_guest(void *context, const WineFrontendLaunch *launch)
     if (status == RUNTIME_STATUS_OK) {
         wine_bridge_present_loading(launch->runtime, false, false);
         status = launch_wine(launch, path, nt_name, machine, mode);
+        wine_bridge_set_guest_thread_wait_active(false);
     }
 #if CARAFE_ENABLE_ORCHESTRATOR
     wine_bridge_untrack_lock_wait_thread();

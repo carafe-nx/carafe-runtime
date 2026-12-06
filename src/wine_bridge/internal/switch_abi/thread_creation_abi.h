@@ -7,13 +7,12 @@
 
 typedef struct WineThreadCreationRetry {
     uint64_t started;
-    uint64_t last_reported;
 } WineThreadCreationRetry;
 
+void wine_bridge_set_guest_thread_wait_active(bool active);
 int wine_bridge_try_thread_create(pthread_t *thread, const pthread_attr_t *attributes,
-                                  void *(*entry)(void *), void *argument);
-int carafe_wine_create_guest_worker(pthread_t *thread, const pthread_attr_t *attributes,
-                                    void *(*entry)(void *), void *argument);
-bool wine_bridge_wait_for_thread_slot(WineThreadCreationRetry *retry, int error);
+                                  void *(*entry)(void *), void *argument, bool *quota_exhausted);
+bool wine_bridge_wait_for_thread_slot(WineThreadCreationRetry *retry, bool quota_exhausted);
+void wine_bridge_report_thread_wait(const WineThreadCreationRetry *retry, bool placed);
 
 #endif

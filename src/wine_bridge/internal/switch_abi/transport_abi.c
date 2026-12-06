@@ -20,6 +20,7 @@
 
 #include "logging.h"
 #include "named_pipes.h"
+#include "thread_creation_abi.h"
 #include "../protocol_internal.h"
 
 enum { WINE_TRANSPORT_PIPE_CAPACITY = NAMED_PIPE_DEFAULT_CAPACITY, WINE_TRACE_CAPACITY = 1023 };
@@ -441,6 +442,7 @@ void carafe_runtime_trace(const char *message)
 
 void carafe_runtime_publish_guest_exit(const char *message)
 {
+    wine_bridge_set_guest_thread_wait_active(false);
     int saved_error = errno;
     RuntimeContext *runtime = wine_bridge_active_runtime();
     RuntimeStatus status = runtime ? logging_publish(runtime, message) : RUNTIME_STATUS_NOT_FOUND;
