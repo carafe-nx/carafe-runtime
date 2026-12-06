@@ -1,0 +1,126 @@
+Transfer remote i386 registers only through a confirmed runtime stop.
+
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -141,7 +141,15 @@
+     NTSTATUS status;
+
+     if (size != sizeof(I386_CONTEXT)) return STATUS_INFO_LENGTH_MISMATCH;
+-    if ((status = check_current_thread_context_access( handle, THREAD_SET_CONTEXT ))) return status;
++    status = check_current_thread_context_access( handle, THREAD_SET_CONTEXT );
++#ifdef CARAFE_WINE_RUNTIME
++    if (status == STATUS_NOT_IMPLEMENTED)
++    {
++        extern unsigned int carafe_wine_access_remote_i386_context( obj_handle_t handle, void *context, int set );
++        return (NTSTATUS)carafe_wine_access_remote_i386_context( wine_server_obj_handle( handle ), (void *)ctx, TRUE );
++    }
++#endif
++    if (status) return status;
+     if (!cpu) return STATUS_INVALID_PARAMETER;
+     return horizon_transfer_i386_context( cpu,
+                                           get_cpu_area( get_thread_data(), IMAGE_FILE_MACHINE_I386 ),
+@@ -154,7 +162,15 @@
+     NTSTATUS status;
+
+     if (size != sizeof(I386_CONTEXT)) return STATUS_INFO_LENGTH_MISMATCH;
+-    if ((status = check_current_thread_context_access( handle, THREAD_GET_CONTEXT ))) return status;
++    status = check_current_thread_context_access( handle, THREAD_GET_CONTEXT );
++#ifdef CARAFE_WINE_RUNTIME
++    if (status == STATUS_NOT_IMPLEMENTED)
++    {
++        extern unsigned int carafe_wine_access_remote_i386_context( obj_handle_t handle, void *context, int set );
++        return (NTSTATUS)carafe_wine_access_remote_i386_context( wine_server_obj_handle( handle ), ctx, FALSE );
++    }
++#endif
++    if (status) return status;
+     if (!cpu) return STATUS_INVALID_PARAMETER;
+     return horizon_transfer_i386_context( cpu,
+                                           get_cpu_area( get_thread_data(), IMAGE_FILE_MACHINE_I386 ), ctx, FALSE );
+@@ -488,7 +504,14 @@
+         horizon_trace( "[THREAD] WoW64 startup failed or unavailable; parking" );
+         for (;;) sleep( 3600 );
+     }
++#ifdef CARAFE_WINE_RUNTIME
++    {
++        extern void carafe_wine_thread_checkpoint(void);
++        carafe_wine_thread_checkpoint();
++    }
++#else
+     (void)suspend;
++#endif
+     wine_nx_set_active_pe_teb( teb );
+     /* PE code expects x18 = TEB for the whole time it runs (same dance as
+      * call_pe_entry_point in the runtime for the main thread).  Without it
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -80,6 +80,9 @@
+ #include "wine/server.h"
+ #include "wine/debug.h"
+ #include "unix_private.h"
++#if defined(CARAFE_WINE_RUNTIME) && defined(__aarch64__)
++#include "horizon_wow64.h"
++#endif
+ #include "horizon_private.h"
+ #if defined(__SWITCH__) && defined(__aarch64__)
+ #include "../unwind.h"
+@@ -1082,6 +1085,44 @@
+ }
+
+
++#if defined(CARAFE_WINE_RUNTIME) && defined(__aarch64__)
++NTSTATUS carafe_wine_pack_arm64_context( void *record, const CONTEXT *context )
++{
++    return context_to_server( record, IMAGE_FILE_MACHINE_ARM64, context, IMAGE_FILE_MACHINE_ARM64 );
++}
++
++NTSTATUS carafe_wine_transfer_i386_context( WOW64_CPURESERVED *cpu, void *context, ULONG flags, BOOL wire, BOOL set )
++{
++    const ULONG_PTR alignment = TYPE_ALIGNMENT(I386_CONTEXT);
++    I386_CONTEXT *saved = (void *)(((ULONG_PTR)(cpu + 1) + alignment - 1) & ~(alignment - 1));
++    struct context_data *record = context;
++    const unsigned int supported = SERVER_CTX_CONTROL | SERVER_CTX_INTEGER | SERVER_CTX_SEGMENTS |
++                                   SERVER_CTX_FLOATING_POINT | SERVER_CTX_DEBUG_REGISTERS |
++                                   SERVER_CTX_EXTENDED_REGISTERS | SERVER_CTX_EXEC_SPACE;
++    I386_CONTEXT registers = {0};
++    NTSTATUS status;
++
++    if (!wire) return horizon_transfer_i386_context( cpu, saved, context, set );
++    if (flags & ~supported) return STATUS_NOT_SUPPORTED;
++    registers.ContextFlags = CONTEXT_i386;
++    if (flags & SERVER_CTX_CONTROL) registers.ContextFlags |= CONTEXT_I386_CONTROL;
++    if (flags & SERVER_CTX_INTEGER) registers.ContextFlags |= CONTEXT_I386_INTEGER;
++    if (flags & SERVER_CTX_SEGMENTS) registers.ContextFlags |= CONTEXT_I386_SEGMENTS;
++    if (flags & SERVER_CTX_FLOATING_POINT) registers.ContextFlags |= CONTEXT_I386_FLOATING_POINT;
++    if (flags & SERVER_CTX_DEBUG_REGISTERS) registers.ContextFlags |= CONTEXT_I386_DEBUG_REGISTERS;
++    if (flags & SERVER_CTX_EXTENDED_REGISTERS) registers.ContextFlags |= CONTEXT_I386_EXTENDED_REGISTERS;
++    if (set)
++    {
++        status = context_from_server( &registers, record, IMAGE_FILE_MACHINE_I386 );
++        if (status) return status;
++    }
++    status = horizon_transfer_i386_context( cpu, saved, &registers, set );
++    if (status || set) return status;
++    return context_to_server( record, IMAGE_FILE_MACHINE_I386, &registers, IMAGE_FILE_MACHINE_I386 );
++}
++#endif
++
++
+ /***********************************************************************
+  *           contexts_to_server
+  */
+@@ -1777,7 +1818,15 @@
+
+     contexts_to_server( server_contexts, context );
+     /* wait with 0 timeout, will only return once the thread is no longer suspended */
++#ifdef CARAFE_WINE_RUNTIME
++    if (server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, server_contexts, NULL ) == STATUS_THREAD_IS_TERMINATING)
++    {
++        extern void carafe_wine_thread_checkpoint(void);
++        carafe_wine_thread_checkpoint();
++    }
++#else
+     server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, server_contexts, NULL );
++#endif
+     contexts_from_server( context, server_contexts );
+     errno = saved_errno;
+ }

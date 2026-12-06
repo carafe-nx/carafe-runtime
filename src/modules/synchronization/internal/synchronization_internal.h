@@ -39,6 +39,8 @@ struct SynchronizationThread {
     ApcQueue user_apcs;
     bool alerted;
     bool exited;
+    bool suspended;
+    bool terminating;
 };
 
 typedef struct MutexState {
@@ -83,6 +85,7 @@ struct SyncSleep {
     uint64_t deadline;
     bool alertable;
     bool interruptible;
+    bool is_delay;
     bool completed;
     bool blocked;
 };

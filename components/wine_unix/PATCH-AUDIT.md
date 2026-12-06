@@ -8,11 +8,11 @@ The source is `carafe/runtime/patches/autorun` for the Autorun pin in
 `0137` each occur twice in the source series. Only the sync and Vulkan
 patches with those numbers are in the frontend count.
 
-| Source area | Ported | Already covered | Excluded | Deferred |
-| --- | ---: | ---: | ---: | ---: |
-| win32u | 26 | 2 | 0 | 0 |
-| ntdll/unix | 6 | 22 | 4 | 6 |
-| Total | 32 | 24 | 4 | 6 |
+| Source area | Ported | Already covered | Excluded | Partial | Deferred |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| win32u | 26 | 2 | 0 | 0 | 0 |
+| ntdll/unix | 10 | 22 | 4 | 1 | 1 |
+| Total | 36 | 24 | 4 | 1 | 1 |
 
 ## win32u
 
@@ -61,16 +61,16 @@ submissions drive startup dismissal.
 | 0006 | Covered | 0006 is already in this series. |
 | 0022 | Covered | 0003 sends all requests, including `get_handle_fd`, directly through the in-process transport. |
 | 0026 | Covered | Runtime child teardown uses the existing frontend reaper. The legacy runtime's thread-budget caller of `horizon_join_ended_thread` is absent. |
-| 0033 | Deferred | The stop checkpoint is covered on syscall entry by 0015 and added on return by 0066 for managed guests. Remote WoW64 context access needs the runtime to guarantee the target has stopped. |
-| 0034 | Deferred | Interruptible delay requires timed waits tied to the process module's stop notification. A raw futex in Wine would not receive that notification. |
+| 0033 | Ported | 0072 takes the runtime checkpoint on syscall entry and return for bound threads. 0073 transfers i386 registers using the stopped target's CPU area. |
+| 0034 | Ported | 0072 sends bound delays through the runtime wait engine. A suspend wakes the delay into its checkpoint and resume uses the original deadline. Termination wakes the delay and uses the requested exit code. |
 | 0037 | Excluded | Reports into the omitted launcher error-relaunch flow. |
 | 0078 | Ported | 0046. Opt-in 2 MiB view placement with fallback to standard granularity. |
-| 0087 | Deferred | Requires the stopped-thread and context-query contract from the remote WoW64 work. |
+| 0087 | Ported | A remote context operation waits for the target to acknowledge suspension, then transfers registers while resume and exit are excluded. FEX's in-JIT interrupt path still needs a checkpoint before its pause loop. |
 | 0089 | Excluded | Legacy exception telemetry. |
 | 0091 | Excluded | Legacy missing-Unix-call telemetry. |
 | 0095 | Ported | 0049 plus the libnx locale adapter. The system code page follows the console locale while user formats stay en-US. |
-| 0118 | Deferred | Captured guest register frames require matching context ownership across the process and synchronization modules and FEX callbacks. |
-| 0120 | Deferred | The old context converters were called by the removed Horizon server. The replacement transport does not implement a stopped-context exchange. |
+| 0118 | Partial | The runtime exchanges and applies frames already published by Wine through SELECT. Full ARM64EC syscall and Unix-dispatch caller-frame capture is not imported. |
+| 0120 | Ported | Wine's converters encode and decode i386 context records in 0073. SELECT reuses Wine's existing converters for stopped-context replies. |
 | 0126 | Ported | Wine PE 0003 supplies the fixed-width descriptor. Wine Unix 0071 publishes and clears it around the real alert wait. The runtime can interrupt that wait on an accepted termination request. |
 | 0127 | Ported | Managed worker and child exit paths unlink a pending PE wait under the guest queue lock before their native thread exits and the reaper releases its stack. |
 | 0129 | Covered | 0019 already imports the original immediate-read completion fix. |

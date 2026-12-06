@@ -166,6 +166,39 @@ static void expect_enrolled(SynchronizationThread *thread)
     CHECK(false);
 }
 
+static void test_delay_stop(Fixture *fixture)
+{
+    const uint64_t timeouts[] = {THREAD_WAIT, SYNCHRONIZATION_INFINITE};
+    for (size_t index = 0; index < sizeof(timeouts) / sizeof(timeouts[0]); ++index) {
+        for (unsigned alertable = 0; alertable <= 1; ++alertable) {
+            WaitingThread delay = {.request = {.timeout_nanoseconds = timeouts[index], .alertable = alertable}};
+            start_wait(fixture, &delay);
+            expect_enrolled(delay.request.thread);
+            CHECK_OK(synchronization_thread_set_stop(delay.request.thread, true, false));
+            end_wait(&delay, SYNCHRONIZATION_THREAD_STOPPED, SIZE_MAX);
+
+            delay = (WaitingThread){.request = {.timeout_nanoseconds = timeouts[index], .alertable = alertable}};
+            start_wait(fixture, &delay);
+            expect_enrolled(delay.request.thread);
+            CHECK_OK(synchronization_thread_set_stop(delay.request.thread, false, true));
+            end_wait(&delay, SYNCHRONIZATION_THREAD_EXITED, SIZE_MAX);
+        }
+    }
+
+    SynchronizationSelectRequest delay = {.thread = fixture->thread, .timeout_nanoseconds = SHORT_WAIT,
+                                          .alertable = true};
+    SynchronizationWaitResult result;
+    CHECK_OK(synchronization_queue_apc(fixture->thread, false, 42));
+    CHECK_OK(synchronization_thread_set_stop(fixture->thread, true, false));
+    CHECK_OK(synchronization_select(&delay, &result));
+    CHECK(result.reason == SYNCHRONIZATION_THREAD_STOPPED);
+    CHECK_OK(synchronization_thread_set_stop(fixture->thread, false, false));
+    CHECK_OK(synchronization_select(&delay, &result));
+    CHECK(result.reason == SYNCHRONIZATION_USER_APC && result.apc == 42);
+    CHECK_OK(synchronization_select(&delay, &result));
+    CHECK(result.reason == SYNCHRONIZATION_TIMED_OUT);
+}
+
 static void test_events(Fixture *fixture)
 {
     for (unsigned manual = 0; manual <= 1; ++manual) {
@@ -583,6 +616,7 @@ int main(void)
     test_semaphore(&fixture);
     test_mixed_waits_and_fallback(&fixture);
     test_apc_and_alert(&fixture);
+    test_delay_stop(&fixture);
     test_timer(&fixture);
     test_keyed_event(&fixture);
     test_addresses_and_futex(&fixture);

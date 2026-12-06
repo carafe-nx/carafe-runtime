@@ -32,6 +32,72 @@ __attribute__((visibility("hidden")))
 WineBridgeNtStatus wire_object_thread_operation(WireFrame *frame, uint32_t opcode, uint32_t cookie);
 __attribute__((visibility("hidden")))
 WineBridgeNtStatus wire_object_get_next_thread(WireFrame *frame);
+typedef struct WireGetThreadContextRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint32_t context;
+    uint32_t flags;
+    uint32_t native_flags;
+    uint16_t machine;
+    uint16_t padding;
+} WireGetThreadContextRequest;
+
+typedef struct WireSetThreadContextRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint32_t native_flags;
+    uint32_t padding;
+} WireSetThreadContextRequest;
+
+typedef struct WireGetThreadContextReply {
+    WineBridgeReplyHeader header;
+    int32_t self;
+    uint32_t handle;
+} WireGetThreadContextReply;
+
+typedef struct WireSetThreadContextReply {
+    WineBridgeReplyHeader header;
+    int32_t self;
+    uint32_t padding;
+} WireSetThreadContextReply;
+
+enum { WIRE_GET_THREAD_CONTEXT = 105, WIRE_SET_THREAD_CONTEXT = 106, WIRE_MAX_THREAD_CONTEXTS = 2 };
+
+typedef struct WireThreadContext {
+    uint32_t machine;
+    uint32_t flags;
+    uint64_t control[4];
+    uint64_t integer[30];
+    uint32_t segments[4];
+    uint64_t floating_point[65];
+    uint64_t debug[15];
+    uint8_t extended[512];
+    uint64_t execution_space;
+    uint64_t ymm[32];
+    uint64_t thread_pointer;
+} WireThreadContext;
+
+typedef struct WireStoppedContext {
+    WireThreadContext *records;
+    size_t count;
+    bool writable;
+    bool changed;
+} WireStoppedContext;
+
+#if CARAFE_SWITCH_WINE_FRONTEND
+RuntimeStatus carafe_wine_wait_at_checkpoint(WineBridgeConnection *connection, uint32_t *exit_code);
+#endif
+
+_Static_assert(sizeof(WireThreadContext) == WIRE_THREAD_CONTEXT_SIZE, "thread context wire size");
+_Static_assert(sizeof(WireGetThreadContextRequest) == 32, "get_thread_context request wire size");
+_Static_assert(sizeof(WireSetThreadContextRequest) == 24, "set_thread_context request wire size");
+_Static_assert(sizeof(WireGetThreadContextReply) == 16, "get_thread_context reply wire size");
+_Static_assert(sizeof(WireSetThreadContextReply) == 16, "set_thread_context reply wire size");
+
+__attribute__((visibility("hidden")))
+WineBridgeNtStatus wire_object_get_thread_context(WireFrame *frame);
+__attribute__((visibility("hidden")))
+WineBridgeNtStatus wire_object_set_thread_context(WireFrame *frame);
 __attribute__((visibility("hidden")))
 RuntimeStatus wire_object_current_sync_thread(WireFrame *frame, SynchronizationThread **out_thread);
 __attribute__((visibility("hidden")))

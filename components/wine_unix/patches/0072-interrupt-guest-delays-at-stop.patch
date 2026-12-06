@@ -1,0 +1,49 @@
+Route bound Wine delays through the runtime wait engine and check stops on all bound threads.
+
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -2489,6 +2489,20 @@
+ {
+     unsigned int status = STATUS_SUCCESS;
+
++#ifdef CARAFE_WINE_RUNTIME
++    {
++        extern BOOL carafe_wine_has_bound_thread(void);
++        extern void carafe_wine_thread_checkpoint(void);
++
++        if (carafe_wine_has_bound_thread() && (alertable || !timeout || timeout->QuadPart))
++        {
++            status = server_wait( NULL, 0, SELECT_INTERRUPTIBLE | (alertable ? SELECT_ALERTABLE : 0), timeout );
++            carafe_wine_thread_checkpoint();
++            return status == STATUS_TIMEOUT ? STATUS_SUCCESS : status;
++        }
++    }
++#endif
++
+     /* if alertable, we need to query the server */
+     if (alertable)
+     {
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -590,8 +590,8 @@
+
+ #ifdef CARAFE_WINE_RUNTIME
+     {
+-        extern void wine_nx_runtime_child_checkpoint(void);
+-        wine_nx_runtime_child_checkpoint();
++        extern void carafe_wine_thread_checkpoint(void);
++        carafe_wine_thread_checkpoint();
+     }
+ #endif
+     if (func_idx >= table->ServiceLimit)
+@@ -668,8 +668,8 @@
+
+ #ifdef CARAFE_WINE_RUNTIME
+     {
+-        extern void wine_nx_runtime_child_checkpoint(void);
+-        wine_nx_runtime_child_checkpoint();
++        extern void carafe_wine_thread_checkpoint(void);
++        carafe_wine_thread_checkpoint();
+     }
+ #endif
+     return result;

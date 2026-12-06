@@ -70,10 +70,12 @@ struct GuestThread {
     void (*wake_on_termination)(void *);
     void *termination_wait;
     void *checkpoint_context;
+    void *stopped_context;
     uint32_t requested_exit_code;
     bool is_system;
     bool initialized;
     bool self_exit_requested;
+    bool stopped;
 };
 
 struct ProcessesDomain {

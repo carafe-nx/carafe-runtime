@@ -1,6 +1,11 @@
+#define _POSIX_C_SOURCE 200809L
 #include "processes_internal.h"
 
+#include <errno.h>
 #include <stdlib.h>
+#include <time.h>
+
+enum { GUEST_CONTEXT_STOP_TIMEOUT_SECONDS = 5 };
 
 GuestThread *processes_find_thread_locked(const ProcessesDomain *domain, uint32_t thread_id)
 {
@@ -75,6 +80,9 @@ static RuntimeStatus allocate_thread(ProcessesDomain *domain, GuestProcess *proc
     status = processes_allocate_client_id_locked(domain, &thread->record.client_id.thread_id);
     if (status == RUNTIME_STATUS_OK) {
         status = synchronization_thread_create(domain->synchronization, &thread->synchronization);
+    }
+    if (status == RUNTIME_STATUS_OK && info->suspended) {
+        status = synchronization_thread_set_stop(thread->synchronization, true, false);
     }
     if (status == RUNTIME_STATUS_OK) {
         status = synchronization_waitable_create(domain->synchronization, &thread_wait_operations,
@@ -273,9 +281,24 @@ RuntimeStatus processes_guest_thread_update(RuntimeContext *runtime, uint32_t ca
     return status;
 }
 
-RuntimeStatus processes_guest_thread_request_self_exit(RuntimeContext *runtime, uint32_t caller_id,
-                                                       ServerHandle handle, uint32_t calling_thread_id,
-                                                       uint32_t exit_code, bool *out_self)
+static RuntimeStatus request_remote_thread_exit_locked(ProcessesDomain *domain, GuestThread *thread, uint32_t exit_code)
+{
+    if (thread->record.termination_requested)
+        return RUNTIME_STATUS_OK;
+    if (!thread->stopped && !thread->wake_on_termination) {
+        bool delayed;
+        RuntimeStatus status = synchronization_thread_delay_pending(thread->synchronization, &delayed);
+        if (status != RUNTIME_STATUS_OK || !delayed)
+            return status == RUNTIME_STATUS_OK ? RUNTIME_STATUS_NOT_SUPPORTED : status;
+    }
+    processes_thread_request_exit_locked(thread, exit_code);
+    processes_wake_gate_locked(domain);
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus processes_guest_thread_request_termination(RuntimeContext *runtime, uint32_t caller_id,
+                                                          ServerHandle handle, uint32_t calling_thread_id,
+                                                          uint32_t exit_code, bool *out_self)
 {
     if (!out_self)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
@@ -294,7 +317,7 @@ RuntimeStatus processes_guest_thread_request_self_exit(RuntimeContext *runtime, 
             thread->self_exit_requested = true;
             *out_self = true;
         } else {
-            status = RUNTIME_STATUS_NOT_SUPPORTED;
+            status = request_remote_thread_exit_locked(domain, thread, exit_code);
         }
     }
     processes_domain_unlock(domain);
@@ -308,6 +331,13 @@ static void request_checkpoint(GuestThread *thread)
     }
 }
 
+static void publish_wait_stop(GuestThread *thread)
+{
+    if (synchronization_thread_set_stop(thread->synchronization, thread->record.suspend_count != 0,
+                                        thread->record.termination_requested) != RUNTIME_STATUS_OK)
+        abort();
+}
+
 void processes_thread_request_exit_locked(GuestThread *thread, uint32_t exit_code)
 {
     if (!thread->record.exited) {
@@ -315,6 +345,7 @@ void processes_thread_request_exit_locked(GuestThread *thread, uint32_t exit_cod
         thread->record.termination_requested = true;
         thread->requested_exit_code = exit_code;
         if (first_request) {
+            publish_wait_stop(thread);
             if (thread->wake_on_termination)
                 thread->wake_on_termination(thread->termination_wait);
             request_checkpoint(thread);
@@ -332,6 +363,7 @@ static RuntimeStatus suspend_thread_locked(GuestThread *thread, uint32_t *out_pr
         return RUNTIME_STATUS_LIMIT_REACHED;
     }
     if (thread->record.suspend_count++ == 0) {
+        publish_wait_stop(thread);
         request_checkpoint(thread);
     }
     return RUNTIME_STATUS_OK;
@@ -341,6 +373,7 @@ static void resume_thread_locked(ProcessesDomain *domain, GuestThread *thread, u
 {
     *out_previous = thread->record.suspend_count;
     if (thread->record.suspend_count && --thread->record.suspend_count == 0) {
+        publish_wait_stop(thread);
         processes_wake_gate_locked(domain);
     }
 }
@@ -435,14 +468,39 @@ RuntimeStatus processes_guest_thread_set_termination_wait(RuntimeContext *runtim
     return status;
 }
 
-static RuntimeStatus wait_for_gate_locked(ProcessesDomain *domain, const GuestThread *thread, uint32_t *out_exit_code)
+static bool thread_is_ending(const GuestThread *thread)
 {
-    while (thread->record.suspend_count && !thread->record.termination_requested && !thread->record.exited) {
-        if (pthread_cond_wait(&domain->runnable, &domain->lock) != 0) {
-            return RUNTIME_STATUS_INTERNAL_ERROR;
-        }
+    return thread->record.exited || thread->record.termination_requested;
+}
+
+static RuntimeStatus acknowledge_suspend_locked(ProcessesDomain *domain, GuestThread *thread, void *frame,
+                                                 GuestStoppedContextPrepare prepare)
+{
+    if (thread->stopped)
+        return RUNTIME_STATUS_BUSY;
+    if (prepare)
+        prepare(frame);
+    thread->stopped_context = frame;
+    thread->stopped = true;
+    processes_wake_gate_locked(domain);
+    int error = 0;
+    while (thread->record.suspend_count && !thread_is_ending(thread) && !error) {
+        error = pthread_cond_wait(&domain->runnable, &domain->lock);
     }
-    if (thread->record.exited || thread->record.termination_requested) {
+    thread->stopped = false;
+    thread->stopped_context = NULL;
+    return error ? RUNTIME_STATUS_INTERNAL_ERROR : RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus wait_for_gate_locked(ProcessesDomain *domain, GuestThread *thread, void *frame,
+                                          GuestStoppedContextPrepare prepare, uint32_t *out_exit_code)
+{
+    if (thread->record.suspend_count && !thread_is_ending(thread)) {
+        RuntimeStatus status = acknowledge_suspend_locked(domain, thread, frame, prepare);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+    }
+    if (thread_is_ending(thread)) {
         *out_exit_code = thread->record.exited ? thread->record.exit_code : thread->requested_exit_code;
         return RUNTIME_STATUS_PERMISSION_DENIED;
     }
@@ -450,8 +508,9 @@ static RuntimeStatus wait_for_gate_locked(ProcessesDomain *domain, const GuestTh
     return RUNTIME_STATUS_OK;
 }
 
-RuntimeStatus processes_guest_thread_wait_until_runnable(RuntimeContext *runtime, uint32_t thread_id,
-                                                         uint32_t *out_exit_code)
+RuntimeStatus processes_guest_thread_wait_with_context(RuntimeContext *runtime, uint32_t thread_id,
+                                                       void *frame, GuestStoppedContextPrepare prepare,
+                                                       uint32_t *out_exit_code)
 {
     if (!out_exit_code) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
@@ -464,8 +523,77 @@ RuntimeStatus processes_guest_thread_wait_until_runnable(RuntimeContext *runtime
     GuestThread *thread = processes_find_thread_locked(domain, thread_id);
     status = thread ? server_object_retain(thread->waitable) : RUNTIME_STATUS_NOT_FOUND;
     if (status == RUNTIME_STATUS_OK) {
-        status = wait_for_gate_locked(domain, thread, out_exit_code);
+        status = wait_for_gate_locked(domain, thread, frame, prepare, out_exit_code);
         server_object_release(thread->waitable);
+    }
+    processes_domain_unlock(domain);
+    return status;
+}
+
+RuntimeStatus processes_guest_thread_wait_until_runnable(RuntimeContext *runtime, uint32_t thread_id,
+                                                         uint32_t *out_exit_code)
+{
+    return processes_guest_thread_wait_with_context(runtime, thread_id, NULL, NULL, out_exit_code);
+}
+
+static RuntimeStatus await_stopped_context_locked(ProcessesDomain *domain, const GuestThread *thread)
+{
+    struct timespec deadline;
+    if (clock_gettime(CLOCK_REALTIME, &deadline))
+        return RUNTIME_STATUS_IO_ERROR;
+    deadline.tv_sec += GUEST_CONTEXT_STOP_TIMEOUT_SECONDS;
+    while (thread->record.suspend_count && !thread_is_ending(thread) && !thread->stopped) {
+        int error = pthread_cond_timedwait(&domain->runnable, &domain->lock, &deadline);
+        if (error == ETIMEDOUT)
+            break;
+        if (error)
+            return RUNTIME_STATUS_INTERNAL_ERROR;
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus access_stopped_context_locked(ProcessesDomain *domain, GuestThread *thread,
+                                                   GuestStoppedContextOperation operation, void *context)
+{
+    if (thread->is_system)
+        return RUNTIME_STATUS_PERMISSION_DENIED;
+    if (thread->record.suspend_count && !thread_is_ending(thread) && !thread->stopped) {
+        RuntimeStatus status = await_stopped_context_locked(domain, thread);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+    }
+    if (thread_is_ending(thread))
+        return RUNTIME_STATUS_NOT_FOUND;
+    if (!thread->record.suspend_count || !thread->stopped)
+        return RUNTIME_STATUS_BUSY;
+    return operation(&thread->record.environment, thread->stopped_context, context);
+}
+
+RuntimeStatus processes_guest_thread_access_context(RuntimeContext *runtime, uint32_t caller_id,
+                                                     ServerHandle handle, uint32_t calling_thread_id, bool set,
+                                                     GuestStoppedContextOperation operation, void *operation_context,
+                                                     bool *out_self)
+{
+    if (!operation || !out_self)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *out_self = false;
+    ProcessesDomain *domain;
+    RuntimeStatus status = processes_domain_acquire(runtime, &domain);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    GuestThread *thread;
+    uint32_t access = set ? GUEST_THREAD_SET_CONTEXT_ACCESS : GUEST_THREAD_GET_CONTEXT_ACCESS;
+    status = processes_resolve_thread_locked(domain, processes_find_caller_locked(domain, caller_id),
+                                             handle, calling_thread_id, access, &thread);
+    if (status == RUNTIME_STATUS_OK) {
+        *out_self = thread->record.client_id.thread_id == calling_thread_id;
+        if (!*out_self) {
+            status = server_object_retain(thread->waitable);
+            if (status == RUNTIME_STATUS_OK) {
+                status = access_stopped_context_locked(domain, thread, operation, operation_context);
+                server_object_release(thread->waitable);
+            }
+        }
     }
     processes_domain_unlock(domain);
     return status;
