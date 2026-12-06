@@ -85,23 +85,6 @@ void file_system_invalidate_stats(FileSystemState *state)
     }
 }
 
-void file_system_note_mutation(FileSystemState *state, const char *path)
-{
-    file_system_invalidate_stats(state);
-    if (path && !strncmp(path, "save:/", sizeof("save:/") - 1))
-        state->save_dirty = true;
-}
-
-FileSystemStatus file_system_commit_mutations(FileSystemState *state)
-{
-#ifdef __SWITCH__
-    if (state->save_dirty && file_system_commit_title_save() != RUNTIME_STATUS_OK)
-        return FILE_SYSTEM_IO_DEVICE_ERROR;
-#endif
-    state->save_dirty = false;
-    return FILE_SYSTEM_SUCCESS;
-}
-
 void file_system_invalidate_reads(FileSystemState *state, const FileSystemOpenFile *file)
 {
     for (size_t index = 0; index < FILE_SYSTEM_READ_SLOTS; ++index) {
@@ -272,7 +255,7 @@ FileSystemStatus file_system_cache_write(FileSystemState *state, const FileSyste
             return status;
     }
     file_system_invalidate_reads(state, file);
-    file_system_note_mutation(state, file->path);
+    file_system_note_write(state, file->path, size);
     if (buffered && !state->write_data)
         state->write_data = malloc(FILE_SYSTEM_WRITE_CAPACITY);
     if (!buffered || !state->write_data) {

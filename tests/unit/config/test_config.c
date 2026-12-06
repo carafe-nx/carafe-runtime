@@ -452,11 +452,16 @@ static void test_legacy_config_import(void)
     static const char merged_path[] = "legacy/switch/wine/carafe/merged";
     static const char program_path[] = "legacy/switch/wine/drive_c/Games/Example Game/bin/Demo.wine-nx.txt";
     static const char keys_path[] = "legacy/switch/wine/drive_c/Games/Example Game/bin/Demo.keys.txt";
+    static const char program[] = "frame-limit=120\nFEX_MAXINST=7500\nd3d9.forceAspectRatio=\"4:3\"\n"
+        "dxvk.customOption=Auto\n";
+    static const char keys[] = "left-deadzone=19\nkey.A=0x13\nkey.B=0x44\n";
     static const char changes[] =
         "carafe-changes\t1\r\n"
         "program\tframe-limit\t-\r\n"
         "program\td3d9.forceAspectRatio\t-\n"
         "program\tFEX_TSOENABLED\t1\n"
+        "program\tFEX_X87FASTSTACK\t0\n"
+        "program\tdxvk.customOption\tTrue\n"
         "program\tupscaling\toff\n"
         "keys\tkey.A\t-\n"
         "keys\tpad.A\tnone\n"
@@ -466,19 +471,21 @@ static void test_legacy_config_import(void)
     write_legacy_fixture(trial_path, trial);
     write_legacy_fixture(failures_path, "13\r\n");
     write_legacy_fixture(merged_path, "");
-    write_legacy_fixture(program_path, "frame-limit=120\n");
-    write_legacy_fixture(keys_path, "left-deadzone=19\nkey.B=0x44\n");
+    write_legacy_fixture(program_path, program);
+    write_legacy_fixture(keys_path, keys);
 
     CarafeConfig config, rollback;
     assert(config_load_packaged(CARAFE_TEST_PACKAGE, &config) == RUNTIME_STATUS_OK);
     assert(config_import_legacy("legacy", &config, &rollback) == RUNTIME_STATUS_OK);
-    assert(config.graphics.frame_rate_limit == 0 && config.graphics.upscaling == CARAFE_CONFIG_UPSCALING_OFF);
-    assert(config.input.left_deadzone_percent == 8);
-    assert(config.input.keyboard_mapping[0].code_count == 1 && config.input.keyboard_mapping[0].codes[0] == 0x100);
-    assert(config.input.pad_mapping[0].code_count == 0 && config.input.keyboard_mapping[1].code_count == 0);
-    assert(config_option(&config, "d3d9-forceAspectRatio") == NULL);
+    assert(config.graphics.frame_rate_limit == 45 && config.graphics.upscaling == CARAFE_CONFIG_UPSCALING_OFF);
+    assert(config.input.left_deadzone_percent == 19);
+    assert(config.input.keyboard_mapping[0].code_count == 2 && config.input.keyboard_mapping[0].codes[0] == 0x11);
+    assert(config.input.pad_mapping[0].code_count == 0 && config.input.keyboard_mapping[1].codes[0] == 0x44);
+    assert(strcmp(config_option(&config, "d3d9-forceAspectRatio"), "\"16:9\"") == 0);
     assert(strcmp(config_option(&config, "fex-tso"), "1") == 0);
-    assert(strcmp(config_option(&config, "fex-maxinst"), "5000") == 0);
+    assert(strcmp(config_option(&config, "FEX_MAXINST"), "7500") == 0);
+    assert(strcmp(config_option(&config, "FEX_X87FASTSTACK"), "0") == 0);
+    assert(strcmp(config_option(&config, "dxvk.customOption"), "True") == 0);
     assert(config.legacy_trial_pending && config.legacy_failure_count == 13);
     assert(rollback.graphics.frame_rate_limit == 60 && rollback.input.keyboard_mapping[0].codes[0] == 0x12);
 
@@ -491,11 +498,11 @@ static void test_legacy_config_import(void)
     assert(config_apply_override(&repeated, choices, sizeof(choices) - 1) == RUNTIME_STATUS_OK);
     assert(repeated.graphics.frame_rate_limit == 75 && repeated.input.keyboard_mapping[0].codes[0] == 17);
     assert(strcmp(config_option(&repeated, "fex-tso"), "0") == 0);
-    assert(strcmp(config_option(&repeated, "fex-maxinst"), "5000") == 0);
+    assert(strcmp(config_option(&repeated, "FEX_MAXINST"), "7500") == 0);
     assert_legacy_fixture(changes_path, changes);
     assert_legacy_fixture(trial_path, trial);
     assert_legacy_fixture(failures_path, "13\r\n");
-    assert_legacy_fixture(program_path, "frame-limit=120\n");
+    assert_legacy_fixture(program_path, program);
 
     size_t snapshot_length;
     assert(config_serialize(&repeated, NULL, 0, &snapshot_length) == RUNTIME_STATUS_OK);
@@ -506,28 +513,36 @@ static void test_legacy_config_import(void)
     free(snapshot);
     assert(config_load_packaged(CARAFE_TEST_PACKAGE, &config) == RUNTIME_STATUS_OK);
     assert(config_import_legacy("legacy", &config, &rollback) == RUNTIME_STATUS_OK);
-    assert(config.legacy_trial_pending && config.legacy_failure_count == 13 && config.graphics.frame_rate_limit == 0);
+    assert(config.legacy_trial_pending && config.legacy_failure_count == 13 && config.graphics.frame_rate_limit == 45);
     assert(rollback.graphics.frame_rate_limit == 75 && rollback.input.keyboard_mapping[0].codes[0] == 17);
     assert(strcmp(config_option(&rollback, "fex-tso"), "0") == 0);
+    assert(strcmp(config_option(&rollback, "FEX_MAXINST"), "7500") == 0);
+    assert(strcmp(config_option(&rollback, "FEX_X87FASTSTACK"), "0") == 0);
+    assert(strcmp(config_option(&rollback, "dxvk.customOption"), "True") == 0);
 
-    write_legacy_fixture(changes_path, "invalid header\nprogram\tframe-limit\t60\n");
-    assert(config_import_legacy("legacy", &repeated, NULL) == RUNTIME_STATUS_INVALID_ARGUMENT);
-    assert(repeated.graphics.frame_rate_limit == 75);
+    static const char damaged_changes[] = "invalid header\nprogram\tframe-limit\t60\n";
+    write_legacy_fixture(changes_path, damaged_changes);
+    assert(config_load_packaged(CARAFE_TEST_PACKAGE, &config) == RUNTIME_STATUS_OK);
+    assert(config_import_legacy("legacy", &config, NULL) == RUNTIME_STATUS_OK);
+    assert(config.graphics.frame_rate_limit == 120);
+    assert(strcmp(config_option(&config, "dxvk.customOption"), "Auto") == 0);
+    assert_legacy_fixture(changes_path, damaged_changes);
     assert(remove(changes_path) == 0);
     assert(remove(failures_path) == 0);
     assert(remove(trial_path) == 0);
     assert(config_load_packaged(CARAFE_TEST_PACKAGE, &config) == RUNTIME_STATUS_OK);
     assert(config_import_legacy("legacy", &config, NULL) == RUNTIME_STATUS_OK);
-    assert(config.graphics.frame_rate_limit == 45 && config.input.left_deadzone_percent == 8);
+    assert(config.graphics.frame_rate_limit == 120 && config.input.left_deadzone_percent == 19);
     assert(!config.legacy_trial_pending && config.legacy_failure_count == 0);
 
     assert(remove(merged_path) == 0);
     write_legacy_fixture(trial_path, "");
+    assert(config_load_packaged(CARAFE_TEST_PACKAGE, &config) == RUNTIME_STATUS_OK);
     assert(config_import_legacy("legacy", &config, &rollback) == RUNTIME_STATUS_OK);
     assert(config.graphics.frame_rate_limit == 120 && config.input.left_deadzone_percent == 19);
     assert(config.input.keyboard_mapping[1].codes[0] == 0x44);
     assert(config.legacy_trial_pending && rollback.graphics.frame_rate_limit == 45);
-    assert_legacy_fixture(keys_path, "left-deadzone=19\nkey.B=0x44\n");
+    assert_legacy_fixture(keys_path, keys);
     write_legacy_fixture(changes_path, "carafe-changes\t1\nprogram\tframe-limit\t60\n");
     assert(config_load_packaged(CARAFE_TEST_PACKAGE, &config) == RUNTIME_STATUS_OK);
     assert(config_import_legacy("legacy", &config, NULL) == RUNTIME_STATUS_OK);

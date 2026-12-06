@@ -127,10 +127,29 @@ bool config_option_value_valid(const CarafeConfigOptionSpec *specification, cons
     return false;
 }
 
+bool config_backend_option_valid(const char *name, const char *value)
+{
+    static const char *const prefixes[] = {"dxvk.", "dxgi.", "d3d8.", "d3d9.", "d3d11.", "FEX_"};
+    if (!name || strlen(name) >= CARAFE_CONFIG_NAME_CAPACITY)
+        return false;
+    for (size_t index = 0; index < sizeof(prefixes) / sizeof(*prefixes); ++index) {
+        size_t length = strlen(prefixes[index]);
+        if (strncmp(name, prefixes[index], length) || !name[length])
+            continue;
+        const char *suffix = name + length;
+        if (suffix[strspn(suffix, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")])
+            return false;
+        return !value || (strlen(value) < sizeof(((CarafeConfigOption *)0)->value) &&
+                          !strpbrk(value, "\r\n;"));
+    }
+    return false;
+}
+
 RuntimeStatus config_set_option(CarafeConfig *config, const char *name, const char *value)
 {
     const CarafeConfigOptionSpec *specification = config_find_option_spec(name);
-    if (!config || !specification || (value && !config_option_value_valid(specification, value)) ||
+    if (!config || (specification ? value && !config_option_value_valid(specification, value) :
+                                   !config_backend_option_valid(name, value)) ||
         config->option_count > CARAFE_CONFIG_MAX_OPTIONS)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     uint32_t index = 0;

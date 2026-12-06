@@ -700,8 +700,14 @@ static RuntimeStatus read_options(JsonParser *parser, void *destination)
                 return status;
         }
         const CarafeConfigOptionSpec *specification = config_find_option_spec(option.name);
-        if (!specification)
+        if (!specification) {
+            if (config_backend_option_valid(option.name, remove ? NULL : option.value)) {
+                status = config_set_option(config, option.name, remove ? NULL : option.value);
+                if (status != RUNTIME_STATUS_OK)
+                    return status;
+            }
             continue;
+        }
         size_t index = (size_t)(specification - catalog);
         if (seen[index])
             return RUNTIME_STATUS_INVALID_ARGUMENT;

@@ -718,6 +718,83 @@ static void test_directory_read_layers(Fixture *fixture)
     CHECK(!rmdir(host_root) && !rmdir(packaged_root));
 }
 
+typedef struct SaveCommitFixture {
+    FileSystemOpenFile *writer;
+    FileSystemOpenFile *second_writer;
+    FileSystemOpenFile *reader;
+    bool fail_commit;
+    unsigned commits;
+} SaveCommitFixture;
+
+static RuntimeStatus inspect_save_commit(void *context)
+{
+    SaveCommitFixture *fixture = context;
+    CHECK(fixture->writer->descriptor == -1 && fixture->second_writer->descriptor == -1);
+    CHECK(fixture->writer->writer_suspended && fixture->second_writer->writer_suspended);
+    CHECK(fixture->reader->descriptor >= 0);
+    char data[4];
+    CHECK(pread(fixture->reader->descriptor, data, sizeof(data), 3) == (ssize_t)sizeof(data));
+    CHECK(!memcmp(data, "save", sizeof(data)));
+    ++fixture->commits;
+    return fixture->fail_commit ? RUNTIME_STATUS_IO_ERROR : RUNTIME_STATUS_OK;
+}
+
+static void test_quiesced_save_commit(Fixture *runtime_fixture)
+{
+    char directory[] = "save:/carafe-host-XXXXXX";
+    bool created_root = mkdir("save:", 0700) == 0;
+    CHECK(created_root || errno == EEXIST);
+    CHECK(mkdtemp(directory));
+    char first_path[FILE_SYSTEM_PATH_CAPACITY], second_path[FILE_SYSTEM_PATH_CAPACITY];
+    join_path(first_path, directory, "first");
+    join_path(second_path, directory, "second");
+    FileSystemOpenFile second_writer = {
+        .path = second_path, .descriptor = open(second_path, O_WRONLY | O_CREAT | O_EXCL, 0600),
+        .descriptor_mode = O_WRONLY, .position = 51
+    };
+    FileSystemOpenFile writer = {
+        .next = &second_writer, .path = first_path, .descriptor = open(first_path, O_RDWR | O_CREAT | O_EXCL, 0600),
+        .descriptor_mode = O_RDWR, .position = 73
+    };
+    FileSystemOpenFile reader = {
+        .next = &writer, .path = first_path, .descriptor = open(first_path, O_RDONLY), .descriptor_mode = O_RDONLY
+    };
+    CHECK(reader.descriptor >= 0 && writer.descriptor >= 0 && second_writer.descriptor >= 0);
+    CHECK(lseek(writer.descriptor, 2, SEEK_SET) == 2);
+    CHECK(lseek(second_writer.descriptor, 19, SEEK_SET) == 19);
+    FileSystemState *state = file_system_lock_state(runtime_fixture->runtime);
+    CHECK(state && !state->files);
+    state->files = &reader;
+    size_t written;
+    CHECK(file_system_cache_write(state, &writer, 3, "save", 4, &written) == FILE_SYSTEM_SUCCESS && written == 4);
+    CHECK(state->save_dirty && state->save_dirty_bytes == 4 && state->write_size == 4);
+
+    SaveCommitFixture fixture = {&writer, &second_writer, &reader, true, 0};
+    CHECK(file_system_commit_save_locked(state, inspect_save_commit, &fixture) == FILE_SYSTEM_IO_DEVICE_ERROR);
+    CHECK(state->save_dirty && !state->write_size && fixture.commits == 1);
+    CHECK(lseek(writer.descriptor, 0, SEEK_CUR) == 2 && writer.position == 73);
+    CHECK(lseek(second_writer.descriptor, 0, SEEK_CUR) == 19 && second_writer.position == 51);
+    fixture.fail_commit = false;
+    CHECK(file_system_commit_save_locked(state, inspect_save_commit, &fixture) == FILE_SYSTEM_SUCCESS);
+    CHECK(!state->save_dirty && !state->save_dirty_bytes && fixture.commits == 2);
+    CHECK(lseek(writer.descriptor, 0, SEEK_CUR) == 2 && writer.position == 73);
+    CHECK(lseek(second_writer.descriptor, 0, SEEK_CUR) == 19 && second_writer.position == 51);
+
+    CHECK(file_system_cache_write(state, &writer, 7, "!", 1, &written) == FILE_SYSTEM_SUCCESS && written == 1);
+    file_system_unlock_state();
+    CHECK(file_system_commit_save_quiesced(runtime_fixture->runtime) == FILE_SYSTEM_SUCCESS);
+    char suffix;
+    CHECK(pread(reader.descriptor, &suffix, 1, 7) == 1 && suffix == '!');
+    state = file_system_lock_state(runtime_fixture->runtime);
+    CHECK(state && !state->save_dirty && !state->write_size);
+    state->files = NULL;
+    file_system_unlock_state();
+    CHECK(!close(reader.descriptor) && !close(writer.descriptor) && !close(second_writer.descriptor));
+    CHECK(!unlink(first_path) && !unlink(second_path) && !rmdir(directory));
+    if (created_root)
+        CHECK(!rmdir("save:"));
+}
+
 int main(void)
 {
     Fixture fixture = {0};
@@ -730,6 +807,7 @@ int main(void)
     test_identity(&fixture);
     test_namespace_handle_without_data_access(&fixture);
     test_cache_and_mutation(&fixture);
+    test_quiesced_save_commit(&fixture);
     test_directory_mutation_invalidates_cached_names(&fixture);
     test_file_section(&fixture);
     test_export_descriptor(&fixture);

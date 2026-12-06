@@ -8,6 +8,7 @@
 
 #ifdef __SWITCH__
 #include "file_system.h"
+#include <switch.h>
 #elif defined(_WIN32)
 #include <direct.h>
 #endif
@@ -65,6 +66,22 @@ static RuntimeStatus read_snapshot(FILE *file, size_t limit, char **data, size_t
     return RUNTIME_STATUS_OK;
 }
 
+static RuntimeStatus read_title_file(const char *path, size_t limit, char **data, size_t *size)
+{
+    *data = NULL;
+    *size = 0;
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return path_status(errno);
+    RuntimeStatus status = read_snapshot(file, limit, data, size);
+    if (fclose(file) != 0 && status == RUNTIME_STATUS_OK) {
+        free(*data);
+        *data = NULL;
+        status = RUNTIME_STATUS_IO_ERROR;
+    }
+    return status;
+}
+
 RuntimeStatus registry_title_read(RegistryTitleStorage *storage, bool bundled, const char *relative,
                                   size_t limit, char **data, size_t *size)
 {
@@ -74,18 +91,62 @@ RuntimeStatus registry_title_read(RegistryTitleStorage *storage, bool bundled, c
         return RUNTIME_STATUS_NOT_FOUND;
     char path[TITLE_PATH_CAPACITY];
     RuntimeStatus status = title_path(path, sizeof(path), bundled ? storage->romfs_root : storage->save_root, relative);
+    return status == RUNTIME_STATUS_OK ? read_title_file(path, limit, data, size) : status;
+}
+
+RuntimeStatus registry_title_remove(RegistryTitleStorage *storage, const char *relative)
+{
+    if (!storage->save_available)
+        return RUNTIME_STATUS_OK;
+    char path[TITLE_PATH_CAPACITY];
+    RuntimeStatus status = title_path(path, sizeof(path), storage->save_root, relative);
     if (status != RUNTIME_STATUS_OK)
         return status;
-    FILE *file = fopen(path, "rb");
-    if (!file)
+    if (remove(path) && errno != ENOENT)
         return path_status(errno);
-    status = read_snapshot(file, limit, data, size);
-    if (fclose(file) != 0 && status == RUNTIME_STATUS_OK) {
-        free(*data);
-        *data = NULL;
-        status = RUNTIME_STATUS_IO_ERROR;
-    }
-    return status;
+#ifdef __SWITCH__
+    return file_system_commit_title_save();
+#else
+    return RUNTIME_STATUS_OK;
+#endif
+}
+
+#ifdef __SWITCH__
+static bool legacy_rollback_path(char *path, size_t capacity)
+{
+    uint64_t program_id;
+    if (R_FAILED(svcGetInfo(&program_id, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)) || !program_id)
+        return false;
+    int size = snprintf(path, capacity, "sdmc:/switch/carafe/%016" PRIx64 "/registry-rollback.txt", program_id);
+    return size > 0 && (size_t)size < capacity;
+}
+#endif
+
+RuntimeStatus registry_title_read_legacy_rollback(RegistryTitleStorage *storage, size_t limit,
+                                                 char **data, size_t *size)
+{
+    (void)storage;
+#ifdef __SWITCH__
+    char path[sizeof("sdmc:/switch/carafe/ffffffffffffffff/registry-rollback.txt")];
+    if (legacy_rollback_path(path, sizeof(path)))
+        return read_title_file(path, limit, data, size);
+#else
+    (void)limit;
+#endif
+    *data = NULL;
+    *size = 0;
+    return RUNTIME_STATUS_NOT_FOUND;
+}
+
+RuntimeStatus registry_title_remove_legacy_rollback(RegistryTitleStorage *storage)
+{
+    (void)storage;
+#ifdef __SWITCH__
+    char path[sizeof("sdmc:/switch/carafe/ffffffffffffffff/registry-rollback.txt")];
+    if (legacy_rollback_path(path, sizeof(path)) && remove(path) && errno != ENOENT)
+        return path_status(errno);
+#endif
+    return RUNTIME_STATUS_OK;
 }
 
 static RuntimeStatus create_directory(const char *path)

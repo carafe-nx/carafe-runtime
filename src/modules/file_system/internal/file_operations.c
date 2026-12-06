@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -127,7 +128,7 @@ static FileSystemStatus delete_on_close(FileSystemState *state, FileSystemOpenFi
 static bool save_writers_open(const FileSystemState *state)
 {
     for (const FileSystemOpenFile *file = state->files; file; file = file->next)
-        if (file->descriptor >= 0 && file_system_access_writable(file->access) &&
+        if (file->descriptor >= 0 && file->descriptor_mode != O_RDONLY &&
             !strncmp(file->path, "save:/", sizeof("save:/") - 1))
             return true;
     return false;

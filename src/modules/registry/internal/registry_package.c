@@ -75,6 +75,7 @@ static void release_document(RegistryPackageDocument *document)
         release_entry(&document->entries[index]);
     free(document->entries);
     free(document->text);
+    *document = (RegistryPackageDocument){0};
 }
 
 static bool hive_name_matches(const char *text, const char *upper)
@@ -313,6 +314,16 @@ static bool value_exists(const RegistryNode *node, RegistryWide name)
     return false;
 }
 
+static bool contains_mount(const RegistryStore *store, const RegistryNode *node)
+{
+    for (const RegistryNode *mount = store->hives; mount; mount = mount->next_mount) {
+        for (const RegistryNode *ancestor = mount->parent; ancestor; ancestor = ancestor->parent)
+            if (ancestor == node)
+                return true;
+    }
+    return false;
+}
+
 static RuntimeStatus delete_entry(RegistryStore *store, RegistryNode *node, const RegistryPackageEntry *entry)
 {
     if (!node)
@@ -320,6 +331,8 @@ static RuntimeStatus delete_entry(RegistryStore *store, RegistryNode *node, cons
     if (entry->action == PACKAGE_DELETE_KEY) {
         if (node->protected_key)
             return RUNTIME_STATUS_PERMISSION_DENIED;
+        if (contains_mount(store, node))
+            return RUNTIME_STATUS_BUSY;
         registry_mark_changed(node);
         registry_remove_node(store, node);
         return RUNTIME_STATUS_OK;
@@ -477,6 +490,11 @@ RuntimeStatus registry_title_apply_package(RegistryTitleStorage *storage, Regist
 {
     RegistryPackageDocument package = {0}, pending = {0}, removed = {0};
     RuntimeStatus status = read_document(storage, PACKAGE_DEFAULTS, &package);
+    if (status == RUNTIME_STATUS_INVALID_ARGUMENT || status == RUNTIME_STATUS_LIMIT_REACHED) {
+        fprintf(stderr, "carafe registry: ignoring invalid package %s (status %d)\n", package_path, status);
+        release_document(&package);
+        status = RUNTIME_STATUS_OK;
+    }
     if (status == RUNTIME_STATUS_OK)
         status = read_document(storage, PACKAGE_PENDING, &pending);
     if (status == RUNTIME_STATUS_OK)
@@ -486,5 +504,497 @@ RuntimeStatus registry_title_apply_package(RegistryTitleStorage *storage, Regist
     release_document(&removed);
     release_document(&pending);
     release_document(&package);
+    return status;
+}
+
+static RuntimeStatus editor_path(RegistryNode *node, RegistryNode *hive, RegistryPackageEntry *entry)
+{
+    size_t units = 0;
+    for (RegistryNode *part = node; part != hive; part = part->parent)
+        units += part->name_size + (part->parent != hive);
+    if (units > REGISTRY_MAX_PATH_UNITS)
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    uint16_t *path = units ? malloc(units * sizeof(*path)) : NULL;
+    if (units && !path)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    entry->path_storage = path;
+    entry->wide_path = (RegistryWide){path, units};
+    for (RegistryNode *part = node; part != hive; part = part->parent) {
+        units -= part->name_size;
+        memcpy(path + units, part->name, part->name_size * sizeof(*path));
+        if (units)
+            path[--units] = '\\';
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus editor_utf8(RegistryWide wide, char **text)
+{
+    RegistryNameBuffer buffer = {.encoding = REGISTRY_UTF8};
+    RuntimeStatus status = registry_copy_name(wide, &buffer);
+    if (status != RUNTIME_STATUS_OK && status != RUNTIME_STATUS_LIMIT_REACHED)
+        return status;
+    *text = malloc(buffer.size + 1);
+    if (!*text)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    buffer.data = *text;
+    buffer.capacity = buffer.size;
+    status = registry_copy_name(wide, &buffer);
+    (*text)[buffer.size] = '\0';
+    if (status == RUNTIME_STATUS_OK && strpbrk(*text, "\t\r\n"))
+        status = RUNTIME_STATUS_INVALID_ARGUMENT;
+    return status;
+}
+
+static RuntimeStatus journal_editor_entry(RegistryTitleStorage *storage, const RegistryPackageEntry *entry)
+{
+    const char *hive = entry->hive == REGISTRY_TITLE_MACHINE ? "HKLM" : "HKCU";
+    size_t prefix_size = sizeof(pending_header) + strlen(entry->path) + strlen(entry->name) + 32;
+    if (prefix_size > PACKAGE_STATE_LIMIT || entry->size > (PACKAGE_STATE_LIMIT - prefix_size) / 2)
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    size_t capacity = prefix_size + entry->size * 2;
+    char *text = malloc(capacity);
+    if (!text)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    size_t length = (size_t)snprintf(text, capacity, "%s\n", pending_header);
+    if (entry->action == PACKAGE_SET) {
+        static const char digits[] = "0123456789abcdef";
+        const unsigned char *data = entry->data;
+        length += (size_t)snprintf(text + length, capacity - length, "set\t%s\t%s\t%s\t%" PRIu32 "\t",
+                                   hive, entry->path, entry->name, entry->type);
+        for (size_t index = 0; index < entry->size; ++index) {
+            text[length++] = digits[data[index] >> 4];
+            text[length++] = digits[data[index] & 15];
+        }
+        text[length++] = '\n';
+    } else {
+        length += (size_t)format_removal_line(text + length, capacity - length, entry);
+    }
+    RuntimeStatus status = registry_title_write(storage, pending_path, text, length);
+    free(text);
+    return status;
+}
+
+static RuntimeStatus editor_persist(RegistryStore *store, RegistryTitleStorage *storage, RegistryNode *hive,
+                                     const RegistryPackageEntry *entry)
+{
+    RegistryPackageDocument pending = {0}, removed = {0};
+    RuntimeStatus status = read_document(storage, PACKAGE_PENDING, &pending);
+    if (status == RUNTIME_STATUS_OK && pending.count)
+        status = RUNTIME_STATUS_BUSY;
+    if (status == RUNTIME_STATUS_OK)
+        status = read_document(storage, PACKAGE_REMOVED, &removed);
+    RegistryRemovalList removals = {.count = removed.count};
+    if (status == RUNTIME_STATUS_OK) {
+        removals.entries = malloc((removed.count + 1) * sizeof(*removals.entries));
+        if (!removals.entries)
+            status = RUNTIME_STATUS_OUT_OF_MEMORY;
+        else
+            for (size_t index = 0; index < removed.count; ++index)
+                removals.entries[index] = &removed.entries[index];
+    }
+    if (status == RUNTIME_STATUS_OK)
+        status = journal_editor_entry(storage, entry);
+    if (status == RUNTIME_STATUS_OK)
+        status = apply_entry(store, hive->id, entry);
+    if (status == RUNTIME_STATUS_OK) {
+        record_pending_removal(&removals, entry);
+        if (removals.dirty)
+            status = save_removals(storage, &removals);
+    }
+    if (status == RUNTIME_STATUS_OK)
+        status = registry_save_hive_locked(store, hive);
+    if (status == RUNTIME_STATUS_OK)
+        status = registry_title_write(storage, pending_path, pending_header, sizeof(pending_header) - 1);
+    free(removals.entries);
+    release_document(&removed);
+    release_document(&pending);
+    return status;
+}
+
+static RuntimeStatus registry_editor_change(RegistryStore *store, RegistryKey key, RegistryName name,
+                                            RegistryPackageEntry entry)
+{
+    if (!store || !store->owned_persistence_context)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    RuntimeStatus status = registry_decode_name(name, REGISTRY_MAX_VALUE_NAME_UNITS,
+                                                &entry.wide_name, &entry.name_storage);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    char *path = NULL, *value_name = NULL;
+    RegistryKey roots[REGISTRY_TITLE_HIVE_COUNT];
+    registry_mutex_lock(&store->persistence_mutex);
+    status = package_hive_roots(store, roots);
+    registry_mutex_lock(&store->tree_mutex);
+    RegistryNode *node = status == RUNTIME_STATUS_OK ? registry_get_node(store, key) : NULL;
+    RegistryNode *hive = registry_backing_hive(node);
+    if (status == RUNTIME_STATUS_OK) {
+        if (!node)
+            status = RUNTIME_STATUS_NOT_FOUND;
+        else if (!hive || (hive->id != roots[REGISTRY_TITLE_MACHINE] && hive->id != roots[REGISTRY_TITLE_USER]) ||
+                 (node->flags & REGISTRY_KEY_VOLATILE) ||
+                 (entry.action == PACKAGE_DELETE_KEY && node->protected_key))
+            status = RUNTIME_STATUS_PERMISSION_DENIED;
+        else if (entry.action == PACKAGE_DELETE_KEY && contains_mount(store, node))
+            status = RUNTIME_STATUS_BUSY;
+    }
+    if (status == RUNTIME_STATUS_OK)
+        status = editor_path(node, hive, &entry);
+    if (status == RUNTIME_STATUS_OK)
+        status = editor_utf8(entry.wide_path, &path);
+    if (status == RUNTIME_STATUS_OK)
+        status = editor_utf8(entry.wide_name, &value_name);
+    if (status == RUNTIME_STATUS_OK) {
+        entry.path = path;
+        entry.name = value_name;
+        entry.hive = hive->id == roots[REGISTRY_TITLE_MACHINE] ? REGISTRY_TITLE_MACHINE : REGISTRY_TITLE_USER;
+        status = editor_persist(store, store->owned_persistence_context, hive, &entry);
+    }
+    registry_mutex_unlock(&store->tree_mutex);
+    registry_mutex_unlock(&store->persistence_mutex);
+    free(path);
+    free(value_name);
+    release_entry(&entry);
+    return status;
+}
+
+RuntimeStatus registry_editor_set_value(RegistryStore *store, RegistryKey key, RegistryName name,
+                                        uint32_t type, const void *data, size_t size)
+{
+    if (!data && size)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (store && !store->owned_persistence_context)
+        return registry_set_value(store, key, name, type, data, size);
+    return registry_editor_change(store, key, name,
+        (RegistryPackageEntry){.action = PACKAGE_SET, .type = type, .data = data, .size = size});
+}
+
+RuntimeStatus registry_editor_delete_value(RegistryStore *store, RegistryKey key, RegistryName name)
+{
+    if (store && !store->owned_persistence_context)
+        return registry_delete_value(store, key, name);
+    return registry_editor_change(store, key, name, (RegistryPackageEntry){.action = PACKAGE_DELETE});
+}
+
+RuntimeStatus registry_editor_delete_key(RegistryStore *store, RegistryKey key)
+{
+    if (store && !store->owned_persistence_context)
+        return registry_delete_key(store, key);
+    return registry_editor_change(store, key, (RegistryName){0},
+                                  (RegistryPackageEntry){.action = PACKAGE_DELETE_KEY});
+}
+
+static const char rollback_path[] = "switch/wine/carafe/registry-rollback.txt";
+static const char rollback_header[] = "carafe-registry-rollback\t2\n";
+
+enum {
+    TRIAL_HIVE_COUNT = 2,
+    TRIAL_METADATA_COUNT = 3,
+    TRIAL_SECTION_COUNT = TRIAL_HIVE_COUNT + TRIAL_METADATA_COUNT,
+    TRIAL_LENGTH_CAPACITY = 16,
+    TRIAL_TEXT_LIMIT = TRIAL_HIVE_COUNT * REGISTRY_MAX_HIVE_BYTES +
+                       TRIAL_METADATA_COUNT * PACKAGE_STATE_LIMIT + TRIAL_SECTION_COUNT * TRIAL_LENGTH_CAPACITY + 64
+};
+
+static const char *const trial_metadata_paths[TRIAL_METADATA_COUNT] = {pending_path, removed_path, applied_path};
+
+typedef struct RegistryTrialSection {
+    char *data;
+    size_t size;
+} RegistryTrialSection;
+
+static RuntimeStatus read_trial(RegistryTitleStorage *storage, char **data, size_t *size)
+{
+    RuntimeStatus status = registry_title_read(storage, false, rollback_path, TRIAL_TEXT_LIMIT, data, size);
+    if (status == RUNTIME_STATUS_NOT_FOUND)
+        status = registry_title_read_legacy_rollback(storage, PACKAGE_STATE_LIMIT, data, size);
+    return status;
+}
+
+static RuntimeStatus gather_trial_sections(RegistryStore *store, RegistryTitleStorage *storage,
+                                           RegistryTrialSection *sections)
+{
+    RegistryKey roots[REGISTRY_TITLE_HIVE_COUNT];
+    RuntimeStatus status = package_hive_roots(store, roots);
+    registry_mutex_lock(&store->tree_mutex);
+    for (size_t index = 0; index < TRIAL_HIVE_COUNT && status == RUNTIME_STATUS_OK; ++index) {
+        RegistryNode *hive = registry_get_node(store, roots[index]);
+        if (!hive)
+            status = RUNTIME_STATUS_NOT_FOUND;
+        else
+            status = registry_serialize_hive(hive, &sections[index].data, &sections[index].size);
+    }
+    registry_mutex_unlock(&store->tree_mutex);
+    for (size_t index = 0; index < TRIAL_METADATA_COUNT && status == RUNTIME_STATUS_OK; ++index) {
+        RegistryTrialSection *section = &sections[TRIAL_HIVE_COUNT + index];
+        status = registry_title_read(storage, false, trial_metadata_paths[index], PACKAGE_STATE_LIMIT,
+                                     &section->data, &section->size);
+        if (status == RUNTIME_STATUS_NOT_FOUND)
+            status = RUNTIME_STATUS_OK;
+    }
+    return status;
+}
+
+static RuntimeStatus write_trial(RegistryTitleStorage *storage, const RegistryTrialSection *sections)
+{
+    size_t capacity = sizeof(rollback_header) + TRIAL_SECTION_COUNT * TRIAL_LENGTH_CAPACITY;
+    for (size_t index = 0; index < TRIAL_SECTION_COUNT; ++index)
+        capacity += sections[index].size;
+    char *data = malloc(capacity);
+    if (!data)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    size_t offset = sizeof(rollback_header) - 1;
+    memcpy(data, rollback_header, offset);
+    for (size_t index = 0; index < TRIAL_SECTION_COUNT; ++index) {
+        const RegistryTrialSection *section = &sections[index];
+        if (!section->data) {
+            memcpy(data + offset, "-\n", 2);
+            offset += 2;
+        } else {
+            offset += (size_t)snprintf(data + offset, capacity - offset, "%zu\n", section->size);
+            memcpy(data + offset, section->data, section->size);
+            offset += section->size;
+        }
+    }
+    RuntimeStatus status = registry_title_write(storage, rollback_path, data, offset);
+    free(data);
+    return status;
+}
+
+static RuntimeStatus parse_trial(char *data, size_t size, RegistryTrialSection *sections)
+{
+    const size_t header_size = sizeof(rollback_header) - 1;
+    if (size < header_size || memcmp(data, rollback_header, header_size))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    char *cursor = data + header_size;
+    char *end = data + size;
+    for (size_t index = 0; index < TRIAL_SECTION_COUNT; ++index) {
+        size_t limit = index < TRIAL_HIVE_COUNT ? REGISTRY_MAX_HIVE_BYTES : PACKAGE_STATE_LIMIT;
+        if (index >= TRIAL_HIVE_COUNT && end - cursor >= 2 && cursor[0] == '-' && cursor[1] == '\n') {
+            cursor += 2;
+            continue;
+        }
+        if (cursor == end || *cursor < '0' || *cursor > '9')
+            return RUNTIME_STATUS_INVALID_ARGUMENT;
+        size_t length = 0;
+        for (; cursor != end && *cursor >= '0' && *cursor <= '9'; ++cursor) {
+            size_t digit = (size_t)(*cursor - '0');
+            if (length > (limit - digit) / 10)
+                return RUNTIME_STATUS_INVALID_ARGUMENT;
+            length = length * 10 + digit;
+        }
+        if (cursor == end || *cursor++ != '\n' || (size_t)(end - cursor) < length)
+            return RUNTIME_STATUS_INVALID_ARGUMENT;
+        sections[index] = (RegistryTrialSection){cursor, length};
+        cursor += length;
+    }
+    return cursor == end ? RUNTIME_STATUS_OK : RUNTIME_STATUS_INVALID_ARGUMENT;
+}
+
+static bool legacy_trial_header(const char *data, size_t size)
+{
+    const size_t length = sizeof(pending_header) - 1;
+    return size >= length && !memcmp(data, pending_header, length) &&
+        (size == length || data[length] == '\n' ||
+         (size > length + 1 && data[length] == '\r' && data[length + 1] == '\n'));
+}
+
+RuntimeStatus registry_trial_snapshot(RegistryStore *store)
+{
+    if (!store || !store->owned_persistence_context)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    RegistryTitleStorage *storage = store->owned_persistence_context;
+    RegistryTrialSection sections[TRIAL_SECTION_COUNT] = {0};
+    char *existing;
+    size_t size;
+    registry_mutex_lock(&store->persistence_mutex);
+    RuntimeStatus status = read_trial(storage, &existing, &size);
+    if (status == RUNTIME_STATUS_OK && !legacy_trial_header(existing, size))
+        status = parse_trial(existing, size, sections);
+    free(existing);
+    if (status == RUNTIME_STATUS_NOT_FOUND) {
+        status = gather_trial_sections(store, storage, sections);
+        if (status == RUNTIME_STATUS_OK)
+            status = write_trial(storage, sections);
+        for (size_t index = 0; index < TRIAL_SECTION_COUNT; ++index)
+            free(sections[index].data);
+    }
+    registry_mutex_unlock(&store->persistence_mutex);
+    return status;
+}
+
+static void replace_hive_contents(RegistryNode *hive, RegistryNode *staged)
+{
+    RegistryNode original = *hive;
+    hive->children = staged->children;
+    hive->child_count = staged->child_count;
+    hive->child_capacity = staged->child_capacity;
+    hive->values = staged->values;
+    hive->value_count = staged->value_count;
+    hive->value_capacity = staged->value_capacity;
+    hive->class_name = staged->class_name;
+    hive->class_size = staged->class_size;
+    hive->last_write_time = staged->last_write_time;
+    hive->flags = staged->flags;
+    ++hive->revision;
+    for (size_t index = 0; index < hive->child_count; ++index)
+        hive->children[index]->parent = hive;
+    staged->children = original.children;
+    staged->child_count = original.child_count;
+    staged->values = original.values;
+    staged->value_count = original.value_count;
+    staged->class_name = original.class_name;
+}
+
+static RuntimeStatus restore_trial_hives(RegistryStore *store, const RegistryTrialSection *sections)
+{
+    RegistryKey roots[REGISTRY_TITLE_HIVE_COUNT];
+    RegistryNode *hives[TRIAL_HIVE_COUNT] = {0}, *staged[TRIAL_HIVE_COUNT] = {0};
+    RuntimeStatus status = package_hive_roots(store, roots);
+    registry_mutex_lock(&store->tree_mutex);
+    for (size_t index = 0; index < TRIAL_HIVE_COUNT && status == RUNTIME_STATUS_OK; ++index) {
+        hives[index] = registry_get_node(store, roots[index]);
+        if (!hives[index])
+            status = RUNTIME_STATUS_NOT_FOUND;
+        else if (contains_mount(store, hives[index]))
+            status = RUNTIME_STATUS_BUSY;
+        else
+            status = registry_allocate_node(store, hives[index]->parent, (RegistryWide){0}, 0, &staged[index]);
+        if (status == RUNTIME_STATUS_OK)
+            status = registry_parse_hive(store, staged[index], sections[index].data, sections[index].size);
+    }
+    if (status == RUNTIME_STATUS_OK)
+        for (size_t index = 0; index < TRIAL_HIVE_COUNT; ++index)
+            replace_hive_contents(hives[index], staged[index]);
+    for (size_t index = 0; index < TRIAL_HIVE_COUNT; ++index)
+        if (staged[index])
+            registry_free_node(store, staged[index]);
+    for (size_t index = 0; index < TRIAL_HIVE_COUNT && status == RUNTIME_STATUS_OK; ++index)
+        status = registry_save_hive_locked(store, hives[index]);
+    registry_mutex_unlock(&store->tree_mutex);
+    return status;
+}
+
+static RuntimeStatus restore_trial(RegistryStore *store, RegistryTitleStorage *storage, char *data, size_t size)
+{
+    RegistryTrialSection sections[TRIAL_SECTION_COUNT] = {0};
+    RuntimeStatus status = parse_trial(data, size, sections);
+    if (status == RUNTIME_STATUS_OK)
+        status = restore_trial_hives(store, sections);
+    for (size_t index = 0; index < TRIAL_METADATA_COUNT && status == RUNTIME_STATUS_OK; ++index) {
+        const RegistryTrialSection *section = &sections[TRIAL_HIVE_COUNT + index];
+        status = section->data ? registry_title_write(storage, trial_metadata_paths[index], section->data,
+                                                       section->size) :
+                                 registry_title_remove(storage, trial_metadata_paths[index]);
+    }
+    return status;
+}
+
+static RuntimeStatus flush_trial_roots_locked(RegistryStore *store, const RegistryKey *roots)
+{
+    for (size_t index = 0; index < TRIAL_HIVE_COUNT; ++index) {
+        RegistryNode *hive = registry_get_node(store, roots[index]);
+        if (!hive)
+            return RUNTIME_STATUS_NOT_FOUND;
+        RuntimeStatus status = registry_save_hive_locked(store, hive);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus restore_legacy_trial(RegistryStore *store, RegistryTitleStorage *storage,
+                                           char *text, size_t size)
+{
+    if (memchr(text, '\0', size))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    RegistryPackageDocument pending = {0}, removed = {0};
+    char *remaining = text;
+    (void)take_line(&remaining);
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+    while (remaining && status == RUNTIME_STATUS_OK)
+        status = parse_entry(&pending, PACKAGE_PENDING, take_line(&remaining));
+    if (status == RUNTIME_STATUS_OK)
+        status = read_document(storage, PACKAGE_REMOVED, &removed);
+    RegistryKey roots[REGISTRY_TITLE_HIVE_COUNT];
+    if (status == RUNTIME_STATUS_OK)
+        status = package_hive_roots(store, roots);
+    RegistryRemovalList removals = {.count = removed.count};
+    if (status == RUNTIME_STATUS_OK) {
+        removals.entries = calloc(removed.count + pending.count + 1, sizeof(*removals.entries));
+        if (!removals.entries)
+            status = RUNTIME_STATUS_OUT_OF_MEMORY;
+        else
+            for (size_t index = 0; index < removed.count; ++index)
+                removals.entries[index] = &removed.entries[index];
+    }
+    registry_mutex_lock(&store->tree_mutex);
+    for (size_t index = 0; index < pending.count && status == RUNTIME_STATUS_OK; ++index) {
+        const RegistryPackageEntry *entry = &pending.entries[index];
+        status = apply_entry(store, roots[entry->hive], entry);
+        if (status == RUNTIME_STATUS_OK)
+            record_pending_removal(&removals, entry);
+    }
+    if (status == RUNTIME_STATUS_OK)
+        status = flush_trial_roots_locked(store, roots);
+    registry_mutex_unlock(&store->tree_mutex);
+    if (status == RUNTIME_STATUS_OK && removals.dirty)
+        status = save_removals(storage, &removals);
+    free(removals.entries);
+    release_document(&pending);
+    release_document(&removed);
+    return status;
+}
+
+static RuntimeStatus clear_trial(RegistryTitleStorage *storage)
+{
+    RuntimeStatus status = registry_title_remove_legacy_rollback(storage);
+    return status == RUNTIME_STATUS_OK ? registry_title_remove(storage, rollback_path) : status;
+}
+
+RuntimeStatus registry_trial_rollback(RegistryStore *store)
+{
+    if (!store || !store->owned_persistence_context)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    RegistryTitleStorage *storage = store->owned_persistence_context;
+    char *data;
+    size_t size;
+    registry_mutex_lock(&store->persistence_mutex);
+    RuntimeStatus status = read_trial(storage, &data, &size);
+    if (status == RUNTIME_STATUS_OK) {
+        status = legacy_trial_header(data, size) ? restore_legacy_trial(store, storage, data, size) :
+                                                   restore_trial(store, storage, data, size);
+        if (status == RUNTIME_STATUS_OK)
+            status = clear_trial(storage);
+    } else if (status == RUNTIME_STATUS_NOT_FOUND) {
+        status = RUNTIME_STATUS_OK;
+    }
+    free(data);
+    registry_mutex_unlock(&store->persistence_mutex);
+    return status;
+}
+
+RuntimeStatus registry_trial_commit(RegistryStore *store)
+{
+    if (!store || !store->owned_persistence_context)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    RegistryTitleStorage *storage = store->owned_persistence_context;
+    RegistryPackageDocument pending = {0};
+    registry_mutex_lock(&store->persistence_mutex);
+    RuntimeStatus status = read_document(storage, PACKAGE_PENDING, &pending);
+    if (status == RUNTIME_STATUS_OK && pending.count)
+        status = RUNTIME_STATUS_BUSY;
+    RegistryKey roots[REGISTRY_TITLE_HIVE_COUNT];
+    if (status == RUNTIME_STATUS_OK)
+        status = package_hive_roots(store, roots);
+    if (status == RUNTIME_STATUS_OK) {
+        registry_mutex_lock(&store->tree_mutex);
+        status = flush_trial_roots_locked(store, roots);
+        registry_mutex_unlock(&store->tree_mutex);
+    }
+    if (status == RUNTIME_STATUS_OK)
+        status = clear_trial(storage);
+    release_document(&pending);
+    registry_mutex_unlock(&store->persistence_mutex);
     return status;
 }

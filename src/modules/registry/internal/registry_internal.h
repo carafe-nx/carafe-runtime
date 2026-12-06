@@ -98,6 +98,7 @@ void registry_mutex_lock(RegistryMutex *mutex);
 void registry_mutex_unlock(RegistryMutex *mutex);
 RuntimeStatus registry_store_retain(RegistryStore *store);
 RuntimeStatus registry_store_flush_all(RegistryStore *store);
+RuntimeStatus registry_save_hive_locked(RegistryStore *store, RegistryNode *hive);
 
 RuntimeStatus registry_decode_name(RegistryName name, size_t limit, RegistryWide *wide, uint16_t **allocation);
 bool registry_wide_valid(RegistryWide text);

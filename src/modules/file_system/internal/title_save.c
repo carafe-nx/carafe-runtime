@@ -1,4 +1,4 @@
-#include "file_system.h"
+#include "file_system_internal.h"
 
 #ifdef __SWITCH__
 #include <errno.h>
@@ -75,14 +75,20 @@ RuntimeStatus file_system_unmount_title_save(void)
     return status;
 }
 
-RuntimeStatus file_system_commit_title_save(void)
+RuntimeStatus file_system_commit_save_device(void *context)
 {
+    (void)context;
     if (pthread_mutex_lock(&save_mount_mutex))
         return RUNTIME_STATUS_INTERNAL_ERROR;
     RuntimeStatus status = R_SUCCEEDED(fsdevCommitDevice("save")) ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
     if (pthread_mutex_unlock(&save_mount_mutex))
         return RUNTIME_STATUS_INTERNAL_ERROR;
     return status;
+}
+
+RuntimeStatus file_system_commit_title_save(void)
+{
+    return file_system_run_title_save_action(file_system_commit_save_device, NULL);
 }
 
 static bool canonical_save_file(const char *path)
@@ -129,21 +135,25 @@ static bool publish_snapshot(const char *candidate, const char *path, const char
     return remove(previous) == 0;
 }
 
-RuntimeStatus file_system_replace_title_save(const char *path, const void *data, size_t size)
+typedef struct TitleSaveSnapshot {
+    const char *path;
+    const void *data;
+    size_t size;
+} TitleSaveSnapshot;
+
+static RuntimeStatus replace_title_save_snapshot(void *context)
 {
-    if (!canonical_save_file(path) || (!data && size))
-        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    const TitleSaveSnapshot *snapshot = context;
+    const char *path = snapshot->path;
     char candidate[FILE_SYSTEM_PATH_CAPACITY + sizeof(".carafe-new")];
     char previous[FILE_SYSTEM_PATH_CAPACITY + sizeof(".carafe-old")];
-    if (strlen(path) >= FILE_SYSTEM_PATH_CAPACITY)
-        return RUNTIME_STATUS_LIMIT_REACHED;
     snprintf(candidate, sizeof(candidate), "%s.carafe-new", path);
     snprintf(previous, sizeof(previous), "%s.carafe-old", path);
     if (pthread_mutex_lock(&save_mount_mutex))
         return RUNTIME_STATUS_INTERNAL_ERROR;
     RuntimeStatus status = mount_save(true);
     if (status == RUNTIME_STATUS_OK) {
-        if (!write_snapshot(candidate, data, size) || !publish_snapshot(candidate, path, previous)) {
+        if (!write_snapshot(candidate, snapshot->data, snapshot->size) || !publish_snapshot(candidate, path, previous)) {
             (void)remove(candidate);
             status = RUNTIME_STATUS_IO_ERROR;
         } else if (R_FAILED(fsdevCommitDevice("save")))
@@ -152,5 +162,15 @@ RuntimeStatus file_system_replace_title_save(const char *path, const void *data,
     if (pthread_mutex_unlock(&save_mount_mutex))
         return RUNTIME_STATUS_INTERNAL_ERROR;
     return status;
+}
+
+RuntimeStatus file_system_replace_title_save(const char *path, const void *data, size_t size)
+{
+    if (!canonical_save_file(path) || (!data && size))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (strlen(path) >= FILE_SYSTEM_PATH_CAPACITY)
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    TitleSaveSnapshot snapshot = {path, data, size};
+    return file_system_run_title_save_action(replace_title_save_snapshot, &snapshot);
 }
 #endif
