@@ -100,6 +100,7 @@ prepare_source() {
             return 1
         fi
         (cd -- "$source_directory" && git apply -- "$patch")
+        printf 'Wine Unix: applied %s\n' "${patch##*/}"
     done
 }
 

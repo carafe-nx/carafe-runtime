@@ -54,11 +54,12 @@ content-hash `build.stamp`, and `wine_unix_exports.cmake` in
 The development image supplies devkitA64, libnx, Switch Mesa/FreeType headers
 and LLVM-MinGW. LLVM-MinGW is used by Wine's header configuration only.
 
-The built-in patches are applied in filename order to the volume copy.
+The built-in patches are numbered `0001` through `0076` and applied in
+filename order to the volume copy.
 `0001` isolates the reference crypt32 tables from Winsock. `0002` removes
 the residual Box64 exit trace from ntdll.
-`0129` is copied byte-for-byte from `carafe/runtime/patches/autorun/` so
-the Wine client fills the I/O status block for immediate server completions.
+`0020` is a byte-for-byte copy of Carafe's Autorun patch `0129`. It fills
+the Wine client's I/O status block for immediate server completions.
 Wave 19A's imported and adapted Wine frontend patches are accounted for in
 [`PATCH-AUDIT.md`](PATCH-AUDIT.md). Additional Wine Unix patches in
 `${CARAFE_EXTRA_PATCHES_DIR}/wine_unix/*.patch` run afterward and invalidate

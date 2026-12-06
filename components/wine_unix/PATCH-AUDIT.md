@@ -18,34 +18,34 @@ patches with those numbers are in the frontend count.
 
 | Source patch | Disposition | Runtime patch or existing implementation |
 | --- | --- | --- |
-| 0009 | Ported | 0210, 0238. Reserve VI by guest window without taking it from the compositor. |
-| 0010 | Ported | 0211, 0238. Take VI before creating the first native swapchain, with rollback on failure. |
-| 0011 | Ported | 0212. Keep the initial OpenGL keyboard frame. It does not publish guest content. |
-| 0012 | Ported | 0213. Flush accumulated mouse motion at the end of event processing. |
-| 0014 | Ported | 0214. Clear the OpenGL backbuffer after the overlay has been drawn. |
-| 0015 | Ported | 0215. Match the virtual mode to a game window. |
-| 0016 | Ported | 0216. Place the OpenGL blit at the window's output position. |
-| 0017 | Ported | 0217. Select and fit the game window. |
-| 0042 | Ported | 0218, 0238. Blend the current floating keyboard into the Vulkan frame, retaining the opaque fallback when the native image cannot be blended. |
-| 0043 | Ported | 0219, 0238. Blend the current floating keyboard into the OpenGL frame, retaining the blit fallback. |
-| 0088 | Ported | 0221, 0238. Report shown top-level dialogs to the startup overlay. |
-| 0094 | Ported | 0222. Repaint the fitted window. |
-| 0097 | Ported | 0224. Refit on the owning thread and outside message-reply waits. |
-| 0098 | Ported | 0225. Track synchronous message-reply waits. This is used by 0097, not telemetry. |
-| 0100 | Ported | 0226, 0238 and windowing. Clip the physical pointer to the active raw display rectangle. |
-| 0107 | Ported | 0227, 0238 and graphics. Wine gates and destroys its own swapchains on displacement, with present-wait protection. Graphics tracks VI ownership without destroying the Wine objects a second time. |
-| 0108 | Ported | 0228, 0238. Detect a visible nonblack client flush from a guest draw and publish it after copying the pixels. |
-| 0111 | Ported | 0229. Place a scaled fullscreen surface inside the bars. |
-| 0112 | Ported | 0230. Mark DIB surface drawing. |
-| 0113 | Ported | 0231. Keep system background and frame painting out of guest picture detection. |
-| 0114 | Ported | 0232. Propagate guest draw state through scaling. |
-| 0116 | Ported | 0238. Publish the dialog on its thread's input wait so it can be seen before the game paints. A real GDI, GL or Vulkan picture can dismiss loading without this wait. |
-| 0137 | Ported | 0233, 0238, 0239. Acknowledge the primary picture after scaled image submission or successful direct presentation. |
-| 0162 | Covered | 0199 scopes builtin winprocs and class atoms to the active guest PEB. |
-| 0163 | Covered | 0199 and frontend child cleanup free the per-guest class state. |
-| 0165 | Ported | 0237. Do not call an unavailable builtin winproc. |
-| 0180 | Ported | 0234. Repaint the hierarchy synchronously after a successful refit. |
-| 0186 | Ported | 0235. Leave a framed window already covering the screen in place. |
+| 0009 | Ported | 0037, 0065. Reserve VI by guest window without taking it from the compositor. |
+| 0010 | Ported | 0038, 0065. Take VI before creating the first native swapchain, with rollback on failure. |
+| 0011 | Ported | 0039. Keep the initial OpenGL keyboard frame. It does not publish guest content. |
+| 0012 | Ported | 0040. Flush accumulated mouse motion at the end of event processing. |
+| 0014 | Ported | 0041. Clear the OpenGL backbuffer after the overlay has been drawn. |
+| 0015 | Ported | 0042. Match the virtual mode to a game window. |
+| 0016 | Ported | 0043. Place the OpenGL blit at the window's output position. |
+| 0017 | Ported | 0044. Select and fit the game window. |
+| 0042 | Ported | 0045, 0065. Blend the current floating keyboard into the Vulkan frame, retaining the opaque fallback when the native image cannot be blended. |
+| 0043 | Ported | 0046, 0065. Blend the current floating keyboard into the OpenGL frame, retaining the blit fallback. |
+| 0088 | Ported | 0048, 0065. Report shown top-level dialogs to the startup overlay. |
+| 0094 | Ported | 0049. Repaint the fitted window. |
+| 0097 | Ported | 0051. Refit on the owning thread and outside message-reply waits. |
+| 0098 | Ported | 0052. Track synchronous message-reply waits. This is used by 0097, not telemetry. |
+| 0100 | Ported | 0053, 0065 and windowing. Clip the physical pointer to the active raw display rectangle. |
+| 0107 | Ported | 0054, 0065 and graphics. Wine gates and destroys its own swapchains on displacement, with present-wait protection. Graphics tracks VI ownership without destroying the Wine objects a second time. |
+| 0108 | Ported | 0055, 0065. Detect a visible nonblack client flush from a guest draw and publish it after copying the pixels. |
+| 0111 | Ported | 0056. Place a scaled fullscreen surface inside the bars. |
+| 0112 | Ported | 0057. Mark DIB surface drawing. |
+| 0113 | Ported | 0058. Keep system background and frame painting out of guest picture detection. |
+| 0114 | Ported | 0059. Propagate guest draw state through scaling. |
+| 0116 | Ported | 0065. Publish the dialog on its thread's input wait so it can be seen before the game paints. A real GDI, GL or Vulkan picture can dismiss loading without this wait. |
+| 0137 | Ported | 0060, 0065, 0066. Acknowledge the primary picture after scaled image submission or successful direct presentation. |
+| 0162 | Covered | 0028 scopes builtin winprocs and class atoms to the active guest PEB. |
+| 0163 | Covered | 0028 and frontend child cleanup free the per-guest class state. |
+| 0165 | Ported | 0064. Do not call an unavailable builtin winproc. |
+| 0180 | Ported | 0061. Repaint the hierarchy synchronously after a successful refit. |
+| 0186 | Ported | 0062. Leave a framed window already covering the screen in place. |
 
 The OpenGL and Vulkan renderers use the runtime floating keyboard. The
 legacy launcher and its settings menu are not included. Native display
@@ -61,40 +61,40 @@ submissions drive startup dismissal.
 | 0006 | Covered | 0006 is already in this series. |
 | 0022 | Covered | 0003 sends all requests, including `get_handle_fd`, directly through the in-process transport. |
 | 0026 | Covered | Runtime child teardown uses the existing frontend reaper. The legacy runtime's thread-budget caller of `horizon_join_ended_thread` is absent. |
-| 0033 | Deferred | The stop checkpoint is covered on syscall entry by 0016 and added on return by 0240 for managed guests. Remote WoW64 context access needs the runtime to guarantee the target has stopped. |
+| 0033 | Deferred | The stop checkpoint is covered on syscall entry by 0016 and added on return by 0068 for managed guests. Remote WoW64 context access needs the runtime to guarantee the target has stopped. |
 | 0034 | Deferred | Interruptible delay requires timed waits tied to the process module's stop notification. A raw futex in Wine would not receive that notification. |
 | 0037 | Excluded | Reports into the omitted launcher error-relaunch flow. |
-| 0078 | Ported | 0220, 0240. Opt-in 2 MiB view placement with fallback to standard granularity. |
+| 0078 | Ported | 0047. Opt-in 2 MiB view placement with fallback to standard granularity. |
 | 0087 | Deferred | Requires the stopped-thread and context-query contract from the remote WoW64 work. |
 | 0089 | Excluded | Legacy exception telemetry. |
 | 0091 | Excluded | Legacy missing-Unix-call telemetry. |
-| 0095 | Ported | 0223 plus the libnx locale adapter. The system code page follows the console locale while user formats stay en-US. |
+| 0095 | Ported | 0050 plus the libnx locale adapter. The system code page follows the console locale while user formats stay en-US. |
 | 0118 | Deferred | Captured guest register frames require matching context ownership across the process and synchronization modules and FEX callbacks. |
 | 0120 | Deferred | The old context converters were called by the removed Horizon server. The replacement transport does not implement a stopped-context exchange. |
 | 0126 | Deferred | The pinned PE side does not produce the exit descriptor. The matching PE producer and managed thread termination must ship together. |
 | 0127 | Deferred | The exit hook depends on 0126 and must run on the managed exit path, before its guest stack is freed. |
-| 0129 | Covered | 0129 already imports the original immediate-read completion fix. |
-| 0136 | Ported | 0239 connects the successful event signal to the process-owned picture notification. |
-| 0140 | Ported | 0236 restores Wine's short-name formatting. The runtime filesystem already handles long/short wildcard matching for the server side. |
-| 0141 | Covered | 0205 requires a valid inode for object IDs. |
+| 0129 | Covered | 0020 already imports the original immediate-read completion fix. |
+| 0136 | Ported | 0066 connects the successful event signal to the process-owned picture notification. |
+| 0140 | Ported | 0063 restores Wine's short-name formatting. The runtime filesystem already handles long/short wildcard matching for the server side. |
+| 0141 | Covered | 0034 requires a valid inode for object IDs. |
 | 0144 | Covered | 0005 and frontend launch hand off children without a Unix process. |
 | 0145 | Covered | 0011 owns guest views and address limits. |
 | 0148 | Covered | 0014 prepares the guest ntdll and its dispatchers. |
 | 0149 | Covered | 0016 and the frontend enter children using active guest state. |
-| 0150 | Covered | 0013 binds guest stack and thread state, and 0194 attaches workers before server init. |
+| 0150 | Covered | 0013 binds guest stack and thread state, and 0023 attaches workers before server init. |
 | 0151 | Covered | 0018 reports the active guest machine. |
-| 0157 | Covered | 0017 and 0191 bootstrap the shared native WoW64 loader. 0203 exposes the loaded CPU module. |
+| 0157 | Covered | 0017 and 0021 bootstrap the shared native WoW64 loader. 0032 exposes the loaded CPU module. |
 | 0158 | Covered | 0015 uses the active guest machine in ARM64 signal selection. |
-| 0159 | Covered | 0011 and 0198 supply active guest limits and view mappings. |
+| 0159 | Covered | 0011 and 0027 supply active guest limits and view mappings. |
 | 0166 | Covered | 0014 resolves the child exception dispatcher. |
 | 0167 | Covered | 0011 and the frontend carry child-owned view and dispatcher state. |
 | 0169 | Covered | 0016 dispatches ARM64EC child exceptions using the active dispatcher. |
 | 0171 | Covered | 0011 unmaps the guest views at child cleanup. |
-| 0173 | Covered | 0197 restricts the fd cache to the root process. |
-| 0174 | Covered | 0196 protects shared views in their owning context. |
-| 0190 | Covered | 0200 reports the active guest process ID. |
+| 0173 | Covered | 0026 restricts the fd cache to the root process. |
+| 0174 | Covered | 0025 protects shared views in their owning context. |
+| 0190 | Covered | 0029 reports the active guest process ID. |
 | 0194 | Deferred | The old patch requires the per-guest FEX code owner from Carafe's 0193. Runtime translation has exit cleanup for its own JIT registry, but this does not establish release of PE FEX code before the views go away. |
-| 0196 | Covered | 0012 and 0198 map NLS sections within the active guest address limit. |
+| 0196 | Covered | 0012 and 0027 map NLS sections within the active guest address limit. |
 
 Deferred items need changes outside the Wine Unix component and this
 wave's owned display, windowing, graphics and overlay paths. No fallback
