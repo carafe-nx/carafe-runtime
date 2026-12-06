@@ -68,6 +68,8 @@ NTSTATUS audio_release(void *arguments);
 __attribute__((visibility("hidden")))
 NTSTATUS audio_start(void *arguments);
 __attribute__((visibility("hidden")))
+HRESULT audio_bind_event(WineAudioStream stream, uint32_t guest_event);
+__attribute__((visibility("hidden")))
 NTSTATUS audio_stop(void *arguments);
 __attribute__((visibility("hidden")))
 NTSTATUS audio_reset(void *arguments);

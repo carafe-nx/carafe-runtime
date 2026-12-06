@@ -261,6 +261,50 @@ static void load_bindings(OverlayConsoleMenu *menu)
     load_chords(input->pad_mapping, input->pad_binding_count, menu->catalog->pad_current);
 }
 
+static bool field_supports_live_change(SettingField field)
+{
+    switch (field) {
+    case SETTING_FRAME_LIMIT:
+    case SETTING_VSYNC:
+    case SETTING_UPSCALING:
+    case SETTING_SHARPNESS:
+    case SETTING_HUD:
+    case SETTING_MODE:
+    case SETTING_LEFT_DEADZONE:
+    case SETTING_RIGHT_DEADZONE:
+    case SETTING_KEYBOARD_AUTO:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void overlay_console_menu_merge_live(const OverlayConsoleMenu *menu, CarafeConfig *config)
+{
+    const CarafeConfig *staged = &menu->current;
+    for (int index = 0; index < menu->catalog->setting_count; ++index) {
+        const CarafeSetting *setting = &menu->catalog->settings[index];
+        if (!setting->now)
+            continue;
+        switch (find_binding(setting).field) {
+        case SETTING_FRAME_LIMIT: config->graphics.frame_rate_limit = staged->graphics.frame_rate_limit; break;
+        case SETTING_VSYNC: config->graphics.vsync = staged->graphics.vsync; break;
+        case SETTING_UPSCALING: config->graphics.upscaling = staged->graphics.upscaling; break;
+        case SETTING_SHARPNESS: config->graphics.sharpness_percent = staged->graphics.sharpness_percent; break;
+        case SETTING_HUD: config->graphics.hud = staged->graphics.hud; break;
+        case SETTING_MODE: config->input.mode = staged->input.mode; break;
+        case SETTING_LEFT_DEADZONE: config->input.left_deadzone_percent = staged->input.left_deadzone_percent; break;
+        case SETTING_RIGHT_DEADZONE: config->input.right_deadzone_percent = staged->input.right_deadzone_percent; break;
+        case SETTING_KEYBOARD_AUTO: config->input.keyboard_auto = staged->input.keyboard_auto; break;
+        default: break;
+        }
+    }
+    config->input.keyboard_binding_count = staged->input.keyboard_binding_count;
+    config->input.pad_binding_count = staged->input.pad_binding_count;
+    memcpy(config->input.keyboard_mapping, staged->input.keyboard_mapping, sizeof(config->input.keyboard_mapping));
+    memcpy(config->input.pad_mapping, staged->input.pad_mapping, sizeof(config->input.pad_mapping));
+}
+
 RuntimeStatus overlay_console_menu_create(const CarafeConfig *base, const CarafeConfig *start,
                                            CarafeCatalog *catalog, OverlayMenuFailure failure, bool restart_available,
                                            OverlayConsoleMenu **out_menu)
@@ -290,6 +334,7 @@ RuntimeStatus overlay_console_menu_create(const CarafeConfig *base, const Carafe
         char base_text[CARAFE_VALUE_SIZE];
         SettingBinding binding = find_binding(setting);
         setting->supported = binding.field != SETTING_UNSUPPORTED;
+        setting->now = setting->now && field_supports_live_change(binding.field);
         read_snapshot(base, setting, &setting->base, base_text);
         read_snapshot(start, setting, &setting->start, setting->start_text);
         setting->current = setting->start;

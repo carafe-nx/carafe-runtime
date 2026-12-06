@@ -1,6 +1,8 @@
 #include "unix_calls_audio_internal.h"
+#include "../protocol_objects_internal.h"
 
 #define AUDIO_EVENT_NOT_SET AUDIO_CLIENT_ERROR(0x14)
+#define AUDIO_EVENT_NOT_EXPECTED AUDIO_CLIENT_ERROR(0x11)
 #define AUDIO_BUFFER_PENDING AUDIO_CLIENT_ERROR(0x0b)
 #define AUDIO_INVALID_SIZE AUDIO_CLIENT_ERROR(0x09)
 #define AUDIO_OUT_OF_ORDER AUDIO_CLIENT_ERROR(0x07)
@@ -95,7 +97,10 @@ static HRESULT audio_open_stream(AudioCreateArguments *request)
                         AUDIO_OUTPUT_RATE - 1) / AUDIO_OUTPUT_RATE;
     if (frames < minimum)
         frames = minimum;
-    AudioStreamConfig config = {.format = format, .source_capacity_frames = (uint32_t)frames};
+    AudioStreamConfig config = {
+        .format = format, .source_capacity_frames = (uint32_t)frames,
+        .event_driven = (request->flags & AUDIO_EVENT_CALLBACK) != 0
+    };
     MemoryAllocationRequest allocation = {
         .placement = {.flags = MEMORY_PLACEMENT_WOW64, .address_limit = MEMORY_WIDE_BASE},
         .size = sizeof(WineAudioBuffer) + frames * request->format->nBlockAlign,
@@ -173,6 +178,46 @@ NTSTATUS audio_release(void *arguments)
     return STATUS_SUCCESS;
 }
 
+static void signal_render_event(void *context)
+{
+    SynchronizationEventRequest request = {.object = context, .operation = SYNCHRONIZATION_SET_EVENT};
+    bool previous;
+    (void)synchronization_operate_event(&request, &previous);
+}
+
+static void release_render_event(void *context)
+{
+    server_object_release(context);
+}
+
+HRESULT audio_bind_event(WineAudioStream stream, uint32_t guest_event)
+{
+    WineAudioBuffer *buffer = audio_buffer(stream);
+    RuntimeContext *runtime = wine_bridge_active_runtime();
+    WineBridgeConnection *connection = wine_bridge_current_connection();
+    if (!buffer || !runtime || !connection || buffer->owner != wine_bridge_current_process())
+        return AUDIO_DEVICE_INVALIDATED;
+    if (!(buffer->flags & AUDIO_EVENT_CALLBACK))
+        return AUDIO_EVENT_NOT_EXPECTED;
+    WireFrame frame = {.connection = connection};
+    ServerObject *event = NULL;
+    RuntimeStatus status = wire_object_reference_waitable(&frame, guest_event, EVENT_MODIFY_STATE, &event);
+    if (status != RUNTIME_STATUS_OK)
+        return status == RUNTIME_STATUS_PERMISSION_DENIED ? E_ACCESSDENIED : E_HANDLE;
+    SynchronizationObjectRequest query = {.object = event};
+    ServerRequest call = {.opcode = SYNCHRONIZATION_QUERY_EVENT, .data = &query, .size = sizeof(query)};
+    SynchronizationEventState state;
+    ServerReply reply = {.data = &state, .capacity = sizeof(state)};
+    if (wine_bridge_server_call(connection, &call, &reply) != WINE_BRIDGE_STATUS_SUCCESS) {
+        server_object_release(event);
+        return E_HANDLE;
+    }
+    status = audio_stream_set_event(runtime, buffer->stream, signal_render_event, release_render_event, event);
+    if (status != RUNTIME_STATUS_OK)
+        server_object_release(event);
+    return status == RUNTIME_STATUS_ALREADY_EXISTS ? HRESULT_FROM_WIN32(ERROR_INVALID_NAME) : audio_client_status(status);
+}
+
 NTSTATUS audio_start(void *arguments)
 {
     AudioStreamArguments *request = arguments;
@@ -182,20 +227,20 @@ NTSTATUS audio_start(void *arguments)
     RuntimeContext *runtime = wine_bridge_active_runtime();
     request->result = AUDIO_DEVICE_INVALIDATED;
     if (runtime && buffer) {
-        if (buffer->flags & AUDIO_EVENT_CALLBACK)
+        RuntimeStatus status = audio_stream_start(runtime, buffer->stream);
+        if (status == RUNTIME_STATUS_INVALID_ARGUMENT && (buffer->flags & AUDIO_EVENT_CALLBACK)) {
             request->result = AUDIO_EVENT_NOT_SET;
-        else {
-            RuntimeStatus status = audio_stream_start(runtime, buffer->stream);
-            if (status == RUNTIME_STATUS_OK) {
-                status = audio_pump(runtime);
-                if (status != RUNTIME_STATUS_OK) {
-                    RuntimeStatus stop_status = audio_stream_stop(runtime, buffer->stream);
-                    if (stop_status != RUNTIME_STATUS_OK)
-                        status = stop_status;
-                }
-            }
-            request->result = audio_client_status(status);
+            return STATUS_SUCCESS;
         }
+        if (status == RUNTIME_STATUS_OK) {
+            status = audio_pump(runtime);
+            if (status != RUNTIME_STATUS_OK) {
+                RuntimeStatus stop_status = audio_stream_stop(runtime, buffer->stream);
+                if (stop_status != RUNTIME_STATUS_OK)
+                    status = stop_status;
+            }
+        }
+        request->result = audio_client_status(status);
     }
     return STATUS_SUCCESS;
 }

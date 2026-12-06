@@ -227,7 +227,7 @@ static RuntimeStatus confirm_input(OverlayConsoleMenu *menu, OverlayMenuCommand 
         if (menu->confirm_focus == 0)
             *action = menu->trial ? OVERLAY_MENU_TRIAL_RESTART : OVERLAY_MENU_RESTART;
         else if (menu->confirm_focus == 1)
-            *action = OVERLAY_MENU_APPLY;
+            *action = OVERLAY_MENU_DEFER;
         else
             return overlay_menu_restore(menu, false);
         break;
@@ -255,7 +255,7 @@ static RuntimeStatus menu_input(OverlayConsoleMenu *menu, OverlayMenuCommand com
         if (menu->group >= 0)
             menu->group = -1;
         else
-            *action = OVERLAY_MENU_APPLY;
+            *action = menu->restart_available ? OVERLAY_MENU_DISCARD : OVERLAY_MENU_APPLY;
         break;
     case OVERLAY_MENU_RESTART_COMMAND:
         if (menu->restart_available) {
@@ -296,7 +296,7 @@ RuntimeStatus overlay_console_menu_input(OverlayConsoleMenu *menu, OverlayMenuCo
 static RuntimeStatus touch_button(OverlayConsoleMenu *menu, int button, OverlayMenuAction *action)
 {
     switch (button) {
-    case ButtonGame: *action = OVERLAY_MENU_APPLY; break;
+    case ButtonGame: *action = menu->restart_available ? OVERLAY_MENU_DISCARD : OVERLAY_MENU_APPLY; break;
     case ButtonBack: return menu_input(menu, OVERLAY_MENU_CANCEL, action);
     case ButtonRestart: return menu_input(menu, OVERLAY_MENU_RESTART_COMMAND, action);
     case ButtonDone: return finish_picker(menu);
@@ -396,7 +396,7 @@ RuntimeStatus overlay_console_menu_pad(OverlayConsoleMenu *menu, unsigned held, 
     bool close = (held & close_chord) == close_chord && (menu->pad_held & close_chord) != close_chord;
     menu->pad_held = held;
     if (close) {
-        *action = OVERLAY_MENU_APPLY;
+        *action = menu->restart_available ? OVERLAY_MENU_DISCARD : OVERLAY_MENU_APPLY;
         return RUNTIME_STATUS_OK;
     }
     unsigned directions = held & direction_mask;

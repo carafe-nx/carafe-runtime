@@ -277,6 +277,7 @@ const char *overlay_menu_value_label(const OverlayConsoleMenu *menu, const Caraf
 int overlay_menu_preset_current(const CarafeCatalog *catalog, const CarafeSection *section);
 RuntimeStatus overlay_menu_preset_apply(OverlayConsoleMenu *menu, const CarafePreset *preset);
 RuntimeStatus overlay_menu_restore(OverlayConsoleMenu *menu, bool recommended);
+void overlay_console_menu_merge_live(const OverlayConsoleMenu *menu, CarafeConfig *config);
 int overlay_menu_default_index(const CarafeSetting *setting);
 void overlay_menu_chord_label(const OverlayConsoleMenu *menu, bool pad, const CarafeChord *chord, char *out, size_t size);
 
