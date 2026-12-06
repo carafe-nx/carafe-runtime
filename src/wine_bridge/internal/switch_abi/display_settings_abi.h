@@ -9,6 +9,8 @@ void wine_bridge_display_settings_poll(RuntimeContext *runtime);
 typedef struct RegistryStore RegistryStore;
 __attribute__((visibility("hidden")))
 void wine_bridge_display_settings_set_registry(RegistryStore *store);
+RuntimeStatus wine_bridge_display_finish_registry_trial(bool revert);
+void wine_bridge_display_settings_mark_failed(void);
 __attribute__((visibility("hidden")))
 bool wine_bridge_display_settings_error_menu(RuntimeContext *runtime, RuntimeStatus failure);
 __attribute__((visibility("hidden")))

@@ -72,7 +72,8 @@ static RuntimeStatus finish_failed_trial(bool revert)
         if (status != RUNTIME_STATUS_OK)
             return status;
     }
-    return config_clear_trial();
+    RuntimeStatus status = wine_bridge_display_finish_registry_trial(revert);
+    return status == RUNTIME_STATUS_OK ? config_clear_trial() : status;
 }
 #endif
 
@@ -208,6 +209,7 @@ static void show_error(const WineFrontendLaunch *launch, RuntimeStatus failure, 
     if (status != RUNTIME_STATUS_OK && status != RUNTIME_STATUS_NOT_FOUND && status != RUNTIME_STATUS_NOT_SUPPORTED)
         (void)logging_write(runtime, "wine_bridge: could not load error screen cover");
     (void)overlay_finish_loading(runtime);
+    wine_bridge_display_settings_mark_failed();
     set_error_panel(&panel);
     if (wine_bridge_display_start_compositor(runtime) == RUNTIME_STATUS_OK)
         run_error_panel(runtime, failure, &panel);

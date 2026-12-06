@@ -216,18 +216,20 @@ RuntimeStatus overlay_registry_input(OverlayConsoleMenu *menu, OverlayMenuComman
         return RUNTIME_STATUS_OK;
     const CarafeRegEntry *entry = &menu->reg_entries[menu->reg_focus];
     if (command == OVERLAY_MENU_CONFIRM) {
+        if (entry->state == CarafeRegDeleted)
+            return overlay_registry_remove_pending(menu, entry);
         if (entry->key)
             return overlay_registry_descend(menu, entry, menu->reg_hive);
-        if (entry->state == CarafeRegDeleted)
-            return overlay_registry_remove_pending(menu, entry->name);
         if (overlay_registry_editable(entry))
             open_editor(menu, entry);
-    } else if (command == OVERLAY_MENU_RESET && !entry->key) {
-        return overlay_registry_remove_pending(menu, entry->name);
-    } else if (command == OVERLAY_MENU_REMOVE && !entry->key) {
+    } else if (command == OVERLAY_MENU_RESET) {
+        return overlay_registry_remove_pending(menu, entry);
+    } else if (command == OVERLAY_MENU_REMOVE) {
         if (armed) {
             if (entry->state == CarafeRegAdded || entry->state == CarafeRegDeleted)
-                return overlay_registry_remove_pending(menu, entry->name);
+                return overlay_registry_remove_pending(menu, entry);
+            if (entry->key)
+                return overlay_registry_stage_key_removal(menu, entry);
             return overlay_registry_stage(menu, entry->name, entry->type, NULL, 0, true);
         }
         menu->reg_armed = true;

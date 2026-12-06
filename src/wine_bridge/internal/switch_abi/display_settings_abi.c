@@ -2,6 +2,7 @@
 #include "display_relaunch_abi.h"
 
 #include "windowing.h"
+#include "registry.h"
 
 #if CARAFE_ENABLE_OVERLAY
 #include "logging.h"
@@ -31,7 +32,6 @@ static RuntimeStatus apply_display_settings(RuntimeContext *runtime, const Caraf
 
 #ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
 #include "overlay.h"
-#include "registry.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -380,6 +380,8 @@ static RuntimeStatus save_menu_action(OverlayMenuAction action, WindowingPadProf
         status = wine_frontend_pad_profile(&staged->input, input);
     const bool trial_restart = action == OVERLAY_MENU_TRIAL_RESTART;
     const bool had_trial = current_settings->legacy_trial_pending;
+    if (status == RUNTIME_STATUS_OK && trial_restart && settings_registry)
+        status = registry_trial_snapshot(settings_registry);
     if (status == RUNTIME_STATUS_OK && trial_restart && !had_trial)
         status = config_save_trial_snapshot(current_settings);
     if (status == RUNTIME_STATUS_OK)
@@ -396,9 +398,13 @@ static RuntimeStatus save_menu_action(OverlayMenuAction action, WindowingPadProf
         return status;
     }
     if (action == OVERLAY_MENU_RESTART && had_trial) {
-        status = config_clear_trial();
-        if (status != RUNTIME_STATUS_OK)
+        status = settings_registry ? registry_trial_commit(settings_registry) : RUNTIME_STATUS_OK;
+        if (status == RUNTIME_STATUS_OK)
+            status = config_clear_trial();
+        if (status != RUNTIME_STATUS_OK) {
+            free(live_candidate);
             return status;
+        }
     }
     *current_settings = *staged;
     current_settings->legacy_trial_pending = trial_restart || (had_trial && action != OVERLAY_MENU_RESTART);
@@ -417,16 +423,18 @@ static RuntimeStatus save_menu_action(OverlayMenuAction action, WindowingPadProf
 
 static void record_healthy_launch(RuntimeContext *runtime)
 {
-    if (!current_settings || healthy_launch_recorded ||
+    if (!current_settings || !settings_registry || healthy_launch_recorded ||
         wine_bridge_display_elapsed_seconds() < SETTINGS_TRIAL_SECONDS)
         return;
-    healthy_launch_recorded = true;
     if (current_settings->legacy_trial_pending) {
-        RuntimeStatus status = config_clear_trial();
+        RuntimeStatus status = registry_trial_commit(settings_registry);
+        if (status == RUNTIME_STATUS_OK)
+            status = config_clear_trial();
         report_settings_error(runtime, status, "wine_bridge: could not keep stable trial settings");
         if (status == RUNTIME_STATUS_OK)
             current_settings->legacy_trial_pending = false;
     }
+    healthy_launch_recorded = true;
     if (current_settings->legacy_failure_count) {
         RuntimeStatus status = config_clear_failures();
         report_settings_error(runtime, status, "wine_bridge: could not clear consecutive failures");
@@ -510,6 +518,38 @@ void wine_bridge_display_settings_set_registry(RegistryStore *store)
     unlock_settings();
 #else
     (void)store;
+#endif
+}
+
+RuntimeStatus wine_bridge_display_finish_registry_trial(bool revert)
+{
+    RegistryStore *store = NULL;
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+#ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
+    if (pthread_mutex_lock(&settings_lock))
+        return RUNTIME_STATUS_IO_ERROR;
+    store = settings_registry;
+    if (store) {
+        status = revert ? registry_trial_rollback(store) : registry_trial_commit(store);
+        unlock_settings();
+        return status;
+    }
+    unlock_settings();
+#endif
+    status = registry_store_open_title(NULL, &store);
+    if (status == RUNTIME_STATUS_OK)
+        status = revert ? registry_trial_rollback(store) : registry_trial_commit(store);
+    registry_store_release(store);
+    return status;
+}
+
+void wine_bridge_display_settings_mark_failed(void)
+{
+#ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
+    if (pthread_mutex_lock(&settings_lock))
+        abort();
+    healthy_launch_recorded = true;
+    unlock_settings();
 #endif
 }
 

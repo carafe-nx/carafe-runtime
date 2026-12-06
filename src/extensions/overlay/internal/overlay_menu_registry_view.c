@@ -215,8 +215,9 @@ static void draw_registry_card(OverlayConsoleMenu *menu, OverlayCanvas *canvas, 
         char ref[REG_LINE + 64];
         snprintf(ref, sizeof(ref), "%s %s", r->path, line);
         overlay_ui_wrap(canvas, ref, &small, x, y, width);
-        draw_mode_box(canvas, entry->state == CarafeRegDeleted ? r->mode_deleted : r->mode_key, OVERLAY_UI_HINT,
-            bottom);
+        const char *mode = menu->reg_armed ? r->delete_again :
+            entry->state == CarafeRegDeleted ? r->mode_deleted : r->mode_key;
+        draw_mode_box(canvas, mode, OVERLAY_UI_HINT, bottom);
         return;
     }
     char type_name[64];

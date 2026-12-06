@@ -30,6 +30,7 @@ typedef struct CarafeRegEntry {
 
 typedef struct OverlayRegistryChange {
     RegistryKey parent;
+    RegistryKey key;
     char name[CARAFE_REG_NAME];
     uint8_t data[CARAFE_REG_DATA];
     uint32_t type;
@@ -47,7 +48,8 @@ RuntimeStatus overlay_registry_ascend(OverlayConsoleMenu *menu);
 RuntimeStatus overlay_registry_refresh(OverlayConsoleMenu *menu);
 RuntimeStatus overlay_registry_stage(OverlayConsoleMenu *menu, const char *name, uint32_t type,
                                       const uint8_t *data, size_t size, bool deleted);
-RuntimeStatus overlay_registry_remove_pending(OverlayConsoleMenu *menu, const char *name);
+RuntimeStatus overlay_registry_stage_key_removal(OverlayConsoleMenu *menu, const CarafeRegEntry *entry);
+RuntimeStatus overlay_registry_remove_pending(OverlayConsoleMenu *menu, const CarafeRegEntry *entry);
 RuntimeStatus overlay_registry_apply(OverlayConsoleMenu *menu);
 bool overlay_registry_editable(const CarafeRegEntry *entry);
 bool overlay_registry_number(uint32_t type);

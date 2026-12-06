@@ -16,11 +16,11 @@ static RegistryName name_of(const char *name)
     return (RegistryName){name, strlen(name), REGISTRY_UTF8};
 }
 
-static int pending_index(const OverlayConsoleMenu *menu, RegistryKey parent, const char *name)
+static int pending_index(const OverlayConsoleMenu *menu, RegistryKey key, const char *name)
 {
     for (int index = 0; index < menu->registry_change_count; ++index) {
         const OverlayRegistryChange *change = &menu->registry_changes[index];
-        if (change->parent == parent && strcasecmp(change->name, name) == 0)
+        if (change->parent == menu->reg_key && change->key == key && (key || strcasecmp(change->name, name) == 0))
             return index;
     }
     return -1;
@@ -42,6 +42,8 @@ static RuntimeStatus enumerate_children(OverlayConsoleMenu *menu)
             return status;
         entry->name[name.size] = '\0';
         entry->key_id = info.key;
+        if (pending_index(menu, info.key, entry->name) >= 0)
+            entry->state = CarafeRegDeleted;
         ++menu->reg_count;
     }
     return RUNTIME_STATUS_OK;
@@ -84,7 +86,7 @@ static void merge_changes(OverlayConsoleMenu *menu)
 {
     for (int index = 0; index < menu->registry_change_count; ++index) {
         const OverlayRegistryChange *change = &menu->registry_changes[index];
-        if (change->parent != menu->reg_key)
+        if (change->parent != menu->reg_key || change->key)
             continue;
         CarafeRegEntry *entry = find_value(menu, change->name);
         if (!entry) {
@@ -192,10 +194,10 @@ RuntimeStatus overlay_registry_ascend(OverlayConsoleMenu *menu)
     return overlay_registry_refresh(menu);
 }
 
-RuntimeStatus overlay_registry_stage(OverlayConsoleMenu *menu, const char *name, uint32_t type,
-                                      const uint8_t *data, size_t size, bool deleted)
+static RuntimeStatus stage_change(OverlayConsoleMenu *menu, RegistryKey key, const char *name, uint32_t type,
+                                  const uint8_t *data, size_t size, bool deleted)
 {
-    int index = pending_index(menu, menu->reg_key, name);
+    int index = pending_index(menu, key, name);
     if (size > CARAFE_REG_DATA)
         return RUNTIME_STATUS_LIMIT_REACHED;
     if (!menu->registry_changes)
@@ -209,6 +211,7 @@ RuntimeStatus overlay_registry_stage(OverlayConsoleMenu *menu, const char *name,
     }
     OverlayRegistryChange *change = &menu->registry_changes[index];
     change->parent = menu->reg_key;
+    change->key = key;
     change->type = type;
     change->size = (uint32_t)size;
     change->deleted = deleted;
@@ -218,6 +221,17 @@ RuntimeStatus overlay_registry_stage(OverlayConsoleMenu *menu, const char *name,
     return overlay_registry_refresh(menu);
 }
 
+RuntimeStatus overlay_registry_stage(OverlayConsoleMenu *menu, const char *name, uint32_t type,
+                                      const uint8_t *data, size_t size, bool deleted)
+{
+    return stage_change(menu, 0, name, type, data, size, deleted);
+}
+
+RuntimeStatus overlay_registry_stage_key_removal(OverlayConsoleMenu *menu, const CarafeRegEntry *entry)
+{
+    return stage_change(menu, entry->key_id, entry->name, 0, NULL, 0, true);
+}
+
 static void drop_change(OverlayConsoleMenu *menu, int index)
 {
     --menu->registry_change_count;
@@ -225,9 +239,9 @@ static void drop_change(OverlayConsoleMenu *menu, int index)
             (size_t)(menu->registry_change_count - index) * sizeof(*menu->registry_changes));
 }
 
-RuntimeStatus overlay_registry_remove_pending(OverlayConsoleMenu *menu, const char *name)
+RuntimeStatus overlay_registry_remove_pending(OverlayConsoleMenu *menu, const CarafeRegEntry *entry)
 {
-    int index = pending_index(menu, menu->reg_key, name);
+    int index = pending_index(menu, entry->key_id, entry->name);
     if (index >= 0)
         drop_change(menu, index);
     return overlay_registry_refresh(menu);
@@ -238,8 +252,9 @@ RuntimeStatus overlay_registry_apply(OverlayConsoleMenu *menu)
     while (menu->registry_change_count > 0) {
         const OverlayRegistryChange *change = &menu->registry_changes[0];
         RegistryName name = name_of(change->name);
-        RuntimeStatus status = change->deleted ? registry_delete_value(menu->registry, change->parent, name) :
-            registry_set_value(menu->registry, change->parent, name, change->type, change->data, change->size);
+        RuntimeStatus status = change->key ? registry_editor_delete_key(menu->registry, change->key) :
+            change->deleted ? registry_editor_delete_value(menu->registry, change->parent, name) :
+            registry_editor_set_value(menu->registry, change->parent, name, change->type, change->data, change->size);
         if (status != RUNTIME_STATUS_OK && !(change->deleted && status == RUNTIME_STATUS_NOT_FOUND))
             return status;
         drop_change(menu, 0);
