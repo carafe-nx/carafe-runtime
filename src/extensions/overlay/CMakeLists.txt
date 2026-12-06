@@ -6,6 +6,11 @@ carafe_add_module(
         internal/save_commit.c
         internal/surface_renderer.c
         internal/overlay_screens.c
+        internal/overlay_ui.c
+        internal/overlay_error_screen.c
+        internal/overlay_error_text.c
+        internal/overlay_hud.c
+        internal/overlay_keyboard.c
         internal/cover_art.c
         internal/overlay_font.c
         internal/overlay_loading.c
@@ -15,8 +20,23 @@ carafe_add_module(
 target_link_libraries(carafe_extension_overlay PUBLIC carafe_runtime_sdk)
 
 if(TARGET carafe_extension_config)
-    target_sources(carafe_extension_overlay PRIVATE internal/settings_menu.c)
-    target_link_libraries(carafe_extension_overlay PRIVATE carafe_extension_config)
+    target_sources(carafe_extension_overlay PRIVATE
+        internal/settings_menu.c
+        internal/overlay_menu_catalog.c
+        internal/overlay_menu_config.c
+        internal/overlay_menu_controls.c
+        internal/overlay_menu_input.c
+        internal/overlay_menu_model.c
+        internal/overlay_menu_options.c
+        internal/overlay_menu_registry.c
+        internal/overlay_menu_registry_input.c
+        internal/overlay_menu_registry_view.c
+        internal/overlay_menu_registry_editor.c
+        internal/overlay_menu_registry_text.c
+        internal/overlay_menu_screen.c
+        internal/overlay_menu_text.c
+    )
+    target_link_libraries(carafe_extension_overlay PRIVATE carafe_extension_config carafe_module_registry)
     target_compile_definitions(carafe_extension_overlay PUBLIC CARAFE_OVERLAY_HAS_CONFIG_MENU)
 endif()
 
@@ -34,6 +54,9 @@ if(CARAFE_SWITCH)
 else()
     find_package(Threads REQUIRED)
     target_link_libraries(carafe_extension_overlay PRIVATE Threads::Threads)
+    if(UNIX)
+        target_link_libraries(carafe_extension_overlay PRIVATE m)
+    endif()
     find_package(PNG QUIET)
     if(PNG_FOUND)
         target_link_libraries(carafe_extension_overlay PRIVATE PNG::PNG)

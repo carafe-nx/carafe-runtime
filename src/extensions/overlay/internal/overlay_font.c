@@ -39,6 +39,7 @@ typedef struct LoadingShaper {
 struct OverlayFont {
     FT_Library library;
     FT_Face face;
+    FT_Face weights[OVERLAY_FONT_WEIGHT_COUNT];
     uint8_t *loading_mask;
     size_t mask_capacity;
 #ifdef CARAFE_OVERLAY_HAS_HARFBUZZ
@@ -144,6 +145,34 @@ static FT_Face glyph_face(OverlayFont *font, FT_Face primary, uint32_t codepoint
     return primary;
 }
 
+static void load_mplus_weights(OverlayFont *font, const char *path)
+{
+    static const char regular[] = "MPLUS1p-Regular.ttf";
+    static const char *const files[OVERLAY_FONT_WEIGHT_COUNT] = {
+        [OVERLAY_FONT_BOLD] = "MPLUS1p-Bold.ttf",
+        [OVERLAY_FONT_HEAVY] = "MPLUS1p-ExtraBold.ttf",
+    };
+    size_t length = strlen(path);
+    if (length < sizeof(regular) - 1 || !font->face)
+        return;
+    size_t prefix = length - (sizeof(regular) - 1);
+    if (strcmp(path + prefix, regular) != 0 || prefix > OVERLAY_PATH_CAPACITY)
+        return;
+    char sibling[OVERLAY_PATH_CAPACITY + sizeof("MPLUS1p-ExtraBold.ttf")];
+    memcpy(sibling, path, prefix);
+    for (size_t weight = OVERLAY_FONT_BOLD; weight < OVERLAY_FONT_WEIGHT_COUNT; ++weight) {
+        strcpy(sibling + prefix, files[weight]);
+        FT_Face face;
+        if (FT_New_Face(font->library, sibling, 0, &face))
+            continue;
+        if (FT_Select_Charmap(face, FT_ENCODING_UNICODE)) {
+            FT_Done_Face(face);
+            continue;
+        }
+        font->weights[weight] = face;
+    }
+}
+
 RuntimeStatus overlay_font_load(const char *path, OverlayFont **out_font)
 {
     if (!out_font || (path && !*path))
@@ -169,6 +198,7 @@ RuntimeStatus overlay_font_load(const char *path, OverlayFont **out_font)
             return RUNTIME_STATUS_NOT_FOUND;
         return error == FT_Err_Out_Of_Memory ? RUNTIME_STATUS_OUT_OF_MEMORY : RUNTIME_STATUS_INVALID_ARGUMENT;
     }
+    load_mplus_weights(font, path ? path : OVERLAY_PACKAGED_FONT);
     *out_font = font;
     return RUNTIME_STATUS_OK;
 }
@@ -182,6 +212,9 @@ void overlay_font_destroy(OverlayFont *font)
     for (size_t index = 0; index < LOADING_SHAPER_CAPACITY; ++index)
         hb_font_destroy(font->shapers[index].font);
 #endif
+    for (size_t weight = OVERLAY_FONT_BOLD; weight < OVERLAY_FONT_WEIGHT_COUNT; ++weight)
+        if (font->weights[weight])
+            FT_Done_Face(font->weights[weight]);
     if (font->face)
         FT_Done_Face(font->face);
 #ifdef __SWITCH__
@@ -586,10 +619,9 @@ static OverlayRect run_region(const OverlaySurface *surface, const LoadingTextRu
     return (OverlayRect){x, y, (int)(right - x), (int)(bottom - y)};
 }
 
-static OverlayTextSize layout_loading_text(OverlayFont *font, OverlaySurface *surface, int x, int y,
-                                          const char *text, int size, bool use_shared_runs, OverlayColor color)
+static OverlayTextSize layout_text(OverlayFont *font, FT_Face primary, OverlaySurface *surface, int x, int y,
+                                   const char *text, int size, bool use_shared_runs, OverlayColor color)
 {
-    FT_Face primary = loading_primary(font);
     if (!primary || !set_face_size(primary, size))
         return (OverlayTextSize){0};
     bool split_faces = loading_uses_runs(text, use_shared_runs);
@@ -616,6 +648,14 @@ static OverlayTextSize layout_loading_text(OverlayFont *font, OverlaySurface *su
         measured.width += run.size.width;
     }
     return measured;
+}
+static FT_Face weighted_face(OverlayFont *font, OverlayFontWeight weight)
+{
+    if (weight != OVERLAY_FONT_REGULAR && (unsigned)weight < OVERLAY_FONT_WEIGHT_COUNT && font->weights[weight])
+        return font->weights[weight];
+    if (font->face)
+        return font->face;
+    return loading_primary(font);
 }
 #else
 void overlay_font_select_language(OverlayFont *font, const char *language)
@@ -657,7 +697,7 @@ OverlayTextSize overlay_loading_measure_text(OverlayFont *font, const char *text
         size = MAXIMUM_FONT_HEIGHT;
 #ifdef CARAFE_OVERLAY_HAS_FREETYPE
     if (font)
-        return layout_loading_text(font, NULL, 0, 0, text, size, use_shared_runs, (OverlayColor){0});
+        return layout_text(font, loading_primary(font), NULL, 0, 0, text, size, use_shared_runs, (OverlayColor){0});
 #else
     (void)font;
     (void)use_shared_runs;
@@ -671,7 +711,7 @@ int overlay_loading_draw_text(OverlayFont *font, OverlaySurface *surface, int x,
 {
 #ifdef CARAFE_OVERLAY_HAS_FREETYPE
     if (font)
-        return layout_loading_text(font, surface, x, y, text, size, true, color).height;
+        return layout_text(font, loading_primary(font), surface, x, y, text, size, true, color).height;
 #endif
     int scale = size / (OVERLAY_GLYPH_HEIGHT + OVERLAY_GLYPH_SPACING);
     if (scale < 1)
@@ -680,6 +720,31 @@ int overlay_loading_draw_text(OverlayFont *font, OverlaySurface *surface, int x,
     overlay_draw_text(surface, (OverlayRect){x, y, measured.width, measured.height}, text, scale, color);
     (void)font;
     return measured.height;
+}
+
+OverlayTextSize overlay_font_measure_weight(OverlayFont *font, const char *text, int size, OverlayFontWeight weight)
+{
+#ifdef CARAFE_OVERLAY_HAS_FREETYPE
+    if (font)
+        return layout_text(font, weighted_face(font, weight), NULL, 0, 0, text, size, true, (OverlayColor){0});
+#else
+    (void)weight;
+#endif
+    return overlay_loading_measure_text(font, text, size, true);
+}
+
+void overlay_font_draw_weight(OverlayFont *font, OverlaySurface *surface, int x, int y, const char *text, int size,
+                              OverlayFontWeight weight, OverlayColor color)
+{
+#ifdef CARAFE_OVERLAY_HAS_FREETYPE
+    if (font) {
+        layout_text(font, weighted_face(font, weight), surface, x, y, text, size, true, color);
+        return;
+    }
+#else
+    (void)weight;
+#endif
+    overlay_loading_draw_text(font, surface, x, y, text, size, color);
 }
 
 RuntimeStatus overlay_font_draw(OverlayFont *font, OverlaySurface *surface, OverlayRect rectangle,

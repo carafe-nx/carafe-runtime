@@ -1,0 +1,4 @@
+The floating keyboard layout and rendering geometry in internal/overlay_keyboard.c
+are adapted from Wine-NX source/osk.c, Copyright 2026 Wine-NX contributors,
+originally distributed under LGPL-2.1-or-later. The adapted file is distributed
+under GPL-3.0 in this repository under the terms of LGPL-2.1 section 3.
