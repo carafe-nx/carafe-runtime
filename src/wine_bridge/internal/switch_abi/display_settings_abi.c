@@ -1,4 +1,5 @@
 #include "display_settings_abi.h"
+#include "display_relaunch_abi.h"
 
 #include "windowing.h"
 
@@ -42,7 +43,7 @@ static RuntimeStatus apply_display_settings(RuntimeContext *runtime, const Caraf
 
 enum { SETTINGS_HUD_INTERVAL_NS = 1000000000, SETTINGS_HUD_SAMPLE_CAPACITY = 120,
        SETTINGS_NANOSECONDS_PER_MICROSECOND = 1000, SETTINGS_FPS_TENTHS = 10,
-       SETTINGS_CATALOG_LIMIT = 1024 * 1024 };
+       SETTINGS_CATALOG_LIMIT = 1024 * 1024, SETTINGS_TRIAL_SECONDS = 300 };
 #define SETTINGS_OSK_CHORD (WINDOWING_SWITCH_MINUS | WINDOWING_SWITCH_STICK_RIGHT)
 #define SETTINGS_MENU_CHORD (WINDOWING_SWITCH_PLUS | WINDOWING_SWITCH_MINUS | WINDOWING_SWITCH_L | WINDOWING_SWITCH_R)
 
@@ -65,6 +66,7 @@ static bool vulkan_presenting;
 static atomic_uint settings_generation;
 static atomic_bool settings_visible;
 static atomic_bool hud_enabled;
+static bool healthy_launch_recorded;
 
 static void report_settings_error(RuntimeContext *runtime, RuntimeStatus status, const char *description)
 {
@@ -330,6 +332,7 @@ void wine_bridge_display_settings_stop(RuntimeContext *runtime)
     previous_buttons = 0;
     consume_until_release = redraw_pending = osk_pending = touching = menu_open_pending = false;
     pending_action = OVERLAY_MENU_CONTINUE;
+    healthy_launch_recorded = false;
     settings_registry = NULL;
     unlock_settings();
 #else
@@ -348,10 +351,12 @@ static void reset_hud_measurement(void)
 static RuntimeStatus save_menu_action(OverlayMenuAction action, WindowingPadProfile *input,
                                       CarafeConfigGraphics *graphics)
 {
-    if (action == OVERLAY_MENU_TRIAL_RESTART)
-        return RUNTIME_STATUS_NOT_SUPPORTED;
     const CarafeConfig *staged = overlay_settings_menu_config(settings_menu);
     RuntimeStatus status = wine_frontend_pad_profile(&staged->input, input);
+    const bool trial_restart = action == OVERLAY_MENU_TRIAL_RESTART;
+    const bool had_trial = current_settings->legacy_trial_pending;
+    if (status == RUNTIME_STATUS_OK && trial_restart && !had_trial)
+        status = config_save_trial_snapshot(current_settings);
     if (status == RUNTIME_STATUS_OK)
         status = config_save(NULL, staged);
     if (status == RUNTIME_STATUS_OK && action != OVERLAY_MENU_LIVE_CHANGE && settings_machine_key) {
@@ -363,7 +368,15 @@ static RuntimeStatus save_menu_action(OverlayMenuAction action, WindowingPadProf
     }
     if (status != RUNTIME_STATUS_OK)
         return status;
+    if (action == OVERLAY_MENU_RESTART && had_trial) {
+        status = config_clear_trial();
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+    }
     *current_settings = *staged;
+    current_settings->legacy_trial_pending = trial_restart || (had_trial && action != OVERLAY_MENU_RESTART);
+    if (trial_restart)
+        healthy_launch_recorded = true;
     *graphics = staged->graphics;
     if (atomic_exchange_explicit(&hud_enabled, staged->graphics.hud != CARAFE_CONFIG_HUD_OFF, memory_order_relaxed)
         != (staged->graphics.hud != CARAFE_CONFIG_HUD_OFF))
@@ -372,6 +385,26 @@ static RuntimeStatus save_menu_action(OverlayMenuAction action, WindowingPadProf
         close_settings();
     redraw_settings();
     return RUNTIME_STATUS_OK;
+}
+
+static void record_healthy_launch(RuntimeContext *runtime)
+{
+    if (!current_settings || healthy_launch_recorded ||
+        wine_bridge_display_elapsed_seconds() < SETTINGS_TRIAL_SECONDS)
+        return;
+    healthy_launch_recorded = true;
+    if (current_settings->legacy_trial_pending) {
+        RuntimeStatus status = config_clear_trial();
+        report_settings_error(runtime, status, "wine_bridge: could not keep stable trial settings");
+        if (status == RUNTIME_STATUS_OK)
+            current_settings->legacy_trial_pending = false;
+    }
+    if (current_settings->legacy_failure_count) {
+        RuntimeStatus status = config_clear_failures();
+        report_settings_error(runtime, status, "wine_bridge: could not clear consecutive failures");
+        if (status == RUNTIME_STATUS_OK)
+            current_settings->legacy_failure_count = 0;
+    }
 }
 
 static RuntimeStatus toggle_keyboard(RuntimeContext *runtime)
@@ -387,6 +420,7 @@ void wine_bridge_display_settings_poll(RuntimeContext *runtime)
 #ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
     if (pthread_mutex_lock(&settings_lock))
         return;
+    record_healthy_launch(runtime);
     bool opened_menu = false;
     if (menu_open_pending) {
         RuntimeStatus opened = open_settings(OVERLAY_MENU_FAILURE_NONE);
@@ -419,6 +453,8 @@ void wine_bridge_display_settings_poll(RuntimeContext *runtime)
         if (status == RUNTIME_STATUS_OK) {
             if (action == OVERLAY_MENU_RESTART)
                 status = wine_bridge_display_restart(runtime);
+            else if (action == OVERLAY_MENU_TRIAL_RESTART)
+                status = wine_bridge_display_trial_restart(runtime);
             else
                 status = apply_display_settings(runtime, &graphics, &input);
         }
@@ -482,6 +518,20 @@ RuntimeStatus wine_bridge_display_restart(RuntimeContext *runtime)
     if (status != RUNTIME_STATUS_OK && status != RUNTIME_STATUS_NOT_FOUND)
         (void)logging_write(runtime, "wine_bridge: could not flush runtime log before restart");
     return R_SUCCEEDED(appletRestartProgram(NULL, 0)) ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
+#else
+    (void)runtime;
+    return RUNTIME_STATUS_NOT_SUPPORTED;
+#endif
+}
+
+RuntimeStatus wine_bridge_display_trial_restart(RuntimeContext *runtime)
+{
+#if CARAFE_ENABLE_OVERLAY
+    RuntimeStatus status = logging_flush(runtime);
+    if (status != RUNTIME_STATUS_OK && status != RUNTIME_STATUS_NOT_FOUND)
+        (void)logging_write(runtime, "wine_bridge: could not flush runtime log before trial restart");
+    const WineDisplayRelaunch launch = {.magic = WINE_DISPLAY_RELAUNCH_MAGIC, .kind = WINE_DISPLAY_RELAUNCH_TRIAL};
+    return R_SUCCEEDED(appletRestartProgram(&launch, sizeof(launch))) ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
 #else
     (void)runtime;
     return RUNTIME_STATUS_NOT_SUPPORTED;

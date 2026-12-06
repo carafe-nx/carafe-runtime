@@ -315,6 +315,8 @@ void processes_thread_request_exit_locked(GuestThread *thread, uint32_t exit_cod
         thread->record.termination_requested = true;
         thread->requested_exit_code = exit_code;
         if (first_request) {
+            if (thread->wake_on_termination)
+                thread->wake_on_termination(thread->termination_wait);
             request_checkpoint(thread);
         }
     }
@@ -413,6 +415,26 @@ RuntimeStatus processes_guest_thread_terminate(RuntimeContext *runtime, uint32_t
     return operate_thread(runtime, thread_id, PROCESSES_TERMINATE_THREAD, exit_code, NULL);
 }
 
+RuntimeStatus processes_guest_thread_set_termination_wait(RuntimeContext *runtime, uint32_t thread_id,
+                                                          void (*wake)(void *), void *context)
+{
+    ProcessesDomain *domain;
+    RuntimeStatus status = processes_domain_acquire(runtime, &domain);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    GuestThread *thread = processes_find_thread_locked(domain, thread_id);
+    if (thread && !thread->record.exited) {
+        thread->wake_on_termination = wake;
+        thread->termination_wait = context;
+        if (wake && thread->record.termination_requested)
+            wake(context);
+    } else {
+        status = RUNTIME_STATUS_NOT_FOUND;
+    }
+    processes_domain_unlock(domain);
+    return status;
+}
+
 static RuntimeStatus wait_for_gate_locked(ProcessesDomain *domain, const GuestThread *thread, uint32_t *out_exit_code)
 {
     while (thread->record.suspend_count && !thread->record.termination_requested && !thread->record.exited) {
@@ -496,6 +518,8 @@ static RuntimeStatus exit_thread_locked(ProcessesDomain *domain, GuestThread *th
     thread->record.exited = true;
     thread->record.suspend_count = 0;
     thread->request_checkpoint = NULL;
+    thread->wake_on_termination = NULL;
+    thread->termination_wait = NULL;
     thread->checkpoint_context = NULL;
 
     GuestProcess *process = thread->process;

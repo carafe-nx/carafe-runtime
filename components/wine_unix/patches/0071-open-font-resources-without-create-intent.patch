@@ -1,9 +1,0 @@
-diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
---- a/dlls/win32u/freetype.c
-+++ b/dlls/win32u/freetype.c
-@@ -1200,4 +1200,4 @@ static INT freetype_add_font( const WCHAR *file, UINT flags )
--    ntdll_get_unix_file_name( file, &unixname, FILE_OPEN_IF );
-+    ntdll_get_unix_file_name( file, &unixname, FILE_OPEN );
- #ifdef __SWITCH__
-     nxft_trace_wpath( unixname ? "unix_path_ok" : "unix_path_fail", file, unixname ? 1 : 0 );
-     if (unixname) nxft_trace( "[NXFONT] unix_path=%s flags=%x", unixname, flags );

@@ -1,0 +1,49 @@
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -3715,6 +3715,12 @@
+         LONG *futex = &entry->futex;
+         ULONGLONG end;
+         int ret;
++#ifdef CARAFE_WINE_RUNTIME
++        extern void carafe_wine_enter_address_wait( const void *address, LONG *futex );
++        extern void carafe_wine_leave_address_wait(void);
++
++        carafe_wine_enter_address_wait( address, futex );
++#endif
+ 
+         if (timeout)
+         {
+@@ -3738,8 +3744,17 @@
+             else
+                 ret = futex_wait( futex, 0, NULL );
+ 
+-            if (ret == -1 && errno == ETIMEDOUT) return STATUS_TIMEOUT;
+-        }
++            if (ret == -1 && errno == ETIMEDOUT)
++            {
++#ifdef CARAFE_WINE_RUNTIME
++                carafe_wine_leave_address_wait();
++#endif
++                return STATUS_TIMEOUT;
++            }
++        }
++#ifdef CARAFE_WINE_RUNTIME
++        carafe_wine_leave_address_wait();
++#endif
+         return STATUS_ALERTED;
+     }
+ #elif defined(HAVE_KQUEUE)
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1713,6 +1713,11 @@
+ }
+ 
+ #ifdef CARAFE_WINE_RUNTIME
++void DECLSPEC_NORETURN carafe_wine_exit_waiting_worker( NTSTATUS status )
++{
++    exit_thread( status );
++}
++
+ void DECLSPEC_NORETURN carafe_wine_fail_worker( struct thread_data *data, BOOL attached, NTSTATUS status )
+ {
+     if (!attached) carafe_wine_cancel_worker( data->tid, status );

@@ -300,6 +300,9 @@ void __libnx_exception_handler(ThreadExceptionDump *dump)
 {
     if (wine_nx_fex_active && ((const uint32_t *)dump)[3] == FEX_EXCEPTION_MARKER)
         wine_bridge_fex_exception(wine_bridge_active_runtime(), wine_bridge_current_process(), dump);
+    if (wine_bridge_native_error_report(dump->esr, dump->pc.x))
+        for (;;)
+            svcSleepThread(INT64_MAX);
     horizon_trace("[EXC] unhandled pc=%llx address=%llx esr=%08x",
                   (unsigned long long)dump->pc.x, (unsigned long long)dump->far.x, dump->esr);
 }
@@ -541,7 +544,13 @@ static RuntimeStatus run_guest(void *context, const WineFrontendLaunch *launch)
 static RuntimeStatus run_frontend(void *context, const WineFrontendLaunch *launch)
 {
     startup_failure_code = 0;
+    if (wine_bridge_display_recover_launch(launch))
+        return RUNTIME_STATUS_OK;
+    RuntimeStatus recovery = wine_bridge_native_error_start();
+    if (recovery != RUNTIME_STATUS_OK && recovery != RUNTIME_STATUS_NOT_SUPPORTED)
+        horizon_trace("[BOOT] native error recovery unavailable: %s", runtime_status_to_string(recovery));
     RuntimeStatus status = run_guest(context, launch);
+    wine_bridge_native_error_stop();
     if (status != RUNTIME_STATUS_OK)
         wine_bridge_display_show_error(launch, status, startup_failure_code, wine_frontend_runtime_log_path());
     return status;

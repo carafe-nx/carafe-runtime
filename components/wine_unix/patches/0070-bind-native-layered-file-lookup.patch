@@ -1,0 +1,290 @@
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -3024,6 +3024,17 @@
+ 
+ #ifdef __SWITCH__
+ 
++static unsigned int horizon_directory_short_name( const WCHAR *name, unsigned int length, WCHAR *short_name )
++{
++    unsigned int short_length = 0;
++
++    if (length && !is_legal_8dot3_name( name, length ))
++        short_length = hash_short_file_name( name, length, short_name );
++    short_name[short_length] = 0;
++    wcsupr( short_name );
++    return short_length;
++}
++
+ static char *horizon_dir_entry_unix_name( const char *dir, const WCHAR *name, unsigned int name_chars )
+ {
+     char *utf8, *path;
+@@ -3037,6 +3048,11 @@
+     return path;
+ }
+ 
++#ifdef CARAFE_WINE_RUNTIME
++extern const char *horizon_drive_c_lookup_root(void);
++extern int horizon_resolve_read_path( char **path, int from_read_layer );
++#endif
++
+ /* The in-process Horizon server returns one matching name per call. Fill the
+  * entry as the unix directory path does, from the file's attributes, and skip
+  * names that disappear before they can be examined. */
+@@ -3044,7 +3060,7 @@
+                                               FILE_INFORMATION_CLASS info_class, BOOLEAN restart_scan,
+                                               const UNICODE_STRING *mask )
+ {
+-    static const WCHAR empty_name[1];
++    WCHAR short_name[13];
+     const ULONG entry_size = sizeof(struct directory_file_entry) + (MAX_DIR_ENTRY_LEN + 1) * sizeof(WCHAR);
+     union file_directory_info *last_info = NULL;
+     struct directory_file_entry *entry;
+@@ -3094,7 +3110,19 @@
+ 
+         memset( &data, 0, sizeof(data) );
+         names.long_name = long_name;
+-        names.short_name = empty_name;
++        horizon_directory_short_name( long_name, name_chars, short_name );
++        names.short_name = short_name;
++#ifdef CARAFE_WINE_RUNTIME
++        if (horizon_resolve_read_path( &unix_name, TRUE ))
++        {
++            int error = errno;
++            free( unix_name );
++            free( long_name );
++            if (error == ENOENT) continue;
++            status = errno_to_status( error );
++            break;
++        }
++#endif
+         names.unix_name = unix_name;
+         data.names = &names;
+         data.size = data.count = 1;
+@@ -3212,6 +3240,41 @@
+ }
+ 
+ 
++#ifdef CARAFE_WINE_RUNTIME
++extern int horizon_path_exists_at( int root_fd, const char *path );
++extern DIR *horizon_open_directory_at( int root_fd, const char *path, unsigned int *layer );
++#endif
++
++static int lookup_path_exists_at( int root_fd, const char *path )
++{
++#ifdef CARAFE_WINE_RUNTIME
++    return horizon_path_exists_at( root_fd, path );
++#else
++    struct stat st;
++    return fstatat( root_fd, path, &st, 0 );
++#endif
++}
++
++static DIR *lookup_open_directory_at( int root_fd, const char *path, unsigned int *layer )
++{
++#ifdef CARAFE_WINE_RUNTIME
++    return horizon_open_directory_at( root_fd, path, layer );
++#else
++    int fd;
++    DIR *dir;
++    if ((*layer)++) { errno = ENOENT; return NULL; }
++    fd = openat( root_fd, path, O_RDONLY );
++    if (fd < 0) return NULL;
++    if (!(dir = fdopendir( fd )))
++    {
++        int error = errno;
++        close( fd );
++        errno = error;
++    }
++    return dir;
++#endif
++}
++
+ /***********************************************************************
+  *           find_file_in_dir
+  *
+@@ -3226,8 +3289,8 @@
+     BOOLEAN is_name_8_dot_3;
+     DIR *dir;
+     struct dirent *de;
+-    struct stat st;
+-    int fd, ret;
++    unsigned int layer = 0;
++    int ret;
+ 
+     /* try a shortcut for this directory */
+ 
+@@ -3236,7 +3299,10 @@
+     if (ret >= 0 && ret <= MAX_DIR_ENTRY_LEN)
+     {
+         unix_name[pos + ret] = 0;
+-        if (!fstatat( root_fd, unix_name, &st, 0 )) return STATUS_SUCCESS;
++        if (!lookup_path_exists_at( root_fd, unix_name )) return STATUS_SUCCESS;
++#ifdef CARAFE_WINE_RUNTIME
++        if (errno != ENOENT) return errno_to_status( errno );
++#endif
+     }
+     if (check_case) goto not_found;  /* we want an exact match */
+ 
+@@ -3302,39 +3368,39 @@
+     }
+ #endif /* VFAT_IOCTL_READDIR_BOTH */
+ 
+-    if ((fd = openat( root_fd, unix_name, O_RDONLY )) == -1) return errno_to_status( errno );
+-    if (!(dir = fdopendir( fd )))
+-    {
+-        close( fd );
+-        return errno_to_status( errno );
+-    }
+-
+-    unix_name[pos - 1] = '/';
+-    while ((de = readdir( dir )))
+-    {
+-        ret = ntdll_umbstowcs( de->d_name, strlen(de->d_name), buffer, MAX_DIR_ENTRY_LEN );
+-        if (ret == length && !wcsnicmp( buffer, name, ret ))
+-        {
+-            strcpy( unix_name + pos, de->d_name );
+-            closedir( dir );
+-            return STATUS_SUCCESS;
+-        }
+-
+-        if (!is_name_8_dot_3) continue;
+-
+-        if (!is_legal_8dot3_name( buffer, ret ))
+-        {
+-            WCHAR short_nameW[12];
+-            ret = hash_short_file_name( buffer, ret, short_nameW );
+-            if (ret == length && !wcsnicmp( short_nameW, name, length ))
++    while ((dir = lookup_open_directory_at( root_fd, unix_name, &layer )))
++    {
++        unix_name[pos - 1] = '/';
++        while ((errno = 0, (de = readdir( dir ))))
++        {
++            ret = ntdll_umbstowcs( de->d_name, strlen(de->d_name), buffer, MAX_DIR_ENTRY_LEN );
++            if (ret == length && !wcsnicmp( buffer, name, ret ))
+             {
+                 strcpy( unix_name + pos, de->d_name );
+                 closedir( dir );
+                 return STATUS_SUCCESS;
+             }
+-        }
+-    }
+-    closedir( dir );
++
++            if (!is_name_8_dot_3) continue;
++
++            if (!is_legal_8dot3_name( buffer, ret ))
++            {
++                WCHAR short_nameW[12];
++                ret = hash_short_file_name( buffer, ret, short_nameW );
++                if (ret == length && !wcsnicmp( short_nameW, name, length ))
++                {
++                    strcpy( unix_name + pos, de->d_name );
++                    closedir( dir );
++                    return STATUS_SUCCESS;
++                }
++            }
++        }
++        ret = errno;
++        if (closedir( dir ) && !ret) ret = errno;
++        if (ret && ret != ENOENT) return errno_to_status( ret );
++        unix_name[pos - 1] = 0;
++    }
++    if (!layer || errno != ENOENT) return errno_to_status( errno );
+ 
+ not_found:
+     unix_name[pos - 1] = 0;
+@@ -3810,7 +3876,6 @@
+     unsigned int name_len = (attr->ObjectName->Length / sizeof(WCHAR)) - nt_pos;
+     NTSTATUS status;
+     int ret;
+-    struct stat st;
+     char *unix_name = *buffer;
+     const WCHAR *ptr, *end;
+ 
+@@ -3847,11 +3912,14 @@
+         char *p;
+         unix_name[pos + 1 + ret] = 0;
+         for (p = unix_name + pos ; *p; p++) if (*p == '\\') *p = '/';
+-        if (!fstatat( root_fd, unix_name, &st, 0 ))
++        if (!lookup_path_exists_at( root_fd, unix_name ))
+         {
+             if (disposition == FILE_CREATE) return STATUS_OBJECT_NAME_COLLISION;
+             return STATUS_SUCCESS;
+         }
++#ifdef CARAFE_WINE_RUNTIME
++        if (errno != ENOENT) return errno_to_status( errno );
++#endif
+     }
+ 
+     if (!name_len)  /* empty name -> drive root doesn't exist */
+@@ -4060,8 +4128,11 @@
+     {
+         const char *drive_root = NULL;
+         char usb_root[] = "ums0:";
+-
++#ifdef CARAFE_WINE_RUNTIME
++        if (prefix[0] == 'c') drive_root = horizon_drive_c_lookup_root();
++#else
+         if (prefix[0] == 'c') drive_root = WINE_NX_RUNTIME_DRIVE_C;
++#endif
+         else if (prefix[0] == 'z') drive_root = "sdmc:";
+         else if (prefix[0] >= 'd' && prefix[0] <= 'h')
+         {
+@@ -4862,6 +4933,10 @@
+     status = get_nt_and_unix_names( &attr, &true_nt_name, &buffer, disposition, FALSE );
+     free( nt_name.Buffer );
+     free( true_nt_name.Buffer );
++#ifdef CARAFE_WINE_RUNTIME
++    if (!status && disposition == FILE_OPEN && horizon_resolve_read_path( &buffer, FALSE ))
++        status = errno_to_status( errno );
++#endif
+ 
+     if (!status || status == STATUS_NO_SUCH_FILE)
+     {
+@@ -5220,6 +5295,17 @@
+ }
+ 
+ 
++static NTSTATUS lookup_attribute_path( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name, char **unix_name )
++{
++    NTSTATUS status = get_nt_and_unix_names( attr, nt_name, unix_name, FILE_OPEN, TRUE );
++#ifdef CARAFE_WINE_RUNTIME
++    if (!status && horizon_resolve_read_path( unix_name, FALSE ))
++        status = errno_to_status( errno );
++#endif
++    return status;
++}
++
++
+ /******************************************************************************
+  *              NtQueryFullAttributesFile   (NTDLL.@)
+  */
+@@ -5232,7 +5318,7 @@
+     OBJECT_ATTRIBUTES new_attr = *attr;
+     HANDLE file;
+ 
+-    status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE );
++    status = lookup_attribute_path( &new_attr, &nt_name, &unix_name );
+     if (status == STATUS_BAD_DEVICE_TYPE &&
+         !(status = server_open_file_object( &file, 0, &new_attr, 0, 0 )))
+     {
+@@ -5269,7 +5355,7 @@
+     UNICODE_STRING nt_name;
+     OBJECT_ATTRIBUTES new_attr = *attr;
+ 
+-    if (!(status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE )))
++    if (!(status = lookup_attribute_path( &new_attr, &nt_name, &unix_name )))
+     {
+         ULONG attributes;
+         struct stat st;
+--- a/dlls/win32u/freetype.c
++++ b/dlls/win32u/freetype.c
+@@ -1197,7 +1197,7 @@
+     int ret = 0;
+     char *unixname = NULL;
+ 
+-    ntdll_get_unix_file_name( file, &unixname, FILE_OPEN_IF );
++    ntdll_get_unix_file_name( file, &unixname, FILE_OPEN );
+ #ifdef __SWITCH__
+     nxft_trace_wpath( unixname ? "unix_path_ok" : "unix_path_fail", file, unixname ? 1 : 0 );
+     if (unixname) nxft_trace( "[NXFONT] unix_path=%s flags=%x", unixname, flags );

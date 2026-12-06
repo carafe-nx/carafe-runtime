@@ -497,6 +497,19 @@ static void test_legacy_config_import(void)
     assert_legacy_fixture(failures_path, "13\r\n");
     assert_legacy_fixture(program_path, "frame-limit=120\n");
 
+    size_t snapshot_length;
+    assert(config_serialize(&repeated, NULL, 0, &snapshot_length) == RUNTIME_STATUS_OK);
+    char *snapshot = malloc(snapshot_length + 1);
+    assert(snapshot);
+    assert(config_serialize(&repeated, snapshot, snapshot_length + 1, &snapshot_length) == RUNTIME_STATUS_OK);
+    write_legacy_fixture(trial_path, snapshot);
+    free(snapshot);
+    assert(config_load_packaged(CARAFE_TEST_PACKAGE, &config) == RUNTIME_STATUS_OK);
+    assert(config_import_legacy("legacy", &config, &rollback) == RUNTIME_STATUS_OK);
+    assert(config.legacy_trial_pending && config.legacy_failure_count == 13 && config.graphics.frame_rate_limit == 0);
+    assert(rollback.graphics.frame_rate_limit == 75 && rollback.input.keyboard_mapping[0].codes[0] == 17);
+    assert(strcmp(config_option(&rollback, "fex-tso"), "0") == 0);
+
     write_legacy_fixture(changes_path, "invalid header\nprogram\tframe-limit\t60\n");
     assert(config_import_legacy("legacy", &repeated, NULL) == RUNTIME_STATUS_INVALID_ARGUMENT);
     assert(repeated.graphics.frame_rate_limit == 75);

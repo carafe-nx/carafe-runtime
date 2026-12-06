@@ -117,6 +117,7 @@ NTSTATUS carafe_wine_attach_worker(DWORD thread_id)
 
 void carafe_wine_finish_worker(NTSTATUS exit_code)
 {
+    wine_frontend_unlink_address_wait();
 #if CARAFE_ENABLE_ORCHESTRATOR
     wine_bridge_untrack_lock_wait_thread();
 #endif
@@ -389,6 +390,7 @@ BOOL carafe_runtime_exit_guest_thread(NTSTATUS exit_code)
 {
     if (!active_child || !child_executing)
         return FALSE;
+    wine_frontend_unlink_address_wait();
     wine_nx_fex_exception_detach();
     pthread_exit(finish_child_thread(active_child, (ULONG)exit_code));
 }
@@ -453,6 +455,19 @@ void carafe_runtime_child_checkpoint(void)
         NTSTATUS exit_status;
         carafe_runtime_exit_guest_child(NtCurrentProcess(), (NTSTATUS)exit_code, &exit_status);
     }
+}
+
+void wine_frontend_address_wait_checkpoint(WineBridgeConnection *connection)
+{
+    uint32_t exit_code;
+    if (processes_guest_thread_wait_until_runnable(connection->runtime, connection->thread_id, &exit_code) !=
+        RUNTIME_STATUS_PERMISSION_DENIED)
+        return;
+    if (connection == worker_connection) {
+        extern void carafe_wine_exit_waiting_worker(NTSTATUS exit_code) __attribute__((noreturn));
+        carafe_wine_exit_waiting_worker((NTSTATUS)exit_code);
+    }
+    (void)carafe_runtime_exit_guest_thread((NTSTATUS)exit_code);
 }
 
 static void *run_child_thread(void *argument)

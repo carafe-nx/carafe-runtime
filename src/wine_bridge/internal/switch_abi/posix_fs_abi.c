@@ -15,6 +15,7 @@
 
 #include "logging.h"
 #include "registry.h"
+#include "../native_file_lookup.h"
 #include "../protocol_internal.h"
 
 #if CARAFE_ENABLE_OVERLAY
@@ -108,18 +109,24 @@ int horizon_stat_open_file(const char *path, struct stat *info)
     return status == FILE_SYSTEM_SUCCESS ? 0 : -1;
 }
 
-char *horizon_resolve_directory_entry(const char *path)
+const char *horizon_drive_c_lookup_root(void)
 {
-    RuntimeContext *runtime = wine_bridge_active_runtime();
-    GuestProcess *process = wine_bridge_current_process();
-    if (!runtime || !process)
-        return NULL;
-    char windows_path[FILE_SYSTEM_PATH_CAPACITY], visible_path[FILE_SYSTEM_PATH_CAPACITY];
-    if (file_system_host_to_nt(runtime, path, windows_path, sizeof(windows_path)) != FILE_SYSTEM_SUCCESS ||
-        file_system_nt_to_host(runtime, process, windows_path, false, visible_path, sizeof(visible_path)) !=
-            FILE_SYSTEM_SUCCESS || !strcmp(path, visible_path))
-        return NULL;
-    return strdup(visible_path);
+    return FILE_SYSTEM_SWITCH_DRIVE_C;
+}
+
+int horizon_resolve_read_path(char **path, int from_read_layer)
+{
+    char resolved[FILE_SYSTEM_PATH_CAPACITY];
+    if (wine_native_file_lookup(wine_bridge_active_runtime(), *path, from_read_layer, false, NULL, resolved))
+        return -1;
+    if (strcmp(*path, resolved)) {
+        char *replacement = strdup(resolved);
+        if (!replacement)
+            return -1;
+        free(*path);
+        *path = replacement;
+    }
+    return 0;
 }
 
 unsigned int horizon_server_sock_family(unsigned int handle)
@@ -263,24 +270,17 @@ int horizon_path_exists_at(int descriptor, const char *path)
     if (!target)
         return -1;
 
-    FileSystemNativeEntryType entry = file_system_native_entry_type(target);
-    if (entry == FILE_SYSTEM_NATIVE_ENTRY_DIRECTORY || entry == FILE_SYSTEM_NATIVE_ENTRY_FILE)
-        return 0;
-    if (entry == FILE_SYSTEM_NATIVE_ENTRY_MISSING) {
-        errno = ENOENT;
-        return -1;
-    }
-
+    char visible[FILE_SYSTEM_PATH_CAPACITY];
+    int result = wine_native_file_lookup(wine_bridge_active_runtime(), target, false, false, NULL, visible);
     struct stat info;
-    int result = stat(target, &info);
-    return result < 0 && errno == EIO ? horizon_stat_open_file(target, &info) : result;
+    return result < 0 && errno == EIO ? horizon_stat_open_file(visible, &info) : result;
 }
 
-DIR *horizon_open_directory_at(int descriptor, const char *path)
+DIR *horizon_open_directory_at(int descriptor, const char *path, unsigned *next_layer)
 {
     char resolved[FILE_SYSTEM_PATH_CAPACITY];
     const char *target = resolve_at(descriptor, path, resolved, sizeof(resolved));
-    return target ? opendir(target) : NULL;
+    return target ? wine_native_open_directory(wine_bridge_active_runtime(), target, next_layer) : NULL;
 }
 
 static int create_directory_descriptor(const char *path)
@@ -323,7 +323,8 @@ DIR *fdopendir(int descriptor)
     const char *path = directory_path(descriptor);
     if (!path)
         return NULL;
-    DIR *directory = opendir(path);
+    unsigned layer = 0;
+    DIR *directory = wine_native_open_directory(wine_bridge_active_runtime(), path, &layer);
     if (!directory || close(descriptor) == 0)
         return directory;
     int error = errno;
@@ -342,14 +343,16 @@ int fstatat(int descriptor, const char *path, struct stat *info, int flags)
     const char *target = resolve_at(descriptor, path, resolved, sizeof(resolved));
     if (!target)
         return -1;
-    int result = stat_resolved_path(target, info, (flags & AT_SYMLINK_NOFOLLOW) != 0);
+    char visible[FILE_SYSTEM_PATH_CAPACITY];
+    int result = wine_native_file_lookup(wine_bridge_active_runtime(), target, false,
+                                        (flags & AT_SYMLINK_NOFOLLOW) != 0, info, visible);
     if (result < 0 && errno == ENOSYS && (flags & AT_SYMLINK_NOFOLLOW)) {
-        const devoptab_t *device = GetDeviceOpTab(target);
+        const devoptab_t *device = GetDeviceOpTab(visible);
         if (device && !device->symlink_r && !device->readlink_r)
-            result = stat(target, info);
+            result = wine_native_file_lookup(wine_bridge_active_runtime(), target, false, false, info, visible);
     }
     if (result < 0 && errno == EIO)
-        result = horizon_stat_open_file(target, info);
+        result = horizon_stat_open_file(visible, info);
     return result;
 }
 
@@ -399,7 +402,15 @@ int openat(int descriptor, const char *path, int flags, ...)
     }
     char resolved[FILE_SYSTEM_PATH_CAPACITY];
     const char *target = resolve_at(descriptor, path, resolved, sizeof(resolved));
-    return target ? open_resolved(target, flags, mode) : -1;
+    if (!target)
+        return -1;
+    char visible[FILE_SYSTEM_PATH_CAPACITY];
+    if ((flags & (O_ACCMODE | O_CREAT | O_TRUNC)) == O_RDONLY) {
+        if (wine_native_file_lookup(wine_bridge_active_runtime(), target, false, false, NULL, visible))
+            return -1;
+        target = visible;
+    }
+    return open_resolved(target, flags, mode);
 }
 
 int pipe(int descriptors[2])

@@ -23,7 +23,7 @@ extern void horizon_trace(const char *format, ...);
 _Static_assert(GUEST_PE32_MAGIC == IMAGE_NT_OPTIONAL_HDR32_MAGIC &&
                GUEST_PE32_PLUS_MAGIC == IMAGE_NT_OPTIONAL_HDR64_MAGIC, "Wine PE header magic");
 
-#define SWITCH_WINE_DRIVE_C "save:/switch/wine/drive_c"
+#define SWITCH_WINE_DRIVE_C FILE_SYSTEM_SWITCH_DRIVE_C
 #define SWITCH_WINE_SD_DRIVE_C "sdmc:/switch/wine/drive_c"
 #define SWITCH_WINE_USER_HOME SWITCH_WINE_DRIVE_C "/users/steamuser"
 
@@ -127,7 +127,7 @@ RuntimeStatus wine_frontend_prepare_wine_profile(void)
     return file_system_commit_title_save();
 }
 
-RuntimeStatus wine_frontend_open_runtime_log(RuntimeContext *runtime)
+RuntimeStatus wine_frontend_locate_runtime_log(void)
 {
     static const char *const directories[] = {
         "sdmc:/switch", "sdmc:/switch/wine"
@@ -155,7 +155,14 @@ RuntimeStatus wine_frontend_open_runtime_log(RuntimeContext *runtime)
         runtime_log_path[0] = 0;
         return RUNTIME_STATUS_LIMIT_REACHED;
     }
-    RuntimeStatus status = logging_open(runtime, runtime_log_path, 0);
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus wine_frontend_open_runtime_log(RuntimeContext *runtime)
+{
+    RuntimeStatus status = wine_frontend_locate_runtime_log();
+    if (status == RUNTIME_STATUS_OK)
+        status = logging_open(runtime, runtime_log_path, 0);
     if (status != RUNTIME_STATUS_OK)
         runtime_log_path[0] = 0;
     return status;

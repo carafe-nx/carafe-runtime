@@ -9,7 +9,6 @@
 #include "file_system.h"
 
 #ifdef __SWITCH__
-#define FILE_SYSTEM_SWITCH_DRIVE_C "save:/switch/wine/drive_c"
 #define FILE_SYSTEM_SWITCH_SD_DRIVE_C "sdmc:/switch/wine/drive_c"
 #define FILE_SYSTEM_SWITCH_ROMFS_DRIVE_C "romfs:/switch/wine/drive_c"
 #define FILE_SYSTEM_SWITCH_RESOURCE_ROOT "romfs:/switch/wine/share/wine"
@@ -113,9 +112,7 @@ RuntimeStatus file_system_register_handlers(ServerBus *bus);
 RuntimeStatus file_system_register_backing(RuntimeContext *runtime);
 FileSystemStatus file_system_reverse_path(FileSystemState *state, const char *path, char *output, size_t capacity);
 bool file_system_has_section(const FileSystemState *state, const FileSystemOpenFile *file);
-#ifdef __SWITCH__
 FileSystemStatus file_system_prepare_save_parent(FileSystemState *state, GuestProcess *process, const char *path);
-#endif
 
 FileSystemStatus file_system_status_from_errno(int error);
 static inline int file_system_directory_error(int error)

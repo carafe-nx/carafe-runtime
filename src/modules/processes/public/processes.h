@@ -277,6 +277,11 @@ RuntimeStatus processes_guest_thread_suspend(RuntimeContext *runtime, uint32_t t
 RuntimeStatus processes_guest_thread_resume(RuntimeContext *runtime, uint32_t thread_id, uint32_t *out_previous);
 RuntimeStatus processes_guest_thread_terminate(RuntimeContext *runtime, uint32_t thread_id, uint32_t exit_code);
 
+/* Registers the current thread's borrowed native wait until cleared with a NULL callback.
+ * The callback runs under the process lock and must not block or reenter the module. */
+RuntimeStatus processes_guest_thread_set_termination_wait(RuntimeContext *runtime, uint32_t thread_id,
+                                                          void (*wake)(void *), void *context);
+
 /* Waits at a start or stop gate. Returns PERMISSION_DENIED with the requested
  * exit code if guest execution must not continue. */
 RuntimeStatus processes_guest_thread_wait_until_runnable(RuntimeContext *runtime, uint32_t thread_id,

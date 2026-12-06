@@ -905,24 +905,26 @@ static RuntimeStatus open_failure(int error)
     return RUNTIME_STATUS_IO_ERROR;
 }
 
-static RuntimeStatus load_file(const char *path, CarafeConfig *out_config, bool override)
+RuntimeStatus config_read_document(FILE *file, CarafeConfig *out_config, bool override)
 {
-    FILE *file = fopen(path, "rb");
-    if (file == NULL)
-        return open_failure(errno);
-
     char *document = NULL;
     size_t length = 0;
     RuntimeStatus status = read_document(file, &document, &length);
-    if (fclose(file) != 0 && status == RUNTIME_STATUS_OK) {
-        status = RUNTIME_STATUS_IO_ERROR;
-    }
     if (status == RUNTIME_STATUS_OK) {
         status = override ? config_apply_override(out_config, document, length) :
                             config_parse(document, length, out_config);
     }
     free(document);
     return status;
+}
+
+static RuntimeStatus load_file(const char *path, CarafeConfig *out_config, bool override)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return open_failure(errno);
+    RuntimeStatus status = config_read_document(file, out_config, override);
+    return fclose(file) && status == RUNTIME_STATUS_OK ? RUNTIME_STATUS_IO_ERROR : status;
 }
 
 #ifdef __SWITCH__
@@ -952,6 +954,25 @@ RuntimeStatus config_load_title_base(const char *path, CarafeConfig *out_config)
         return config_import_legacy("save:", out_config, NULL);
     return status == RUNTIME_STATUS_NOT_FOUND || status == RUNTIME_STATUS_NOT_SUPPORTED ?
            RUNTIME_STATUS_OK : status;
+}
+
+RuntimeStatus config_load_trial_snapshot(CarafeConfig *out_config)
+{
+    if (!out_config)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    RuntimeStatus status = file_system_mount_title_save(false);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    CarafeConfig *base = malloc(sizeof(*base));
+    if (!base)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    status = config_load_switch_base(NULL, base);
+    if (status == RUNTIME_STATUS_OK || status == RUNTIME_STATUS_NOT_FOUND)
+        status = config_import_legacy("save:", base, out_config);
+    if (status == RUNTIME_STATUS_OK && !base->legacy_trial_pending)
+        status = RUNTIME_STATUS_NOT_FOUND;
+    free(base);
+    return status;
 }
 #endif
 

@@ -15,6 +15,11 @@ __attribute__((visibility("hidden")))
 bool wine_bridge_display_settings_menu_visible(void);
 __attribute__((visibility("hidden")))
 RuntimeStatus wine_bridge_display_restart(RuntimeContext *runtime);
+RuntimeStatus wine_bridge_display_trial_restart(RuntimeContext *runtime);
+RuntimeStatus wine_bridge_native_error_start(void);
+void wine_bridge_native_error_stop(void);
+bool wine_bridge_native_error_report(uint32_t code, uintptr_t pc);
+bool wine_bridge_display_recover_launch(const WineFrontendLaunch *launch);
 void wine_bridge_display_settings_record_frame(void);
 __attribute__((visibility("hidden")))
 void wine_bridge_display_settings_record_vulkan_frame(void);

@@ -620,6 +620,7 @@ static void test_directory_read_layers(Fixture *fixture)
     char host_directory[FILE_SYSTEM_PATH_CAPACITY], packaged_directory[FILE_SYSTEM_PATH_CAPACITY];
     char host_copy[FILE_SYSTEM_PATH_CAPACITY], packaged_copy[FILE_SYSTEM_PATH_CAPACITY];
     char packaged_only[FILE_SYSTEM_PATH_CAPACITY];
+    char packaged_fonts[FILE_SYSTEM_PATH_CAPACITY], packaged_font[FILE_SYSTEM_PATH_CAPACITY];
     join_path(host_root, fixture->root, "Host");
     join_path(packaged_root, fixture->root, "Packaged");
     join_path(host_directory, host_root, "game");
@@ -627,20 +628,38 @@ static void test_directory_read_layers(Fixture *fixture)
     join_path(host_copy, host_directory, "shared.dat");
     join_path(packaged_copy, packaged_directory, "SHARED.DAT");
     join_path(packaged_only, packaged_directory, "asset.dat");
+    join_path(packaged_fonts, packaged_root, "Fonts");
+    join_path(packaged_font, packaged_fonts, "bundled.ttf");
     CHECK(!mkdir(host_root, 0700) && !mkdir(packaged_root, 0700));
     CHECK(!mkdir(host_directory, 0700) && !mkdir(packaged_directory, 0700));
+    CHECK(!mkdir(packaged_fonts, 0700));
     FILE *stream = fopen(host_copy, "wb");
     CHECK(stream && fputs("host", stream) >= 0 && !fclose(stream));
     stream = fopen(packaged_copy, "wb");
     CHECK(stream && fputs("packaged", stream) >= 0 && !fclose(stream));
     stream = fopen(packaged_only, "wb");
     CHECK(stream && fputs("asset", stream) >= 0 && !fclose(stream));
+    stream = fopen(packaged_font, "wb");
+    CHECK(stream && fputs("font", stream) >= 0 && !fclose(stream));
 
     FileSystemState *state = file_system_lock_state(fixture->runtime);
     CHECK(state);
     state->drive_c_read_layers[0] = host_root;
     state->drive_c_read_layers[1] = packaged_root;
     file_system_unlock_state();
+
+    CHECK(open_path(fixture, NULL, "C:\\Fonts", FILE_SYSTEM_READ_DATA, ALL_SHARING,
+        FILE_SYSTEM_OPEN_DIRECTORY, FILE_SYSTEM_CREATE_NEW, FILE_SYSTEM_NAME_COLLISION) == SERVER_HANDLE_INVALID);
+    char upper_fonts[FILE_SYSTEM_PATH_CAPACITY];
+    join_path(upper_fonts, fixture->drive_c, "Fonts");
+    CHECK(access(upper_fonts, F_OK) == -1 && errno == ENOENT);
+    ServerHandle font = open_path(fixture, NULL, "C:\\fonts\\BUNDLED.TTF", FILE_SYSTEM_READ_DATA, ALL_SHARING,
+        FILE_SYSTEM_OPEN_NON_DIRECTORY, FILE_SYSTEM_OPEN_EXISTING, FILE_SYSTEM_SUCCESS);
+    char content[sizeof("font")] = {0};
+    FileSystemRequest read_font = {.handle = font, .arguments.read = {.buffer = content, .size = sizeof("font") - 1}};
+    execute(fixture, NULL, FILE_SYSTEM_OP_READ, read_font, FILE_SYSTEM_SUCCESS);
+    CHECK(!strcmp(content, "font"));
+    close_file(fixture, NULL, font);
 
     ServerHandle directory = open_path(fixture, NULL, "C:\\Game", FILE_SYSTEM_READ_DATA, ALL_SHARING,
         FILE_SYSTEM_OPEN_DIRECTORY, FILE_SYSTEM_OPEN_EXISTING, FILE_SYSTEM_SUCCESS);
@@ -676,6 +695,16 @@ static void test_directory_read_layers(Fixture *fixture)
     CHECK(access(resolved, F_OK) == -1 && errno == ENOENT);
     join_path(resolved, fixture->drive_c, "Game/new.dat");
     CHECK(!unlink(resolved));
+    make_file(fixture, "C:\\Fonts\\new.ttf");
+    join_path(resolved, fixture->drive_c, "Fonts/new.ttf");
+    CHECK(!unlink(resolved) && !rmdir(upper_fonts));
+
+    join_path(resolved, fixture->drive_c, "Fonts");
+    stream = fopen(resolved, "wb");
+    CHECK(stream && !fclose(stream));
+    CHECK(open_path(fixture, NULL, "C:\\Fonts\\bundled.ttf", FILE_SYSTEM_READ_DATA, ALL_SHARING,
+        FILE_SYSTEM_OPEN_NON_DIRECTORY, FILE_SYSTEM_OPEN_EXISTING, FILE_SYSTEM_NOT_A_DIRECTORY) == SERVER_HANDLE_INVALID);
+    CHECK(!unlink(resolved));
 
     state = file_system_lock_state(fixture->runtime);
     CHECK(state);
@@ -683,7 +712,8 @@ static void test_directory_read_layers(Fixture *fixture)
     state->drive_c_read_layers[1] = NULL;
     file_system_invalidate_stats(state);
     file_system_unlock_state();
-    CHECK(!unlink(host_copy) && !unlink(packaged_copy) && !unlink(packaged_only));
+    CHECK(!unlink(host_copy) && !unlink(packaged_copy) && !unlink(packaged_only) && !unlink(packaged_font));
+    CHECK(!rmdir(packaged_fonts));
     CHECK(!rmdir(host_directory) && !rmdir(packaged_directory));
     CHECK(!rmdir(host_root) && !rmdir(packaged_root));
 }

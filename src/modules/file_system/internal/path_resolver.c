@@ -175,7 +175,6 @@ static FileSystemStatus resolve_components(FileSystemState *state, const char *r
     return FILE_SYSTEM_SUCCESS;
 }
 
-#ifdef __SWITCH__
 static FileSystemStatus ensure_save_directory(FileSystemState *state, const char *path)
 {
     enum { SAVE_DIRECTORY_PERMISSIONS = 0777 };
@@ -191,7 +190,7 @@ static FileSystemStatus ensure_save_directory(FileSystemState *state, const char
 
 FileSystemStatus file_system_prepare_save_parent(FileSystemState *state, GuestProcess *process, const char *path)
 {
-    if (strcmp(state->drive_c, FILE_SYSTEM_SWITCH_DRIVE_C))
+    if (!state->drive_c_read_layers[0] || state->overlay.resolve)
         return FILE_SYSTEM_PATH_NOT_FOUND;
     path = file_system_nt_namespace(path);
     if (file_system_uppercase((unsigned char)path[0]) != 'C' || path[1] != ':')
@@ -213,9 +212,12 @@ FileSystemStatus file_system_prepare_save_parent(FileSystemState *state, GuestPr
     if (status != FILE_SYSTEM_SUCCESS)
         return status;
     struct stat info;
-    if (stat(lower, &info) || !S_ISDIR(info.st_mode))
-        return FILE_SYSTEM_PATH_NOT_FOUND;
-    char upper[FILE_SYSTEM_PATH_CAPACITY] = FILE_SYSTEM_SWITCH_DRIVE_C;
+    if (stat(lower, &info))
+        return file_system_status_from_errno(errno);
+    if (!S_ISDIR(info.st_mode))
+        return FILE_SYSTEM_NOT_A_DIRECTORY;
+    char upper[FILE_SYSTEM_PATH_CAPACITY];
+    memcpy(upper, state->drive_c, strlen(state->drive_c) + 1);
     char *component = relative;
     do {
         char *next = strchr(component, '/');
@@ -230,8 +232,6 @@ FileSystemStatus file_system_prepare_save_parent(FileSystemState *state, GuestPr
     } while (component);
     return FILE_SYSTEM_SUCCESS;
 }
-
-#endif
 
 static const char *drive_c_layer(const FileSystemState *state, size_t layer)
 {
@@ -337,6 +337,46 @@ static bool root_suffix(const char *path, const char *root, const char **out_suf
         return false;
     *out_suffix = suffix + (*suffix == '/');
     return true;
+}
+
+static bool native_root_suffix(const char *path, const char *root, const char **out_suffix)
+{
+    size_t length = strlen(root);
+    if (strncmp(path, root, length) || (path[length] && path[length] != '/' && root[length - 1] != '/'))
+        return false;
+    *out_suffix = path + length;
+    while (**out_suffix == '/')
+        ++*out_suffix;
+    return true;
+}
+
+int file_system_native_layer_path(RuntimeContext *runtime, const char *path, bool from_read_layer,
+                                  unsigned layer, char *out_path, size_t capacity)
+{
+    if (!path || !out_path || !capacity)
+        return EINVAL;
+    FileSystemState *state = runtime ? file_system_lock_state(runtime) : NULL;
+    const char *suffix = NULL;
+    if (state && state->drive_c_read_layers[0] && !state->overlay.resolve) {
+        size_t last_root = from_read_layer ? FILE_SYSTEM_DRIVE_C_READ_LAYER_COUNT : 0;
+        for (size_t index = 0; index <= last_root; ++index) {
+            const char *root = drive_c_layer(state, index);
+            if (root && native_root_suffix(path, root, &suffix))
+                break;
+        }
+    }
+    const char *root = suffix && layer <= FILE_SYSTEM_DRIVE_C_READ_LAYER_COUNT ? drive_c_layer(state, layer) :
+                       !suffix && !layer ? path : NULL;
+    int result = ENOENT;
+    if (root) {
+        size_t length = strlen(root);
+        const char *separator = suffix && *suffix && root[length - 1] != '/' ? "/" : "";
+        int written = snprintf(out_path, capacity, "%s%s%s", root, separator, suffix ? suffix : "");
+        result = written < 0 || (size_t)written >= capacity ? ENAMETOOLONG : 0;
+    }
+    if (state)
+        file_system_unlock_state();
+    return result;
 }
 
 FileSystemStatus file_system_lower_directory(FileSystemState *state, const char *path, char *output, size_t capacity)

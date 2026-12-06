@@ -153,7 +153,6 @@ static FileSystemStatus create_new(FileSystemState *state, FileSystemOpenFile *f
     return FILE_SYSTEM_SUCCESS;
 }
 
-#ifdef __SWITCH__
 static FileSystemStatus copy_lower_file(const char *source, const char *destination)
 {
     FILE *input = fopen(source, "rb");
@@ -210,8 +209,6 @@ static FileSystemStatus open_save_shadow(FileSystemState *state, FileSystemOpenF
         return file_system_status_from_errno(errno);
     return open_existing(state, file, request->disposition, &info, action);
 }
-#endif
-
 static FileSystemStatus open_disk(FileSystemState *state, FileSystemOpenFile *file,
                                   const FileSystemOpenRequest *request, uint64_t *action)
 {
@@ -221,19 +218,25 @@ static FileSystemStatus open_disk(FileSystemState *state, FileSystemOpenFile *fi
     char path[FILE_SYSTEM_PATH_CAPACITY];
     bool modifying = file_system_access_writable(file->access) || (file->access & FILE_SYSTEM_DELETE_ACCESS) ||
         request->disposition != FILE_SYSTEM_OPEN_EXISTING;
+    const char *windows_path = file_system_nt_namespace(request->path);
+    file->layered_directory = state->drive_c_read_layers[0] && !state->overlay.resolve &&
+        file_system_uppercase((unsigned char)windows_path[0]) == 'C' && windows_path[1] == ':';
+    if (file->layered_directory && request->disposition == FILE_SYSTEM_CREATE_NEW &&
+        (file->options & FILE_SYSTEM_OPEN_DIRECTORY)) {
+        status = file_system_resolve_path(state, file->process, request->path, false, path, sizeof(path));
+        if (status == FILE_SYSTEM_SUCCESS)
+            return FILE_SYSTEM_NAME_COLLISION;
+        if (status != FILE_SYSTEM_NAME_NOT_FOUND && status != FILE_SYSTEM_PATH_NOT_FOUND)
+            return status;
+    }
     status = file_system_resolve_path(state, file->process, request->path, modifying, path, sizeof(path));
-#ifdef __SWITCH__
-    if (status == FILE_SYSTEM_PATH_NOT_FOUND && modifying) {
+    if (status == FILE_SYSTEM_PATH_NOT_FOUND && modifying && file->layered_directory) {
         status = file_system_prepare_save_parent(state, file->process, request->path);
         if (status == FILE_SYSTEM_SUCCESS)
             status = file_system_resolve_path(state, file->process, request->path, true, path, sizeof(path));
     }
-#endif
     if (status != FILE_SYSTEM_SUCCESS)
         return status;
-    const char *windows_path = file_system_nt_namespace(request->path);
-    file->layered_directory = state->drive_c_read_layers[0] && !state->overlay.resolve &&
-        file_system_uppercase((unsigned char)windows_path[0]) == 'C' && windows_path[1] == ':';
     file->path = strdup(path);
     if (!file->path)
         return FILE_SYSTEM_NO_MEMORY;
@@ -247,10 +250,8 @@ static FileSystemStatus open_disk(FileSystemState *state, FileSystemOpenFile *fi
     struct stat info;
     if (stat(path, &info) == 0)
         return open_existing(state, file, request->disposition, &info, action);
-#ifdef __SWITCH__
-    if (errno == ENOENT && modifying && !strncmp(path, "save:/", sizeof("save:/") - 1))
+    if (errno == ENOENT && modifying && file->layered_directory)
         return open_save_shadow(state, file, request, action);
-#endif
     if (errno != ENOENT || !may_create(request->disposition))
         return file_system_status_from_errno(errno);
     return create_new(state, file, action);

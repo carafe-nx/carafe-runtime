@@ -242,6 +242,17 @@ RuntimeStatus config_serialize_delta(const CarafeConfig *config, const CarafeCon
  */
 RuntimeStatus config_save(const char *path, const CarafeConfig *config);
 
+#ifdef __SWITCH__
+/* Persists or reads the effective settings that preceded a trial. */
+RuntimeStatus config_save_trial_snapshot(const CarafeConfig *config);
+RuntimeStatus config_load_trial_snapshot(CarafeConfig *out_config);
+/* Clears either trial or consecutive failure state on the same title's storage. */
+RuntimeStatus config_clear_trial(void);
+RuntimeStatus config_clear_failures(void);
+/* Persists one failed launch and returns the saturated consecutive failure count. */
+RuntimeStatus config_record_failure(uint32_t previous, uint32_t *out_count);
+#endif
+
 /* Returns whether the path names a canonical location within the title's save device. */
 bool config_is_switch_save_path(const char *path);
 

@@ -36,7 +36,7 @@ static atomic_uint picture_event_process;
 static atomic_uintptr_t picture_event_handle;
 static atomic_bool picture_pending;
 #if CARAFE_ENABLE_OVERLAY
-static uint64_t loading_start_tick;
+static atomic_uint_fast64_t loading_start_tick;
 extern void wine_bridge_loading_reads_begin(RuntimeContext *runtime);
 static atomic_bool loading_drawn;
 static atomic_bool loading_surface_drawn;
@@ -44,7 +44,8 @@ enum { LOADING_NANOSECONDS_PER_SECOND = 1000000000, LOADING_MARKER_CAPACITY = 12
 
 static uint64_t loading_seconds(void)
 {
-    return armTicksToNs(armGetSystemTick() - loading_start_tick) / LOADING_NANOSECONDS_PER_SECOND;
+    uint64_t started = atomic_load_explicit(&loading_start_tick, memory_order_relaxed);
+    return started ? armTicksToNs(armGetSystemTick() - started) / LOADING_NANOSECONDS_PER_SECOND : 0;
 }
 #endif
 
@@ -208,7 +209,7 @@ void wine_bridge_present_loading(RuntimeContext *runtime, bool start, bool wait_
 {
 #if CARAFE_ENABLE_OVERLAY
     if (start) {
-        loading_start_tick = armGetSystemTick();
+        atomic_store_explicit(&loading_start_tick, armGetSystemTick(), memory_order_relaxed);
         wine_bridge_loading_reads_begin(runtime);
         atomic_store_explicit(&loading_drawn, false, memory_order_relaxed);
         atomic_store_explicit(&loading_surface_drawn, false, memory_order_relaxed);
@@ -233,12 +234,11 @@ void wine_bridge_present_loading(RuntimeContext *runtime, bool start, bool wait_
 uint32_t wine_bridge_display_elapsed_seconds(void)
 {
 #if CARAFE_ENABLE_OVERLAY
-    if (loading_start_tick) {
-        uint64_t elapsed = loading_seconds();
-        return elapsed > UINT32_MAX ? UINT32_MAX : (uint32_t)elapsed;
-    }
-#endif
+    uint64_t elapsed = loading_seconds();
+    return elapsed > UINT32_MAX ? UINT32_MAX : (uint32_t)elapsed;
+#else
     return 0;
+#endif
 }
 
 RuntimeStatus wine_bridge_display_start_compositor(RuntimeContext *runtime)

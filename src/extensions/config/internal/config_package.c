@@ -525,7 +525,13 @@ static RuntimeStatus load_legacy_changes(const char *root, const char *path, Car
     RuntimeStatus status = open_package_file(root, path, &file);
     if (status != RUNTIME_STATUS_OK)
         return status;
-    status = read_legacy_changes(file, config, defaults, trial, changed);
+    int initial = trial ? fgetc(file) : EOF;
+    if (initial != EOF && ungetc(initial, file) == EOF)
+        status = RUNTIME_STATUS_IO_ERROR;
+    else if (initial == '{')
+        status = config ? config_read_document(file, config, false) : RUNTIME_STATUS_OK;
+    else
+        status = read_legacy_changes(file, config, defaults, trial, changed);
     return fclose(file) == 0 ? status : RUNTIME_STATUS_IO_ERROR;
 }
 
@@ -545,12 +551,23 @@ static RuntimeStatus load_legacy_active(const char *root, const char *game, Cara
     if (status != RUNTIME_STATUS_NOT_FOUND)
         return status;
     status = RUNTIME_STATUS_OK;
-    if (!(changed & LEGACY_PROGRAM_CHANGED))
+    if (game && !(changed & LEGACY_PROGRAM_CHANGED))
         status = read_companion(root, game, ".wine-nx.txt", config, assign_program_setting);
-    if (status == RUNTIME_STATUS_OK && !(changed & LEGACY_INPUT_CHANGED))
+    if (game && status == RUNTIME_STATUS_OK && !(changed & LEGACY_INPUT_CHANGED))
         status = read_companion(root, game, ".keys.txt", config, assign_input_setting);
     return status;
 }
+
+#ifdef __SWITCH__
+bool config_volatile_title_root(char *root, size_t capacity)
+{
+    uint64_t program_id;
+    if (R_FAILED(svcGetInfo(&program_id, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)) || !program_id)
+        return false;
+    int length = snprintf(root, capacity, "sdmc:/switch/carafe/%016" PRIx64, program_id);
+    return length > 0 && (size_t)length < capacity;
+}
+#endif
 
 static RuntimeStatus import_legacy(const char *root, const char *game, CarafeConfig *config, CarafeConfig *trial,
                                    const CarafeConfig *defaults)
@@ -561,11 +578,8 @@ static RuntimeStatus import_legacy(const char *root, const char *game, CarafeCon
     RuntimeStatus trial_status = load_legacy_changes(root, trial_path, trial, defaults, true, NULL);
     RuntimeStatus failure_status = package_first_line(root, failures_path, failures, sizeof(failures));
 #ifdef __SWITCH__
-    uint64_t program_id;
     char volatile_root[sizeof("sdmc:/switch/carafe/ffffffffffffffff")];
-    if (strcmp(root, "save:") == 0 &&
-        R_SUCCEEDED(svcGetInfo(&program_id, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0))) {
-        snprintf(volatile_root, sizeof(volatile_root), "sdmc:/switch/carafe/%016" PRIx64, program_id);
+    if (strcmp(root, "save:") == 0 && config_volatile_title_root(volatile_root, sizeof(volatile_root))) {
         if (trial_status == RUNTIME_STATUS_NOT_FOUND)
             trial_status = load_legacy_changes(volatile_root, "trial.txt", trial, defaults, true, NULL);
         if (failure_status == RUNTIME_STATUS_NOT_FOUND)
@@ -596,9 +610,13 @@ RuntimeStatus config_import_legacy(const char *save_root, CarafeConfig *config, 
         game = packaged_game;
 #endif
     if (!valid_game_path(game)) {
+#ifdef __SWITCH__
+        game = NULL;
+#else
         if (trial_config)
             *trial_config = *config;
         return RUNTIME_STATUS_OK;
+#endif
     }
     size_t copy_count = trial_config ? 3 : 2;
     CarafeConfig *copies = malloc(copy_count * sizeof(*copies));

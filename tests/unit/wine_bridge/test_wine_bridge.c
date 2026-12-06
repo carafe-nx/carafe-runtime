@@ -2,6 +2,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <semaphore.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,9 +19,12 @@
 #include "synchronization.h"
 #include "windowing.h"
 #include "wine_bridge.h"
+#include "address_wait_exit.h"
 #include "hid_wire.h"
+#include "native_file_lookup.h"
 #include "protocol_963_layout.h"
 #include "protocol_963_ports.h"
+#include "../../../src/modules/file_system/internal/file_system_internal.h"
 
 #if CARAFE_ENABLE_CONFIG
 #include "config.h"
@@ -3131,6 +3135,156 @@ static void test_frontend(RuntimeContext *runtime)
 
 #undef RAW
 
+static void join_layer_path(char *path, const char *root, const char *entry)
+{
+    int length = snprintf(path, FILE_SYSTEM_PATH_CAPACITY, "%s/%s", root, entry);
+    CHECK(length > 0 && length < FILE_SYSTEM_PATH_CAPACITY);
+}
+
+static void write_layer_file(const char *path, const char *content)
+{
+    FILE *file = fopen(path, "wb");
+    CHECK(file && fputs(content, file) >= 0 && !fclose(file));
+}
+
+static void test_native_file_lookup(RuntimeContext *runtime)
+{
+    char save_root[] = "/tmp/carafe-native-save-XXXXXX";
+    char sd_root[] = "/tmp/carafe-native-sd-XXXXXX";
+    char romfs_root[] = "/tmp/carafe-native-romfs-XXXXXX";
+    CHECK(mkdtemp(save_root) && mkdtemp(sd_root) && mkdtemp(romfs_root));
+    char font[FILE_SYSTEM_PATH_CAPACITY], sd_font[FILE_SYSTEM_PATH_CAPACITY];
+    char logical_font[FILE_SYSTEM_PATH_CAPACITY], romfs_dir[FILE_SYSTEM_PATH_CAPACITY];
+    char logical_dir[FILE_SYSTEM_PATH_CAPACITY], bundled_entry[FILE_SYSTEM_PATH_CAPACITY];
+    join_layer_path(font, romfs_root, "bundled.ttf");
+    join_layer_path(sd_font, sd_root, "bundled.ttf");
+    join_layer_path(logical_font, save_root, "bundled.ttf");
+    join_layer_path(romfs_dir, romfs_root, "Directory");
+    join_layer_path(logical_dir, save_root, "Directory");
+    join_layer_path(bundled_entry, romfs_dir, "asset");
+    CHECK(!mkdir(romfs_dir, 0700) && !mkdir(logical_dir, 0700));
+    write_layer_file(font, "font");
+    write_layer_file(bundled_entry, "asset data");
+
+    FileSystemState *state = file_system_lock_state(runtime);
+    CHECK(state && !state->drive_c_read_layers[0] && !state->drive_c_read_layers[1]);
+    char *previous_root = state->drive_c;
+    state->drive_c = save_root;
+    state->drive_c_read_layers[0] = sd_root;
+    state->drive_c_read_layers[1] = romfs_root;
+    file_system_unlock_state();
+
+    char physical[FILE_SYSTEM_PATH_CAPACITY];
+    CHECK(!wine_native_file_lookup(runtime, logical_font, false, false, NULL, physical));
+    CHECK(!strcmp(physical, font));
+    FILE *opened = fopen(physical, "rb");
+    CHECK(opened && fgetc(opened) == 'f' && !fclose(opened));
+    write_layer_file(sd_font, "sd");
+    CHECK(!wine_native_file_lookup(runtime, logical_font, false, false, NULL, physical));
+    CHECK(!strcmp(physical, sd_font));
+    write_layer_file(logical_font, "save");
+    CHECK(!wine_native_file_lookup(runtime, logical_font, false, false, NULL, physical));
+    CHECK(!strcmp(physical, logical_font));
+    CHECK(!wine_native_file_lookup(runtime, sd_font, true, false, NULL, physical));
+    CHECK(!strcmp(physical, sd_font));
+
+    unsigned layer = 0;
+    DIR *directory = wine_native_open_directory(runtime, logical_dir, &layer);
+    CHECK(directory && layer == 1 && !closedir(directory));
+    directory = wine_native_open_directory(runtime, logical_dir, &layer);
+    CHECK(directory && layer == 3);
+    bool found_asset = false;
+    for (struct dirent *entry; (entry = readdir(directory));) {
+        if (strcmp(entry->d_name, "asset"))
+            continue;
+        char path[FILE_SYSTEM_PATH_CAPACITY];
+        join_layer_path(path, logical_dir, entry->d_name);
+        struct stat info;
+        CHECK(!wine_native_file_lookup(runtime, path, false, true, &info, physical));
+        CHECK(!strcmp(physical, bundled_entry) && S_ISREG(info.st_mode) &&
+              info.st_size == (off_t)(sizeof("asset data") - 1));
+        found_asset = true;
+    }
+    CHECK(found_asset && !closedir(directory));
+    CHECK(!wine_native_open_directory(runtime, logical_dir, &layer) && errno == ENOENT);
+    CHECK(!rmdir(logical_dir));
+    write_layer_file(logical_dir, "not a directory");
+    layer = 0;
+    CHECK(!wine_native_open_directory(runtime, logical_dir, &layer) && errno == ENOTDIR);
+
+    state = file_system_lock_state(runtime);
+    CHECK(state);
+    state->drive_c = previous_root;
+    state->drive_c_read_layers[0] = state->drive_c_read_layers[1] = NULL;
+    file_system_unlock_state();
+    CHECK(!unlink(logical_font) && !unlink(sd_font) && !unlink(font));
+    CHECK(!unlink(logical_dir) && !unlink(bundled_entry) && !rmdir(romfs_dir));
+    CHECK(!rmdir(save_root) && !rmdir(sd_root) && !rmdir(romfs_root));
+}
+
+typedef struct TestAddressWait {
+    uint64_t next, previous, address;
+} TestAddressWait;
+
+typedef struct AddressWaitTermination {
+    RuntimeContext *runtime;
+    uint32_t thread;
+    sem_t registered, ending;
+    TestAddressWait queue, survivor;
+    int32_t lock;
+} AddressWaitTermination;
+
+static void wake_address_wait(void *value)
+{
+    CHECK(sem_post(value) == 0);
+}
+
+static void address_wait_yield(void)
+{
+    CHECK(sched_yield() == 0);
+}
+
+static void *terminate_address_wait(void *value)
+{
+    AddressWaitTermination *test = value;
+    TestAddressWait pending = {(uintptr_t)&test->survivor, (uintptr_t)&test->queue, 1};
+    test->queue = (TestAddressWait){(uintptr_t)&pending, (uintptr_t)&test->survivor, 0};
+    test->survivor = (TestAddressWait){(uintptr_t)&test->queue, (uintptr_t)&pending, 2};
+    WineAddressWaitExit descriptor = {WINE_ADDRESS_WAIT_EXIT_MAGIC, sizeof(uint64_t),
+                                      (uintptr_t)&pending, (uintptr_t)&test->lock};
+    CHECK(wine_address_wait_publish(&descriptor));
+    OK(processes_guest_thread_set_termination_wait(test->runtime, test->thread, wake_address_wait, &test->ending));
+    CHECK(sem_post(&test->registered) == 0 && sem_wait(&test->ending) == 0);
+    uint32_t exit_code = 0;
+    CHECK(processes_guest_thread_wait_until_runnable(test->runtime, test->thread, &exit_code) ==
+          RUNTIME_STATUS_PERMISSION_DENIED && exit_code == TEST_EXIT_CODE);
+    OK(processes_guest_thread_set_termination_wait(test->runtime, test->thread, NULL, NULL));
+    wine_address_wait_unlink(address_wait_yield, NULL);
+    CHECK(!pending.address && !test->lock);
+    wine_address_wait_unlink(address_wait_yield, NULL);
+    OK(processes_guest_thread_exit(test->runtime, test->thread, exit_code));
+    return NULL;
+}
+
+static void test_address_wait_termination(RuntimeContext *runtime, const TestGuest *guest)
+{
+    GuestObjectHandle thread;
+    const GuestThreadCreateInfo info = {.access = GUEST_THREAD_QUERY_LIMITED_ACCESS};
+    OK(processes_guest_thread_create(runtime, guest->object.id, guest->object.id, &info, &thread));
+    AddressWaitTermination test = {.runtime = runtime, .thread = thread.id};
+    CHECK(!sem_init(&test.registered, 0, 0) && !sem_init(&test.ending, 0, 0));
+    pthread_t host;
+    CHECK(pthread_create(&host, NULL, terminate_address_wait, &test) == 0);
+    CHECK(sem_wait(&test.registered) == 0);
+    OK(processes_guest_thread_terminate(runtime, thread.id, TEST_EXIT_CODE));
+    CHECK(!pthread_join(host, NULL));
+    CHECK(test.queue.next == (uintptr_t)&test.survivor && test.queue.previous == (uintptr_t)&test.survivor);
+    CHECK(test.survivor.next == (uintptr_t)&test.queue && test.survivor.previous == (uintptr_t)&test.queue);
+    CHECK(test.survivor.address == 2);
+    CHECK(!sem_destroy(&test.registered) && !sem_destroy(&test.ending));
+    OK(processes_handle_close(runtime, guest->object.id, thread.handle));
+}
+
 int main(void)
 {
     CHECK(!wine_bridge_active_runtime() && !wine_bridge_current_process());
@@ -3143,11 +3297,13 @@ int main(void)
     OK(initialized);
     CHECK(wine_bridge_active_runtime() == runtime && !wine_bridge_current_process());
     OK(wine_bridge_start(runtime, 0, NULL));
+    test_native_file_lookup(runtime);
     CHECK(wine_bridge_server_protocol_version() == 963);
     check_runtime_ports(runtime);
     sem_t ready;
     CHECK(sem_init(&ready, 0, 0) == 0);
     TestGuest root = create_guest(runtime, 0, GUEST_MACHINE_ARM64, &delivery, &ready);
+    test_address_wait_termination(runtime, &root);
     test_wire_list_processes(runtime, &root);
     CHECK(wine_bridge_current_process() == root.process);
 #if CARAFE_ENABLE_CONFIG

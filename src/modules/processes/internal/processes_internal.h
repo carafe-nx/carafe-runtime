@@ -67,6 +67,8 @@ struct GuestThread {
     ServerObject *waitable;
     SynchronizationThread *synchronization;
     void (*request_checkpoint)(void *);
+    void (*wake_on_termination)(void *);
+    void *termination_wait;
     void *checkpoint_context;
     uint32_t requested_exit_code;
     bool is_system;

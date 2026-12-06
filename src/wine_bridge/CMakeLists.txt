@@ -1,4 +1,5 @@
 add_library(carafe_wine_bridge OBJECT
+    internal/address_wait_exit.c
     internal/bridge_lifecycle.c
     internal/device_adapters.c
     internal/direct_bridge.c
@@ -7,6 +8,7 @@ add_library(carafe_wine_bridge OBJECT
     internal/frontend_settings.c
     internal/hid_devices.c
     internal/hid_preparsed.c
+    internal/native_file_lookup.c
     internal/protocol_async_delivery.c
     internal/protocol_codecs.c
     internal/protocol_directory_entries.c
@@ -47,6 +49,7 @@ if(CARAFE_SWITCH AND CARAFE_ENABLE_WINE_UNIX)
     endif()
     target_include_directories(carafe_wine_bridge SYSTEM PRIVATE "${CARAFE_WINE_UNIX_DIR}/source/dlls/ntdll")
     set_source_files_properties(
+        internal/switch_abi/address_wait_exit_abi.c
         internal/switch_abi/frontend_abi.c
         internal/switch_abi/frontend_child_abi.c
         internal/switch_abi/frontend_child_process_abi.c

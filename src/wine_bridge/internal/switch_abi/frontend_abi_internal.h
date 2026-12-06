@@ -12,6 +12,7 @@
 #include <../dlls/ntdll/unix/unix_private.h>
 
 #include "../wine_bridge_internal.h"
+#include "frontend_runtime_log.h"
 
 #undef far
 
@@ -112,12 +113,11 @@ __attribute__((visibility("hidden")))
 RuntimeStatus wine_frontend_bind_child_registry(RuntimeContext *runtime, GuestProcess *guest);
 __attribute__((visibility("hidden")))
 void wine_frontend_release_registry(void);
+void wine_frontend_unlink_address_wait(void);
+void wine_frontend_address_wait_checkpoint(WineBridgeConnection *connection);
 
 __attribute__((visibility("hidden")))
 RuntimeStatus wine_frontend_bind_guest_io(RuntimeContext *runtime, GuestProcess *guest);
-
-__attribute__((visibility("hidden")))
-const char *wine_frontend_runtime_log_path(void);
 
 extern int wine_nx_fex_active;
 USHORT carafe_runtime_image_machine(void);

@@ -9,6 +9,7 @@
 
 #ifdef __SWITCH__
 #include "file_system.h"
+#include <sys/stat.h>
 #endif
 
 #ifndef __SWITCH__
@@ -129,3 +130,95 @@ RuntimeStatus config_save(const char *path, const CarafeConfig *config)
     free(json);
     return status;
 }
+
+#ifdef __SWITCH__
+static const char title_settings_path[] = "save:/switch/wine/carafe";
+static const char trial_filename[] = "trial.txt";
+static const char failure_filename[] = "failures.txt";
+
+static RuntimeStatus title_state_path(const char *root, const char *name, char *out_path, size_t capacity)
+{
+    int length = snprintf(out_path, capacity, "%s/%s", root, name);
+    return length < 0 || (size_t)length >= capacity ? RUNTIME_STATUS_LIMIT_REACHED : RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus ensure_title_settings(void)
+{
+    RuntimeStatus status = file_system_mount_title_save(true);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    static const char *const components[] = {"save:/switch", "save:/switch/wine", title_settings_path};
+    enum { TITLE_SETTINGS_PERMISSIONS = 0777 };
+    for (size_t index = 0; index < sizeof(components) / sizeof(*components); ++index) {
+        struct stat info;
+        if (mkdir(components[index], TITLE_SETTINGS_PERMISSIONS) &&
+            (errno != EEXIST || stat(components[index], &info) || !S_ISDIR(info.st_mode)))
+            return RUNTIME_STATUS_IO_ERROR;
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus write_title_state(const char *name, const char *data, size_t length)
+{
+    char path[CARAFE_CONFIG_PATH_CAPACITY];
+    RuntimeStatus status = title_state_path(title_settings_path, name, path, sizeof(path));
+    if (status == RUNTIME_STATUS_OK)
+        status = ensure_title_settings();
+    return status == RUNTIME_STATUS_OK ? file_system_replace_title_save(path, data, length) : status;
+}
+
+RuntimeStatus config_save_trial_snapshot(const CarafeConfig *config)
+{
+    size_t length;
+    RuntimeStatus status = config_serialize(config, NULL, 0, &length);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    if (length > CARAFE_CONFIG_DOCUMENT_LIMIT)
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    char *snapshot = malloc(length + 1);
+    if (!snapshot)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    status = config_serialize(config, snapshot, length + 1, &length);
+    if (status == RUNTIME_STATUS_OK)
+        status = write_title_state(trial_filename, snapshot, length);
+    free(snapshot);
+    return status;
+}
+
+static RuntimeStatus clear_title_state(const char *name)
+{
+    char root[CARAFE_CONFIG_PATH_CAPACITY], path[CARAFE_CONFIG_PATH_CAPACITY];
+    if (config_volatile_title_root(root, sizeof(root))) {
+        RuntimeStatus status = title_state_path(root, name, path, sizeof(path));
+        if (status != RUNTIME_STATUS_OK || (remove(path) && errno != ENOENT))
+            return RUNTIME_STATUS_IO_ERROR;
+    }
+    RuntimeStatus status = title_state_path(title_settings_path, name, path, sizeof(path));
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    if (remove(path))
+        return errno == ENOENT ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
+    return file_system_commit_title_save();
+}
+
+RuntimeStatus config_clear_trial(void)
+{
+    return clear_title_state(trial_filename);
+}
+
+RuntimeStatus config_clear_failures(void)
+{
+    return clear_title_state(failure_filename);
+}
+
+RuntimeStatus config_record_failure(uint32_t previous, uint32_t *out_count)
+{
+    if (!out_count)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    uint32_t count = previous == UINT32_MAX ? previous : previous + 1;
+    char text[sizeof("4294967295\n")];
+    int length = snprintf(text, sizeof(text), "%" PRIu32 "\n", count);
+    *out_count = count;
+    return write_title_state(failure_filename, text, (size_t)length);
+}
+#endif
