@@ -1,10 +1,47 @@
 #include "config.h"
 #include "overlay_menu_view.h"
 
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef __SWITCH__
+#include "file_system.h"
+
+RuntimeStatus overlay_settings_load_startup_base(CarafeConfig *config)
+{
+    FILE *package = fopen(CARAFE_CONFIG_PACKAGED_PATH, "rb");
+    RuntimeStatus status;
+    if (package) {
+        char *document = malloc(CARAFE_CONFIG_DOCUMENT_LIMIT + 1);
+        if (!document) {
+            fclose(package);
+            return RUNTIME_STATUS_OUT_OF_MEMORY;
+        }
+        size_t length = fread(document, 1, CARAFE_CONFIG_DOCUMENT_LIMIT + 1, package);
+        bool read_failed = ferror(package) != 0;
+        if (fclose(package) != 0 || read_failed)
+            status = RUNTIME_STATUS_IO_ERROR;
+        else
+            status = config_parse(document, length, config);
+        free(document);
+    } else if (errno == ENOENT) {
+        status = config_load_packaged(NULL, config);
+        if (status == RUNTIME_STATUS_NOT_FOUND)
+            status = config_load(CARAFE_CONFIG_FILENAME, config);
+    } else {
+        status = errno == EACCES || errno == EPERM ? RUNTIME_STATUS_PERMISSION_DENIED : RUNTIME_STATUS_IO_ERROR;
+    }
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    status = file_system_mount_title_save(false);
+    if (status == RUNTIME_STATUS_OK)
+        return config_import_legacy("save:", config, NULL);
+    return status == RUNTIME_STATUS_NOT_FOUND || status == RUNTIME_STATUS_NOT_SUPPORTED ? RUNTIME_STATUS_OK : status;
+}
+#endif
 
 typedef enum MenuSetting {
     MENU_APPLY,
@@ -330,9 +367,11 @@ RuntimeStatus overlay_settings_menu_create(const CarafeConfig *config, OverlaySe
             overlay_menu_catalog_destroy(catalog);
             return RUNTIME_STATUS_OUT_OF_MEMORY;
         }
-        if (config_load_packaged(NULL, base) != RUNTIME_STATUS_OK)
-            *base = *config;
-        status = make_console(base, config, catalog, OVERLAY_MENU_FAILURE_NONE, false, out_menu);
+        status = overlay_settings_load_startup_base(base);
+        if (status == RUNTIME_STATUS_OK)
+            status = make_console(base, config, catalog, OVERLAY_MENU_FAILURE_NONE, false, out_menu);
+        else
+            overlay_menu_catalog_destroy(catalog);
         free(base);
         return status;
     }
@@ -391,6 +430,16 @@ RuntimeStatus overlay_settings_menu_input(OverlaySettingsMenu *menu, OverlayMenu
 const CarafeConfig *overlay_settings_menu_config(const OverlaySettingsMenu *menu)
 {
     return menu ? (menu->console ? &menu->console->current : &menu->config) : NULL;
+}
+
+RuntimeStatus overlay_settings_menu_merge_live(const OverlaySettingsMenu *menu, CarafeConfig *config)
+{
+    if (!menu || !config)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (!menu->console)
+        return RUNTIME_STATUS_NOT_SUPPORTED;
+    overlay_console_menu_merge_live(menu->console, config);
+    return RUNTIME_STATUS_OK;
 }
 
 RuntimeStatus overlay_settings_menu_render(const OverlaySettingsMenu *menu, OverlayFont *font,
