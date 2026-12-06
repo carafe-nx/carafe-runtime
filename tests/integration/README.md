@@ -73,3 +73,20 @@ disk space. It links the production logging module, fills both real sinks under
 the default budget, and checks their sizes, one overflow marker per sink, reserved
 urgent space and the final lifecycle records. Its temporary files are removed
 when the run ends.
+
+## Run the FEX lookup-cache lifetime regression
+
+In the Arm64 Docker build image, pass the prepared FEX source from
+`components/fex/build.sh` and a separate native build directory:
+
+```sh
+bash tests/integration/check-fex-lookup-lifetime.sh "$fex_source" "$fex_host_build"
+```
+
+Set `JOBS` to override the default of two Ninja build jobs. The script does not
+require GNU Parallel.
+
+The test creates and destroys a real FEX thread. When the overcommit
+registry unregisters the cache, `mincore()` must still see its original
+reservation. Releasing it first lets another thread reserve the same
+address before the old registration is removed.
