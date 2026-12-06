@@ -218,6 +218,10 @@ static void check_menu(OverlaySurface surface, OverlayFont *font)
     assert(overlay_settings_menu_merge_live(menu, &live) == RUNTIME_STATUS_OK);
     assert(!live.profile);
     assert(command(menu, OVERLAY_MENU_RESTART_COMMAND) == OVERLAY_MENU_CONTINUE);
+    assert(command(menu, OVERLAY_MENU_NEXT_VALUE) == OVERLAY_MENU_CONTINUE);
+    assert(command(menu, OVERLAY_MENU_CONFIRM) == OVERLAY_MENU_DEFER);
+    assert(overlay_settings_menu_config(menu)->profile);
+    assert(command(menu, OVERLAY_MENU_RESTART_COMMAND) == OVERLAY_MENU_CONTINUE);
     assert(command(menu, OVERLAY_MENU_CONFIRM) == OVERLAY_MENU_TRIAL_RESTART);
     assert(command(menu, OVERLAY_MENU_DISCARD_COMMAND) == OVERLAY_MENU_DISCARD);
     overlay_settings_menu_destroy(menu);

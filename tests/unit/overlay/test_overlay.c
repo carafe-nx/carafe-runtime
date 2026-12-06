@@ -577,7 +577,7 @@ static void test_runtime_settings_menu(void)
     assert(config_defaults(&config) == RUNTIME_STATUS_OK);
     OverlaySettingsMenu *menu;
     assert(overlay_settings_menu_create(&config, &menu) == RUNTIME_STATUS_OK);
-    assert(menu_command(menu, OVERLAY_MENU_CONFIRM) == OVERLAY_MENU_DEFER);
+    assert(menu_command(menu, OVERLAY_MENU_CONFIRM) == OVERLAY_MENU_APPLY);
     assert(menu_command(menu, OVERLAY_MENU_DOWN) == OVERLAY_MENU_CONTINUE);
     assert(menu_command(menu, OVERLAY_MENU_CONFIRM) == OVERLAY_MENU_DISCARD);
     assert(menu_command(menu, OVERLAY_MENU_DOWN) == OVERLAY_MENU_CONTINUE);
