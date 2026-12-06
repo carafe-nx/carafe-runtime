@@ -27,6 +27,10 @@ add_library(carafe_wine_bridge OBJECT
     internal/protocol_objects_waitables.c
     internal/protocol_payload.c
     internal/protocol_user.c
+    internal/protocol_user_messages.c
+    internal/protocol_user_regions.c
+    internal/protocol_user_scopes.c
+    internal/protocol_user_windows.c
     internal/protocol_wire_handles.c
     internal/server_transport.c
     internal/static_unix_libs.c
