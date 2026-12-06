@@ -685,6 +685,7 @@ RuntimeStatus registry_editor_delete_key(RegistryStore *store, RegistryKey key)
 }
 
 static const char rollback_path[] = "switch/wine/carafe/registry-rollback.txt";
+static const char retired_rollback_path[] = "switch/wine/carafe/registry-legacy-rollback-retired";
 static const char rollback_header[] = "carafe-registry-rollback\t2\n";
 
 enum {
@@ -703,12 +704,30 @@ typedef struct RegistryTrialSection {
     size_t size;
 } RegistryTrialSection;
 
-static RuntimeStatus read_trial(RegistryTitleStorage *storage, char **data, size_t *size)
+static bool legacy_rollback_unavailable(RuntimeStatus status)
 {
+    return status == RUNTIME_STATUS_PERMISSION_DENIED || status == RUNTIME_STATUS_IO_ERROR;
+}
+
+static RuntimeStatus read_trial(RegistryTitleStorage *storage, char **data, size_t *size, bool *from_legacy_storage)
+{
+    if (from_legacy_storage)
+        *from_legacy_storage = false;
     RuntimeStatus status = registry_title_read(storage, false, rollback_path, TRIAL_TEXT_LIMIT, data, size);
-    if (status == RUNTIME_STATUS_NOT_FOUND)
-        status = registry_title_read_legacy_rollback(storage, PACKAGE_STATE_LIMIT, data, size);
-    return status;
+    if (status != RUNTIME_STATUS_NOT_FOUND)
+        return status;
+    char *marker;
+    size_t marker_size;
+    status = registry_title_read(storage, false, retired_rollback_path, 0, &marker, &marker_size);
+    free(marker);
+    if (status == RUNTIME_STATUS_OK)
+        return RUNTIME_STATUS_NOT_FOUND;
+    if (status != RUNTIME_STATUS_NOT_FOUND)
+        return status;
+    status = registry_title_read_legacy_rollback(storage, PACKAGE_STATE_LIMIT, data, size);
+    if (from_legacy_storage)
+        *from_legacy_storage = status == RUNTIME_STATUS_OK;
+    return legacy_rollback_unavailable(status) ? RUNTIME_STATUS_NOT_FOUND : status;
 }
 
 static RuntimeStatus gather_trial_sections(RegistryStore *store, RegistryTitleStorage *storage,
@@ -807,10 +826,13 @@ RuntimeStatus registry_trial_snapshot(RegistryStore *store)
     RegistryTrialSection sections[TRIAL_SECTION_COUNT] = {0};
     char *existing;
     size_t size;
+    bool from_legacy_storage;
     registry_mutex_lock(&store->persistence_mutex);
-    RuntimeStatus status = read_trial(storage, &existing, &size);
+    RuntimeStatus status = read_trial(storage, &existing, &size, &from_legacy_storage);
     if (status == RUNTIME_STATUS_OK && !legacy_trial_header(existing, size))
         status = parse_trial(existing, size, sections);
+    if (status == RUNTIME_STATUS_OK && from_legacy_storage)
+        status = registry_title_write(storage, rollback_path, existing, size);
     free(existing);
     if (status == RUNTIME_STATUS_NOT_FOUND) {
         status = gather_trial_sections(store, storage, sections);
@@ -949,6 +971,8 @@ static RuntimeStatus restore_legacy_trial(RegistryStore *store, RegistryTitleSto
 static RuntimeStatus clear_trial(RegistryTitleStorage *storage)
 {
     RuntimeStatus status = registry_title_remove_legacy_rollback(storage);
+    if (legacy_rollback_unavailable(status))
+        status = registry_title_write(storage, retired_rollback_path, "", 0);
     return status == RUNTIME_STATUS_OK ? registry_title_remove(storage, rollback_path) : status;
 }
 
@@ -960,7 +984,7 @@ RuntimeStatus registry_trial_rollback(RegistryStore *store)
     char *data;
     size_t size;
     registry_mutex_lock(&store->persistence_mutex);
-    RuntimeStatus status = read_trial(storage, &data, &size);
+    RuntimeStatus status = read_trial(storage, &data, &size, NULL);
     if (status == RUNTIME_STATUS_OK) {
         status = legacy_trial_header(data, size) ? restore_legacy_trial(store, storage, data, size) :
                                                    restore_trial(store, storage, data, size);

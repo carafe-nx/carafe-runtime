@@ -12,6 +12,7 @@
 
 #include "registry.h"
 #include "runtime.h"
+#include "../../../src/modules/registry/internal/registry_title.h"
 
 #define CHECK(condition) do { \
     if (!(condition)) { \
@@ -665,6 +666,7 @@ static const char title_marker_path[] = "save/switch/wine/carafe/registry-applie
 static const char title_pending_path[] = "save/switch/wine/carafe/registry-pending.txt";
 static const char title_removed_path[] = "save/switch/wine/carafe/registry-removed.txt";
 static const char title_rollback_path[] = "save/switch/wine/carafe/registry-rollback.txt";
+static const char title_retired_rollback_path[] = "save/switch/wine/carafe/registry-legacy-rollback-retired";
 static const RegistryTitlePaths title_paths = {"save", "romfs"};
 static const char title_user_software[] = "\\Registry\\User\\S-1-5-21-0-0-0-1000\\Software";
 static const char title_machine_software[] = "\\Registry\\Machine\\Software";
@@ -681,6 +683,7 @@ static void reset_title_fixtures(void)
     clear_title_fixture(title_pending_path);
     clear_title_fixture(title_removed_path);
     clear_title_fixture(title_rollback_path);
+    clear_title_fixture(title_retired_rollback_path);
 }
 
 static void test_title_hive_migration(void)
@@ -932,6 +935,63 @@ static void test_trial_rollback(void)
     reset_title_fixtures();
 }
 
+static void test_trial_without_legacy_storage(void)
+{
+    reset_title_fixtures();
+    static const char legacy_path[] = "registry-rollback.txt";
+    static const char unavailable_child[] = "registry-rollback.txt/unavailable";
+    static const char legacy_contents[] = "carafe-registry-pending\t1\nset\tHKCU\tSoftware\tChoice\t4\t00000000\n";
+    static const unsigned char original[] = {7, 0, 0, 0}, edited[] = {9, 0, 0, 0};
+    RegistryStore *store;
+    write_title_fixture(legacy_path, legacy_contents);
+    CHECK_OK(registry_store_open_title_with_legacy_rollback(&title_paths, legacy_path, &store));
+    CHECK_OK(registry_trial_snapshot(store));
+    check_title_fixture(title_rollback_path, legacy_contents);
+    registry_store_release(store);
+    clear_title_fixture(legacy_path);
+    reset_title_fixtures();
+#ifdef _WIN32
+    CHECK(_mkdir(legacy_path) == 0);
+#else
+    CHECK(mkdir(legacy_path, 0700) == 0);
+#endif
+    write_title_fixture(unavailable_child, "unavailable");
+
+    CHECK_OK(registry_store_open_title_with_legacy_rollback(&title_paths, legacy_path, &store));
+    RegistryKey user = open_key(store, 0, title_user_software);
+    CHECK_OK(registry_editor_set_value(store, user, name("Choice"), REGISTRY_REG_DWORD, original, sizeof(original)));
+    CHECK_OK(registry_trial_snapshot(store));
+    CHECK_OK(registry_editor_set_value(store, user, name("Choice"), REGISTRY_REG_DWORD, edited, sizeof(edited)));
+    CHECK_OK(registry_trial_rollback(store));
+    expect_value(store, user, name("Choice"), REGISTRY_REG_DWORD, original, sizeof(original));
+    CHECK(fopen(title_rollback_path, "rb") == NULL && errno == ENOENT);
+    check_title_fixture(title_retired_rollback_path, "");
+    registry_store_release(store);
+
+    clear_title_fixture(unavailable_child);
+#ifdef _WIN32
+    CHECK(_rmdir(legacy_path) == 0);
+#else
+    CHECK(rmdir(legacy_path) == 0);
+#endif
+    write_title_fixture(legacy_path, legacy_contents);
+    CHECK_OK(registry_store_open_title_with_legacy_rollback(&title_paths, legacy_path, &store));
+    CHECK_OK(registry_trial_rollback(store));
+    user = open_key(store, 0, title_user_software);
+    expect_value(store, user, name("Choice"), REGISTRY_REG_DWORD, original, sizeof(original));
+    CHECK_OK(registry_trial_snapshot(store));
+    CHECK_OK(registry_editor_set_value(store, user, name("Choice"), REGISTRY_REG_DWORD, edited, sizeof(edited)));
+    CHECK_OK(registry_trial_commit(store));
+    registry_store_release(store);
+
+    CHECK_OK(registry_store_open_title_with_legacy_rollback(&title_paths, legacy_path, &store));
+    expect_value(store, open_key(store, 0, title_user_software), name("Choice"), REGISTRY_REG_DWORD,
+                 edited, sizeof(edited));
+    registry_store_release(store);
+    clear_title_fixture(legacy_path);
+    reset_title_fixtures();
+}
+
 int main(void)
 {
     test_keys_and_names();
@@ -945,5 +1005,6 @@ int main(void)
     test_invalid_package_preserves_pending();
     test_editor_tombstones();
     test_trial_rollback();
+    test_trial_without_legacy_storage();
     return EXIT_SUCCESS;
 }

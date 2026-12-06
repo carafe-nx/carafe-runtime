@@ -50,6 +50,10 @@ directory. The startup path writes its runtime log to
 Without a title ID it uses `sdmc:/switch/wine/logs/autorun_runtime.log`.
 The Switch CMake build writes `carafe-runtime.map` alongside its ELF in the build volume.
 
+Registry trial snapshots are written to NAND `save:/`. The old SD-card rollback file is
+read only as a migration fallback. If it cannot be accessed, new trials still use NAND,
+and a completed NAND rollback cannot be replayed from an obsolete SD file.
+
 ## Testing strategy
 
 1. **Host unit tests (`tests/unit/`):** compile core and individual C modules natively on Linux

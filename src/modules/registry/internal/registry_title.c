@@ -6,11 +6,16 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 #ifdef __SWITCH__
 #include "file_system.h"
 #include <switch.h>
-#elif defined(_WIN32)
-#include <direct.h>
 #endif
 
 enum { TITLE_PATH_CAPACITY = 1024 };
@@ -22,6 +27,7 @@ struct RegistryTitleStorage {
     bool recovery_temporary[REGISTRY_TITLE_HIVE_COUNT];
     bool loaded_hives[REGISTRY_TITLE_HIVE_COUNT];
     bool save_available;
+    char legacy_rollback_path[];
 };
 
 static const char hive_directory[] = "switch/wine/registry";
@@ -77,6 +83,7 @@ static RuntimeStatus read_title_file(const char *path, size_t limit, char **data
     if (fclose(file) != 0 && status == RUNTIME_STATUS_OK) {
         free(*data);
         *data = NULL;
+        *size = 0;
         status = RUNTIME_STATUS_IO_ERROR;
     }
     return status;
@@ -125,27 +132,29 @@ static bool legacy_rollback_path(char *path, size_t capacity)
 RuntimeStatus registry_title_read_legacy_rollback(RegistryTitleStorage *storage, size_t limit,
                                                  char **data, size_t *size)
 {
-    (void)storage;
-#ifdef __SWITCH__
-    char path[sizeof("sdmc:/switch/carafe/ffffffffffffffff/registry-rollback.txt")];
-    if (legacy_rollback_path(path, sizeof(path)))
-        return read_title_file(path, limit, data, size);
-#else
-    (void)limit;
-#endif
     *data = NULL;
     *size = 0;
-    return RUNTIME_STATUS_NOT_FOUND;
+    if (!*storage->legacy_rollback_path)
+        return RUNTIME_STATUS_NOT_FOUND;
+    struct stat information;
+    if (stat(storage->legacy_rollback_path, &information) != 0)
+        return path_status(errno);
+    if (!S_ISREG(information.st_mode))
+        return RUNTIME_STATUS_IO_ERROR;
+    return read_title_file(storage->legacy_rollback_path, limit, data, size);
 }
 
 RuntimeStatus registry_title_remove_legacy_rollback(RegistryTitleStorage *storage)
 {
-    (void)storage;
-#ifdef __SWITCH__
-    char path[sizeof("sdmc:/switch/carafe/ffffffffffffffff/registry-rollback.txt")];
-    if (legacy_rollback_path(path, sizeof(path)) && remove(path) && errno != ENOENT)
-        return path_status(errno);
+    if (!*storage->legacy_rollback_path)
+        return RUNTIME_STATUS_OK;
+#ifdef _WIN32
+    int result = _unlink(storage->legacy_rollback_path);
+#else
+    int result = unlink(storage->legacy_rollback_path);
 #endif
+    if (result && errno != ENOENT)
+        return path_status(errno);
     return RUNTIME_STATUS_OK;
 }
 
@@ -340,6 +349,17 @@ static RuntimeStatus mount_title_storage(RegistryTitleStorage *storage)
 
 RuntimeStatus registry_store_open_title(const RegistryTitlePaths *paths, RegistryStore **out_store)
 {
+#ifdef __SWITCH__
+    char path[sizeof("sdmc:/switch/carafe/ffffffffffffffff/registry-rollback.txt")];
+    if (legacy_rollback_path(path, sizeof(path)))
+        return registry_store_open_title_with_legacy_rollback(paths, path, out_store);
+#endif
+    return registry_store_open_title_with_legacy_rollback(paths, NULL, out_store);
+}
+
+RuntimeStatus registry_store_open_title_with_legacy_rollback(const RegistryTitlePaths *paths, const char *legacy_path,
+                                                             RegistryStore **out_store)
+{
     if (!out_store)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     *out_store = NULL;
@@ -349,11 +369,16 @@ RuntimeStatus registry_store_open_title(const RegistryTitlePaths *paths, Registr
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     if (strlen(save_root) >= TITLE_PATH_CAPACITY || strlen(romfs_root) >= TITLE_PATH_CAPACITY)
         return RUNTIME_STATUS_LIMIT_REACHED;
-    RegistryTitleStorage *storage = calloc(1, sizeof(*storage));
+    size_t legacy_length = legacy_path ? strlen(legacy_path) : 0;
+    if (legacy_length >= TITLE_PATH_CAPACITY)
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    RegistryTitleStorage *storage = calloc(1, sizeof(*storage) + legacy_length + 1);
     if (!storage)
         return RUNTIME_STATUS_OUT_OF_MEMORY;
     strcpy(storage->save_root, save_root);
     strcpy(storage->romfs_root, romfs_root);
+    if (legacy_length)
+        memcpy(storage->legacy_rollback_path, legacy_path, legacy_length);
     const RegistryStoreOptions options = {
         .persistence = {read_title_hive, release_title_hive, write_title_hive},
         .persistence_context = storage

@@ -12,6 +12,8 @@ typedef enum RegistryTitleHive {
 
 typedef struct RegistryTitleStorage RegistryTitleStorage;
 
+RuntimeStatus registry_store_open_title_with_legacy_rollback(const RegistryTitlePaths *paths, const char *legacy_path,
+                                                             RegistryStore **out_store);
 RuntimeStatus registry_title_read(RegistryTitleStorage *storage, bool bundled, const char *relative,
                                   size_t limit, char **data, size_t *size);
 RuntimeStatus registry_title_write(RegistryTitleStorage *storage, const char *relative, const void *data, size_t size);
