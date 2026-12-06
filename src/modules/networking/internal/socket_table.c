@@ -830,6 +830,28 @@ RuntimeStatus network_socket_boolean_option(Networking *networking, NetworkSocke
     return status;
 }
 
+RuntimeStatus network_socket_readable_bytes(Networking *networking, NetworkSocketKey key, uint32_t *out_size,
+                                            NetworkError *out_error)
+{
+    if (!networking || !out_size)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *out_size = 0;
+    network_transport_status(0, out_error);
+    if (!networking->backend.readable_bytes)
+        return RUNTIME_STATUS_NOT_SUPPORTED;
+    if (pthread_mutex_lock(&networking->lock))
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    NetworkSocket *socket = network_find_socket(networking, key);
+    RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
+    if (socket) {
+        int error = socket->listening ? 0 :
+            networking->backend.readable_bytes(networking->backend_context, socket->transport, out_size);
+        status = network_transport_status(error, out_error);
+    }
+    pthread_mutex_unlock(&networking->lock);
+    return status;
+}
+
 RuntimeStatus network_socket_command(Networking *networking, NetworkSocketKey key,
                                      NetworkSocketCommand command, NetworkAddress *address, int backlog,
                                      NetworkError *out_error)

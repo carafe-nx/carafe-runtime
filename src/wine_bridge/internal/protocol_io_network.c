@@ -18,6 +18,7 @@ enum {
     WIRE_AFD_WINE_ACCEPT_INTO = 0x00120328,
     WIRE_AFD_WINE_CONNECT = 0x0012032c,
     WIRE_AFD_WINE_FIONBIO = 0x00120344,
+    WIRE_AFD_WINE_FIONREAD = 0x0012034c,
     WIRE_AFD_WINE_GETPEERNAME = 0x00120360,
     WIRE_AFD_WINE_GET_SO_REUSEADDR = 0x001203a4,
     WIRE_AFD_WINE_SET_SO_REUSEADDR = 0x001203a8,
@@ -649,6 +650,20 @@ static WineBridgeNtStatus afd_reuse_address(WireFrame *frame, Networking *networ
     return WINE_BRIDGE_STATUS_SUCCESS;
 }
 
+static WineBridgeNtStatus afd_readable_bytes(WireFrame *frame, Networking *networking, NetworkSocketKey key)
+{
+    uint32_t size;
+    if (frame->reply->capacity < sizeof(size))
+        return WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL;
+    NetworkError error = {0};
+    RuntimeStatus status = network_socket_readable_bytes(networking, key, &size, &error);
+    if (status != RUNTIME_STATUS_OK)
+        return error.ntstatus ? error.ntstatus : wire_status(status);
+    memcpy(frame->reply->data, &size, sizeof(size));
+    frame->reply->size = sizeof(size);
+    return WINE_BRIDGE_STATUS_SUCCESS;
+}
+
 WineBridgeNtStatus wire_io_afd_ioctl(WireFrame *frame, const WireHandle *handle)
 {
     switch (frame->input.ioctl.code) {
@@ -672,6 +687,7 @@ WineBridgeNtStatus wire_io_afd_ioctl(WireFrame *frame, const WireHandle *handle)
         return wire_status(status);
     switch (frame->input.ioctl.code) {
     case WIRE_AFD_WINE_CONNECT: return afd_connect(frame, networking, key);
+    case WIRE_AFD_WINE_FIONREAD: return afd_readable_bytes(frame, networking, key);
     case WIRE_AFD_WINE_GET_SO_REUSEADDR: return afd_reuse_address(frame, networking, key, false);
     case WIRE_AFD_WINE_SET_SO_REUSEADDR: return afd_reuse_address(frame, networking, key, true);
     case WIRE_AFD_WINE_ACCEPT: return afd_accept(frame, handle, networking, key);

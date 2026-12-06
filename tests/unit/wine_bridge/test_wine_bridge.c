@@ -8,7 +8,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -1790,7 +1789,7 @@ static void test_wire_afd_tcp(RuntimeContext *runtime, WineBridgeConnection *con
 
 static void test_udp_descriptor(WineBridgeConnection *connection, uint32_t socket_handle)
 {
-    enum { AFD_GET_REUSE_ADDRESS = 0x001203a4, AFD_SET_REUSE_ADDRESS = 0x001203a8 };
+    enum { AFD_READABLE_BYTES = 0x0012034c, AFD_GET_REUSE_ADDRESS = 0x001203a4, AFD_SET_REUSE_ADDRESS = 0x001203a8 };
     const uint32_t reuse_address = 1;
     uint32_t returned_option = 0;
     raw_afd_ioctl(connection, socket_handle, AFD_SET_REUSE_ADDRESS, &reuse_address, sizeof(reuse_address), NULL, 0, 0);
@@ -1823,11 +1822,15 @@ static void test_udp_descriptor(WineBridgeConnection *connection, uint32_t socke
     CHECK(getsockname(descriptor, (struct sockaddr *)&local, &local_size) == 0);
     char received;
     CHECK(recvfrom(descriptor, &received, sizeof(received), 0, NULL, NULL) == -1 && errno == EWOULDBLOCK);
-    int available = -1;
-    CHECK(ioctl(descriptor, FIONREAD, &available) == 0 && available == 0);
+    uint32_t available = UINT32_MAX;
+    raw_afd_ioctl(connection, socket_handle, AFD_READABLE_BYTES, NULL, 0, &available, sizeof(available),
+                   sizeof(available));
+    CHECK(available == 0);
     const char payload = 'A';
     CHECK(sendto(descriptor, &payload, sizeof(payload), 0, (struct sockaddr *)&local, local_size) == sizeof(payload));
-    CHECK(ioctl(descriptor, FIONREAD, &available) == 0 && available == sizeof(payload));
+    raw_afd_ioctl(connection, socket_handle, AFD_READABLE_BYTES, NULL, 0, &available, sizeof(available),
+                   sizeof(available));
+    CHECK(available == sizeof(payload));
     CHECK(recvfrom(descriptor, &received, sizeof(received), 0, NULL, NULL) == sizeof(received) && received == payload);
     CHECK(close(descriptor) == 0);
 }

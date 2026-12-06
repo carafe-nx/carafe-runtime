@@ -7,6 +7,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -237,6 +238,27 @@ static int backend_boolean_option(void *context, NetworkTransport transport, Net
     if (getsockopt(descriptor, SOL_SOCKET, SO_REUSEADDR, &value, &size))
         return errno;
     *enabled = value != 0;
+    return 0;
+}
+
+static int backend_readable_bytes(void *context, NetworkTransport transport, uint32_t *out_size)
+{
+    (void)context;
+    struct pollfd descriptor = {.fd = (int)transport, .events = POLLIN};
+    if (poll(&descriptor, 1, 0) < 0)
+        return errno;
+    if (descriptor.revents & POLLNVAL)
+        return EBADF;
+    if (!(descriptor.revents & (POLLIN | POLLERR))) {
+        *out_size = 0;
+        return 0;
+    }
+    int available;
+    if (ioctl(descriptor.fd, FIONREAD, &available) < 0)
+        return errno;
+    if (available < 0)
+        return EIO;
+    *out_size = (uint32_t)available;
     return 0;
 }
 
@@ -527,6 +549,7 @@ static RuntimeStatus backend_dns_servers(void *context, uint16_t family, Network
 const NetworkBackendOps network_backend_operations = {
     .duplicate_descriptor = backend_duplicate_descriptor,
     .boolean_option = backend_boolean_option,
+    .readable_bytes = backend_readable_bytes,
     .open = backend_open,
     .close = backend_close,
     .command = backend_command,

@@ -169,6 +169,7 @@ typedef struct NetworkBackendOps {
     int (*duplicate_descriptor)(void *context, NetworkTransport socket, int *out_descriptor);
     int (*boolean_option)(void *context, NetworkTransport socket, NetworkSocketOption option,
                           bool writing, bool *enabled);
+    int (*readable_bytes)(void *context, NetworkTransport socket, uint32_t *out_size);
 } NetworkBackendOps;
 
 /* Copies backend ops and borrows queue, backend context and optional event ops until destroy.
@@ -193,6 +194,9 @@ RuntimeStatus network_socket_export_descriptor(Networking *, NetworkSocketKey, i
 /* Sets the option from enabled or reads its current value into enabled. */
 RuntimeStatus network_socket_boolean_option(Networking *, NetworkSocketKey, NetworkSocketOption option,
                                             bool writing, bool *enabled, NetworkError *out_error);
+/* Returns the pending byte count without consuming data. */
+RuntimeStatus network_socket_readable_bytes(Networking *, NetworkSocketKey, uint32_t *out_size,
+                                            NetworkError *out_error);
 /* Retires the socket and its endpoint. BUSY during async submission or cancellation permits retry. */
 RuntimeStatus network_socket_close(Networking *networking, NetworkSocketKey key);
 RuntimeStatus network_socket_command(Networking *networking, NetworkSocketKey key,
