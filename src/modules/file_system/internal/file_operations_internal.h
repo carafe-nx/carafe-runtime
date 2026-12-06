@@ -30,6 +30,10 @@ FileSystemStatus file_system_prepare_open_locked(FileSystemState *state, GuestPr
                                                  FileSystemOpenFile **out_file, uint64_t *out_action);
 __attribute__((visibility("hidden")))
 FileSystemStatus file_system_destroy_open_file_locked(FileSystemOpenFile *file);
+#ifdef __SWITCH__
+FileSystemStatus file_system_suspend_save_file(FileSystemOpenFile *file, bool *directory_suspended);
+FileSystemStatus file_system_resume_save_file(FileSystemOpenFile *file, bool directory_suspended);
+#endif
 __attribute__((visibility("hidden")))
 FileSystemStatus file_system_rename_file_locked(FileSystemState *state, FileSystemOpenFile *file,
                                                 const FileSystemRequest *request);

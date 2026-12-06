@@ -83,6 +83,10 @@ static FileSystemStatus append_component(char *path, size_t capacity, const char
     if (add_slash)
         path[length++] = '/';
     memcpy(path + length, name, name_length + 1);
+#ifdef __SWITCH__
+    if (!file_system_native_path_fits(path))
+        return FILE_SYSTEM_NAME_TOO_LONG;
+#endif
     return FILE_SYSTEM_SUCCESS;
 }
 
@@ -178,6 +182,10 @@ static FileSystemStatus resolve_components(FileSystemState *state, const char *r
 static FileSystemStatus ensure_save_directory(FileSystemState *state, const char *path)
 {
     enum { SAVE_DIRECTORY_PERMISSIONS = 0777 };
+#ifdef __SWITCH__
+    if (!file_system_native_path_fits(path))
+        return FILE_SYSTEM_NAME_TOO_LONG;
+#endif
     if (mkdir(path, SAVE_DIRECTORY_PERMISSIONS) == 0) {
         file_system_note_mutation(state, path);
         return FILE_SYSTEM_SUCCESS;
@@ -305,6 +313,10 @@ FileSystemStatus file_system_resolve_path(FileSystemState *state, GuestProcess *
             if (status == FILE_SYSTEM_SUCCESS &&
                 (!memchr(out_path, '\0', capacity) || !file_system_path_absolute(out_path)))
                 return FILE_SYSTEM_NAME_INVALID;
+#ifdef __SWITCH__
+            if (status == FILE_SYSTEM_SUCCESS && !file_system_native_path_fits(out_path))
+                return FILE_SYSTEM_NAME_TOO_LONG;
+#endif
             return status;
         }
     }

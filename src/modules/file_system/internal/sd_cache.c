@@ -8,12 +8,22 @@
 #ifdef __SWITCH__
 #include <switch/runtime/devices/fs_dev.h>
 
+bool file_system_native_path_fits(const char *path)
+{
+    static const char sd_prefix[] = "sdmc:/";
+    static const char save_prefix[] = "save:/";
+    if (!strncmp(path, sd_prefix, sizeof(sd_prefix) - 1) ||
+        !strncmp(path, save_prefix, sizeof(save_prefix) - 1))
+        return strlen(strchr(path, ':') + 1) < FS_MAX_PATH;
+    return true;
+}
+
 FileSystemNativeEntryType file_system_native_entry_type(const char *path)
 {
     enum { HORIZON_FILE_SYSTEM_MODULE = 2, HORIZON_FILE_SYSTEM_PATH_NOT_FOUND = 1 };
     static const char sd_prefix[] = "sdmc:/";
     static const char save_prefix[] = "save:/";
-    if (!path || (strncmp(path, sd_prefix, sizeof(sd_prefix) - 1) &&
+    if (!path || !file_system_native_path_fits(path) || (strncmp(path, sd_prefix, sizeof(sd_prefix) - 1) &&
                   strncmp(path, save_prefix, sizeof(save_prefix) - 1)))
         return FILE_SYSTEM_NATIVE_ENTRY_UNKNOWN;
 

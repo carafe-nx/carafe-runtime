@@ -36,6 +36,32 @@ FileSystemStatus file_system_destroy_open_file_locked(FileSystemOpenFile *file)
     return status;
 }
 
+#ifdef __SWITCH__
+FileSystemStatus file_system_suspend_save_file(FileSystemOpenFile *file, bool *directory_suspended)
+{
+    FileSystemStatus status = file_system_suspend_descriptor(file);
+    if (status != FILE_SYSTEM_SUCCESS || !file->directory)
+        return status;
+    DIR *directory = file->directory;
+    file->directory = NULL;
+    *directory_suspended = true;
+    return closedir(directory) ? file_system_status_from_errno(errno) : FILE_SYSTEM_SUCCESS;
+}
+
+FileSystemStatus file_system_resume_save_file(FileSystemOpenFile *file, bool directory_suspended)
+{
+    if (!directory_suspended)
+        return file_system_resume_descriptor(file);
+    FileSystemStatus status = file_system_close_lower_directory(file);
+    file->directory = opendir(file->path);
+    if (!file->directory)
+        return file_system_status_from_errno(errno);
+    file->enumeration_started = file->directory_exhausted = false;
+    file->directory_dots = 0;
+    return status;
+}
+#endif
+
 static FileSystemStatus open_file(FileSystemState *state, GuestProcess *process,
                                   const FileSystemOpenRequest *request, FileSystemReply *reply)
 {
@@ -119,8 +145,22 @@ static FileSystemStatus delete_on_close(FileSystemState *state, FileSystemOpenFi
         return errno == ENOENT ? FILE_SYSTEM_SUCCESS : file_system_status_from_errno(errno);
     if (file->identity.valid && !file_system_identity_equal(file->identity, file_system_identity(&info)))
         return FILE_SYSTEM_SUCCESS;
-    if (S_ISDIR(info.st_mode) ? rmdir(file->pending_delete) : unlink(file->pending_delete))
-        return file_system_status_from_errno(errno);
+    FileSystemStatus status = FILE_SYSTEM_SUCCESS;
+#ifdef __SWITCH__
+    bool save = !strncmp(file->pending_delete, "save:/", sizeof("save:/") - 1);
+    bool directory_suspended = false;
+    if (save)
+        status = file_system_suspend_save_file(file, &directory_suspended);
+#endif
+    if (status == FILE_SYSTEM_SUCCESS && (S_ISDIR(info.st_mode) ? rmdir(file->pending_delete) : unlink(file->pending_delete)))
+        status = file_system_status_from_errno(errno);
+    if (status != FILE_SYSTEM_SUCCESS) {
+#ifdef __SWITCH__
+        if (save && file_system_resume_save_file(file, directory_suspended) != FILE_SYSTEM_SUCCESS)
+            return FILE_SYSTEM_IO_DEVICE_ERROR;
+#endif
+        return status;
+    }
     file_system_note_mutation(state, file->pending_delete);
     return FILE_SYSTEM_SUCCESS;
 }

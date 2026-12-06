@@ -10,6 +10,10 @@ typedef struct FileSystemRenameUpdate {
     struct FileSystemRenameUpdate *next;
     char **slot;
     char *replacement;
+#ifdef __SWITCH__
+    FileSystemOpenFile *save_file;
+    bool directory_suspended;
+#endif
 } FileSystemRenameUpdate;
 
 static bool is_path_under(const char *path, const char *parent, const char **out_suffix)
@@ -21,8 +25,8 @@ static bool is_path_under(const char *path, const char *parent, const char **out
     return true;
 }
 
-static FileSystemStatus plan_path_update(FileSystemRenameUpdate **updates, char **slot, const char *old_path,
-                                         const char *new_path)
+static FileSystemStatus plan_path_update(FileSystemRenameUpdate **updates, FileSystemOpenFile *file, char **slot,
+                                         const char *old_path, const char *new_path)
 {
     const char *suffix;
     if (!*slot || !is_path_under(*slot, old_path, &suffix))
@@ -41,6 +45,17 @@ static FileSystemStatus plan_path_update(FileSystemRenameUpdate **updates, char 
     }
     memcpy(update->replacement, new_path, length);
     memcpy(update->replacement + length, suffix, suffix_length + 1);
+#ifdef __SWITCH__
+    if (!file_system_native_path_fits(update->replacement)) {
+        free(update->replacement);
+        free(update);
+        return FILE_SYSTEM_NAME_TOO_LONG;
+    }
+    update->save_file = slot == &file->path && !strncmp(*slot, "save:/", sizeof("save:/") - 1) ? file : NULL;
+    update->directory_suspended = false;
+#else
+    (void)file;
+#endif
     update->slot = slot;
     update->next = *updates;
     *updates = update;
@@ -59,6 +74,10 @@ static FileSystemStatus replace_without_native_support(const char *old_path, con
         return FILE_SYSTEM_NAME_TOO_LONG;
     memcpy(backup, new_path, parent_length);
     memcpy(backup + parent_length, backup_template, sizeof(backup_template));
+#ifdef __SWITCH__
+    if (!file_system_native_path_fits(backup))
+        return FILE_SYSTEM_NAME_TOO_LONG;
+#endif
     int temporary = mkstemp(backup);
     if (temporary < 0)
         return file_system_status_from_errno(errno);
@@ -108,10 +127,15 @@ static FileSystemStatus rename_checked(FileSystemState *state, const char *old_p
     FileSystemRenameUpdate *updates = NULL;
     FileSystemStatus status = FILE_SYSTEM_SUCCESS;
     for (FileSystemOpenFile *file = state->files; file && status == FILE_SYSTEM_SUCCESS; file = file->next) {
-        status = plan_path_update(&updates, &file->path, old_path, new_path);
+        status = plan_path_update(&updates, file, &file->path, old_path, new_path);
         if (status == FILE_SYSTEM_SUCCESS)
-            status = plan_path_update(&updates, &file->pending_delete, old_path, new_path);
+            status = plan_path_update(&updates, file, &file->pending_delete, old_path, new_path);
     }
+#ifdef __SWITCH__
+    for (FileSystemRenameUpdate *update = updates; update && status == FILE_SYSTEM_SUCCESS; update = update->next)
+        if (update->save_file)
+            status = file_system_suspend_save_file(update->save_file, &update->directory_suspended);
+#endif
     bool moved = false;
     if (status == FILE_SYSTEM_SUCCESS)
         status = rename_host(old_path, new_path, replace, &moved);
@@ -124,6 +148,13 @@ static FileSystemStatus rename_checked(FileSystemState *state, const char *old_p
         } else {
             free(update->replacement);
         }
+#ifdef __SWITCH__
+        if (update->save_file) {
+            FileSystemStatus resumed = file_system_resume_save_file(update->save_file, update->directory_suspended);
+            if (status == FILE_SYSTEM_SUCCESS)
+                status = resumed;
+        }
+#endif
         free(update);
     }
     file_system_note_mutation(state, moved ? new_path : old_path);

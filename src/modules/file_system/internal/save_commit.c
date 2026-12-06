@@ -1,4 +1,5 @@
 #include <fcntl.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -39,8 +40,8 @@ static FileSystemStatus prepare_writers(FileSystemState *state)
 {
     for (FileSystemOpenFile *file = state->files; file; file = file->next) {
         if (save_writer(file)) {
-            file->writer_offset = lseek(file->descriptor, 0, SEEK_CUR);
-            if (file->writer_offset == (off_t)-1)
+            file->descriptor_offset = lseek(file->descriptor, 0, SEEK_CUR);
+            if (file->descriptor_offset == (off_t)-1)
                 return file_system_status_from_errno(errno);
         }
     }
@@ -48,7 +49,7 @@ static FileSystemStatus prepare_writers(FileSystemState *state)
     for (FileSystemOpenFile *file = state->files; file; file = file->next) {
         if (!save_writer(file))
             continue;
-        if (lseek(file->descriptor, file->writer_offset, SEEK_SET) == (off_t)-1 &&
+        if (lseek(file->descriptor, file->descriptor_offset, SEEK_SET) == (off_t)-1 &&
             status == FILE_SYSTEM_SUCCESS)
             status = file_system_status_from_errno(errno);
         if (status == FILE_SYSTEM_SUCCESS && fsync(file->descriptor))
@@ -57,15 +58,43 @@ static FileSystemStatus prepare_writers(FileSystemState *state)
     return status;
 }
 
+FileSystemStatus file_system_suspend_descriptor(FileSystemOpenFile *file)
+{
+    if (file->descriptor < 0)
+        return FILE_SYSTEM_SUCCESS;
+    off_t offset = lseek(file->descriptor, 0, SEEK_CUR);
+    if (offset == (off_t)-1)
+        return file_system_status_from_errno(errno);
+    int descriptor = file->descriptor;
+    file->descriptor = -1;
+    file->descriptor_offset = offset;
+    file->descriptor_suspended = true;
+    return close(descriptor) ? file_system_status_from_errno(errno) : FILE_SYSTEM_SUCCESS;
+}
+
+FileSystemStatus file_system_resume_descriptor(FileSystemOpenFile *file)
+{
+    if (!file->descriptor_suspended)
+        return FILE_SYSTEM_SUCCESS;
+    int descriptor = open(file->path, file->descriptor_mode);
+    if (descriptor < 0)
+        return file_system_status_from_errno(errno);
+    if (lseek(descriptor, file->descriptor_offset, SEEK_SET) == (off_t)-1) {
+        FileSystemStatus status = file_system_status_from_errno(errno);
+        return close(descriptor) ? FILE_SYSTEM_IO_DEVICE_ERROR : status;
+    }
+    file->descriptor = descriptor;
+    file->descriptor_suspended = false;
+    return FILE_SYSTEM_SUCCESS;
+}
+
 static FileSystemStatus suspend_writers(FileSystemState *state)
 {
     for (FileSystemOpenFile *file = state->files; file; file = file->next) {
         if (save_writer(file)) {
-            int descriptor = file->descriptor;
-            file->writer_suspended = true;
-            file->descriptor = -1;
-            if (close(descriptor))
-                return file_system_status_from_errno(errno);
+            FileSystemStatus status = file_system_suspend_descriptor(file);
+            if (status != FILE_SYSTEM_SUCCESS)
+                return status;
         }
     }
     return FILE_SYSTEM_SUCCESS;
@@ -75,17 +104,9 @@ static FileSystemStatus resume_writers(FileSystemState *state)
 {
     FileSystemStatus status = FILE_SYSTEM_SUCCESS;
     for (FileSystemOpenFile *file = state->files; file; file = file->next) {
-        if (!file->writer_suspended)
-            continue;
-        int descriptor = open(file->path, file->descriptor_mode);
-        if (descriptor >= 0 && lseek(descriptor, file->writer_offset, SEEK_SET) != (off_t)-1) {
-            file->descriptor = descriptor;
-            file->writer_suspended = false;
-        } else {
-            status = file_system_status_from_errno(errno);
-            if (descriptor >= 0 && close(descriptor))
-                status = FILE_SYSTEM_IO_DEVICE_ERROR;
-        }
+        FileSystemStatus resumed = file_system_resume_descriptor(file);
+        if (status == FILE_SYSTEM_SUCCESS)
+            status = resumed;
     }
     return status;
 }

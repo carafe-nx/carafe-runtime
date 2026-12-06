@@ -50,8 +50,8 @@ typedef struct FileSystemOpenFile {
     uint32_t options;
     int descriptor;
     int descriptor_mode;
-    bool writer_suspended;
-    off_t writer_offset;
+    bool descriptor_suspended;
+    off_t descriptor_offset;
     char *path;
     char *pending_delete;
     FileSystemIdentity identity;
@@ -184,6 +184,7 @@ typedef RuntimeStatus (*FileSystemSaveCommit)(void *context);
 FileSystemStatus file_system_commit_save_locked(FileSystemState *state, FileSystemSaveCommit commit, void *context);
 FileSystemStatus file_system_commit_mutations(FileSystemState *state);
 #ifdef __SWITCH__
+bool file_system_native_path_fits(const char *path);
 RuntimeStatus file_system_start_save_worker(FileSystemState *state);
 void file_system_stop_save_worker(FileSystemState *state);
 RuntimeStatus file_system_commit_save_device(void *context);
@@ -192,6 +193,8 @@ RuntimeStatus file_system_run_title_save_action_locked(FileSystemState *first, F
                                                       void *context, bool force);
 FileSystemState *file_system_title_states_locked(void);
 #endif
+FileSystemStatus file_system_suspend_descriptor(FileSystemOpenFile *file);
+FileSystemStatus file_system_resume_descriptor(FileSystemOpenFile *file);
 void file_system_destroy_cache(FileSystemState *state);
 FileSystemStatus file_system_native_read(int descriptor, uint64_t offset, void *buffer, size_t size,
                                           size_t *out_count);

@@ -22,6 +22,8 @@ FileSystemStatus file_system_status_from_errno(int error)
         return FILE_SYSTEM_DIRECTORY_NOT_EMPTY;
     case ENOSPC:
         return FILE_SYSTEM_DISK_FULL;
+    case EFBIG:
+        return FILE_SYSTEM_FILE_TOO_LARGE;
     case ENOMEM:
         return FILE_SYSTEM_NO_MEMORY;
     case EBADF:

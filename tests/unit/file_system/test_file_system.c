@@ -730,7 +730,7 @@ static RuntimeStatus inspect_save_commit(void *context)
 {
     SaveCommitFixture *fixture = context;
     CHECK(fixture->writer->descriptor == -1 && fixture->second_writer->descriptor == -1);
-    CHECK(fixture->writer->writer_suspended && fixture->second_writer->writer_suspended);
+    CHECK(fixture->writer->descriptor_suspended && fixture->second_writer->descriptor_suspended);
     CHECK(fixture->reader->descriptor >= 0);
     char data[4];
     CHECK(pread(fixture->reader->descriptor, data, sizeof(data), 3) == (ssize_t)sizeof(data));
