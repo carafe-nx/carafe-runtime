@@ -31,6 +31,13 @@ void wine_bridge_loading_reads_begin(RuntimeContext *runtime)
     atomic_store_explicit(&loading_read_runtime, runtime, memory_order_release);
 }
 
+uint64_t wine_bridge_loading_bytes_read(RuntimeContext *runtime)
+{
+    if (atomic_load_explicit(&loading_read_runtime, memory_order_acquire) != runtime)
+        return 0;
+    return atomic_load_explicit(&loading_bytes_read, memory_order_relaxed);
+}
+
 ssize_t __real__read_r(struct _reent *reentrancy, int descriptor, void *buffer, size_t size);
 
 ssize_t __wrap__read_r(struct _reent *reentrancy, int descriptor, void *buffer, size_t size)
@@ -41,14 +48,8 @@ ssize_t __wrap__read_r(struct _reent *reentrancy, int descriptor, void *buffer, 
         int saved_errno = errno;
         struct stat information;
         bool file_read = fstat(descriptor, &information) == 0 && S_ISREG(information.st_mode);
-        errno = saved_errno;
-        if (!file_read)
-            return transferred;
-        uint64_t total = atomic_fetch_add_explicit(&loading_bytes_read, (uint64_t)transferred,
-                                                   memory_order_relaxed) + (uint64_t)transferred;
-        RuntimeStatus status = overlay_loading_set_bytes_read(runtime, total);
-        if (status != RUNTIME_STATUS_OK && status != RUNTIME_STATUS_NOT_FOUND)
-            (void)logging_write(runtime, "wine_bridge: loading read progress update failed");
+        if (file_read)
+            atomic_fetch_add_explicit(&loading_bytes_read, (uint64_t)transferred, memory_order_relaxed);
         errno = saved_errno;
     }
     return transferred;

@@ -40,6 +40,7 @@ static atomic_bool framebuffer_requested;
 #if CARAFE_ENABLE_OVERLAY
 static atomic_uint_fast64_t loading_start_tick;
 extern void wine_bridge_loading_reads_begin(RuntimeContext *runtime);
+extern uint64_t wine_bridge_loading_bytes_read(RuntimeContext *runtime);
 static atomic_bool loading_drawn;
 static atomic_bool loading_surface_drawn;
 enum { LOADING_NANOSECONDS_PER_SECOND = 1000000000, LOADING_MARKER_CAPACITY = 128 };
@@ -139,8 +140,12 @@ static uint64_t overlay_generation(void *context)
     uint32_t error = wine_bridge_display_error_generation();
     if (error)
         return (UINT64_C(1) << 63) | ((uint64_t)error << 32) | wine_bridge_display_settings_generation();
-    if (overlay_loading_active(context))
+    if (overlay_loading_active(context)) {
+        uint64_t bytes_read = wine_bridge_loading_bytes_read(context);
+        report_display_error(context, overlay_loading_set_bytes_read(context, bytes_read),
+                             "wine_bridge: loading read progress update failed");
         return (overlay_loading_generation(context) << 1) | 1;
+    }
 #endif
     uint64_t generation = 0;
     RuntimeStatus status = windowing_display_generation(context, &generation);
