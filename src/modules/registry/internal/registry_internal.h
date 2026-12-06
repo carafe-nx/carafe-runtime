@@ -6,6 +6,8 @@
 
 #include "registry.h"
 
+#define REGISTRY_LOCAL_USER_PATH "User\\S-1-5-21-0-0-0-1000"
+
 #ifdef _WIN32
 #include <windows.h>
 typedef SRWLOCK RegistryMutex;
@@ -87,6 +89,7 @@ struct RegistryStore {
     char *scope;
     RegistryPersistenceOps persistence;
     void *persistence_context;
+    void *owned_persistence_context;
 };
 
 bool registry_mutex_initialize(RegistryMutex *mutex);

@@ -8,4 +8,6 @@ target_compile_definitions(test_config PRIVATE CARAFE_TEST_PACKAGE="${CMAKE_CURR
 
 set(config_test_directory "${CMAKE_CURRENT_BINARY_DIR}/fixtures")
 file(MAKE_DIRECTORY "${config_test_directory}")
+file(MAKE_DIRECTORY "${config_test_directory}/legacy/switch/wine/carafe")
+file(MAKE_DIRECTORY "${config_test_directory}/legacy/switch/wine/drive_c/Games/Example Game/bin")
 add_test(NAME carafe_config COMMAND test_config WORKING_DIRECTORY "${config_test_directory}")

@@ -3,9 +3,18 @@
 #endif
 
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+typedef HANDLE WorkerThread;
+#else
+#include <pthread.h>
+typedef pthread_t WorkerThread;
+#endif
 
 #include "runtime.h"
 
@@ -370,6 +379,8 @@ static void test_handle_table(void)
     ServerHandle replacement;
     ServerObject *lookup;
 
+    assert(server_object_data(NULL) == NULL);
+    assert(server_object_type(NULL) == SERVER_OBJECT_TYPE_ANY);
     assert(handle_table_create(&process_handles) == RUNTIME_STATUS_OK);
     assert(server_object_create(TEST_OBJECT_TYPE, &object_operations, &events, &object) == RUNTIME_STATUS_OK);
     assert(server_object_type(object) == TEST_OBJECT_TYPE);
@@ -402,6 +413,117 @@ static void test_handle_table(void)
     assert(events.closes == TEST_HANDLE_COUNT + 2 && events.destroys == 0);
     server_object_release(lookup);
     assert(events.destroys == 1);
+}
+
+enum { CONCURRENT_HANDLE_WORKERS = 4, CONCURRENT_HANDLE_ITERATIONS = 3000 };
+
+typedef struct ConcurrentHandles {
+    HandleTable *table;
+    atomic_uint_fast64_t current_handle;
+    atomic_uint closed_objects;
+    atomic_uint destroyed_objects;
+} ConcurrentHandles;
+
+static void check_handle_callback_reentry(ConcurrentHandles *handles)
+{
+    ServerObject *found;
+    RuntimeStatus status = handle_table_lookup(handles->table, atomic_load(&handles->current_handle),
+                                               TEST_OBJECT_TYPE, &found);
+    assert(status == RUNTIME_STATUS_NOT_FOUND || status == RUNTIME_STATUS_OK);
+    if (status == RUNTIME_STATUS_OK) {
+        assert(server_object_data(found) == handles);
+        server_object_release(found);
+    }
+}
+
+static void count_closed_object(ServerObject *object)
+{
+    ConcurrentHandles *handles = server_object_data(object);
+    check_handle_callback_reentry(handles);
+    atomic_fetch_add(&handles->closed_objects, 1);
+}
+
+static void count_destroyed_object(ServerObject *object)
+{
+    ConcurrentHandles *handles = server_object_data(object);
+    check_handle_callback_reentry(handles);
+    atomic_fetch_add(&handles->destroyed_objects, 1);
+}
+
+static const ServerObjectOps concurrent_operations = {
+    .close = count_closed_object,
+    .destroy = count_destroyed_object
+};
+
+static void exercise_concurrent_handles(ConcurrentHandles *handles)
+{
+    for (unsigned iteration = 0; iteration < CONCURRENT_HANDLE_ITERATIONS; ++iteration) {
+        ServerObject *object;
+        ServerHandle handle;
+        assert(server_object_create(TEST_OBJECT_TYPE, &concurrent_operations, handles, &object) == RUNTIME_STATUS_OK);
+        assert(handle_table_allocate(handles->table, object, &handle) == RUNTIME_STATUS_OK);
+        server_object_release(object);
+        atomic_store(&handles->current_handle, handle);
+        ServerHandle duplicate;
+        RuntimeStatus status = handle_table_duplicate(handles->table, handles->table,
+                                                      atomic_load(&handles->current_handle), &duplicate);
+        assert(status == RUNTIME_STATUS_OK || status == RUNTIME_STATUS_NOT_FOUND);
+        if (status == RUNTIME_STATUS_OK) {
+            assert(handle_table_close(handles->table, duplicate) == RUNTIME_STATUS_OK);
+        }
+        assert(handle_table_close(handles->table, handle) == RUNTIME_STATUS_OK);
+        assert(handle_table_lookup(handles->table, handle, TEST_OBJECT_TYPE, &object) == RUNTIME_STATUS_NOT_FOUND);
+    }
+}
+
+#ifdef _WIN32
+static DWORD WINAPI run_handle_worker(LPVOID data)
+{
+    exercise_concurrent_handles(data);
+    return 0;
+}
+#else
+static void *run_handle_worker(void *data)
+{
+    exercise_concurrent_handles(data);
+    return NULL;
+}
+#endif
+
+static void test_concurrent_handles(void)
+{
+    ConcurrentHandles handles = {0};
+    WorkerThread workers[CONCURRENT_HANDLE_WORKERS];
+    assert(handle_table_create(&handles.table) == RUNTIME_STATUS_OK);
+    for (unsigned worker = 0; worker < CONCURRENT_HANDLE_WORKERS; ++worker) {
+#ifdef _WIN32
+        workers[worker] = CreateThread(NULL, 0, run_handle_worker, &handles, 0, NULL);
+        assert(workers[worker] != NULL);
+#else
+        assert(pthread_create(&workers[worker], NULL, run_handle_worker, &handles) == 0);
+#endif
+    }
+    for (unsigned worker = 0; worker < CONCURRENT_HANDLE_WORKERS; ++worker) {
+#ifdef _WIN32
+        assert(WaitForSingleObject(workers[worker], INFINITE) == WAIT_OBJECT_0);
+        assert(CloseHandle(workers[worker]));
+#else
+        assert(pthread_join(workers[worker], NULL) == 0);
+#endif
+    }
+    for (unsigned index = 0; index < 2; ++index) {
+        ServerObject *object;
+        ServerHandle handle;
+        assert(server_object_create(TEST_OBJECT_TYPE, &concurrent_operations, &handles, &object) == RUNTIME_STATUS_OK);
+        assert(handle_table_allocate(handles.table, object, &handle) == RUNTIME_STATUS_OK);
+        atomic_store(&handles.current_handle, handle);
+        server_object_release(object);
+        if (index == 0)
+            handle_table_close_all(handles.table);
+    }
+    handle_table_destroy(handles.table);
+    assert(atomic_load(&handles.destroyed_objects) == CONCURRENT_HANDLE_WORKERS * CONCURRENT_HANDLE_ITERATIONS + 2);
+    assert(atomic_load(&handles.closed_objects) >= atomic_load(&handles.destroyed_objects));
 }
 
 static void test_hot_path(void)
@@ -493,6 +615,7 @@ int main(void)
     test_registration_rollback();
     test_server_dispatch();
     test_handle_table();
+    test_concurrent_handles();
     test_hot_path();
     test_module_discovery();
     puts("All core tests passed");

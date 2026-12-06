@@ -78,6 +78,13 @@ static RuntimeStatus persist_document(const char *path, const char *json, size_t
 }
 #endif
 
+static RuntimeStatus serialize_for_save(const CarafeConfig *config, const CarafeConfig *base, char *buffer,
+                                        size_t capacity, size_t *out_length)
+{
+    return base ? config_serialize_delta(config, base, buffer, capacity, out_length) :
+                  config_serialize(config, buffer, capacity, out_length);
+}
+
 RuntimeStatus config_save(const char *path, const CarafeConfig *config)
 {
 #ifdef __SWITCH__
@@ -89,23 +96,29 @@ RuntimeStatus config_save(const char *path, const CarafeConfig *config)
     if (!path)
         path = CARAFE_CONFIG_FILENAME;
 #endif
-    if (!*path)
+    if (!*path || !config)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
-    size_t length;
-    RuntimeStatus status = config_serialize(config, NULL, 0, &length);
-    if (status != RUNTIME_STATUS_OK)
-        return status;
-    char *json = malloc(length + 1);
-    CarafeConfig *validated = malloc(sizeof(*validated));
-    if (!json || !validated) {
-        free(json);
-        free(validated);
+    CarafeConfig *validation = malloc(sizeof(*validation));
+    if (!validation)
         return RUNTIME_STATUS_OUT_OF_MEMORY;
-    }
-    status = config_serialize(config, json, length + 1, &length);
+    const CarafeConfig *base = NULL;
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+#ifdef __SWITCH__
+    status = config_load_title_base(NULL, validation);
+    base = validation;
+#endif
+    size_t length;
     if (status == RUNTIME_STATUS_OK)
-        status = config_parse(json, length, validated);
-    free(validated);
+        status = serialize_for_save(config, base, NULL, 0, &length);
+    char *json = NULL;
+    if (status == RUNTIME_STATUS_OK) {
+        json = malloc(length + 1);
+        status = json ? serialize_for_save(config, base, json, length + 1, &length) : RUNTIME_STATUS_OUT_OF_MEMORY;
+    }
+    if (status == RUNTIME_STATUS_OK) {
+        status = base ? config_apply_override(validation, json, length) : config_parse(json, length, validation);
+    }
+    free(validation);
     if (status == RUNTIME_STATUS_OK) {
 #ifdef __SWITCH__
         status = file_system_replace_title_save(path, json, length);

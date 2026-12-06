@@ -72,6 +72,7 @@ void registry_store_release(RegistryStore *store)
     }
     free(store->slots);
     free(store->scope);
+    free(store->owned_persistence_context);
     registry_mutex_destroy(&store->persistence_mutex);
     registry_mutex_destroy(&store->tree_mutex);
     free(store);
@@ -148,7 +149,7 @@ static RuntimeStatus load_base_hives(RegistryStore *store)
     RegistryNode *base_path;
     RuntimeStatus status = make_base_path(store, "Machine", system_hive_name, &machine);
     if (status == RUNTIME_STATUS_OK) {
-        status = make_base_path(store, "User\\S-1-5-21-0-0-0-1000", user_hive_name, &user);
+        status = make_base_path(store, REGISTRY_LOCAL_USER_PATH, user_hive_name, &user);
     }
     if (status == RUNTIME_STATUS_OK) {
         status = make_base_path(store, "User\\.Default", default_user_hive_name, &default_user);
@@ -160,7 +161,7 @@ static RuntimeStatus load_base_hives(RegistryStore *store)
         status = make_base_path(store, "Machine\\System\\CurrentControlSet", NULL, &base_path);
     }
     if (status == RUNTIME_STATUS_OK) {
-        status = make_base_path(store, "User\\S-1-5-21-0-0-0-1000\\Software", NULL, &base_path);
+        status = make_base_path(store, REGISTRY_LOCAL_USER_PATH "\\Software", NULL, &base_path);
     }
     if (status == RUNTIME_STATUS_OK) {
         status = read_base_hive(store, machine, classes_hive_name);

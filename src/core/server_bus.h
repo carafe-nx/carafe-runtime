@@ -71,8 +71,9 @@ RuntimeStatus server_object_retain(ServerObject *object);
 void server_object_release(ServerObject *object);
 
 /* Creates a table owned by the caller, normally a guest process. The bus owns its global table.
- * Serialize calls touching the same table, including both tables in a duplicate.
- * The table cannot be destroyed from an object callback.
+ * Handle operations may share a table across threads. Destroy requires that the
+ * caller has stopped all other users and cannot be called from an object callback.
+ * Close callbacks run without the table lock. Close-all rejects new handles while draining.
  */
 RuntimeStatus handle_table_create(HandleTable **out_table);
 void handle_table_destroy(HandleTable *table);

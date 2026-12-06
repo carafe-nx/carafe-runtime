@@ -4,6 +4,14 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 
+#ifdef _WIN32
+#include <windows.h>
+typedef SRWLOCK HandleTableMutex;
+#else
+#include <pthread.h>
+typedef pthread_mutex_t HandleTableMutex;
+#endif
+
 enum { HANDLE_TABLE_INITIAL_CAPACITY = 16, HANDLE_INDEX_BITS = 32 };
 
 struct ServerObject {
@@ -20,11 +28,47 @@ typedef struct HandleEntry {
 } HandleEntry;
 
 struct HandleTable {
+    HandleTableMutex mutex;
     HandleEntry *entries;
     size_t capacity;
     uint32_t free_head;
     bool closing;
 };
+
+static RuntimeStatus initialize_handle_table(HandleTable *table)
+{
+    *table = (HandleTable){0};
+#ifdef _WIN32
+    InitializeSRWLock(&table->mutex);
+    return RUNTIME_STATUS_OK;
+#else
+    return pthread_mutex_init(&table->mutex, NULL) == 0 ?
+           RUNTIME_STATUS_OK : RUNTIME_STATUS_INTERNAL_ERROR;
+#endif
+}
+
+static void lock_handle_table(HandleTableMutex *mutex)
+{
+#ifdef _WIN32
+    AcquireSRWLockExclusive(mutex);
+#else
+    if (pthread_mutex_lock(mutex) != 0)
+        abort();
+#endif
+}
+
+static void unlock_handle_table(HandleTableMutex *mutex)
+{
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(mutex);
+#else
+    if (pthread_mutex_unlock(mutex) != 0)
+        abort();
+#endif
+}
+
+static void dispose_handle_table(HandleTable *table);
+static bool drain_handle_table(HandleTable *table, bool disposing);
 
 struct ServerBus {
     ServerHandler handlers[SERVER_BUS_MAX_OPCODE + 1];
@@ -48,7 +92,11 @@ RuntimeStatus server_bus_create(ServerBus **out_bus)
     }
 
     server_bus_clear_handlers(bus);
-    bus->global_handles = (HandleTable){0};
+    RuntimeStatus status = initialize_handle_table(&bus->global_handles);
+    if (status != RUNTIME_STATUS_OK) {
+        free(bus);
+        return status;
+    }
     *out_bus = bus;
     return RUNTIME_STATUS_OK;
 }
@@ -59,9 +107,10 @@ void server_bus_destroy(ServerBus *bus)
         return;
     }
 
-    handle_table_close_all(&bus->global_handles);
-    free(bus->global_handles.entries);
-    free(bus);
+    if (drain_handle_table(&bus->global_handles, true)) {
+        dispose_handle_table(&bus->global_handles);
+        free(bus);
+    }
 }
 
 HandleTable *server_bus_global_handles(ServerBus *bus)
@@ -145,12 +194,12 @@ RuntimeStatus server_object_create(ServerObjectType type, const ServerObjectOps 
 
 void *server_object_data(const ServerObject *object)
 {
-    return object->data;
+    return object ? object->data : NULL;
 }
 
 ServerObjectType server_object_type(const ServerObject *object)
 {
-    return object->type;
+    return object ? object->type : SERVER_OBJECT_TYPE_ANY;
 }
 
 RuntimeStatus server_object_retain(ServerObject *object)
@@ -194,12 +243,16 @@ RuntimeStatus handle_table_create(HandleTable **out_table)
         return RUNTIME_STATUS_OUT_OF_MEMORY;
     }
 
-    *table = (HandleTable){0};
+    RuntimeStatus status = initialize_handle_table(table);
+    if (status != RUNTIME_STATUS_OK) {
+        free(table);
+        return status;
+    }
     *out_table = table;
     return RUNTIME_STATUS_OK;
 }
 
-static void close_handle_entry(HandleTable *table, size_t index)
+static ServerObject *detach_handle_entry(HandleTable *table, size_t index)
 {
     HandleEntry *entry = &table->entries[index];
     ServerObject *object = entry->object;
@@ -210,36 +263,61 @@ static void close_handle_entry(HandleTable *table, size_t index)
         table->free_head = (uint32_t)(index + 1);
     }
 
+    return object;
+}
+
+static void close_handle_object(ServerObject *object)
+{
     if (object->operations->close) {
         object->operations->close(object);
     }
     server_object_release(object);
 }
 
-void handle_table_close_all(HandleTable *table)
+static bool drain_handle_table(HandleTable *table, bool disposing)
 {
-    if (!table || table->closing) {
-        return;
+    lock_handle_table(&table->mutex);
+    if (table->closing) {
+        unlock_handle_table(&table->mutex);
+        return false;
     }
 
     table->closing = true;
     for (size_t index = 0; index < table->capacity; ++index) {
         if (table->entries[index].object) {
-            close_handle_entry(table, index);
+            ServerObject *object = detach_handle_entry(table, index);
+            unlock_handle_table(&table->mutex);
+            close_handle_object(object);
+            lock_handle_table(&table->mutex);
         }
     }
-    table->closing = false;
+    table->closing = disposing;
+    unlock_handle_table(&table->mutex);
+    return true;
+}
+
+void handle_table_close_all(HandleTable *table)
+{
+    if (table) {
+        drain_handle_table(table, false);
+    }
+}
+
+static void dispose_handle_table(HandleTable *table)
+{
+#ifndef _WIN32
+    if (pthread_mutex_destroy(&table->mutex) != 0)
+        abort();
+#endif
+    free(table->entries);
 }
 
 void handle_table_destroy(HandleTable *table)
 {
-    if (!table || table->closing) {
-        return;
+    if (table && drain_handle_table(table, true)) {
+        dispose_handle_table(table);
+        free(table);
     }
-
-    handle_table_close_all(table);
-    free(table->entries);
-    free(table);
 }
 
 static RuntimeStatus grow_handle_table(HandleTable *table)
@@ -271,11 +349,8 @@ static RuntimeStatus grow_handle_table(HandleTable *table)
     return RUNTIME_STATUS_OK;
 }
 
-RuntimeStatus handle_table_allocate(HandleTable *table, ServerObject *object, ServerHandle *out_handle)
+static RuntimeStatus allocate_handle_locked(HandleTable *table, ServerObject *object, ServerHandle *out_handle)
 {
-    if (!table || !object || !out_handle) {
-        return RUNTIME_STATUS_INVALID_ARGUMENT;
-    }
     if (table->closing) {
         return RUNTIME_STATUS_BUSY;
     }
@@ -299,10 +374,22 @@ RuntimeStatus handle_table_allocate(HandleTable *table, ServerObject *object, Se
     return RUNTIME_STATUS_OK;
 }
 
+RuntimeStatus handle_table_allocate(HandleTable *table, ServerObject *object, ServerHandle *out_handle)
+{
+    if (!table || !object || !out_handle) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+
+    lock_handle_table(&table->mutex);
+    RuntimeStatus status = allocate_handle_locked(table, object, out_handle);
+    unlock_handle_table(&table->mutex);
+    return status;
+}
+
 static ServerObject *find_handle_object(const HandleTable *table, ServerHandle handle)
 {
     uint32_t slot = (uint32_t)handle;
-    if (!slot || slot > table->capacity) {
+    if (table->closing || !slot || slot > table->capacity) {
         return NULL;
     }
 
@@ -317,15 +404,17 @@ RuntimeStatus handle_table_lookup(const HandleTable *table, ServerHandle handle,
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }
 
+    HandleTableMutex *mutex = (HandleTableMutex *)&table->mutex;
+    lock_handle_table(mutex);
     ServerObject *object = find_handle_object(table, handle);
-    if (!object || (expected_type != SERVER_OBJECT_TYPE_ANY && expected_type != object->type)) {
-        return RUNTIME_STATUS_NOT_FOUND;
+    RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
+    if (object && (expected_type == SERVER_OBJECT_TYPE_ANY || expected_type == object->type)) {
+        status = server_object_retain(object);
     }
-
-    RuntimeStatus status = server_object_retain(object);
     if (status == RUNTIME_STATUS_OK) {
         *out_object = object;
     }
+    unlock_handle_table(mutex);
     return status;
 }
 
@@ -336,12 +425,26 @@ RuntimeStatus handle_table_duplicate(HandleTable *destination, const HandleTable
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }
 
-    ServerObject *object = find_handle_object(source, handle);
-    if (!object) {
-        return RUNTIME_STATUS_NOT_FOUND;
+    HandleTableMutex *first = &destination->mutex;
+    HandleTableMutex *second = (HandleTableMutex *)&source->mutex;
+    if ((uintptr_t)first > (uintptr_t)second) {
+        HandleTableMutex *previous_first = first;
+        first = second;
+        second = previous_first;
+    }
+    lock_handle_table(first);
+    if (first != second) {
+        lock_handle_table(second);
     }
 
-    return handle_table_allocate(destination, object, out_handle);
+    ServerObject *object = find_handle_object(source, handle);
+    RuntimeStatus status = object ? allocate_handle_locked(destination, object, out_handle) :
+                                    RUNTIME_STATUS_NOT_FOUND;
+    if (first != second) {
+        unlock_handle_table(second);
+    }
+    unlock_handle_table(first);
+    return status;
 }
 
 RuntimeStatus handle_table_close(HandleTable *table, ServerHandle handle)
@@ -349,10 +452,14 @@ RuntimeStatus handle_table_close(HandleTable *table, ServerHandle handle)
     if (!table) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }
+    lock_handle_table(&table->mutex);
     if (!find_handle_object(table, handle)) {
+        unlock_handle_table(&table->mutex);
         return RUNTIME_STATUS_NOT_FOUND;
     }
 
-    close_handle_entry(table, (uint32_t)handle - 1);
+    ServerObject *object = detach_handle_entry(table, (uint32_t)handle - 1);
+    unlock_handle_table(&table->mutex);
+    close_handle_object(object);
     return RUNTIME_STATUS_OK;
 }

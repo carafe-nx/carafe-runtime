@@ -14,8 +14,8 @@ static bool owns_save_mount;
 static Result create_title_save(uint64_t program_id)
 {
     enum {
-        DEVICE_SAVE_SIZE = 0x10000000,
-        DEVICE_SAVE_JOURNAL_SIZE = 0x4000000,
+        DEVICE_SAVE_SIZE = 512 * 1024 * 1024,
+        DEVICE_SAVE_JOURNAL_SIZE = 128 * 1024 * 1024,
         DEVICE_SAVE_AVAILABLE_SIZE = 0x4000
     };
     const FsSaveDataAttribute attribute = {.application_id = program_id, .save_data_type = FsSaveDataType_Device};

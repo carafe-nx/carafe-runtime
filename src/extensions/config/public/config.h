@@ -175,6 +175,8 @@ typedef struct CarafeConfig {
     bool profile;
     CarafeConfigAudio audio;
     CarafeConfigLogging logging;
+    bool legacy_trial_pending;
+    uint32_t legacy_failure_count;
 } CarafeConfig;
 
 /* Fills caller-owned storage with defaults: 1280x720, VSync on, automatic
@@ -212,15 +214,29 @@ RuntimeStatus config_load(const char *path, CarafeConfig *out_config);
  */
 RuntimeStatus config_load_packaged(const char *romfs_root, CarafeConfig *out_config);
 
-/* Applies a JSON override transactionally. Omitted fields keep their values, and supplied
- * maps and arrays replace the corresponding maps and arrays.
+/* Layers legacy settings for the packaged executable over config. The save root is borrowed.
+ * Apply the current JSON override afterwards. If supplied, trial_config receives the
+ * pre-trial settings when a trial exists, otherwise the effective settings. It must not alias config.
+ * The Switch title save falls back to the same Program ID's SD trial and failure files.
+ * Does not modify legacy files or change either output on failure.
+ */
+RuntimeStatus config_import_legacy(const char *save_root, CarafeConfig *config, CarafeConfig *trial_config);
+
+/* Applies a JSON override transactionally. Omitted fields keep their values.
+ * Options and named override maps merge by key, and null removes a named entry.
+ * Arguments and complete binding layouts replace the corresponding arrays.
  */
 RuntimeStatus config_apply_override(CarafeConfig *config, const char *json, size_t length);
 
 /* Writes the runtime settings as JSON. NULL buffer queries the length, excluding NUL. */
 RuntimeStatus config_serialize(const CarafeConfig *config, char *buffer, size_t capacity, size_t *out_length);
 
-/* Atomically replaces a settings file. On Switch path must live on save:/.
+/* Writes changed settings relative to base. NULL buffer queries length, excluding NUL. */
+RuntimeStatus config_serialize_delta(const CarafeConfig *config, const CarafeConfig *base,
+                                      char *buffer, size_t capacity, size_t *out_length);
+
+/* Atomically replaces a settings file. On Switch path must live on save:/ and only
+ * settings differing from the title's packaged and legacy settings are written.
  * NULL selects the current directory on host or the title's save device on Switch.
  * Serialize calls targeting the same path. Success on Switch includes a device commit.
  */
