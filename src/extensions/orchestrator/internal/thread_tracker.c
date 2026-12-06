@@ -49,6 +49,11 @@ void orchestrator_destroy(Orchestrator *orchestrator)
     free(orchestrator);
 }
 
+uint32_t orchestrator_available_cores(const Orchestrator *orchestrator)
+{
+    return orchestrator ? orchestrator->available_core_mask : 0;
+}
+
 OrchestratorTrackedThread *orchestrator_find_thread(Orchestrator *orchestrator, OrchestratorThreadId thread_id)
 {
     for (size_t index = 0; index < orchestrator->thread_count; index++) {
@@ -225,6 +230,30 @@ RuntimeStatus orchestrator_thread_stalled(Orchestrator *orchestrator, Orchestrat
         thread->stalled = stalled;
     orchestrator_unlock(orchestrator);
     return thread ? RUNTIME_STATUS_OK : RUNTIME_STATUS_NOT_FOUND;
+}
+
+RuntimeStatus orchestrator_set_thread_affinity(Orchestrator *orchestrator, OrchestratorThreadId thread_id,
+                                               uint32_t core_mask)
+{
+    if (!orchestrator || !core_mask || (core_mask & ~(uint32_t)ORCHESTRATOR_APPLICATION_CORES))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    orchestrator_lock(orchestrator);
+    OrchestratorTrackedThread *thread = orchestrator_find_thread(orchestrator, thread_id);
+    RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
+    if (thread) {
+        status = (core_mask & ~orchestrator->available_core_mask) ? RUNTIME_STATUS_INVALID_ARGUMENT :
+            orchestrator->platform.set_affinity(orchestrator->platform_data, thread->registration.native_thread,
+                                                orchestrator_first_core(core_mask), core_mask);
+        if (status == RUNTIME_STATUS_OK) {
+            thread->registration.affinity_fixed = true;
+            thread->registration.allowed_core_mask = core_mask;
+            thread->registration.current_core_mask = core_mask;
+            thread->current_core_mask = thread->desired_core_mask = core_mask;
+            thread->pipeline_token = thread->pipeline_home_mask = 0;
+        }
+    }
+    orchestrator_unlock(orchestrator);
+    return status;
 }
 
 static RuntimeStatus register_mesa_queue(Orchestrator *orchestrator, OrchestratorThreadId thread_id,

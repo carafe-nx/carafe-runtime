@@ -108,6 +108,10 @@ RuntimeStatus orchestrator_thread_sample(Orchestrator *orchestrator, Orchestrato
 RuntimeStatus orchestrator_thread_stalled(Orchestrator *orchestrator, OrchestratorThreadId thread_id,
                                           bool stalled);
 
+/* Applies and preserves an explicit application affinity for a registered thread. */
+RuntimeStatus orchestrator_set_thread_affinity(Orchestrator *orchestrator, OrchestratorThreadId thread_id,
+                                               uint32_t core_mask);
+
 /* Reports a worker of a successfully registered Mesa queue. Only Mesa compiler and queue roles
  * are accepted. Placement is applied on the next rebalance. */
 RuntimeStatus orchestrator_mesa_queue_registered(Orchestrator *orchestrator, OrchestratorThreadId thread_id,
@@ -135,6 +139,12 @@ RuntimeStatus orchestrator_rebalance(Orchestrator *orchestrator, const Orchestra
 /* Borrows the descriptor's scheduler for the active runtime, or returns NULL. The extension
  * serves one runtime at a time. Quiesce its users before runtime shutdown. */
 Orchestrator *orchestrator_runtime_instance(const RuntimeContext *context);
+
+/* Selects policy for the launch and starts native sampling if enabled. Call before guest threads start. */
+RuntimeStatus orchestrator_start_launch(const RuntimeContext *context, bool enabled);
+
+/* Returns the cores available to the policy, including core 3 when permitted. */
+uint32_t orchestrator_available_cores(const Orchestrator *orchestrator);
 extern const RuntimeModule carafe_extension_orchestrator_module;
 
 #ifdef __cplusplus

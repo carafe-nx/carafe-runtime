@@ -3,6 +3,9 @@
 #include <stdlib.h>
 #include "display_settings_abi.h"
 #include "lock_wait_abi.h"
+#if CARAFE_ENABLE_ORCHESTRATOR
+#include "orchestrator.h"
+#endif
 #include "../frontend_settings.h"
 #include <string.h>
 #include <switch/arm/thread_context.h>
@@ -461,6 +464,16 @@ static RuntimeStatus run_guest(void *context, const WineFrontendLaunch *launch)
     status = wine_frontend_open_runtime_log(launch->runtime);
     if (status != RUNTIME_STATUS_OK)
         return status;
+#if CARAFE_ENABLE_ORCHESTRATOR
+    bool balance = true;
+#if CARAFE_ENABLE_CONFIG
+    const char *orchestrator_option = launch->config ? config_option(launch->config, "orchestrator") : NULL;
+    balance = !orchestrator_option || strcmp(orchestrator_option, "0");
+#endif
+    RuntimeStatus schedule_status = orchestrator_start_launch(launch->runtime, balance);
+    if (schedule_status != RUNTIME_STATUS_OK)
+        horizon_trace("[BOOT] orchestrator unavailable: %s", runtime_status_to_string(schedule_status));
+#endif
     status = file_system_mount_title_save(true);
     if (status != RUNTIME_STATUS_OK) {
         horizon_trace("[FAIL] cannot mount title save: %s", runtime_status_to_string(status));

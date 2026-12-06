@@ -2,6 +2,7 @@
 
 static RuntimeContext *active_context;
 static Orchestrator *active_orchestrator;
+static bool policy_enabled = true;
 
 static int initialize_orchestrator(RuntimeContext *context)
 {
@@ -23,7 +24,19 @@ static int initialize_orchestrator(RuntimeContext *context)
 
 Orchestrator *orchestrator_runtime_instance(const RuntimeContext *context)
 {
-    return context == active_context ? active_orchestrator : NULL;
+    return policy_enabled && context == active_context ? active_orchestrator : NULL;
+}
+
+RuntimeStatus orchestrator_start_launch(const RuntimeContext *context, bool enabled)
+{
+    if (!active_orchestrator || context != active_context)
+        return RUNTIME_STATUS_NOT_FOUND;
+    policy_enabled = enabled;
+#ifdef __SWITCH__
+    if (enabled)
+        return orchestrator_start_balance_worker(active_orchestrator);
+#endif
+    return RUNTIME_STATUS_OK;
 }
 
 static void on_process_exited(RuntimeContext *context, GuestProcess *process)
@@ -34,9 +47,13 @@ static void on_process_exited(RuntimeContext *context, GuestProcess *process)
 static void shut_down_orchestrator(RuntimeContext *context)
 {
     if (context == active_context) {
+#ifdef __SWITCH__
+        orchestrator_stop_balance_worker(active_orchestrator);
+#endif
         orchestrator_destroy(active_orchestrator);
         active_orchestrator = NULL;
         active_context = NULL;
+        policy_enabled = true;
     }
 }
 

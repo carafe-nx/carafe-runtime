@@ -563,6 +563,24 @@ static void pipeline_affinity_is_scoped_to_the_registered_native_thread(void)
     orchestrator_destroy(orchestrator);
 }
 
+static void explicit_application_affinity_survives_rebalance(void)
+{
+    MockPlatform platform = {0};
+    Orchestrator *orchestrator = create_orchestrator(&platform, ORCHESTRATOR_ALL_CORES);
+    OrchestratorThreadRegistration thread = registration(&game, 1, ORCHESTRATOR_GUEST_WORKER,
+                                                          CORE_ZERO, ORCHESTRATOR_ALL_CORES);
+    CHECK(orchestrator_thread_created(orchestrator, &thread) == RUNTIME_STATUS_OK);
+    CHECK(orchestrator_set_thread_affinity(orchestrator, 1, ORCHESTRATOR_SYSTEM_CORE) ==
+          RUNTIME_STATUS_INVALID_ARGUMENT);
+    CHECK(orchestrator_set_thread_affinity(orchestrator, 1, CORE_ONE | CORE_TWO) == RUNTIME_STATUS_OK);
+    CHECK(orchestrator_thread_sample(orchestrator, 1, 200) == RUNTIME_STATUS_OK);
+    const OrchestratorCoreSample busy = {{50, 900, 900, 50}};
+    for (unsigned period = 0; period < 4; ++period)
+        (void)rebalance(orchestrator, &busy);
+    CHECK(platform.core_masks[1] == (CORE_ONE | CORE_TWO) && platform.affinity_calls == 1);
+    orchestrator_destroy(orchestrator);
+}
+
 int main(void)
 {
     replay_placement_and_release();
@@ -579,5 +597,6 @@ int main(void)
     exits_drop_telemetry_and_boosts_without_touching_dead_handles();
     the_runtime_descriptor_cleans_up_on_process_exit();
     pipeline_affinity_is_scoped_to_the_registered_native_thread();
+    explicit_application_affinity_survives_rebalance();
     return EXIT_SUCCESS;
 }

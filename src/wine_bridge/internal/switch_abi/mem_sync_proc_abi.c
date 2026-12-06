@@ -21,6 +21,7 @@
 
 #include "../wine_bridge_internal.h"
 #include "../protocol_objects_internal.h"
+#include "lock_wait_abi.h"
 
 extern RuntimeContext *wine_bridge_active_runtime(void);
 extern GuestProcess *wine_bridge_current_process(void);
@@ -661,6 +662,17 @@ void horizon_pin_current_thread(ULONG_PTR requested_mask)
 {
     const unsigned int system_mask = (unsigned int)horizon_get_system_affinity_mask();
     const unsigned int requested_cores = (unsigned int)(requested_mask & system_mask);
+#if CARAFE_ENABLE_ORCHESTRATOR
+    if (requested_cores) {
+        RuntimeStatus status = wine_bridge_set_fixed_thread_affinity(requested_cores);
+        if (status != RUNTIME_STATUS_NOT_FOUND) {
+            if (status != RUNTIME_STATUS_OK)
+                horizon_trace("[AFFINITY] set explicit thread mask %#x failed: %s", requested_cores,
+                              runtime_status_to_string(status));
+            return;
+        }
+    }
+#endif
     const unsigned int mask = requested_cores ? requested_cores : select_automatic_core(system_mask);
     const int preferred = __builtin_ctz(mask);
     Result result = svcSetThreadCoreMask(CUR_THREAD_HANDLE, preferred, mask);

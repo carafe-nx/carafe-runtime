@@ -92,6 +92,7 @@ static const CarafeConfigOptionSpec catalog[] = {
     FEX("l1-decrease", "DYNAMICL1CACHEDECREASECOUNTHEURISTIC", 2, "10", "25", "50", "100", "200"),
     FEX("call-cache", "INDIRECTCALLCACHE", 0, "0", "1"),
     FEX("x87-single", "X87SINGLEPRECISION", 0, "0", "1"),
+    OPTION("orchestrator", "orchestrator", 1, "0", "1"),
     OPTION("large-pages", "large-pages", 0, "0", "1")
 };
 

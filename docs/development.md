@@ -25,6 +25,9 @@ explicitly for Carafe releases:
 | `CARAFE_EXTERNAL_MODULES_DIR` | `""` | Directory of external modules to auto-link |
 | `CARAFE_EXTRA_PATCHES_DIR` | `""` | Extra component patches applied after built-in ones |
 
+Switch builds with `CARAFE_ENABLE_ORCHESTRATOR=ON` balance threads by default. Set
+`"options": {"orchestrator": "0"}` in `carafe.json` to disable placement for a title.
+
 ## Output artifacts
 
 The build preserves the layout and archive formats used by `carafe` and

@@ -38,8 +38,8 @@ void wine_bridge_track_lock_wait_thread(RuntimeContext *runtime, GuestProcess *p
         return;
     const OrchestratorThreadRegistration registration = {.process = process, .thread_id = native,
         .native_thread = native, .role = main_thread ? ORCHESTRATOR_GAME_MAIN : ORCHESTRATOR_GUEST_WORKER,
-        .allowed_core_mask = (uint32_t)core_mask, .current_core_mask = (uint32_t)core_mask,
-        .base_priority = (uint32_t)priority, .current_priority = (uint32_t)priority, .affinity_fixed = true};
+        .allowed_core_mask = orchestrator_available_cores(orchestrator), .current_core_mask = (uint32_t)core_mask,
+        .base_priority = (uint32_t)priority, .current_priority = (uint32_t)priority};
     RuntimeStatus status = wine_bridge_thread_created(runtime, &registration);
     if (status == RUNTIME_STATUS_OK)
         current_lock_thread = (WineLockWaitThread){runtime, orchestrator, native, false};
@@ -53,6 +53,17 @@ void wine_bridge_untrack_lock_wait_thread(void)
     if (thread.id)
         report_lock_wait_error(thread.runtime, wine_bridge_thread_exited(thread.runtime, thread.id),
                                "wine_bridge: lock wait thread removal failed");
+}
+
+RuntimeStatus wine_bridge_set_fixed_thread_affinity(uint32_t core_mask)
+{
+    const WineLockWaitThread *thread = &current_lock_thread;
+    if (!thread->id)
+        return RUNTIME_STATUS_NOT_FOUND;
+    bool suppressed = wine_bridge_suppress_lock_wait_tracking(true);
+    RuntimeStatus status = orchestrator_set_thread_affinity(thread->orchestrator, thread->id, core_mask);
+    wine_bridge_suppress_lock_wait_tracking(suppressed);
+    return status;
 }
 
 bool wine_bridge_suppress_lock_wait_tracking(bool suppress)

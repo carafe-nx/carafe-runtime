@@ -3,6 +3,9 @@
 
 #include <stddef.h>
 #include <pthread.h>
+#ifdef __SWITCH__
+#include <switch/kernel/uevent.h>
+#endif
 
 #include "orchestrator.h"
 
@@ -22,6 +25,10 @@ typedef struct OrchestratorTrackedThread {
     uint32_t lock_wait_depth;
     uint32_t pipeline_token, pipeline_home_mask, pipeline_home_core;
     bool stalled;
+#ifdef __SWITCH__
+    uint64_t last_cpu_ticks;
+    bool cpu_ticks_valid;
+#endif
 } OrchestratorTrackedThread;
 
 typedef struct OrchestratorPolicyState {
@@ -40,6 +47,11 @@ struct Orchestrator {
     size_t thread_count;
     OrchestratorPolicyState policy;
     OrchestratorTrackedThread threads[ORCHESTRATOR_MAX_THREADS];
+#ifdef __SWITCH__
+    UEvent balance_stop;
+    pthread_t balance_worker;
+    bool balance_running;
+#endif
 };
 
 typedef struct OrchestratorPlan {
@@ -59,6 +71,10 @@ RuntimeStatus orchestrator_apply_priority(Orchestrator *orchestrator, Orchestrat
                                           uint32_t priority);
 uint32_t orchestrator_target_priority(const OrchestratorTrackedThread *thread, uint32_t mask);
 RuntimeStatus orchestrator_default_platform(OrchestratorPlatformOps *out_ops, uint32_t *out_core_mask);
+#ifdef __SWITCH__
+RuntimeStatus orchestrator_start_balance_worker(Orchestrator *orchestrator);
+void orchestrator_stop_balance_worker(Orchestrator *orchestrator);
+#endif
 void orchestrator_lock(Orchestrator *);
 void orchestrator_unlock(Orchestrator *);
 uintptr_t orchestrator_current_native_thread(void);
