@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "protocol_codec_internal.h"
+#include "protocol_objects_internal.h"
 #include "protocol_user_internal.h"
 
 WineBridgeNtStatus wire_io_get_result(WireFrame *frame);
@@ -70,6 +71,10 @@ static const WireLayout wire_layouts[] = {
     [WIRE_SET_THREAD_INFO] = {sizeof(WireSetThreadInfoRequest), sizeof(WineBridgeReplyHeader), wine_wire_objects},
     [WIRE_SUSPEND_THREAD] = {sizeof(WireSuspendThreadRequest), sizeof(WireSuspendThreadReply), wine_wire_objects},
     [WIRE_RESUME_THREAD] = {sizeof(WireResumeThreadRequest), sizeof(WireResumeThreadReply), wine_wire_objects},
+    [WIRE_GET_THREAD_CONTEXT] = {sizeof(WireGetThreadContextRequest), sizeof(WireGetThreadContextReply),
+                                 wire_object_get_thread_context},
+    [WIRE_SET_THREAD_CONTEXT] = {sizeof(WireSetThreadContextRequest), sizeof(WireSetThreadContextReply),
+                                 wire_object_set_thread_context},
     [WIRE_CLOSE_HANDLE] = {sizeof(WireCloseHandleRequest), sizeof(WireCloseHandleReply), wine_wire_objects},
     [WIRE_DUPLICATE_HANDLE] = {sizeof(WireDuplicateHandleRequest), sizeof(WireDuplicateHandleReply),
                                wine_wire_objects},

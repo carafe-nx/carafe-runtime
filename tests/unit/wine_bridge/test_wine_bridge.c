@@ -24,6 +24,7 @@
 #include "native_file_lookup.h"
 #include "protocol_963_layout.h"
 #include "protocol_963_ports.h"
+#include "protocol_objects_internal.h"
 #include "../../../src/modules/file_system/internal/file_system_internal.h"
 
 #if CARAFE_ENABLE_CONFIG
@@ -1309,10 +1310,15 @@ static void *run_wire_thread(void *argument)
     wait_for_semaphore(&thread->checkpoint);
     const uint32_t select[] = {2, 0, 0, 0, 0, 0, 0};
     const uint32_t apc_result[10] = {0};
-    const uint32_t context[430] = {GUEST_MACHINE_ARM64};
-    const WineBridgeBytes segments[] = {{apc_result, sizeof(apc_result)}, {context, sizeof(context)}};
-    expect_raw(connection, PROTOCOL_SELECT, select, 7, segments, 2, reply, 2, NULL, 0, NT_SUCCESS, 0);
+    const WireThreadContext context = {.machine = GUEST_MACHINE_ARM64, .flags = 3,
+                                       .control = {0x401000}, .integer = {0x1234}};
+    const WineBridgeBytes segments[] = {{apc_result, sizeof(apc_result)}, {&context, sizeof(context)}};
+    struct { uint64_t apc[8]; WireThreadContext context; } stopped_reply;
+    expect_raw(connection, PROTOCOL_SELECT, select, 7, segments, 2, reply, 2, &stopped_reply,
+               sizeof(stopped_reply), NT_SUCCESS, sizeof(stopped_reply));
     CHECK(reply[1] == 1);
+    CHECK(stopped_reply.context.flags == 3 && stopped_reply.context.control[0] == 0x403000 &&
+          stopped_reply.context.integer[0] == 0x1234);
     const uint32_t terminate[] = {WIRE_CURRENT_THREAD, THREAD_EXIT_CODE, 0};
     RAW(connection, THREAD_TERMINATE, terminate, reply);
     CHECK(reply[0] == 1);
@@ -1342,6 +1348,31 @@ static void expect_pipe_reader(int reader, bool writer_open)
     CHECK(writer_open ? result == -1 && errno == EAGAIN : result == 0);
 }
 
+static void check_stopped_wire_context(WineBridgeConnection *connection, uint32_t handle)
+{
+    enum { GET_THREAD_CONTEXT = 105, SET_THREAD_CONTEXT = 106, CONTEXT_CONTROL = 1 };
+    uint32_t reply[2];
+    const uint32_t get[] = {handle, 0, CONTEXT_CONTROL, 0, GUEST_MACHINE_ARM64};
+    WireThreadContext context;
+    expect_raw(connection, GET_THREAD_CONTEXT, get, 5, NULL, 0, reply, 2,
+               &context, sizeof(context) - 1, NT_BUFFER_TOO_SMALL, 0);
+    expect_raw(connection, GET_THREAD_CONTEXT, get, 5, NULL, 0, reply, 2,
+               &context, sizeof(context), NT_SUCCESS, sizeof(context));
+    CHECK(!reply[0] && context.machine == GUEST_MACHINE_ARM64 && context.flags == CONTEXT_CONTROL &&
+          context.control[0] == 0x401000 && !context.integer[0]);
+
+    const uint32_t set[] = {handle, 0, 0};
+    expect_raw(connection, SET_THREAD_CONTEXT, set, 3, NULL, 0, reply, 2, NULL, 0, NT_INVALID_PARAMETER, 0);
+    context.control[0] = 0x403000;
+    context.integer[0] = 0x9876;
+    const WineBridgeBytes update = {&context, sizeof(context)};
+    expect_raw(connection, SET_THREAD_CONTEXT, set, 3, &update, 1, reply, 2, NULL, 0, NT_SUCCESS, 0);
+    CHECK(!reply[0]);
+    expect_raw(connection, GET_THREAD_CONTEXT, get, 5, NULL, 0, reply, 2,
+               &context, sizeof(context), NT_SUCCESS, sizeof(context));
+    CHECK(context.control[0] == 0x403000 && !context.integer[0]);
+}
+
 static void test_wire_thread_lifecycle(const TestGuest *guest)
 {
     WineBridgeConnection *parent = guest->connection;
@@ -1369,6 +1400,7 @@ static void test_wire_thread_lifecycle(const TestGuest *guest)
     wait_for_semaphore(&worker.started);
     RAW(parent, THREAD_SUSPEND, thread_handle, counter);
     CHECK(counter[0] == 0 && sem_post(&worker.checkpoint) == 0);
+    check_stopped_wire_context(parent, thread[1]);
     check_semaphore_blocked(&worker.terminating);
     RAW(parent, THREAD_RESUME, thread_handle, counter);
     CHECK(counter[0] == 1);
