@@ -1,6 +1,8 @@
+#define _POSIX_C_SOURCE 200809L
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 
 #include "logging.h"
 #include "memory.h"
@@ -456,6 +458,72 @@ static GuestObjectHandle create_thread(const Fixture *fixture, GuestObjectHandle
     return thread;
 }
 
+typedef struct AddressWait {
+    SynchronizationThread *thread;
+    const uint32_t *address;
+    SynchronizationWaitResult result;
+} AddressWait;
+
+static void *run_address_wait(void *argument)
+{
+    AddressWait *wait = argument;
+    const uint32_t expected = 0;
+    OK(synchronization_address_wait(wait->thread, wait->address, &expected, sizeof(expected),
+                                    SYNCHRONIZATION_INFINITE, &wait->result));
+    return NULL;
+}
+
+static pthread_t start_address_wait(AddressWait *wait)
+{
+    enum { ENROLLMENT_ATTEMPTS = 1000, ENROLLMENT_PAUSE_NANOSECONDS = 1000000 };
+    pthread_t host;
+    CHECK(pthread_create(&host, NULL, run_address_wait, wait) == 0);
+    const SynchronizationSelectRequest probe = {.thread = wait->thread};
+    const struct timespec pause = {.tv_nsec = ENROLLMENT_PAUSE_NANOSECONDS};
+    for (unsigned int attempt = 0; attempt < ENROLLMENT_ATTEMPTS; ++attempt) {
+        SynchronizationWaitResult result;
+        RuntimeStatus status = synchronization_select(&probe, &result);
+        if (status == RUNTIME_STATUS_BUSY)
+            return host;
+        CHECK(status == RUNTIME_STATUS_OK && result.reason == SYNCHRONIZATION_TIMED_OUT);
+        CHECK(nanosleep(&pause, NULL) == 0);
+    }
+    CHECK(false);
+    return host;
+}
+
+static void test_thread_exit_during_address_wait(const Fixture *fixture)
+{
+    const uint32_t address = 0;
+    const uint32_t exit_code = 71;
+    const GuestThreadCreateInfo creation = {.access = THREAD_ACCESS};
+    GuestObjectHandle thread;
+    OK(processes_guest_thread_create(fixture->runtime, fixture->root.id, fixture->root.id, &creation, &thread));
+    AddressWait exiting = {.address = &address};
+    OK(processes_guest_thread_synchronization(fixture->runtime, thread.id, &exiting.thread));
+    pthread_t exiting_host = start_address_wait(&exiting);
+
+    CHECK(processes_guest_thread_exit(fixture->runtime, thread.id, exit_code) == RUNTIME_STATUS_BUSY);
+    SynchronizationDomain *domain = synchronization_get_domain(fixture->runtime);
+    uint32_t woken;
+    OK(synchronization_address_wake(domain, &address, UINT32_MAX, &woken));
+    CHECK(woken == 0);
+    CHECK(pthread_join(exiting_host, NULL) == 0);
+    CHECK(exiting.result.reason == SYNCHRONIZATION_THREAD_EXITED);
+    OK(processes_guest_thread_exit(fixture->runtime, thread.id, exit_code));
+    CHECK(query_thread(fixture, thread.handle).exit_code == exit_code);
+    OK(processes_handle_close(fixture->runtime, fixture->root.id, thread.handle));
+
+    AddressWait survivor = {.thread = fixture->observer, .address = &address};
+    pthread_t survivor_host = start_address_wait(&survivor);
+    OK(synchronization_address_wake(domain, &address, 1, &woken));
+    CHECK(woken == 1);
+    CHECK(pthread_join(survivor_host, NULL) == 0);
+    CHECK(survivor.result.reason == SYNCHRONIZATION_SIGNALED);
+    OK(synchronization_address_wake(domain, &address, UINT32_MAX, &woken));
+    CHECK(woken == 0);
+}
+
 static void test_threads_and_process_exit(const Fixture *fixture)
 {
     GuestObjectHandle child = create_child(fixture, GUEST_MACHINE_X64);
@@ -692,6 +760,7 @@ int main(void)
     test_next_thread(&fixture);
     test_wine_thread_start_and_exit(&fixture);
     test_inheritance_and_rollback(&fixture);
+    test_thread_exit_during_address_wait(&fixture);
     test_threads_and_process_exit(&fixture);
     test_duplicate_open_and_terminate(&fixture);
     test_last_thread_exits_before_arm(&fixture);

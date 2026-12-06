@@ -483,6 +483,10 @@ static void unlink_thread_locked(GuestThread *thread)
 static RuntimeStatus exit_thread_locked(ProcessesDomain *domain, GuestThread *thread, uint32_t exit_code)
 {
     RuntimeStatus status = synchronization_thread_destroy(thread->synchronization);
+    if (status == RUNTIME_STATUS_BUSY) {
+        RuntimeStatus interruption = synchronization_thread_exit(thread->synchronization);
+        return interruption == RUNTIME_STATUS_OK ? RUNTIME_STATUS_BUSY : interruption;
+    }
     if (status != RUNTIME_STATUS_OK) {
         return status;
     }

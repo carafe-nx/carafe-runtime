@@ -282,11 +282,12 @@ RuntimeStatus processes_guest_thread_terminate(RuntimeContext *runtime, uint32_t
 RuntimeStatus processes_guest_thread_wait_until_runnable(RuntimeContext *runtime, uint32_t thread_id,
                                                          uint32_t *out_exit_code);
 
-/* Borrows the wait token until exit. The owner must return from all token calls
- * before reporting exit. Report exit only once no guest code can execute and
- * from outside any native thread that process cleanup must join. */
+/* Borrows the wait token until successful exit. */
 RuntimeStatus processes_guest_thread_synchronization(RuntimeContext *runtime, uint32_t thread_id,
                                                      SynchronizationThread **out_thread);
+/* Reports exit once no guest code can execute, outside any native thread that process cleanup must join.
+ * If a wait is still draining, unlinks and interrupts it and returns BUSY.
+ * Retry after all wait token calls have returned. */
 RuntimeStatus processes_guest_thread_exit(RuntimeContext *runtime, uint32_t thread_id, uint32_t exit_code);
 
 typedef struct GuestThreadHandleInfo {
