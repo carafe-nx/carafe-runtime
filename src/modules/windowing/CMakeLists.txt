@@ -4,6 +4,7 @@ carafe_add_module(NAME carafe_module_windowing SOURCES
     internal/window_tree.c
     internal/user_session.c
     internal/message_queue.c
+    internal/message_queue_timers.c
     internal/input_hid.c
     internal/pad_profile.c
     internal/display_input.c
