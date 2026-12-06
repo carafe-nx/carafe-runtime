@@ -1,4 +1,5 @@
 #include "audio.h"
+#include "ffmpeg_provider.h"
 #include "resampler.h"
 
 #include <stdbool.h>
@@ -63,11 +64,48 @@ static RuntimeStatus normalize_output_format(MediaFormat *format, uint32_t wma_r
         return normalize_pcm_format(format);
     }
     if (format->codec != MEDIA_CODEC_RAW_VIDEO || format->pixel_format < MEDIA_PIXEL_NV12 ||
-        format->pixel_format > MEDIA_PIXEL_YUY2 || !format->width || !format->height ||
+        format->pixel_format > MEDIA_PIXEL_UYVY || !format->width || !format->height ||
         format->width > MEDIA_MAX_VIDEO_DIMENSION || format->height > MEDIA_MAX_VIDEO_DIMENSION) {
         return RUNTIME_STATUS_NOT_SUPPORTED;
     }
     return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus media_decoder_open_builtin(const MediaDecoderConfig *config, MediaDecoder **out_decoder)
+{
+#ifdef CARAFE_HAS_FFMPEG
+    return media_decoder_open(&ffmpeg_decoder_ops, NULL, config, out_decoder);
+#else
+    if (!out_decoder || !config)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *out_decoder = NULL;
+    return RUNTIME_STATUS_NOT_SUPPORTED;
+#endif
+}
+
+RuntimeStatus media_demuxer_open_builtin(const MediaByteStream *source, const char *url,
+                                        MediaDemuxerInfo *out_info, MediaDemuxer **out_demuxer)
+{
+#ifdef CARAFE_HAS_FFMPEG
+    return media_demuxer_open(&ffmpeg_demuxer_ops, NULL, source, url, out_info, out_demuxer);
+#else
+    (void)url;
+    if (!out_demuxer || !source || !out_info)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *out_demuxer = NULL;
+    return RUNTIME_STATUS_NOT_SUPPORTED;
+#endif
+}
+
+RuntimeStatus media_demuxer_supports_mime(const char *mime_type)
+{
+    if (!mime_type || !*mime_type)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+#ifdef CARAFE_HAS_FFMPEG
+    return ffmpeg_demuxer_ops.supports_mime_type(NULL, mime_type);
+#else
+    return RUNTIME_STATUS_NOT_SUPPORTED;
+#endif
 }
 
 static bool valid_decoder_ops(const MediaDecoderOps *operations)
@@ -326,16 +364,16 @@ void media_demuxer_close(MediaDemuxer *demuxer)
 RuntimeStatus media_demuxer_read(MediaDemuxer *demuxer, uint32_t stream,
                                  MediaSample *sample, MediaReadResult *out_result)
 {
-    if (!demuxer || !sample || !sample->data || !out_result || stream >= demuxer->stream_count) {
+    if (!demuxer || !sample || (!sample->data && sample->capacity) || !out_result ||
+        (stream != MEDIA_DEMUX_ANY_STREAM && stream >= demuxer->stream_count)) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }
     MediaSample destination = prepare_destination(sample, 0);
-    if (!destination.capacity) {
-        return RUNTIME_STATUS_LIMIT_REACHED;
-    }
     MediaReadResult result = (MediaReadResult)-1;
     RuntimeStatus status = demuxer->operations.read(demuxer->provider_session, stream, &destination, &result);
     if (status != RUNTIME_STATUS_OK) {
+        if (status == RUNTIME_STATUS_LIMIT_REACHED)
+            sample->size = destination.size;
         return status;
     }
     if (!valid_read_result(&destination, result, sample->capacity, 0)) {
@@ -343,6 +381,7 @@ RuntimeStatus media_demuxer_read(MediaDemuxer *demuxer, uint32_t stream,
     }
     *out_result = result;
     copy_sample_metadata(sample, &destination);
+    sample->stream_index = destination.stream_index;
     return RUNTIME_STATUS_OK;
 }
 
@@ -352,6 +391,14 @@ RuntimeStatus media_demuxer_seek(MediaDemuxer *demuxer, int64_t timestamp)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }
     return demuxer->operations.seek(demuxer->provider_session, timestamp);
+}
+
+RuntimeStatus media_demuxer_enable_track(MediaDemuxer *demuxer, uint32_t stream, int enabled)
+{
+    if (!demuxer || stream >= demuxer->stream_count)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    return demuxer->operations.enable_track ?
+           demuxer->operations.enable_track(demuxer->provider_session, stream, enabled) : RUNTIME_STATUS_NOT_SUPPORTED;
 }
 
 RuntimeStatus media_demuxer_get_track(MediaDemuxer *demuxer, uint32_t stream, MediaTrackInfo *out_track,

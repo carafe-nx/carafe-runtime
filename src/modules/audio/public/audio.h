@@ -145,14 +145,25 @@ typedef enum MediaCodec {
     MEDIA_CODEC_WMA_LOSSLESS,
     MEDIA_CODEC_AAC,
     MEDIA_CODEC_H264,
-    MEDIA_CODEC_RAW_VIDEO
+    MEDIA_CODEC_RAW_VIDEO,
+    MEDIA_CODEC_MP3,
+    MEDIA_CODEC_WMV1,
+    MEDIA_CODEC_WMV2,
+    MEDIA_CODEC_WMV3,
+    MEDIA_CODEC_VC1,
+    MEDIA_CODEC_MPEG4,
+    MEDIA_CODEC_MPEG2_VIDEO,
+    MEDIA_CODEC_MPEG1_VIDEO
 } MediaCodec;
 
 typedef enum MediaPixelFormat {
     MEDIA_PIXEL_NV12 = 1,
     MEDIA_PIXEL_I420,
     MEDIA_PIXEL_YV12,
-    MEDIA_PIXEL_YUY2
+    MEDIA_PIXEL_YUY2,
+    MEDIA_PIXEL_BGRA,
+    MEDIA_PIXEL_BGR24,
+    MEDIA_PIXEL_UYVY
 } MediaPixelFormat;
 
 typedef struct MediaFormat {
@@ -164,6 +175,8 @@ typedef struct MediaFormat {
     uint32_t width;
     uint32_t height;
     MediaPixelFormat pixel_format;
+    uint32_t frame_rate_numerator;
+    uint32_t frame_rate_denominator;
 } MediaFormat;
 
 typedef struct MediaDecoderConfig {
@@ -202,6 +215,7 @@ typedef struct MediaSample {
     uint32_t stride;
     uint32_t size;
     uint32_t flags;
+    uint32_t stream_index;
     int64_t presentation_time;
     int64_t decoding_time;
     uint64_t duration;
@@ -233,6 +247,8 @@ typedef struct MediaDecoderOps {
 /* Copies ops and creates an owned session. Callers serialize all operations on a session. */
 RuntimeStatus media_decoder_open(const MediaDecoderOps *operations, void *provider,
                                  const MediaDecoderConfig *config, MediaDecoder **out_decoder);
+RuntimeStatus media_decoder_open_builtin(const MediaDecoderConfig *config, MediaDecoder **out_decoder);
+int media_decoder_codec_available(uint32_t codec);
 void media_decoder_close(MediaDecoder *decoder);
 
 /* A WMA packet must be a nonempty multiple of the configured coded block size. */
@@ -259,11 +275,13 @@ typedef struct MediaByteStream {
 typedef struct MediaDemuxerInfo {
     uint32_t stream_count;
     uint64_t duration;
+    int64_t start_time;
     char mime_type[256];
 } MediaDemuxerInfo;
 
 typedef struct MediaTrackInfo {
     MediaFormat format;
+    uint64_t duration;
     char language[32];
     char name[256];
 } MediaTrackInfo;
@@ -281,7 +299,10 @@ typedef struct MediaDemuxerOps {
     RuntimeStatus (*seek)(void *demuxer, int64_t timestamp);
     RuntimeStatus (*get_track)(void *demuxer, uint32_t stream, MediaTrackInfo *out_track,
                                void *codec_data, uint32_t capacity, uint32_t *out_codec_data_size);
+    RuntimeStatus (*enable_track)(void *demuxer, uint32_t stream, int enabled);
 } MediaDemuxerOps;
+
+#define MEDIA_DEMUX_ANY_STREAM UINT32_MAX
 
 /* The demuxer copies ops and source, borrows the source context and owns the returned session.
  * Callers serialize operations on a session. Times are in 100 ns units.
@@ -289,10 +310,14 @@ typedef struct MediaDemuxerOps {
 RuntimeStatus media_demuxer_open(const MediaDemuxerOps *operations, void *provider,
                                  const MediaByteStream *source, const char *url,
                                  MediaDemuxerInfo *out_info, MediaDemuxer **out_demuxer);
+RuntimeStatus media_demuxer_open_builtin(const MediaByteStream *source, const char *url,
+                                        MediaDemuxerInfo *out_info, MediaDemuxer **out_demuxer);
+RuntimeStatus media_demuxer_supports_mime(const char *mime_type);
 void media_demuxer_close(MediaDemuxer *demuxer);
 RuntimeStatus media_demuxer_read(MediaDemuxer *demuxer, uint32_t stream,
                                  MediaSample *sample, MediaReadResult *out_result);
 RuntimeStatus media_demuxer_seek(MediaDemuxer *demuxer, int64_t timestamp);
+RuntimeStatus media_demuxer_enable_track(MediaDemuxer *demuxer, uint32_t stream, int enabled);
 RuntimeStatus media_demuxer_get_track(MediaDemuxer *demuxer, uint32_t stream, MediaTrackInfo *out_track,
                                       void *codec_data, uint32_t capacity, uint32_t *out_codec_data_size);
 

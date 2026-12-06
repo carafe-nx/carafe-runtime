@@ -755,6 +755,98 @@ static void test_demuxer_stream(void)
     CHECK(provider.closed);
 }
 
+static const uint8_t wave_fixture[] = {
+    'R', 'I', 'F', 'F', 44, 0, 0, 0, 'W', 'A', 'V', 'E',
+    'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 1, 0,
+    0x80, 0xbb, 0, 0, 0, 0x77, 1, 0, 2, 0, 16, 0,
+    'd', 'a', 't', 'a', 8, 0, 0, 0,
+    0x10, 0x27, 0xf0, 0xd8, 0xff, 0x7f, 0, 0x80
+};
+
+static RuntimeStatus read_wave_fixture(void *context, uint64_t offset, void *data, uint32_t capacity,
+                                       uint32_t *out_size)
+{
+    (void)context;
+    if (offset > sizeof(wave_fixture))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    uint32_t remaining = (uint32_t)(sizeof(wave_fixture) - offset);
+    *out_size = remaining < capacity ? remaining : capacity;
+    memcpy(data, wave_fixture + offset, *out_size);
+    return RUNTIME_STATUS_OK;
+}
+
+static void test_builtin_media_provider(void)
+{
+    const MediaByteStream source = {.length = sizeof(wave_fixture), .read_at = read_wave_fixture};
+    const MediaFormat pcm = {
+        .codec = MEDIA_CODEC_PCM, .audio = {AUDIO_OUTPUT_RATE, 1, AUDIO_SAMPLE_S16, 0}, .block_alignment = 2
+    };
+    const MediaDecoderConfig config = {.input = pcm, .output = pcm};
+    MediaDecoder *decoder = NULL;
+    MediaDemuxer *demuxer = NULL;
+    MediaDemuxerInfo info;
+    RuntimeStatus status = media_decoder_open_builtin(&config, &decoder);
+    if (!media_decoder_codec_available(MEDIA_CODEC_PCM)) {
+        CHECK(status == RUNTIME_STATUS_NOT_SUPPORTED && !decoder);
+        CHECK(media_demuxer_open_builtin(&source, "fixture.wav", &info, &demuxer) == RUNTIME_STATUS_NOT_SUPPORTED);
+        CHECK(!demuxer);
+        return;
+    }
+    CHECK(status == RUNTIME_STATUS_OK && decoder);
+    CHECK(media_decoder_codec_available(MEDIA_CODEC_WMA_V1));
+    CHECK(media_decoder_codec_available(MEDIA_CODEC_WMA_V2));
+    CHECK(media_decoder_codec_available(MEDIA_CODEC_WMA_PRO));
+    CHECK(media_decoder_codec_available(MEDIA_CODEC_WMA_LOSSLESS));
+    CHECK_OK(media_demuxer_open_builtin(&source, "fixture.wav", &info, &demuxer));
+    CHECK(info.stream_count == 1 && info.duration > 0);
+    MediaTrackInfo track;
+    uint32_t codec_size;
+    CHECK_OK(media_demuxer_get_track(demuxer, 0, &track, NULL, 0, &codec_size));
+    CHECK(track.format.codec == MEDIA_CODEC_PCM && track.format.audio.sample_rate == AUDIO_OUTPUT_RATE);
+
+    uint8_t packet_bytes[8];
+    MediaSample coded = {.data = packet_bytes, .capacity = 1};
+    MediaReadResult result;
+    CHECK(media_demuxer_read(demuxer, MEDIA_DEMUX_ANY_STREAM, &coded, &result) == RUNTIME_STATUS_LIMIT_REACHED);
+    CHECK(coded.size == sizeof(packet_bytes));
+    coded.capacity = sizeof(packet_bytes);
+    CHECK_OK(media_demuxer_read(demuxer, MEDIA_DEMUX_ANY_STREAM, &coded, &result));
+    CHECK(result == MEDIA_READ_SAMPLE && coded.size == sizeof(packet_bytes) && coded.stream_index == 0);
+    CHECK_OK(media_demuxer_read(demuxer, 0, &coded, &result));
+    CHECK(result == MEDIA_READ_END);
+    CHECK_OK(media_demuxer_seek(demuxer, 0));
+    CHECK_OK(media_demuxer_enable_track(demuxer, 0, 0));
+    CHECK_OK(media_demuxer_read(demuxer, 0, &coded, &result));
+    CHECK(result == MEDIA_READ_END);
+    CHECK_OK(media_demuxer_enable_track(demuxer, 0, 1));
+    CHECK_OK(media_demuxer_read(demuxer, 0, &coded, &result));
+    CHECK(result == MEDIA_READ_SAMPLE);
+
+    MediaPacket packet = {.data = coded.data, .size = coded.size, .flags = MEDIA_SAMPLE_HAS_PTS,
+                          .presentation_time = 125};
+    uint32_t accepts_input;
+    CHECK_OK(media_decoder_accepts_input(decoder, &accepts_input));
+    CHECK(accepts_input);
+    CHECK_OK(media_decoder_push(decoder, &packet));
+    CHECK(media_decoder_push(decoder, &packet) == RUNTIME_STATUS_BUSY);
+    CHECK_OK(media_decoder_drain(decoder));
+    uint8_t output[8];
+    MediaSample decoded = {.data = output, .capacity = 4};
+    CHECK_OK(media_decoder_read(decoder, &decoded, &result));
+    CHECK(result == MEDIA_READ_SAMPLE && decoded.size == 4 && decoded.presentation_time == 125);
+    CHECK(decoded.flags & MEDIA_SAMPLE_INCOMPLETE);
+    CHECK_OK(media_decoder_read(decoder, &decoded, &result));
+    CHECK(result == MEDIA_READ_SAMPLE && decoded.size == 4 && !memcmp(output, packet_bytes + 4, 4));
+    CHECK_OK(media_decoder_read(decoder, &decoded, &result));
+    CHECK(result == MEDIA_READ_END);
+    CHECK_OK(media_decoder_flush(decoder));
+    CHECK_OK(media_decoder_push(decoder, &packet));
+    CHECK_OK(media_decoder_read(decoder, &decoded, &result));
+    CHECK(result == MEDIA_READ_SAMPLE && !memcmp(output, packet_bytes, 4));
+    media_decoder_close(decoder);
+    media_demuxer_close(demuxer);
+}
+
 int main(void)
 {
     test_lifecycle_and_retry();
@@ -770,5 +862,6 @@ int main(void)
     test_shared_output_and_process_exit();
     test_decoder_framing();
     test_demuxer_stream();
+    test_builtin_media_provider();
     return EXIT_SUCCESS;
 }
