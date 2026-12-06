@@ -2,41 +2,9 @@
 #define CARAFE_WINE_PROTOCOL_INTERNAL_H
 
 #include "protocol_963_layout.h"
+#include "protocol_963_ports.h"
 #include "wine_bridge_internal.h"
 #include "memory.h"
-
-enum {
-    WIRE_OBJ_INHERIT = 0x02,
-    WIRE_OBJ_CASE_INSENSITIVE = 0x40,
-    WIRE_OBJ_OPENIF = 0x80,
-    WIRE_HANDLE_INHERIT = 0x01,
-    WIRE_HANDLE_PROTECT_FROM_CLOSE = 0x02,
-    WIRE_MAXIMUM_ALLOWED = 0x02000000,
-    WIRE_GENERIC_ALL = 0x10000000,
-    WIRE_GENERIC_WRITE = 0x40000000,
-    WIRE_SYNCHRONIZE = 0x00100000,
-    WIRE_FILE_SYNCHRONOUS_IO = 0x30
-};
-
-enum { WIRE_ROOT_SESSION_ID = 1, WIRE_THREAD_CONTEXT_SIZE = 1720 };
-
-#define WIRE_GENERIC_READ UINT32_C(0x80000000)
-#define WIRE_CURRENT_PROCESS UINT32_MAX
-#define WIRE_CURRENT_THREAD (UINT32_MAX - UINT32_C(1))
-#define WIRE_INFINITE INT64_MAX
-#define WIRE_STATUS_PENDING UINT32_C(0x00000103)
-#define WIRE_STATUS_INFO_LENGTH_MISMATCH UINT32_C(0xc0000004)
-#define WIRE_STATUS_TIMEOUT UINT32_C(0x00000102)
-#define WIRE_STATUS_OBJECT_NAME_EXISTS UINT32_C(0x40000000)
-#define WIRE_STATUS_OBJECT_TYPE_MISMATCH UINT32_C(0xc0000024)
-#define WIRE_STATUS_BAD_DEVICE_TYPE UINT32_C(0xc00000cb)
-#define WIRE_STATUS_OBJECT_NAME_NOT_FOUND UINT32_C(0xc0000034)
-#define WIRE_STATUS_OBJECT_PATH_NOT_FOUND UINT32_C(0xc000003a)
-#define WIRE_STATUS_OBJECT_PATH_SYNTAX_BAD UINT32_C(0xc000003b)
-#define WIRE_STATUS_INVALID_DEVICE_REQUEST UINT32_C(0xc0000010)
-#define WIRE_STATUS_HANDLE_NOT_CLOSABLE UINT32_C(0xc0000235)
-#define WIRE_STATUS_NO_MORE_ENTRIES UINT32_C(0x8000001a)
-#define WIRE_STATUS_MORE_ENTRIES UINT32_C(0x00000105)
 
 enum {
     WIRE_INIT_THREAD = 6,
@@ -338,9 +306,6 @@ WineBridgeNtStatus wine_wire_descriptor(WireFrame *frame);
 RuntimeStatus wine_bridge_take_client_descriptor(WineBridgeConnection *connection, int source, int *out_descriptor);
 RuntimeStatus wine_bridge_stage_thread(WineBridgeConnection *connection, uint32_t thread_id, int request_fd);
 RuntimeStatus wine_bridge_init_thread_descriptors(WineBridgeConnection *connection, int reply_fd, int wait_fd);
-RuntimeStatus wine_bridge_attach_thread(uint32_t thread_id, WineBridgeConnection **out_connection);
-RuntimeStatus wine_bridge_finish_thread(WineBridgeConnection *connection, uint32_t exit_code);
-RuntimeStatus wine_bridge_cancel_thread(uint32_t thread_id, uint32_t exit_code);
 WineBridgeNtStatus wine_bridge_file_descriptor(WineBridgeConnection *connection, const WireHandle *handle,
                                                 uint32_t cookie, WireGetHandleFdReply *reply);
 WineBridgeNtStatus wire_status(RuntimeStatus status);
@@ -352,8 +317,6 @@ RuntimeStatus wire_reference_mapping(WireFrame *frame, uint32_t handle, WireHand
 RuntimeStatus wire_stage_mapping_fd(WireFrame *frame, uint32_t handle, int descriptor);
 RuntimeStatus wire_remove(WireFrame *frame, uint32_t handle, WireHandleKind kind, WireHandle *out_handle);
 RuntimeStatus wire_handle_flags(WireFrame *frame, uint32_t cookie, uint32_t flags, uint32_t mask, uint32_t *out_flags);
-RuntimeStatus wine_bridge_protocol_inherit_handles(GuestProcess *parent, GuestProcess *child,
-                                                   const uint32_t *cookies, size_t cookie_count);
 RuntimeStatus wire_attributes(WineBridgeBytes data, WireAttributes *out_attributes);
 RuntimeStatus wire_utf16(WineBridgeBytes input, uint16_t **out_name, size_t *out_units);
 RuntimeStatus wire_utf8(WineBridgeBytes input, char **out_name);

@@ -35,8 +35,8 @@ ssize_t __real__read_r(struct _reent *reentrancy, int descriptor, void *buffer, 
 ssize_t __wrap__read_r(struct _reent *reentrancy, int descriptor, void *buffer, size_t size)
 {
     ssize_t transferred = __real__read_r(reentrancy, descriptor, buffer, size);
-    RuntimeContext *runtime = transferred > 0 ? overlay_active_loading_runtime() : NULL;
-    if (runtime && runtime == atomic_load_explicit(&loading_read_runtime, memory_order_acquire)) {
+    RuntimeContext *runtime = transferred > 0 ? atomic_load_explicit(&loading_read_runtime, memory_order_acquire) : NULL;
+    if (runtime && wine_bridge_active_runtime() == runtime && overlay_loading_active(runtime)) {
         int saved_errno = errno;
         struct stat information;
         bool file_read = fstat(descriptor, &information) == 0 && S_ISREG(information.st_mode);

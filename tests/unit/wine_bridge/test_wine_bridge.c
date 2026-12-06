@@ -18,12 +18,13 @@
 #include "synchronization.h"
 #include "windowing.h"
 #include "wine_bridge.h"
-#include "../../../src/wine_bridge/internal/hid_devices.h"
-#include "../../../src/wine_bridge/internal/protocol_internal.h"
+#include "hid_wire.h"
+#include "protocol_963_layout.h"
+#include "protocol_963_ports.h"
 
 #if CARAFE_ENABLE_CONFIG
 #include "config.h"
-#include "../../../src/wine_bridge/internal/frontend_settings.h"
+#include "frontend_settings.h"
 #endif
 
 #define CHECK(expression) do { \
@@ -937,6 +938,8 @@ enum {
 #define NT_INVALID_HANDLE UINT32_C(0xc0000008)
 #define NT_INVALID_PARAMETER UINT32_C(0xc000000d)
 #define NT_ACCESS_DENIED UINT32_C(0xc0000022)
+#define NT_NAME_COLLISION UINT32_C(0xc0000035)
+#define NT_NOT_SUPPORTED UINT32_C(0xc00000bb)
 #define NT_INVALID_WINDOW_HANDLE UINT32_C(0xc0010578)
 #define NT_BUFFER_TOO_SMALL UINT32_C(0xc0000023)
 #define NT_NOT_FOUND UINT32_C(0xc0000225)
@@ -1296,7 +1299,7 @@ static void *run_wire_thread(void *argument)
     RAW(connection, THREAD_INIT, init, reply);
     CHECK(reply[0] == 0);
     expect_raw(connection, THREAD_INIT, init, 7, NULL, 0, reply, 2, NULL, 0,
-               WINE_BRIDGE_STATUS_NAME_COLLISION, 0);
+               NT_NAME_COLLISION, 0);
     CHECK(close(thread->reply_pipe[1]) == 0 && close(thread->wait_pipe[1]) == 0);
     CHECK(sem_post(&thread->started) == 0);
     wait_for_semaphore(&thread->checkpoint);
@@ -1382,7 +1385,7 @@ static void test_wire_thread_lifecycle(const TestGuest *guest)
     CHECK(info[4] == 0x403000 && info[5] == 3 && info[6] == 2 && info[9] == 6 && info[10] == 2);
     const uint32_t remote[] = {thread[1], 9, 0};
     expect_raw(parent, THREAD_TERMINATE, remote, 3, NULL, 0, counter, 2, NULL, 0,
-               WINE_BRIDGE_STATUS_NOT_SUPPORTED, 0);
+               NT_NOT_SUPPORTED, 0);
     CHECK(!counter[0]);
     wait_wire_thread(guest, thread[1], NT_TIMEOUT);
     CHECK(sem_post(&worker.finish) == 0 && pthread_join(host, NULL) == 0);
@@ -1624,6 +1627,54 @@ static uint32_t raw_open_file(WineBridgeConnection *connection, const char *path
     return output[0];
 }
 
+static void test_wire_network_devices(RuntimeContext *runtime, const TestGuest *guest)
+{
+    enum {
+        AFD_CREATE_SOCKET = 0x00120320, AFD_GET_EVENTS = 0x0001208b,
+        NSI_ENUMERATE = 0x00121000, NSI_MODULE_SIZE = 24, NSI_GUID = 1, NSI_INDEX_LUID_TABLE = 2
+    };
+    WineBridgeConnection *connection = guest->connection;
+    uint32_t afd = raw_open_file(connection, "\\Device\\Afd\\Endpoint", 0, 0);
+    uint32_t ioctl[11] = {AFD_CREATE_SOCKET, afd};
+    const uint32_t create[] = {NETWORK_FAMILY_IPV4, NETWORK_SOCKET_DATAGRAM, 0, 0};
+    const WineBridgeBytes short_create = {create, sizeof(create) - sizeof(*create)};
+    const WineBridgeBytes socket = {create, sizeof(create)};
+    uint32_t reply[2];
+    expect_raw(connection, PROTOCOL_IOCTL, ioctl, 11, &short_create, 1, reply, 2, NULL, 0,
+               NT_INVALID_PARAMETER, 0);
+    expect_raw(connection, PROTOCOL_IOCTL, ioctl, 11, &socket, 1, reply, 2, NULL, 0, NT_SUCCESS, 0);
+    CHECK(reply[0] == 0 && reply[1] == 0);
+
+    ioctl[0] = AFD_GET_EVENTS;
+    uint32_t events[1 + NETWORK_AFD_STATUS_COUNT];
+    expect_raw(connection, PROTOCOL_IOCTL, ioctl, 11, NULL, 0, reply, 2, events, sizeof(events) - sizeof(*events),
+               NT_BUFFER_TOO_SMALL, 0);
+    expect_raw(connection, PROTOCOL_IOCTL, ioctl, 11, NULL, 0, reply, 2, events, sizeof(events),
+               NT_SUCCESS, sizeof(events));
+    raw_close(connection, afd);
+
+    uint32_t nsi = raw_open_file(connection, "\\Device\\Nsi", 0, 0);
+    ioctl[0] = NSI_ENUMERATE;
+    ioctl[1] = nsi;
+    const uint32_t enumerate[14] = {
+        NSI_MODULE_SIZE, NSI_GUID, UINT32_C(0xeb004a11), UINT32_C(0x11d49b1a),
+        UINT32_C(0x50002391), UINT32_C(0xbc597704), 0, 0, NSI_INDEX_LUID_TABLE
+    };
+    const WineBridgeBytes request = {enumerate, sizeof(enumerate)};
+    expect_raw(connection, PROTOCOL_IOCTL, ioctl, 11, &request, 1, reply, 2, NULL, 0, NT_BUFFER_TOO_SMALL, 0);
+    size_t expected_count;
+    RuntimeStatus status = network_nsi_query(networking_runtime(runtime), NETWORK_NSI_INTERFACES,
+                                             NETWORK_FAMILY_UNSPECIFIED, 0, NULL, 0, &expected_count);
+    CHECK(status == RUNTIME_STATUS_OK || status == RUNTIME_STATUS_NOT_SUPPORTED);
+    uint32_t count;
+    expect_raw(connection, PROTOCOL_IOCTL, ioctl, 11, &request, 1, reply, 2, &count, sizeof(count),
+               status == RUNTIME_STATUS_OK ? NT_SUCCESS : NT_NOT_IMPLEMENTED,
+               status == RUNTIME_STATUS_OK ? sizeof(count) : 0);
+    if (status == RUNTIME_STATUS_OK)
+        CHECK(count == expected_count);
+    raw_close(connection, nsi);
+}
+
 static uint32_t take_wire_async_apc(WineBridgeConnection *connection, uint64_t user, uint64_t iosb,
                                     uint32_t status, uint32_t information)
 {
@@ -1686,7 +1737,7 @@ static void test_wire_hid(RuntimeContext *runtime, const TestGuest *guest, sem_t
     CHECK(report[0] == 1 && report[14] == 1);
     ioctl[0] = WINE_HID_IOCTL_GET_FEATURE;
     expect_raw(connection, PROTOCOL_IOCTL, ioctl, 11, NULL, 0, response, 2, report, sizeof(report),
-               WINE_BRIDGE_STATUS_INVALID_PARAMETER, 0);
+               NT_INVALID_PARAMETER, 0);
 
     uint32_t read[13] = {0};
     AsyncResult iosb = {0};
@@ -2147,7 +2198,7 @@ static void test_wire_file_and_fd(RuntimeContext *runtime, const TestGuest *gues
     descriptor_size = (uint32_t)relative_data.size;
     memcpy(relative_attributes + 2 * sizeof(uint32_t), &descriptor_size, sizeof(descriptor_size));
     expect_raw(connection, PROTOCOL_CREATE_FILE, create, 5, &relative_data, 1, file, 2, NULL, 0,
-               WINE_BRIDGE_STATUS_INVALID_PARAMETER, 0);
+               NT_INVALID_PARAMETER, 0);
     uint32_t unix_name_reply[2];
     char host_directory[FILE_SYSTEM_PATH_CAPACITY];
     expect_raw(connection, PROTOCOL_GET_FD, &folder, 1, NULL, 0, fd_metadata, 4, NULL, 0,
@@ -2389,7 +2440,7 @@ static void test_wire_registry(RuntimeContext *runtime, const TestGuest *guest)
     const uint32_t effective_token[] = {UINT32_C(0xfffffffa), 1, 0};
     const uint32_t invalid_token[] = {UINT32_C(0xfffffffb), 1, 0};
     expect_raw(connection, PROTOCOL_GET_TOKEN_SID, process_token, 3, NULL, 0, sid_reply, 2, NULL, 0,
-               WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL, 0);
+               NT_BUFFER_TOO_SMALL, 0);
     CHECK(sid_reply[0] == sizeof(sid));
     expect_raw(connection, PROTOCOL_GET_TOKEN_SID, effective_token, 3, NULL, 0, sid_reply, 2, sid, sizeof(sid),
                NT_SUCCESS, sizeof(sid));
@@ -2421,7 +2472,7 @@ static void test_wire_registry(RuntimeContext *runtime, const TestGuest *guest)
     WineBridgeBytes child_name = make_attributes(relative_attributes, sizeof(relative_attributes), key[0], 0, "Child");
     uint32_t child[2];
     expect_raw(connection, PROTOCOL_CREATE_KEY, create, 3, &child_name, 1, child, 2, NULL, 0,
-               WINE_BRIDGE_STATUS_ACCESS_DENIED, 0);
+               NT_ACCESS_DENIED, 0);
 
     enum { MAXIMUM_ALLOWED = 0x02000000 };
     const uint32_t open_root[] = {0, MAXIMUM_ALLOWED, 0};
@@ -2449,7 +2500,7 @@ static void test_wire_registry(RuntimeContext *runtime, const TestGuest *guest)
 
     const uint32_t denied_child[] = {key[0], 0, KEY_BASIC};
     expect_raw(connection, PROTOCOL_ENUM_KEY, denied_child, 3, NULL, 0, key_info, 10, NULL, 0,
-               WINE_BRIDGE_STATUS_ACCESS_DENIED, 0);
+               NT_ACCESS_DENIED, 0);
     const uint32_t missing_child[] = {root[0], 1, KEY_BASIC};
     expect_raw(connection, PROTOCOL_ENUM_KEY, missing_child, 3, NULL, 0, key_info, 10, NULL, 0,
                WIRE_STATUS_NO_MORE_ENTRIES, 0);
@@ -3116,6 +3167,7 @@ int main(void)
     test_overlapped_pipe(runtime, &root, &ready);
     test_file_backing(runtime, &root);
     test_device_routes(runtime, &root);
+    test_wire_network_devices(runtime, &root);
     test_wire_hid(runtime, &root, &ready);
     test_wire_sync(&root);
     test_wire_object_directories(runtime, &root);

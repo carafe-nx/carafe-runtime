@@ -133,6 +133,9 @@ void *wine_nx_fb_lock(int *width, int *height, int *stride_pixels)
 static uint64_t overlay_generation(void *context)
 {
 #if CARAFE_ENABLE_OVERLAY
+    uint32_t error = wine_bridge_display_error_generation();
+    if (error)
+        return (UINT64_C(1) << 63) | ((uint64_t)error << 32) | wine_bridge_display_settings_generation();
     if (overlay_loading_active(context))
         return (overlay_loading_generation(context) << 1) | 1;
 #endif
@@ -158,6 +161,13 @@ static uint32_t loading_refresh_interval(void *context)
 static void draw_overlay(void *context, const GraphicsFramebuffer *frame, GraphicsDisplayBounds *out_bounds)
 {
 #if CARAFE_ENABLE_OVERLAY
+    if (wine_bridge_display_draw_error(frame)) {
+        if (wine_bridge_display_settings_menu_visible())
+            (void)wine_bridge_display_settings_draw(frame);
+        if (out_bounds)
+            *out_bounds = (GraphicsDisplayBounds){0, 0, frame->width, frame->height};
+        return;
+    }
     if (overlay_loading_active(context)) {
         size_t stride = frame->stride_pixels * sizeof(*frame->pixels);
         OverlaySurface surface = {(uint8_t *)frame->pixels, (int32_t)frame->width, (int32_t)frame->height,
@@ -220,13 +230,28 @@ void wine_bridge_present_loading(RuntimeContext *runtime, bool start, bool wait_
 #endif
 }
 
-int wine_nx_compositor_enabled(void)
+uint32_t wine_bridge_display_elapsed_seconds(void)
 {
-    RuntimeContext *runtime = wine_bridge_active_runtime();
+#if CARAFE_ENABLE_OVERLAY
+    if (loading_start_tick) {
+        uint64_t elapsed = loading_seconds();
+        return elapsed > UINT32_MAX ? UINT32_MAX : (uint32_t)elapsed;
+    }
+#endif
+    return 0;
+}
+
+RuntimeStatus wine_bridge_display_start_compositor(RuntimeContext *runtime)
+{
     const GraphicsDisplayOverlay overlay = display_overlay(runtime);
     RuntimeStatus status = graphics_compositor_start(runtime, &overlay);
     report_display_error(runtime, status, "wine_bridge: compositor startup failed");
-    return status == RUNTIME_STATUS_OK;
+    return status;
+}
+
+int wine_nx_compositor_enabled(void)
+{
+    return wine_bridge_display_start_compositor(wine_bridge_active_runtime()) == RUNTIME_STATUS_OK;
 }
 
 void wine_nx_fb_present(void)
@@ -384,7 +409,7 @@ void wine_nx_window_picture_presented(uintptr_t window, unsigned int process, in
     if (!graphics_vulkan_owns_window(runtime, owner))
         return;
     if (!submitted)
-        wine_bridge_display_settings_record_frame();
+        wine_bridge_display_settings_record_vulkan_frame();
     bool primary = process == atomic_load_explicit(&picture_event_process, memory_order_acquire) &&
                    atomic_exchange_explicit(&picture_pending, false, memory_order_acq_rel);
     if (submitted && !primary)

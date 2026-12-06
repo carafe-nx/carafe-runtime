@@ -3,6 +3,7 @@
 #if CARAFE_ENABLE_ORCHESTRATOR
 #include <switch/kernel/svc.h>
 #include <switch/kernel/thread.h>
+#include <switch/result.h>
 
 #include "logging.h"
 #include "orchestrator.h"
