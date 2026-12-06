@@ -6,6 +6,10 @@ carafe_add_module(NAME carafe_module_windowing SOURCES
     internal/window_tree_hit_test.c
     internal/window_tree_paint.c
     internal/user_session.c
+    internal/user_session_classes.c
+    internal/user_session_handles.c
+    internal/user_session_windows.c
+    internal/user_session_input.c
     internal/message_queue.c
     internal/message_queue_timers.c
     internal/message_queue_send.c
