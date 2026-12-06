@@ -41,6 +41,7 @@ void graphics_display_detach(GraphicsEngine *engine)
 {
 #if defined(__SWITCH__)
     graphics_switch_compositor_detach(&engine->display);
+    engine->display.overlay_framebuffer = false;
 #endif
     if (engine->display.framebuffer_open) {
         engine->backend.close_framebuffer(engine->backend_context);
@@ -228,8 +229,18 @@ RuntimeStatus graphics_present_display(GraphicsEngine *engine, const GraphicsDis
     if (!display->dirty && generation == display->overlay_generation)
         return RUNTIME_STATUS_OK;
 #if defined(__SWITCH__)
-    if (display->presenter_started && !display->framebuffer_open && !display->compositor_failed &&
-        engine->backend.open_framebuffer == graphics_platform_backend.open_framebuffer) {
+    bool switch_compositor = display->presenter_started && !display->compositor_failed &&
+                             engine->backend.open_framebuffer == graphics_platform_backend.open_framebuffer;
+    bool prefer_framebuffer = switch_compositor && overlay && overlay->prefer_framebuffer &&
+                              overlay->prefer_framebuffer(overlay->context);
+    if (display->overlay_framebuffer && !prefer_framebuffer)
+        graphics_display_detach(engine);
+    if (prefer_framebuffer && !display->framebuffer_open) {
+        graphics_switch_compositor_detach(display);
+        release_retired_layers(display);
+        display->overlay_framebuffer = true;
+    }
+    if (switch_compositor && !display->framebuffer_open && !prefer_framebuffer) {
         RuntimeStatus status = graphics_switch_composite(display, overlay, generation);
         if (status == RUNTIME_STATUS_OK) {
             release_retired_layers(display);

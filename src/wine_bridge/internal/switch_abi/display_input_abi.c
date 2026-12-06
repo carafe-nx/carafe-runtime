@@ -164,6 +164,11 @@ static uint32_t loading_refresh_interval(void *context)
     enum { LOADING_REFRESH_MILLISECONDS = 100 };
     return overlay_loading_active(context) ? LOADING_REFRESH_MILLISECONDS : 0;
 }
+
+static bool loading_prefers_framebuffer(void *context)
+{
+    return overlay_loading_active(context);
+}
 #endif
 
 static void draw_overlay(void *context, const GraphicsFramebuffer *frame, GraphicsDisplayBounds *out_bounds)
@@ -207,7 +212,8 @@ static GraphicsDisplayOverlay display_overlay(RuntimeContext *runtime)
     return (GraphicsDisplayOverlay){.generation = overlay_generation, .draw = draw_overlay, .context = runtime,
                                     .presented = display_frame_presented,
 #if CARAFE_ENABLE_OVERLAY
-                                    .refresh_interval_ms = loading_refresh_interval
+                                    .refresh_interval_ms = loading_refresh_interval,
+                                    .prefer_framebuffer = loading_prefers_framebuffer
 #endif
     };
 }

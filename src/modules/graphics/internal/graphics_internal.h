@@ -26,6 +26,7 @@ typedef struct GraphicsDisplay {
     RuntimeStatus present_status;
     bool compositor_enabled, framebuffer_open, editing, dirty, fallback_dirty;
     bool presenter_started, frame_requested, presenter_stopping, compositor_failed, vsync_disabled;
+    bool overlay_framebuffer;
 } GraphicsDisplay;
 
 typedef struct GraphicsWindowReservation {

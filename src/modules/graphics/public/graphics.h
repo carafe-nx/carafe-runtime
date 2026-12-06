@@ -50,6 +50,8 @@ typedef struct GraphicsDisplayOverlay {
     void (*presented)(void *context);
     /* Returns milliseconds to the next idle refresh, or zero to wait for an explicit frame request. */
     uint32_t (*refresh_interval_ms)(void *context);
+    /* Selects VI framebuffer presentation while the opaque overlay is active. */
+    bool (*prefer_framebuffer)(void *context);
 } GraphicsDisplayOverlay;
 
 typedef struct GraphicsPublication {
