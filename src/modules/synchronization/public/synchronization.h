@@ -59,7 +59,8 @@ typedef enum SynchronizationWaitReason {
     SYNCHRONIZATION_ALERTED,
     SYNCHRONIZATION_USER_APC,
     SYNCHRONIZATION_KERNEL_APC,
-    SYNCHRONIZATION_THREAD_EXITED
+    SYNCHRONIZATION_THREAD_EXITED,
+    SYNCHRONIZATION_THREAD_STOPPED
 } SynchronizationWaitReason;
 
 typedef struct SynchronizationWaitResult {
@@ -96,6 +97,10 @@ SynchronizationDomain *synchronization_get_domain(const RuntimeContext *context)
  * Exit can run concurrently with a blocked wait. One wait per token is allowed. */
 RuntimeStatus synchronization_thread_create(SynchronizationDomain *domain, SynchronizationThread **out_thread);
 RuntimeStatus synchronization_thread_exit(SynchronizationThread *thread);
+/* Interrupts waits for termination, or delays only for suspension. Neither abandons owned mutexes. */
+RuntimeStatus synchronization_thread_set_stop(SynchronizationThread *thread, bool suspended, bool terminating);
+/* Reports whether the thread is currently parked in an interruptible delay. */
+RuntimeStatus synchronization_thread_delay_pending(SynchronizationThread *thread, bool *out_pending);
 RuntimeStatus synchronization_thread_destroy(SynchronizationThread *thread);
 RuntimeStatus synchronization_thread_alert(SynchronizationThread *thread);
 RuntimeStatus synchronization_queue_apc(SynchronizationThread *thread, bool kernel, uintptr_t apc);

@@ -119,8 +119,12 @@ static PendingApc *take_apc_locked(ApcQueue *queue)
 bool sync_interrupt_locked(SyncSleep *sleep)
 {
     SynchronizationThread *thread = sleep->thread;
-    if (thread->exited) {
+    if (thread->exited || thread->terminating) {
         sync_complete_locked(sleep, SYNCHRONIZATION_THREAD_EXITED, SIZE_MAX, 0);
+        return true;
+    }
+    if (thread->suspended && sleep->is_delay) {
+        sync_complete_locked(sleep, SYNCHRONIZATION_THREAD_STOPPED, SIZE_MAX, 0);
         return true;
     }
     if (!sleep->interruptible) {
@@ -274,6 +278,34 @@ RuntimeStatus synchronization_thread_exit(SynchronizationThread *thread)
     RuntimeStatus status = sync_lock(thread->domain, false);
     if (status == RUNTIME_STATUS_OK) {
         exit_thread_locked(thread);
+        sync_unlock(thread->domain);
+    }
+    return status;
+}
+
+RuntimeStatus synchronization_thread_set_stop(SynchronizationThread *thread, bool suspended, bool terminating)
+{
+    if (!thread)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    RuntimeStatus status = sync_lock(thread->domain, false);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    thread->suspended = suspended;
+    thread->terminating = terminating;
+    SyncSleep *sleep = thread->sleep;
+    if (sleep && !sleep->completed && (terminating || (suspended && sleep->is_delay)))
+        sync_interrupt_locked(sleep);
+    sync_unlock(thread->domain);
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus synchronization_thread_delay_pending(SynchronizationThread *thread, bool *out_pending)
+{
+    if (!thread || !out_pending)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    RuntimeStatus status = sync_lock(thread->domain, false);
+    if (status == RUNTIME_STATUS_OK) {
+        *out_pending = thread->sleep && thread->sleep->is_delay && !thread->sleep->completed;
         sync_unlock(thread->domain);
     }
     return status;
@@ -547,7 +579,8 @@ static bool validate_selection(const ObjectWait *wait)
 
 static bool direct_needs_queue(const SynchronizationThread *thread, const SynchronizationSelectRequest *request)
 {
-    return request->alertable || request->signal || thread->exited || thread->kernel_apcs.first;
+    return request->alertable || request->signal || thread->exited || thread->terminating ||
+           (!request->count && thread->suspended) || thread->kernel_apcs.first;
 }
 
 static RuntimeStatus select_locked(ObjectWait *wait, WaitQueue *signal, bool direct,
@@ -558,7 +591,7 @@ static RuntimeStatus select_locked(ObjectWait *wait, WaitQueue *signal, bool dir
         sync_unlock(thread->domain);
         return RUNTIME_STATUS_BUSY;
     }
-    if (signal && !thread->exited) {
+    if (signal && !thread->exited && !thread->terminating) {
         RuntimeStatus status = signal_object_locked(signal, thread);
         if (status != RUNTIME_STATUS_OK) {
             sync_unlock(thread->domain);
@@ -600,7 +633,7 @@ RuntimeStatus sync_select(const SynchronizationSelectRequest *request, Synchroni
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }
     ObjectWait wait = { .sleep = { .thread = request->thread, .alertable = request->alertable,
-                                  .interruptible = true, .detach = detach_object_wait },
+                                  .interruptible = true, .is_delay = !request->count, .detach = detach_object_wait },
                         .request = request };
     if (!validate_selection(&wait)) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;

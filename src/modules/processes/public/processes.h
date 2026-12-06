@@ -29,6 +29,8 @@ enum {
     GUEST_PROCESS_QUERY_LIMITED_ACCESS = 0x1000,
     GUEST_THREAD_TERMINATE_ACCESS = 0x0001,
     GUEST_THREAD_SUSPEND_RESUME_ACCESS = 0x0002,
+    GUEST_THREAD_GET_CONTEXT_ACCESS = 0x0008,
+    GUEST_THREAD_SET_CONTEXT_ACCESS = 0x0010,
     GUEST_THREAD_SET_ACCESS = 0x0020,
     GUEST_THREAD_QUERY_ACCESS = 0x0040,
     GUEST_THREAD_QUERY_LIMITED_ACCESS = 0x0800,
@@ -268,10 +270,11 @@ typedef struct GuestThreadUpdate {
 RuntimeStatus processes_guest_thread_update(RuntimeContext *runtime, uint32_t caller_id, ServerHandle handle,
                                             uint32_t calling_thread_id, const GuestThreadUpdate *update);
 
-/* Records self-termination without signaling exit. A live remote thread is unsupported. */
-RuntimeStatus processes_guest_thread_request_self_exit(RuntimeContext *runtime, uint32_t caller_id,
-                                                       ServerHandle handle, uint32_t calling_thread_id,
-                                                       uint32_t exit_code, bool *out_self);
+/* Records a termination request without signaling completed exit. Reports whether
+ * the target is self. A live remote target requires an interruptible stop point. */
+RuntimeStatus processes_guest_thread_request_termination(RuntimeContext *runtime, uint32_t caller_id,
+                                                          ServerHandle handle, uint32_t calling_thread_id,
+                                                          uint32_t exit_code, bool *out_self);
 
 RuntimeStatus processes_guest_thread_suspend(RuntimeContext *runtime, uint32_t thread_id, uint32_t *out_previous);
 RuntimeStatus processes_guest_thread_resume(RuntimeContext *runtime, uint32_t thread_id, uint32_t *out_previous);
@@ -286,6 +289,27 @@ RuntimeStatus processes_guest_thread_set_termination_wait(RuntimeContext *runtim
  * exit code if guest execution must not continue. */
 RuntimeStatus processes_guest_thread_wait_until_runnable(RuntimeContext *runtime, uint32_t thread_id,
                                                          uint32_t *out_exit_code);
+
+typedef void (*GuestStoppedContextPrepare)(void *frame);
+
+/* Publishes a borrowed register frame while the calling thread is suspended.
+ * The optional prepare function runs once, under the stop lock, before publication. */
+RuntimeStatus processes_guest_thread_wait_with_context(RuntimeContext *runtime, uint32_t thread_id,
+                                                       void *frame, GuestStoppedContextPrepare prepare,
+                                                       uint32_t *out_exit_code);
+
+typedef RuntimeStatus (*GuestStoppedContextOperation)(const GuestThreadEnvironment *environment,
+                                                       void *frame, void *operation_context);
+
+/* Resolves the handle with GET_CONTEXT or SET_CONTEXT access. Self is reported
+ * without invoking the operation. For a suspended target, waits for its checkpoint
+ * and returns BUSY if suspension is canceled or cannot be confirmed.
+ * The operation may access the borrowed frame and environment under the stop lock
+ * only. It must not block or call back into processes. */
+RuntimeStatus processes_guest_thread_access_context(RuntimeContext *runtime, uint32_t caller_id,
+                                                     ServerHandle handle, uint32_t calling_thread_id, bool set,
+                                                     GuestStoppedContextOperation operation, void *operation_context,
+                                                     bool *out_self);
 
 /* Borrows the wait token until successful exit. */
 RuntimeStatus processes_guest_thread_synchronization(RuntimeContext *runtime, uint32_t thread_id,

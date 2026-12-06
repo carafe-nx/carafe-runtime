@@ -118,6 +118,39 @@ static WineBridgeNtStatus select_result(WireFrame *frame, SynchronizationWaitRes
     }
 }
 
+static WineBridgeNtStatus wait_for_resume(WireFrame *frame)
+{
+    uint32_t exit_code;
+#if CARAFE_SWITCH_WINE_FRONTEND
+    RuntimeStatus status = carafe_wine_wait_at_checkpoint(frame->connection, &exit_code);
+#else
+    RuntimeStatus status = processes_guest_thread_wait_until_runnable(frame->connection->runtime,
+                                                                       frame->connection->thread_id, &exit_code);
+#endif
+    if (status != RUNTIME_STATUS_OK)
+        frame->output.select.signaled = 1;
+    return status == RUNTIME_STATUS_PERMISSION_DENIED ? WIRE_STATUS_THREAD_TERMINATING : wire_status(status);
+}
+
+static WineBridgeNtStatus suspend_with_context(WireFrame *frame, const void *data, size_t size)
+{
+    WireThreadContext records[WIRE_MAX_THREAD_CONTEXTS];
+    memcpy(records, data, size);
+    WireStoppedContext stopped = {.records = records, .count = size / sizeof(records[0]),
+                                  .writable = frame->reply->capacity >= WIRE_APC_CALL_SIZE + size};
+    uint32_t exit_code;
+    RuntimeStatus status = processes_guest_thread_wait_with_context(frame->connection->runtime,
+        frame->connection->thread_id, &stopped, NULL, &exit_code);
+    frame->output.select.signaled = 1;
+    if (status == RUNTIME_STATUS_OK && stopped.changed) {
+        unsigned char *reply = frame->reply->data;
+        memset(reply, 0, WIRE_APC_CALL_SIZE);
+        memcpy(reply + WIRE_APC_CALL_SIZE, records, size);
+        frame->reply->size = WIRE_APC_CALL_SIZE + size;
+    }
+    return status == RUNTIME_STATUS_PERMISSION_DENIED ? WIRE_STATUS_THREAD_TERMINATING : wire_status(status);
+}
+
 static RuntimeStatus finish_async_apc(WireFrame *frame, AsyncQueue *queue)
 {
     WineBridgeConnection *connection = frame->connection;
@@ -183,6 +216,15 @@ static WineBridgeNtStatus wait_for_selection(WireFrame *frame, SynchronizationSe
                                               &result, sizeof(result), NULL);
         if (answer != WINE_BRIDGE_STATUS_SUCCESS)
             return answer;
+        if (result.reason == SYNCHRONIZATION_THREAD_STOPPED) {
+            answer = wait_for_resume(frame);
+            if (answer != WINE_BRIDGE_STATUS_SUCCESS)
+                return answer;
+            RuntimeStatus status = wire_timeout(frame->input.select.timeout, true, &request.timeout_nanoseconds);
+            if (status != RUNTIME_STATUS_OK)
+                return wire_status(status);
+            continue;
+        }
         if (result.reason != SYNCHRONIZATION_KERNEL_APC || result.apc != WINE_BRIDGE_ASYNC_APC)
             return select_result(frame, result);
         AsyncOperation operation;
@@ -227,11 +269,7 @@ WineBridgeNtStatus wire_object_select_wait(WireFrame *frame)
         if (input->size || input->timeout || input->flags != WIRE_SELECT_INTERRUPTIBLE ||
             (context_size != WIRE_THREAD_CONTEXT_SIZE && context_size != 2 * WIRE_THREAD_CONTEXT_SIZE))
             return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
-        uint32_t exit_code;
-        RuntimeStatus gate = processes_guest_thread_wait_until_runnable(frame->connection->runtime,
-                                                                       frame->connection->thread_id, &exit_code);
-        frame->output.select.signaled = 1;
-        return gate == RUNTIME_STATUS_PERMISSION_DENIED ? WIRE_STATUS_THREAD_TERMINATING : wire_status(gate);
+        return suspend_with_context(frame, (const uint8_t *)frame->data.data + WIRE_APC_RESULT_SIZE, context_size);
     }
     ServerObject *objects[SYNCHRONIZATION_MAX_WAIT_OBJECTS];
     SynchronizationSelectRequest request = {.objects = objects, .alertable = (input->flags & WIRE_SELECT_ALERTABLE) != 0};

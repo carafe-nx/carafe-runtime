@@ -20,6 +20,7 @@
 #include <../dlls/ntdll/unix/horizon_private.h>
 
 #include "../wine_bridge_internal.h"
+#include "../protocol_objects_internal.h"
 
 extern RuntimeContext *wine_bridge_active_runtime(void);
 extern GuestProcess *wine_bridge_current_process(void);
@@ -414,6 +415,74 @@ int horizon_futex_wait(const int *addr, int value, long long timeout_ns)
 void horizon_futex_wake(const int *addr, int count)
 {
     (void)svcSignalToAddress((void *)addr, SignalType_Signal, 0, count);
+}
+
+BOOL carafe_wine_has_bound_thread(void)
+{
+    WineBridgeConnection *connection = wine_bridge_current_connection();
+    return connection && connection->thread_id;
+}
+
+void carafe_wine_thread_checkpoint(void)
+{
+    WineBridgeConnection *connection = wine_bridge_current_connection();
+    if (!connection || !connection->thread_id)
+        return;
+    uint32_t exit_code;
+    RuntimeStatus status = carafe_wine_wait_at_checkpoint(connection, &exit_code);
+    if (status == RUNTIME_STATUS_PERMISSION_DENIED)
+        NtTerminateThread(NtCurrentThread(), (NTSTATUS)exit_code);
+}
+
+static void capture_wow64_host_stop(void *frame)
+{
+    extern NTSTATUS carafe_wine_pack_arm64_context(void *record, const CONTEXT *context);
+    WireStoppedContext *stopped = frame;
+    CONTEXT context = {0};
+    if (!horizon_capture_context(&context) && !carafe_wine_pack_arm64_context(stopped->records, &context))
+        stopped->count = 1;
+}
+
+RuntimeStatus carafe_wine_wait_at_checkpoint(WineBridgeConnection *connection, uint32_t *exit_code)
+{
+    extern USHORT carafe_runtime_image_machine(void);
+    WireThreadContext context;
+    WireStoppedContext stopped = {.records = &context};
+    if (carafe_runtime_image_machine() != IMAGE_FILE_MACHINE_I386)
+        return processes_guest_thread_wait_until_runnable(connection->runtime, connection->thread_id, exit_code);
+    return processes_guest_thread_wait_with_context(connection->runtime, connection->thread_id, &stopped,
+                                                     capture_wow64_host_stop, exit_code);
+}
+
+static bool memory_has_permission(uintptr_t address, size_t size, uint32_t permission)
+{
+    MemoryInfo region;
+    u32 pages;
+    return address && R_SUCCEEDED(svcQueryMemory(&region, &pages, address)) && region.addr <= address &&
+        address - region.addr <= region.size && size <= region.size - (address - region.addr) &&
+        (region.perm & permission) == permission;
+}
+
+WineBridgeNtStatus carafe_wine_transfer_stopped_i386(const GuestThreadEnvironment *environment, void *context,
+                                                     uint32_t flags, bool wire, bool set)
+{
+    extern NTSTATUS carafe_wine_transfer_i386_context(WOW64_CPURESERVED *cpu, void *context, ULONG flags,
+                                                      BOOL wire, BOOL set);
+    uintptr_t cpu_address = environment->wow64_cpu_reserved;
+    if (!cpu_address) {
+        uintptr_t teb_address = environment->native_teb;
+        if (teb_address % _Alignof(TEB) || !memory_has_permission(teb_address, sizeof(TEB), Perm_R))
+            return STATUS_INVALID_PARAMETER;
+        const TEB *teb = (const TEB *)teb_address;
+        cpu_address = (uintptr_t)teb->TlsSlots[WOW64_TLS_CPURESERVED];
+    }
+    const size_t context_alignment = _Alignof(I386_CONTEXT);
+    const size_t area_size = sizeof(WOW64_CPURESERVED) + context_alignment - 1 + sizeof(I386_CONTEXT);
+    if (cpu_address % _Alignof(WOW64_CPURESERVED) ||
+        !memory_has_permission(cpu_address, area_size, set ? Perm_Rw : Perm_R))
+        return STATUS_INVALID_PARAMETER;
+    return (WineBridgeNtStatus)carafe_wine_transfer_i386_context((WOW64_CPURESERVED *)cpu_address,
+                                                                context, flags, wire, set);
 }
 
 unsigned long long horizon_interrupt_time(void)

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -473,22 +474,27 @@ static void *run_address_wait(void *argument)
     return NULL;
 }
 
-static pthread_t start_address_wait(AddressWait *wait)
+static void wait_until_enrolled(SynchronizationThread *thread)
 {
     enum { ENROLLMENT_ATTEMPTS = 1000, ENROLLMENT_PAUSE_NANOSECONDS = 1000000 };
-    pthread_t host;
-    CHECK(pthread_create(&host, NULL, run_address_wait, wait) == 0);
-    const SynchronizationSelectRequest probe = {.thread = wait->thread};
+    const SynchronizationSelectRequest probe = {.thread = thread};
     const struct timespec pause = {.tv_nsec = ENROLLMENT_PAUSE_NANOSECONDS};
     for (unsigned int attempt = 0; attempt < ENROLLMENT_ATTEMPTS; ++attempt) {
         SynchronizationWaitResult result;
         RuntimeStatus status = synchronization_select(&probe, &result);
         if (status == RUNTIME_STATUS_BUSY)
-            return host;
+            return;
         CHECK(status == RUNTIME_STATUS_OK && result.reason == SYNCHRONIZATION_TIMED_OUT);
         CHECK(nanosleep(&pause, NULL) == 0);
     }
     CHECK(false);
+}
+
+static pthread_t start_address_wait(AddressWait *wait)
+{
+    pthread_t host;
+    CHECK(pthread_create(&host, NULL, run_address_wait, wait) == 0);
+    wait_until_enrolled(wait->thread);
     return host;
 }
 
@@ -522,6 +528,182 @@ static void test_thread_exit_during_address_wait(const Fixture *fixture)
     CHECK(survivor.result.reason == SYNCHRONIZATION_SIGNALED);
     OK(synchronization_address_wake(domain, &address, UINT32_MAX, &woken));
     CHECK(woken == 0);
+}
+
+enum { INITIAL_EIP = 0x401000, UPDATED_EIP = 0x402000, INITIAL_ESP = 0x220000, STOPPED_EXIT_CODE = 93 };
+
+typedef struct StoppedRegisters {
+    uint32_t instruction_pointer;
+    uint32_t stack_pointer;
+} StoppedRegisters;
+
+typedef struct DelayContextTest {
+    const Fixture *fixture;
+    GuestObjectHandle target;
+    SynchronizationThread *thread;
+    atomic_bool allow_checkpoint;
+    atomic_bool inspector_entered;
+    atomic_bool inspector_returned;
+    StoppedRegisters resumed;
+    RuntimeStatus inspection_status;
+    bool terminate;
+} DelayContextTest;
+
+static void wait_for_test_flag(const atomic_bool *flag)
+{
+    const struct timespec pause = {.tv_nsec = 1000000};
+    for (unsigned attempt = 0; attempt < 1000 && !atomic_load(flag); ++attempt)
+        CHECK(nanosleep(&pause, NULL) == 0);
+    CHECK(atomic_load(flag));
+}
+
+static void *run_delay_checkpoint(void *context)
+{
+    DelayContextTest *test = context;
+    SynchronizationSelectRequest delay = {.thread = test->thread, .timeout_nanoseconds = SYNCHRONIZATION_INFINITE,
+                                          .alertable = test->terminate};
+    SynchronizationWaitResult result;
+    OK(synchronization_select(&delay, &result));
+    CHECK(result.reason == SYNCHRONIZATION_THREAD_STOPPED);
+    wait_for_test_flag(&test->allow_checkpoint);
+    StoppedRegisters registers = {INITIAL_EIP, INITIAL_ESP};
+    uint32_t code;
+    RuntimeStatus status = processes_guest_thread_wait_with_context(test->fixture->runtime, test->target.id,
+                                                                     &registers, NULL, &code);
+    CHECK(status == (test->terminate ? RUNTIME_STATUS_PERMISSION_DENIED : RUNTIME_STATUS_OK));
+    CHECK(code == (test->terminate ? STOPPED_EXIT_CODE : GUEST_STILL_ACTIVE));
+    test->resumed = registers;
+    OK(processes_guest_thread_exit(test->fixture->runtime, test->target.id, code));
+    return NULL;
+}
+
+static RuntimeStatus read_stopped_registers(const GuestThreadEnvironment *environment, void *frame, void *output)
+{
+    CHECK(environment->wow64_cpu_reserved != 0 && frame);
+    *(StoppedRegisters *)output = *(const StoppedRegisters *)frame;
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus write_stopped_eip(const GuestThreadEnvironment *environment, void *frame, void *input)
+{
+    CHECK(environment->wow64_cpu_reserved != 0 && frame);
+    ((StoppedRegisters *)frame)->instruction_pointer = *(const uint32_t *)input;
+    return RUNTIME_STATUS_OK;
+}
+
+static void *inspect_delayed_thread(void *context)
+{
+    DelayContextTest *test = context;
+    const Fixture *fixture = test->fixture;
+    StoppedRegisters registers;
+    bool self;
+    atomic_store(&test->inspector_entered, true);
+    RuntimeStatus status = processes_guest_thread_access_context(fixture->runtime, fixture->root.id, test->target.handle,
+        fixture->root_thread.id, false, read_stopped_registers, &registers, &self);
+    CHECK(!self && status == test->inspection_status);
+    if (status == RUNTIME_STATUS_OK)
+        CHECK(registers.instruction_pointer == INITIAL_EIP && registers.stack_pointer == INITIAL_ESP);
+    atomic_store(&test->inspector_returned, true);
+    return NULL;
+}
+
+static void test_delay_and_stopped_context(const Fixture *fixture, bool terminate)
+{
+    const GuestThreadCreateInfo creation = {
+        .access = THREAD_ACCESS | GUEST_THREAD_GET_CONTEXT_ACCESS | GUEST_THREAD_SET_CONTEXT_ACCESS,
+        .environment = {.wow64_cpu_reserved = 0x50000}
+    };
+    RuntimeContext *runtime = fixture->runtime;
+    DelayContextTest test = {.fixture = fixture, .terminate = terminate};
+    OK(processes_guest_thread_create(runtime, fixture->root.id, fixture->root.id, &creation, &test.target));
+    OK(processes_guest_thread_synchronization(runtime, test.target.id, &test.thread));
+    pthread_t target;
+    CHECK(pthread_create(&target, NULL, run_delay_checkpoint, &test) == 0);
+    wait_until_enrolled(test.thread);
+
+    uint32_t previous;
+    OK(processes_guest_thread_suspend(runtime, test.target.id, &previous));
+    CHECK(previous == 0);
+    pthread_t inspector;
+    CHECK(pthread_create(&inspector, NULL, inspect_delayed_thread, &test) == 0);
+    wait_for_test_flag(&test.inspector_entered);
+    CHECK(!atomic_load(&test.inspector_returned));
+    atomic_store(&test.allow_checkpoint, true);
+    CHECK(pthread_join(inspector, NULL) == 0);
+    bool self;
+    uint32_t instruction_pointer = UPDATED_EIP;
+    ServerHandle read_only;
+    OK(processes_guest_thread_open(runtime, fixture->root.id, test.target.id, GUEST_THREAD_GET_CONTEXT_ACCESS,
+                                   &read_only));
+    CHECK(processes_guest_thread_access_context(runtime, fixture->root.id, read_only, fixture->root_thread.id,
+        true, write_stopped_eip, &instruction_pointer, &self) == RUNTIME_STATUS_PERMISSION_DENIED);
+    OK(processes_guest_thread_access_context(runtime, fixture->root.id, test.target.handle, fixture->root_thread.id,
+        true, write_stopped_eip, &instruction_pointer, &self));
+    CHECK(!self);
+    if (terminate) {
+        OK(processes_guest_thread_request_termination(runtime, fixture->root.id, test.target.handle,
+            fixture->root_thread.id, STOPPED_EXIT_CODE, &self));
+        CHECK(!self);
+    } else {
+        OK(processes_guest_thread_resume(runtime, test.target.id, &previous));
+        CHECK(previous == 1);
+    }
+    CHECK(pthread_join(target, NULL) == 0);
+    CHECK(test.resumed.instruction_pointer == UPDATED_EIP && test.resumed.stack_pointer == INITIAL_ESP);
+    GuestThreadRecord thread = query_thread(fixture, test.target.handle);
+    CHECK(thread.exited && (!terminate || thread.exit_code == STOPPED_EXIT_CODE));
+    OK(processes_handle_close(runtime, fixture->root.id, read_only));
+    OK(processes_handle_close(runtime, fixture->root.id, test.target.handle));
+}
+
+static void *run_terminable_delay(void *context)
+{
+    DelayContextTest *test = context;
+    SynchronizationSelectRequest delay = {.thread = test->thread, .timeout_nanoseconds = SYNCHRONIZATION_INFINITE};
+    SynchronizationWaitResult result;
+    OK(synchronization_select(&delay, &result));
+    CHECK(result.reason == SYNCHRONIZATION_THREAD_EXITED);
+    uint32_t code;
+    CHECK(processes_guest_thread_wait_until_runnable(test->fixture->runtime, test->target.id, &code) ==
+          RUNTIME_STATUS_PERMISSION_DENIED && code == STOPPED_EXIT_CODE);
+    OK(processes_guest_thread_exit(test->fixture->runtime, test->target.id, code));
+    return NULL;
+}
+
+static void test_terminate_delayed_thread(const Fixture *fixture)
+{
+    const GuestThreadCreateInfo creation = {.access = THREAD_ACCESS};
+    DelayContextTest test = {.fixture = fixture};
+    RuntimeContext *runtime = fixture->runtime;
+    OK(processes_guest_thread_create(runtime, fixture->root.id, fixture->root.id, &creation, &test.target));
+    OK(processes_guest_thread_synchronization(runtime, test.target.id, &test.thread));
+    pthread_t target;
+    CHECK(pthread_create(&target, NULL, run_terminable_delay, &test) == 0);
+    wait_until_enrolled(test.thread);
+    bool self;
+    OK(processes_guest_thread_request_termination(runtime, fixture->root.id, test.target.handle,
+        fixture->root_thread.id, STOPPED_EXIT_CODE, &self));
+    CHECK(!self && pthread_join(target, NULL) == 0);
+    GuestThreadRecord thread = query_thread(fixture, test.target.handle);
+    CHECK(thread.exited && thread.exit_code == STOPPED_EXIT_CODE);
+    OK(processes_handle_close(runtime, fixture->root.id, test.target.handle));
+}
+
+static void test_cancel_context_request(const Fixture *fixture)
+{
+    const GuestThreadCreateInfo creation = {.access = GUEST_THREAD_GET_CONTEXT_ACCESS, .suspended = true};
+    DelayContextTest test = {.fixture = fixture, .inspection_status = RUNTIME_STATUS_BUSY};
+    RuntimeContext *runtime = fixture->runtime;
+    OK(processes_guest_thread_create(runtime, fixture->root.id, fixture->root.id, &creation, &test.target));
+    pthread_t inspector;
+    CHECK(pthread_create(&inspector, NULL, inspect_delayed_thread, &test) == 0);
+    wait_for_test_flag(&test.inspector_entered);
+    CHECK(!atomic_load(&test.inspector_returned));
+    uint32_t previous;
+    OK(processes_guest_thread_resume(runtime, test.target.id, &previous));
+    CHECK(previous == 1 && pthread_join(inspector, NULL) == 0);
+    OK(processes_guest_thread_exit(runtime, test.target.id, 0));
+    OK(processes_handle_close(runtime, fixture->root.id, test.target.handle));
 }
 
 static void test_threads_and_process_exit(const Fixture *fixture)
@@ -736,10 +918,8 @@ static void test_wine_thread_start_and_exit(const Fixture *fixture)
     OK(processes_guest_thread_wait_until_runnable(runtime, thread.id, &exit_code));
     CHECK(exit_code == GUEST_STILL_ACTIVE);
     bool self;
-    CHECK(processes_guest_thread_request_self_exit(runtime, process_id, thread.handle, fixture->root_thread.id, 9,
-                                                   &self) == RUNTIME_STATUS_NOT_SUPPORTED && !self);
-    OK(processes_guest_thread_request_self_exit(runtime, process_id, GUEST_CURRENT_THREAD_HANDLE, thread.id, 21,
-                                                &self));
+    OK(processes_guest_thread_request_termination(runtime, process_id, GUEST_CURRENT_THREAD_HANDLE, thread.id, 21,
+                                                   &self));
     CHECK(self);
     ServerObject *waitable = get_handle(fixture, process_id, thread.handle, GUEST_SYNCHRONIZE_ACCESS);
     CHECK(wait_now(fixture, waitable) == SYNCHRONIZATION_TIMED_OUT);
@@ -761,6 +941,10 @@ int main(void)
     test_wine_thread_start_and_exit(&fixture);
     test_inheritance_and_rollback(&fixture);
     test_thread_exit_during_address_wait(&fixture);
+    test_delay_and_stopped_context(&fixture, false);
+    test_delay_and_stopped_context(&fixture, true);
+    test_terminate_delayed_thread(&fixture);
+    test_cancel_context_request(&fixture);
     test_threads_and_process_exit(&fixture);
     test_duplicate_open_and_terminate(&fixture);
     test_last_thread_exits_before_arm(&fixture);
