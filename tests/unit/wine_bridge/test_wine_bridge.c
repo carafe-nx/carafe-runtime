@@ -1502,6 +1502,22 @@ static void test_wire_sync(const TestGuest *guest)
     expect_raw(connection, PROTOCOL_SELECT, wait, 7, wait_segments, 2, wait_result, 2, NULL, 0, NT_SUCCESS, 0);
     CHECK(wait_result[0] == 0 && wait_result[1] == 1);
 
+    enum { SELECT_SIGNAL_AND_WAIT = 3, SYNCHRONIZE_ACCESS = 0x00100000 };
+    const uint32_t restricted_open[] = {SYNCHRONIZE_ACCESS, 0, 0};
+    uint32_t restricted_event[2];
+    expect_raw(connection, PROTOCOL_OPEN_EVENT, restricted_open, 3, &event_name, 1,
+               restricted_event, 2, NULL, 0, NT_SUCCESS, 0);
+    const uint32_t signal_data[] = {SELECT_SIGNAL_AND_WAIT, event[0], restricted_event[0]};
+    const uint32_t signal_and_wait[] = {2, 0, 1, 0, 0, sizeof(signal_data), 0};
+    const WineBridgeBytes signal_segments[] = {{apc_result, sizeof(apc_result)}, {signal_data, sizeof(signal_data)}};
+    expect_raw(connection, PROTOCOL_SELECT, signal_and_wait, 7, signal_segments, 2,
+               wait_result, 2, NULL, 0, NT_ACCESS_DENIED, 0);
+    CHECK(wait_result[0] == 0 && wait_result[1] == 1);
+    raw_close(connection, restricted_event[0]);
+    expect_raw(connection, PROTOCOL_SELECT, signal_and_wait, 7, signal_segments, 2,
+               wait_result, 2, NULL, 0, NT_INVALID_HANDLE, 0);
+    CHECK(wait_result[0] == 0 && wait_result[1] == 1);
+
     const uint32_t mutex_create[] = {PROTOCOL_MAX_EVENT_ACCESS, 1, 0};
     uint32_t mutex[2];
     RAW(connection, PROTOCOL_CREATE_MUTEX, mutex_create, mutex);
