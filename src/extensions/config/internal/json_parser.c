@@ -72,6 +72,12 @@ static bool consume_literal(JsonParser *parser, const char *literal, size_t leng
     return true;
 }
 
+bool json_take_null(JsonParser *parser)
+{
+    skip_whitespace(parser);
+    return consume_literal(parser, "null", sizeof("null") - 1);
+}
+
 static bool is_decimal_digit(unsigned char character)
 {
     return character >= '0' && character <= '9';

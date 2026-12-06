@@ -426,6 +426,139 @@ static void test_carafe_validation(void)
     assert(!config_is_switch_save_path("save:/sdmc:/demo.sav") && !config_is_switch_save_path("save:/a\\b"));
 }
 
+static void write_legacy_fixture(const char *path, const char *contents)
+{
+    FILE *file = fopen(path, "wb");
+    assert(file);
+    assert(fputs(contents, file) >= 0);
+    assert(fclose(file) == 0);
+}
+
+static void assert_legacy_fixture(const char *path, const char *contents)
+{
+    FILE *file = fopen(path, "rb");
+    assert(file);
+    for (const char *character = contents; *character; ++character)
+        assert(fgetc(file) == (unsigned char)*character);
+    assert(fgetc(file) == EOF && !ferror(file));
+    assert(fclose(file) == 0);
+}
+
+static void test_legacy_config_import(void)
+{
+    static const char changes_path[] = "legacy/switch/wine/carafe/changes.txt";
+    static const char trial_path[] = "legacy/switch/wine/carafe/trial.txt";
+    static const char failures_path[] = "legacy/switch/wine/carafe/failures.txt";
+    static const char merged_path[] = "legacy/switch/wine/carafe/merged";
+    static const char program_path[] = "legacy/switch/wine/drive_c/Games/Example Game/bin/Demo.wine-nx.txt";
+    static const char keys_path[] = "legacy/switch/wine/drive_c/Games/Example Game/bin/Demo.keys.txt";
+    static const char changes[] =
+        "carafe-changes\t1\r\n"
+        "program\tframe-limit\t-\r\n"
+        "program\td3d9.forceAspectRatio\t-\n"
+        "program\tFEX_TSOENABLED\t1\n"
+        "program\tupscaling\toff\n"
+        "keys\tkey.A\t-\n"
+        "keys\tpad.A\tnone\n"
+        "box64\tBOX64_DYNAREC\t0\n";
+    static const char trial[] = "carafe-changes\t1\nprogram\tframe-limit\t60\nkeys\tkey.A\t0x12";
+    write_legacy_fixture(changes_path, changes);
+    write_legacy_fixture(trial_path, trial);
+    write_legacy_fixture(failures_path, "13\r\n");
+    write_legacy_fixture(merged_path, "");
+    write_legacy_fixture(program_path, "frame-limit=120\n");
+    write_legacy_fixture(keys_path, "left-deadzone=19\nkey.B=0x44\n");
+
+    CarafeConfig config, rollback;
+    assert(config_load_packaged(CARAFE_TEST_PACKAGE, &config) == RUNTIME_STATUS_OK);
+    assert(config_import_legacy("legacy", &config, &rollback) == RUNTIME_STATUS_OK);
+    assert(config.graphics.frame_rate_limit == 0 && config.graphics.upscaling == CARAFE_CONFIG_UPSCALING_OFF);
+    assert(config.input.left_deadzone_percent == 8);
+    assert(config.input.keyboard_mapping[0].code_count == 1 && config.input.keyboard_mapping[0].codes[0] == 0x100);
+    assert(config.input.pad_mapping[0].code_count == 0 && config.input.keyboard_mapping[1].code_count == 0);
+    assert(config_option(&config, "d3d9-forceAspectRatio") == NULL);
+    assert(strcmp(config_option(&config, "fex-tso"), "1") == 0);
+    assert(strcmp(config_option(&config, "fex-maxinst"), "5000") == 0);
+    assert(config.legacy_trial_pending && config.legacy_failure_count == 13);
+    assert(rollback.graphics.frame_rate_limit == 60 && rollback.input.keyboard_mapping[0].codes[0] == 0x12);
+
+    CarafeConfig repeated;
+    assert(config_load_packaged(CARAFE_TEST_PACKAGE, &repeated) == RUNTIME_STATUS_OK);
+    assert(config_import_legacy("legacy", &repeated, NULL) == RUNTIME_STATUS_OK);
+    assert(memcmp(&config, &repeated, sizeof(config)) == 0);
+    static const char choices[] = "{\"frameLimit\":75,\"options\":{\"fex-tso\":\"0\"},"
+        "\"input\":{\"key_overrides\":{\"A\":[17]}}}";
+    assert(config_apply_override(&repeated, choices, sizeof(choices) - 1) == RUNTIME_STATUS_OK);
+    assert(repeated.graphics.frame_rate_limit == 75 && repeated.input.keyboard_mapping[0].codes[0] == 17);
+    assert(strcmp(config_option(&repeated, "fex-tso"), "0") == 0);
+    assert(strcmp(config_option(&repeated, "fex-maxinst"), "5000") == 0);
+    assert_legacy_fixture(changes_path, changes);
+    assert_legacy_fixture(trial_path, trial);
+    assert_legacy_fixture(failures_path, "13\r\n");
+    assert_legacy_fixture(program_path, "frame-limit=120\n");
+
+    write_legacy_fixture(changes_path, "invalid header\nprogram\tframe-limit\t60\n");
+    assert(config_import_legacy("legacy", &repeated, NULL) == RUNTIME_STATUS_INVALID_ARGUMENT);
+    assert(repeated.graphics.frame_rate_limit == 75);
+    assert(remove(changes_path) == 0);
+    assert(remove(failures_path) == 0);
+    assert(remove(trial_path) == 0);
+    assert(config_load_packaged(CARAFE_TEST_PACKAGE, &config) == RUNTIME_STATUS_OK);
+    assert(config_import_legacy("legacy", &config, NULL) == RUNTIME_STATUS_OK);
+    assert(config.graphics.frame_rate_limit == 45 && config.input.left_deadzone_percent == 8);
+    assert(!config.legacy_trial_pending && config.legacy_failure_count == 0);
+
+    assert(remove(merged_path) == 0);
+    write_legacy_fixture(trial_path, "");
+    assert(config_import_legacy("legacy", &config, &rollback) == RUNTIME_STATUS_OK);
+    assert(config.graphics.frame_rate_limit == 120 && config.input.left_deadzone_percent == 19);
+    assert(config.input.keyboard_mapping[1].codes[0] == 0x44);
+    assert(config.legacy_trial_pending && rollback.graphics.frame_rate_limit == 45);
+    assert_legacy_fixture(keys_path, "left-deadzone=19\nkey.B=0x44\n");
+    write_legacy_fixture(changes_path, "carafe-changes\t1\nprogram\tframe-limit\t60\n");
+    assert(config_load_packaged(CARAFE_TEST_PACKAGE, &config) == RUNTIME_STATUS_OK);
+    assert(config_import_legacy("legacy", &config, NULL) == RUNTIME_STATUS_OK);
+    assert(config.graphics.frame_rate_limit == 60 && config.input.left_deadzone_percent == 19);
+    assert(remove(changes_path) == 0);
+    assert(remove(program_path) == 0 && remove(keys_path) == 0 && remove(trial_path) == 0);
+}
+
+static void test_factory_update_after_saving_delta(void)
+{
+    CarafeConfig base, settings, updated;
+    assert(config_load_packaged(CARAFE_TEST_PACKAGE, &base) == RUNTIME_STATUS_OK);
+    static const char environment[] = "{\"environment\":{\"Retain\":\"base\",\"Remove\":\"base\"}}";
+    assert(config_apply_override(&base, environment, sizeof(environment) - 1) == RUNTIME_STATUS_OK);
+    char delta[1024];
+    size_t written;
+    assert(config_serialize_delta(&base, &base, delta, sizeof(delta), &written) == RUNTIME_STATUS_OK);
+    assert(strcmp(delta, "{}\n") == 0);
+
+    settings = base;
+    static const char changes[] = "{\"frameLimit\":60,\"options\":{\"fex-maxinst\":null,\"fex-tso\":\"1\"},"
+        "\"input\":{\"key_overrides\":{\"A\":[]}},\"environment_overrides\":{\"Remove\":null,\"User\":\"kept\"}}";
+    assert(config_apply_override(&settings, changes, sizeof(changes) - 1) == RUNTIME_STATUS_OK);
+    assert(config_serialize_delta(&settings, &base, delta, sizeof(delta), &written) == RUNTIME_STATUS_OK);
+    assert(!strstr(delta, "arguments") && !strstr(delta, "vsync") && !strstr(delta, "forceAspectRatio"));
+    assert(!strstr(delta, "Retain") && !strstr(delta, "left_deadzone_percent"));
+
+    updated = base;
+    static const char new_factory[] = "{\"arguments\":[\"new item\"],\"vsync\":true,\"frameLimit\":30,"
+        "\"options\":{\"d3d9-forceAspectRatio\":\"\\\"4:3\\\"\"},"
+        "\"input\":{\"key_overrides\":{\"B\":[24]}},"
+        "\"environment\":{\"Retain\":\"factory update\",\"Remove\":\"new value\",\"New\":\"default\"}}";
+    assert(config_apply_override(&updated, new_factory, sizeof(new_factory) - 1) == RUNTIME_STATUS_OK);
+    assert(config_apply_override(&updated, delta, written) == RUNTIME_STATUS_OK);
+    assert(updated.argument_count == 1 && strcmp(updated.arguments[0], "new item") == 0);
+    assert(updated.graphics.vsync && updated.graphics.frame_rate_limit == 60);
+    assert(updated.input.keyboard_mapping[0].code_count == 0 && updated.input.keyboard_mapping[1].codes[0] == 24);
+    assert(config_option(&updated, "fex-maxinst") == NULL);
+    assert(strcmp(config_option(&updated, "d3d9-forceAspectRatio"), "\"4:3\"") == 0);
+    assert(strcmp(config_option(&updated, "fex-tso"), "1") == 0);
+    assert(updated.environment_count == 3 && strcmp(updated.environment[0].value, "factory update") == 0);
+    assert(strcmp(updated.environment[1].name, "New") == 0 && strcmp(updated.environment[2].name, "User") == 0);
+}
+
 int main(void)
 {
     test_defaults();
@@ -441,5 +574,7 @@ int main(void)
     test_runtime_overrides_and_round_trip();
     test_packaged_carafe_files();
     test_carafe_validation();
+    test_legacy_config_import();
+    test_factory_update_after_saving_delta();
     return 0;
 }

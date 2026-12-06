@@ -13,6 +13,7 @@ typedef struct JsonParser {
 } JsonParser;
 
 bool json_take(JsonParser *parser, unsigned char expected);
+bool json_take_null(JsonParser *parser);
 bool json_finished(JsonParser *parser);
 RuntimeStatus json_skip_value(JsonParser *parser);
 RuntimeStatus json_next_entry(JsonParser *parser, unsigned char closing, uint32_t count, bool *has_entry);
