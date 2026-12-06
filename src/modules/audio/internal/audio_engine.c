@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "audio_engine.h"
 #include "resampler.h"
 #include "switch_backend.h"
@@ -129,7 +130,7 @@ static void wait_for_cadence(AudioEngine *engine)
         abort();
 #else
     struct timespec deadline;
-    if (timespec_get(&deadline, TIME_UTC) != TIME_UTC)
+    if (clock_gettime(CLOCK_REALTIME, &deadline))
         abort();
     deadline.tv_nsec += AUDIO_PUMP_INTERVAL_MS * AUDIO_NANOSECONDS_PER_MILLISECOND;
     if (deadline.tv_nsec >= AUDIO_NANOSECONDS_PER_SECOND) {
