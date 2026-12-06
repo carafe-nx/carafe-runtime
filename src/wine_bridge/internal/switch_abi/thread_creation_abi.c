@@ -29,6 +29,12 @@ int wine_bridge_try_thread_create(pthread_t *thread, const pthread_attr_t *attri
     return error && thread_limit_reached ? EAGAIN : error;
 }
 
+int carafe_wine_create_guest_worker(pthread_t *thread, const pthread_attr_t *attributes,
+                                    void *(*entry)(void *), void *argument)
+{
+    return wine_bridge_try_thread_create(thread, attributes, entry, argument);
+}
+
 bool wine_bridge_wait_for_thread_slot(WineThreadCreationRetry *retry, int error)
 {
     const uint64_t timeout_ns = UINT64_C(20000000000);
