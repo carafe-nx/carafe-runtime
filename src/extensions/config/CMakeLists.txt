@@ -4,6 +4,7 @@ carafe_add_module(
         module.c
         internal/json_parser.c
         internal/config_loader.c
+        internal/config_file_loader.c
         internal/config_defaults.c
         internal/config_writer.c
         internal/config_storage.c
