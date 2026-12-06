@@ -439,6 +439,16 @@ void carafe_runtime_trace(const char *message)
     errno = saved_error;
 }
 
+void carafe_runtime_publish_guest_exit(const char *message)
+{
+    int saved_error = errno;
+    RuntimeContext *runtime = wine_bridge_active_runtime();
+    RuntimeStatus status = runtime ? logging_publish(runtime, message) : RUNTIME_STATUS_NOT_FOUND;
+    if (status != RUNTIME_STATUS_OK)
+        (void)fprintf(stderr, "%s\n", message);
+    errno = saved_error;
+}
+
 void horizon_trace(const char *format, ...)
 {
     if (!format)
