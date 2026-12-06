@@ -203,6 +203,29 @@ static void free_snapshots(MemoryProvider *provider)
     }
 }
 
+static void test_audio_driver_default(void)
+{
+    const char *drivers_path = "\\Registry\\User\\S-1-5-21-0-0-0-1000\\Software\\Wine\\Drivers";
+    static const uint16_t default_driver[] = u"nxaudio";
+    static const uint16_t disabled_driver[] = u"";
+    static const char disabled_audio_hive[] =
+        "WINE REGISTRY Version 2\n[Software\\\\Wine\\\\Drivers]\n\"Audio\"=\"\"\n";
+
+    RegistryStore *store;
+    CHECK_OK(registry_store_create(NULL, &store));
+    RegistryKey drivers = open_key(store, REGISTRY_ABSOLUTE_PATH, drivers_path);
+    expect_value(store, drivers, name("Audio"), REGISTRY_REG_SZ, default_driver, sizeof(default_driver));
+    registry_store_release(store);
+
+    MemoryHive hives[] = {{"profile", "user.reg", disabled_audio_hive, NULL, 0}};
+    MemoryProvider provider = {.hives = hives, .hive_count = sizeof(hives) / sizeof(*hives)};
+    RegistryStoreOptions options = options_for(&provider, "profile");
+    CHECK_OK(registry_store_create(&options, &store));
+    drivers = open_key(store, REGISTRY_ABSOLUTE_PATH, drivers_path);
+    expect_value(store, drivers, name("Audio"), REGISTRY_REG_SZ, disabled_driver, sizeof(disabled_driver));
+    registry_store_release(store);
+}
+
 static void test_keys_and_names(void)
 {
     RegistryStore *store;
@@ -995,6 +1018,7 @@ static void test_trial_without_legacy_storage(void)
 
 int main(void)
 {
+    test_audio_driver_default();
     test_keys_and_names();
     test_value_enumeration();
     test_symbolic_links();

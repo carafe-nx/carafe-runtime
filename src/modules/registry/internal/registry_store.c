@@ -6,6 +6,10 @@ static const char classes_hive_name[] = "classes.reg";
 static const char system_hive_name[] = "system.reg";
 static const char user_hive_name[] = "user.reg";
 static const char default_user_hive_name[] = "userdef.reg";
+static const char user_defaults[] =
+    "WINE REGISTRY Version 2\n"
+    "[Software\\\\Wine\\\\Drivers]\n"
+    "\"Audio\"=\"nxaudio\"\n";
 
 bool registry_mutex_initialize(RegistryMutex *mutex)
 {
@@ -168,6 +172,9 @@ static RuntimeStatus load_base_hives(RegistryStore *store)
     }
     if (status == RUNTIME_STATUS_OK) {
         status = read_base_hive(store, machine, system_hive_name);
+    }
+    if (status == RUNTIME_STATUS_OK) {
+        status = registry_parse_hive(store, user, user_defaults, sizeof(user_defaults) - 1);
     }
     if (status == RUNTIME_STATUS_OK) {
         status = read_base_hive(store, user, user_hive_name);
