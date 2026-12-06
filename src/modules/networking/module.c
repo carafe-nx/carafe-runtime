@@ -63,7 +63,10 @@ static int initialize_networking(RuntimeContext *context)
     }
     status = networking_create(queue, &network_backend_operations, NULL, synchronization_get_direct_ops(context),
                                &runtime->networking);
+    if (status == RUNTIME_STATUS_OK)
+        status = network_start_readiness(runtime->networking);
     if (status != RUNTIME_STATUS_OK) {
+        report_cleanup_status(networking_destroy(runtime->networking));
         network_backend_shutdown();
         free(runtime);
         return status;
@@ -218,6 +221,8 @@ static RuntimeStatus handle_socket_io(RuntimeContext *context, GuestProcess *pro
     ServerRequest registration = {.opcode = ASYNC_OPCODE_REGISTER, .data = &input, .size = sizeof(input)};
     ServerReply registered = {.data = &submission, .capacity = sizeof(submission)};
     status = server_bus_dispatch(runtime_server_bus(context), context, process, &registration, &registered);
+    if (status == RUNTIME_STATUS_OK && submission.id)
+        network_arm_socket_operation(socket, input.direction, submission.id);
     RuntimeStatus release_status = network_unpin_socket(networking, socket);
     if (status != RUNTIME_STATUS_OK || release_status != RUNTIME_STATUS_OK) {
         return status == RUNTIME_STATUS_OK ? release_status : status;

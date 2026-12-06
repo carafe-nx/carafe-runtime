@@ -165,6 +165,17 @@ RuntimeStatus wine_frontend_configure_peb(const WineFrontendLaunch *launch, TEB 
         u"USERPROFILE=C:\\users\\steamuser\0"
         u"windir=C:\\windows\0";
     static const WCHAR system_dll_path[] = u";C:\\windows\\system32;C:\\windows";
+    const WCHAR *renderer_dll_path = u"";
+    size_t renderer_dll_path_length = 0;
+#if CARAFE_ENABLE_CONFIG
+    if (launch->config && launch->config->graphics.renderer == CARAFE_CONFIG_RENDERER_DXVK_VKD3D) {
+        static const WCHAR vkd3d_path[] = u"C:\\vkd3d;";
+        static const WCHAR vkd3d64_path[] = u"C:\\vkd3d64;";
+        bool wow64 = carafe_runtime_image_machine() == GUEST_MACHINE_X86;
+        renderer_dll_path = wow64 ? vkd3d_path : vkd3d64_path;
+        renderer_dll_path_length = (wow64 ? ARRAY_SIZE(vkd3d_path) : ARRAY_SIZE(vkd3d64_path)) - 1;
+    }
+#endif
     const WCHAR *guest_environment = environment;
     size_t environment_bytes = sizeof(environment);
     WCHAR *configured_environment = NULL;
@@ -187,7 +198,7 @@ RuntimeStatus wine_frontend_configure_peb(const WineFrontendLaunch *launch, TEB 
         environment_bytes = settings.length * sizeof(*configured_environment);
     }
     SIZE_T size = sizeof(RTL_USER_PROCESS_PARAMETERS) + environment_bytes + sizeof(system_dll_path) +
-                  directory_length * sizeof(WCHAR) +
+                  (directory_length + renderer_dll_path_length) * sizeof(WCHAR) +
                   (2 * path_length + command_length + directory_capacity + 3) * sizeof(WCHAR);
     RTL_USER_PROCESS_PARAMETERS *parameters = NULL;
     NTSTATUS allocated = NtAllocateVirtualMemory(NtCurrentProcess(), (void **)&parameters, 0, &size,
@@ -205,11 +216,12 @@ RuntimeStatus wine_frontend_configure_peb(const WineFrontendLaunch *launch, TEB 
                                   directory_length, directory_capacity);
     set_parameter_string(&cursor, &parameters->WindowTitle, path, path_length);
     set_parameter_string(&cursor, &parameters->CommandLine, command, command_length);
-    size_t dll_path_length = directory_length + ARRAY_SIZE(system_dll_path) - 1;
+    size_t dll_path_length = renderer_dll_path_length + directory_length + ARRAY_SIZE(system_dll_path) - 1;
     parameters->DllPath = (UNICODE_STRING){.Buffer = cursor, .Length = (USHORT)(dll_path_length * sizeof(WCHAR)),
         .MaximumLength = (USHORT)((dll_path_length + 1) * sizeof(WCHAR))};
-    memcpy(cursor, path, directory_length * sizeof(WCHAR));
-    memcpy(cursor + directory_length, system_dll_path, sizeof(system_dll_path));
+    memcpy(cursor, renderer_dll_path, renderer_dll_path_length * sizeof(WCHAR));
+    memcpy(cursor + renderer_dll_path_length, path, directory_length * sizeof(WCHAR));
+    memcpy(cursor + renderer_dll_path_length + directory_length, system_dll_path, sizeof(system_dll_path));
     cursor += dll_path_length + 1;
     free(command);
     parameters->Environment = cursor;

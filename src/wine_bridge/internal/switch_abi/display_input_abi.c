@@ -12,6 +12,7 @@
 #include "../horizon-wine/source/input_events.h"
 #include "../horizon-wine/source/osk.h"
 #include "../horizon-wine/source/thread_profile.h"
+#include "../frontend_settings.h"
 
 #include "logging.h"
 #include "windowing.h"
@@ -35,6 +36,7 @@ static atomic_uint startup_dialog_thread;
 static atomic_uint picture_event_process;
 static atomic_uintptr_t picture_event_handle;
 static atomic_bool picture_pending;
+static atomic_bool framebuffer_requested;
 #if CARAFE_ENABLE_OVERLAY
 static atomic_uint_fast64_t loading_start_tick;
 extern void wine_bridge_loading_reads_begin(RuntimeContext *runtime);
@@ -251,7 +253,20 @@ RuntimeStatus wine_bridge_display_start_compositor(RuntimeContext *runtime)
 
 int wine_nx_compositor_enabled(void)
 {
+    if (atomic_load_explicit(&framebuffer_requested, memory_order_relaxed))
+        return 0;
     return wine_bridge_display_start_compositor(wine_bridge_active_runtime()) == RUNTIME_STATUS_OK;
+}
+
+void wine_bridge_set_window_output(const CarafeConfig *config)
+{
+    bool framebuffer = false;
+#if CARAFE_ENABLE_CONFIG
+    framebuffer = config && config->window_output == CARAFE_CONFIG_WINDOW_FRAMEBUFFER;
+#else
+    (void)config;
+#endif
+    atomic_store_explicit(&framebuffer_requested, framebuffer, memory_order_relaxed);
 }
 
 void wine_nx_fb_present(void)

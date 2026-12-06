@@ -29,14 +29,23 @@ extern RuntimeStatus wine_bridge_cancel_thread(uint32_t thread_id, uint32_t exit
     __attribute__((weak));
 extern unsigned int wine_nx_join_exited_thread(struct thread_data *data);
 
+typedef struct WineLiveChild {
+    struct WineLiveChild *next;
+    RuntimeContext *runtime;
+    uint32_t process_id;
+    bool stop_requested;
+} WineLiveChild;
+
 typedef struct WineChildReaper {
     pthread_mutex_t lock;
     pthread_cond_t ready;
     pthread_t thread;
     WineChildLaunch *finished;
+    WineLiveChild *live;
     size_t running;
     bool started;
     bool stopping;
+    bool accepting;
 } WineChildReaper;
 
 static WineChildReaper child_reaper = {.lock = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER};
@@ -369,7 +378,7 @@ static void unlock_child_reaper(void)
 
 static void signal_child_reaper(void)
 {
-    if (pthread_cond_signal(&child_reaper.ready))
+    if (pthread_cond_broadcast(&child_reaper.ready))
         abort();
 }
 
@@ -395,14 +404,43 @@ BOOL carafe_runtime_exit_guest_thread(NTSTATUS exit_code)
     pthread_exit(finish_child_thread(active_child, (ULONG)exit_code));
 }
 
-void wine_frontend_stop_idle_child_reaper(void)
+void wine_frontend_open_child_launches(void)
 {
     lock_child_reaper();
-    if (!child_reaper.started || child_reaper.stopping || child_reaper.running) {
+    if (child_reaper.started || child_reaper.running)
+        abort();
+    child_reaper.accepting = true;
+    unlock_child_reaper();
+}
+
+void wine_frontend_drain_children(uint32_t exit_code)
+{
+    lock_child_reaper();
+    while (child_reaper.stopping) {
+        if (pthread_cond_wait(&child_reaper.ready, &child_reaper.lock))
+            abort();
+    }
+    child_reaper.accepting = false;
+    if (!child_reaper.started) {
         unlock_child_reaper();
         return;
     }
     child_reaper.stopping = true;
+    for (;;) {
+        WineLiveChild *child = child_reaper.live;
+        while (child && child->stop_requested)
+            child = child->next;
+        if (!child)
+            break;
+        child->stop_requested = true;
+        RuntimeContext *runtime = child->runtime;
+        uint32_t process_id = child->process_id;
+        unlock_child_reaper();
+        RuntimeStatus status = processes_guest_process_begin_exit(runtime, process_id, 0, exit_code);
+        if (status != RUNTIME_STATUS_NOT_FOUND)
+            wine_frontend_check_child_cleanup(status);
+        lock_child_reaper();
+    }
     signal_child_reaper();
     unlock_child_reaper();
     if (pthread_join(child_reaper.thread, NULL))
@@ -410,6 +448,7 @@ void wine_frontend_stop_idle_child_reaper(void)
     lock_child_reaper();
     child_reaper.started = false;
     child_reaper.stopping = false;
+    signal_child_reaper();
     unlock_child_reaper();
 }
 
@@ -418,7 +457,7 @@ BOOL carafe_runtime_exit_guest_child(HANDLE handle, NTSTATUS exit_code, NTSTATUS
     WineChildLaunch *child = current_child();
     if (!child || (!child_executing && !worker_connection)) {
         if (handle == NtCurrentProcess())
-            wine_frontend_stop_idle_child_reaper();
+            wine_frontend_drain_children((uint32_t)exit_code);
         return FALSE;
     }
     uint32_t thread_id = worker_child ? worker_connection->thread_id : child->client.thread_id;
@@ -499,7 +538,7 @@ static void *reap_child_threads(void *argument)
     (void)argument;
     for (;;) {
         lock_child_reaper();
-        while (!child_reaper.finished && !child_reaper.stopping)
+        while (!child_reaper.finished && (!child_reaper.stopping || child_reaper.running))
             if (pthread_cond_wait(&child_reaper.ready, &child_reaper.lock))
                 abort();
         WineChildLaunch *child = child_reaper.finished;
@@ -516,34 +555,55 @@ static void *reap_child_threads(void *argument)
             if (pthread_cond_wait(&child_reaper.ready, &child_reaper.lock))
                 abort();
         }
+        WineLiveChild **live = &child_reaper.live;
+        while (*live && (*live)->process_id != child->client.process_id)
+            live = &(*live)->next;
+        if (!*live)
+            abort();
+        WineLiveChild *retired = *live;
+        *live = retired->next;
+        unlock_child_reaper();
+        free(retired);
+        wine_frontend_release_child_thread(child, PtrToUlong(result), true);
+        lock_child_reaper();
         --child_reaper.running;
         unlock_child_reaper();
-        wine_frontend_release_child_thread(child, PtrToUlong(result), true);
     }
 }
 
 NTSTATUS wine_frontend_start_child_thread(WineChildLaunch *child)
 {
+    WineLiveChild *live = calloc(1, sizeof(*live));
+    if (!live)
+        return STATUS_NO_MEMORY;
     pthread_attr_t attributes;
     int error = pthread_attr_init(&attributes);
-    if (error)
+    if (error) {
+        free(live);
         return STATUS_NO_MEMORY;
+    }
     error = pthread_attr_setstacksize(&attributes, kernel_stack_size);
     lock_child_reaper();
+    if (!error && (!child_reaper.accepting || child_reaper.stopping))
+        error = EBUSY;
     if (!error && !child_reaper.started) {
         error = pthread_create(&child_reaper.thread, NULL, reap_child_threads, NULL);
         child_reaper.started = !error;
     }
-    if (!error && !child_reaper.stopping) {
+    if (!error) {
         pthread_t worker;
         error = pthread_create(&worker, &attributes, run_child_thread, child);
-        if (!error)
+        if (!error) {
+            *live = (WineLiveChild){.next = child_reaper.live, .runtime = child->runtime,
+                                    .process_id = child->client.process_id};
+            child_reaper.live = live;
             ++child_reaper.running;
-    } else if (!error) {
-        error = EBUSY;
+        }
     }
     unlock_child_reaper();
     pthread_attr_destroy(&attributes);
+    if (error)
+        free(live);
     return error == EBUSY ? STATUS_PROCESS_IS_TERMINATING : error ? STATUS_NO_MEMORY : STATUS_SUCCESS;
 }
 

@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define CHECK(condition)                                                           \
     do {                                                                           \
@@ -575,6 +576,14 @@ static void test_runtime_loopback_and_process_exit(void)
 
     char sending[] = "loopback";
     char received[sizeof(sending)] = {0};
+    AsyncRegistration pending_read = {.handle = accepted.handle, .thread_id = GUEST_THREAD,
+                                      .count = NETWORK_SOCKET_ASYNC_DEFER, .direction = ASYNC_READ};
+    AsyncSubmission deferred;
+    CHECK(async_queue_register(queue, FIRST_PID, &pending_read, NULL, NULL, &deferred) == RUNTIME_STATUS_OK);
+    CHECK(deferred.id && deferred.result.status == ASYNC_STATUS_PENDING);
+    AsyncOperation ready;
+    AsyncResult result;
+    CHECK(async_queue_take_ready(queue, FIRST_PID, GUEST_THREAD, &ready, &result) == RUNTIME_STATUS_NOT_FOUND);
     AsyncRegistration input = {.handle = client.handle, .thread_id = GUEST_THREAD, .count = sizeof(sending)};
     NetworkSocketIoReply output;
     ServerRequest request = {.opcode = NETWORK_OPCODE_SEND, .data = &input, .size = sizeof(input)};
@@ -588,6 +597,16 @@ static void test_runtime_loopback_and_process_exit(void)
     CHECK(transferred == sizeof(sending));
     AsyncResult completed = {.status = ASYNC_STATUS_SUCCESS, .information = transferred};
     CHECK(async_queue_set_result(queue, FIRST_PID, output.operation_id, completed, false) == RUNTIME_STATUS_OK);
+    enum { READINESS_ATTEMPTS = 100, READINESS_INTERVAL_NS = 10000000 };
+    const struct timespec readiness_interval = {.tv_nsec = READINESS_INTERVAL_NS};
+    for (unsigned attempt = 0; attempt < READINESS_ATTEMPTS; ++attempt) {
+        status = async_queue_take_ready(queue, FIRST_PID, GUEST_THREAD, &ready, &result);
+        if (status != RUNTIME_STATUS_NOT_FOUND)
+            break;
+        nanosleep(&readiness_interval, NULL);
+    }
+    CHECK(status == RUNTIME_STATUS_OK && ready.id == deferred.id && result.status == ASYNC_STATUS_ALERTED);
+    CHECK(async_queue_set_result(queue, FIRST_PID, ready.id, completed, true) == RUNTIME_STATUS_OK);
     CHECK(network_socket_select_events(networking, accepted, NETWORK_AFD_READ, NULL) == RUNTIME_STATUS_OK);
     CHECK(network_socket_poll(networking, accepted, NETWORK_AFD_READ, &events, NULL) == RUNTIME_STATUS_OK);
     CHECK(events.events == NETWORK_AFD_READ);

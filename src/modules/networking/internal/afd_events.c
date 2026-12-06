@@ -1,10 +1,18 @@
 #include "networking_internal.h"
 
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
 enum {
     AFD_RESET_STATUS_INDEX = 4,
     AFD_CONNECT_ERROR_STATUS_INDEX = 8,
     AFD_TERMINAL_EVENTS = NETWORK_AFD_HUP | NETWORK_AFD_RESET | NETWORK_AFD_CLOSE,
-    AFD_CONNECTION_EVENTS = NETWORK_AFD_CONNECT | NETWORK_AFD_CONNECT_ERROR
+    AFD_CONNECTION_EVENTS = NETWORK_AFD_CONNECT | NETWORK_AFD_CONNECT_ERROR,
+    AFD_READINESS_BATCH = 32,
+    AFD_READINESS_INTERVAL_NS = 10000000,
+    AFD_NANOSECONDS_PER_SECOND = 1000000000
 };
 
 static RuntimeStatus update_event(Networking *networking, ServerObject *event, SynchronizationEventOperation operation)
@@ -50,6 +58,7 @@ RuntimeStatus network_socket_select_events(Networking *networking, NetworkSocket
             ServerObject *previous = socket->event;
             socket->event = event;
             socket->event_mask = mask;
+            socket->nonblocking = socket->nonblocking || mask != 0;
             socket->previous_events = 0;
             socket->signal_pending = false;
             socket->pending_events = (NetworkAfdEvents){.generation = socket->pending_events.generation + 1};
@@ -59,6 +68,108 @@ RuntimeStatus network_socket_select_events(Networking *networking, NetworkSocket
     pthread_mutex_unlock(&networking->lock);
     server_object_release(event);
     return status;
+}
+
+typedef struct NetworkReadinessSample {
+    NetworkSocketKey key;
+    uint32_t interests;
+    bool accepting;
+    bool connecting;
+} NetworkReadinessSample;
+
+static bool socket_operation_pending(Networking *networking, uint32_t process_id, atomic_uint_fast64_t *last)
+{
+    uint_fast64_t id = atomic_load_explicit(last, memory_order_relaxed);
+    if (!id)
+        return false;
+    AsyncResult result;
+    RuntimeStatus status = async_queue_get_result(networking->queue, process_id, id, &result);
+    if (status == RUNTIME_STATUS_NOT_FOUND) {
+        atomic_compare_exchange_strong_explicit(last, &id, 0, memory_order_relaxed, memory_order_relaxed);
+        return false;
+    }
+    return true;
+}
+
+static size_t collect_readiness(Networking *networking, uint64_t before,
+                                NetworkReadinessSample samples[AFD_READINESS_BATCH])
+{
+    size_t count = 0;
+    for (NetworkSocket *socket = networking->sockets; socket && count < AFD_READINESS_BATCH; socket = socket->next) {
+        if (socket->transitioning || (before && socket->key.generation >= before))
+            continue;
+        uint32_t interests = socket->event_mask | (socket->connecting ? NETWORK_AFD_CONNECT : 0);
+        if (socket_operation_pending(networking, socket->key.process_id, &socket->last_read_operation))
+            interests |= NETWORK_AFD_READ | NETWORK_AFD_ACCEPT;
+        if (socket_operation_pending(networking, socket->key.process_id, &socket->last_write_operation))
+            interests |= NETWORK_AFD_WRITE;
+        bool accepting = socket->accepts && socket->accepts->operation_id;
+        bool connecting = socket->connect && socket->connect->operation_id;
+        if (interests || accepting || connecting)
+            samples[count++] = (NetworkReadinessSample){socket->key, interests, accepting, connecting};
+    }
+    return count;
+}
+
+static void wait_for_readiness_sample(Networking *networking)
+{
+    if (!networking->sockets) {
+        if (pthread_cond_wait(&networking->readiness_changed, &networking->lock))
+            abort();
+        return;
+    }
+    struct timespec deadline;
+    if (clock_gettime(CLOCK_REALTIME, &deadline))
+        abort();
+    deadline.tv_nsec += AFD_READINESS_INTERVAL_NS;
+    if (deadline.tv_nsec >= AFD_NANOSECONDS_PER_SECOND) {
+        ++deadline.tv_sec;
+        deadline.tv_nsec -= AFD_NANOSECONDS_PER_SECOND;
+    }
+    int status = pthread_cond_timedwait(&networking->readiness_changed, &networking->lock, &deadline);
+    if (status && status != ETIMEDOUT)
+        abort();
+}
+
+static void *run_socket_readiness(void *context)
+{
+    Networking *networking = context;
+    uint64_t before = 0;
+    NetworkReadinessSample samples[AFD_READINESS_BATCH];
+    if (pthread_mutex_lock(&networking->lock))
+        abort();
+    while (!networking->readiness_stopping) {
+        size_t count = collect_readiness(networking, before, samples);
+        pthread_mutex_unlock(&networking->lock);
+        for (size_t index = 0; index < count; ++index) {
+            if (samples[index].accepting)
+                network_progress_accept(networking, samples[index].key);
+            if (samples[index].connecting)
+                network_progress_connect(networking, samples[index].key);
+            if (!samples[index].interests)
+                continue;
+            NetworkAfdEvents events;
+            RuntimeStatus status = network_socket_poll(networking, samples[index].key, samples[index].interests,
+                                                       &events, NULL);
+            if (status != RUNTIME_STATUS_OK && status != RUNTIME_STATUS_NOT_FOUND && status != RUNTIME_STATUS_BUSY)
+                fprintf(stderr, "network readiness sample failed (%s)\n", runtime_status_to_string(status));
+        }
+        if (pthread_mutex_lock(&networking->lock))
+            abort();
+        if (count < AFD_READINESS_BATCH && !networking->readiness_stopping)
+            wait_for_readiness_sample(networking);
+        before = count == AFD_READINESS_BATCH ? samples[count - 1].key.generation : 0;
+    }
+    pthread_mutex_unlock(&networking->lock);
+    return NULL;
+}
+
+RuntimeStatus network_start_readiness(Networking *networking)
+{
+    if (pthread_create(&networking->readiness_thread, NULL, run_socket_readiness, networking))
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    networking->readiness_started = true;
+    return RUNTIME_STATUS_OK;
 }
 
 RuntimeStatus network_socket_take_events(Networking *networking, NetworkSocketKey key,
