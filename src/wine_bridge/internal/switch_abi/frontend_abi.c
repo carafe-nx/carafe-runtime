@@ -303,11 +303,7 @@ void __libnx_exception_handler(ThreadExceptionDump *dump)
 {
     if (wine_nx_fex_active && ((const uint32_t *)dump)[3] == FEX_EXCEPTION_MARKER)
         wine_bridge_fex_exception(wine_bridge_active_runtime(), wine_bridge_current_process(), dump);
-    if (wine_bridge_native_error_report(dump->esr, dump->pc.x))
-        for (;;)
-            svcSleepThread(INT64_MAX);
-    horizon_trace("[EXC] unhandled pc=%llx address=%llx esr=%08x",
-                  (unsigned long long)dump->pc.x, (unsigned long long)dump->far.x, dump->esr);
+    wine_bridge_native_error_report(dump->esr, dump->pc.x);
 }
 
 static RuntimeStatus allocate_fex_engine_view(void *bridge, TranslationFexEngineView *view)
