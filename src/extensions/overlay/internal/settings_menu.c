@@ -1,5 +1,5 @@
 #include "config.h"
-#include "overlay_surface.h"
+#include "overlay_menu_view.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -35,6 +35,7 @@ enum {
 };
 
 struct OverlaySettingsMenu {
+    OverlayConsoleMenu *console;
     CarafeConfig config;
     size_t count;
     size_t selected;
@@ -276,11 +277,66 @@ static void rebuild_menu(OverlaySettingsMenu *menu)
         menu->selected = menu->count - 1;
 }
 
+static bool config_valid(const CarafeConfig *config)
+{
+    return config && config->option_count <= CARAFE_CONFIG_MAX_OPTIONS &&
+        memchr(config->language, '\0', sizeof(config->language)) &&
+        memchr(config->title, '\0', sizeof(config->title));
+}
+
+static RuntimeStatus make_console(const CarafeConfig *base, const CarafeConfig *start, CarafeCatalog *catalog,
+                                  OverlayMenuFailure failure, bool restart_available, OverlaySettingsMenu **out_menu)
+{
+    OverlaySettingsMenu *menu = calloc(1, sizeof(*menu));
+    if (!menu) {
+        overlay_menu_catalog_destroy(catalog);
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    }
+    RuntimeStatus status = overlay_console_menu_create(base, start, catalog, failure, restart_available, &menu->console);
+    if (status != RUNTIME_STATUS_OK) {
+        free(menu);
+        overlay_menu_catalog_destroy(catalog);
+        return status;
+    }
+    *out_menu = menu;
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus overlay_settings_menu_create_catalog(const CarafeConfig *base, const CarafeConfig *start,
+                                                     const char *catalog_text, size_t catalog_length,
+                                                     OverlayMenuFailure failure, OverlaySettingsMenu **out_menu)
+{
+    if (!out_menu || !config_valid(base) || !config_valid(start) || (unsigned)failure > OVERLAY_MENU_FAILURE_THREADS)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *out_menu = NULL;
+    CarafeCatalog *catalog;
+    RuntimeStatus status = overlay_menu_catalog_parse(catalog_text, catalog_length, &catalog);
+    return status == RUNTIME_STATUS_OK ? make_console(base, start, catalog, failure, true, out_menu) : status;
+}
+
 RuntimeStatus overlay_settings_menu_create(const CarafeConfig *config, OverlaySettingsMenu **out_menu)
 {
-    if (!config || !out_menu || config->option_count > CARAFE_CONFIG_MAX_OPTIONS ||
-        !memchr(config->language, '\0', sizeof(config->language)))
+    if (!out_menu || !config_valid(config))
         return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *out_menu = NULL;
+#ifdef __SWITCH__
+    CarafeCatalog *catalog;
+    RuntimeStatus status = overlay_menu_catalog_load(&catalog);
+    if (status == RUNTIME_STATUS_OUT_OF_MEMORY)
+        return status;
+    if (status == RUNTIME_STATUS_OK) {
+        CarafeConfig *base = malloc(sizeof(*base));
+        if (!base) {
+            overlay_menu_catalog_destroy(catalog);
+            return RUNTIME_STATUS_OUT_OF_MEMORY;
+        }
+        if (config_load_packaged(NULL, base) != RUNTIME_STATUS_OK)
+            *base = *config;
+        status = make_console(base, config, catalog, OVERLAY_MENU_FAILURE_NONE, false, out_menu);
+        free(base);
+        return status;
+    }
+#endif
     *out_menu = calloc(1, sizeof(**out_menu));
     if (!*out_menu)
         return RUNTIME_STATUS_OUT_OF_MEMORY;
@@ -291,16 +347,20 @@ RuntimeStatus overlay_settings_menu_create(const CarafeConfig *config, OverlaySe
 
 void overlay_settings_menu_destroy(OverlaySettingsMenu *menu)
 {
+    if (menu)
+        overlay_console_menu_destroy(menu->console);
     free(menu);
 }
 
 RuntimeStatus overlay_settings_menu_input(OverlaySettingsMenu *menu, OverlayMenuCommand command,
                                             OverlayMenuAction *out_action)
 {
-    if (!menu || !out_action || (unsigned)command > OVERLAY_MENU_CANCEL)
+    if (!menu || !out_action || (unsigned)command > OVERLAY_MENU_EDIT_COMMAND)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (menu->console)
+        return overlay_console_menu_input(menu->console, command, out_action);
     *out_action = OVERLAY_MENU_CONTINUE;
-    if (command == OVERLAY_MENU_CANCEL) {
+    if (command == OVERLAY_MENU_CANCEL || command == OVERLAY_MENU_DISCARD_COMMAND) {
         *out_action = OVERLAY_MENU_DISCARD;
         return RUNTIME_STATUS_OK;
     }
@@ -308,6 +368,8 @@ RuntimeStatus overlay_settings_menu_input(OverlaySettingsMenu *menu, OverlayMenu
         menu->selected = cycle_index((uint32_t)menu->selected, (uint32_t)menu->count, command == OVERLAY_MENU_DOWN);
         return RUNTIME_STATUS_OK;
     }
+    if (command > OVERLAY_MENU_CANCEL)
+        return RUNTIME_STATUS_NOT_SUPPORTED;
     MenuSetting setting = menu->settings[menu->selected];
     if (setting == MENU_APPLY || setting == MENU_DISCARD) {
         if (command == OVERLAY_MENU_CONFIRM)
@@ -328,7 +390,7 @@ RuntimeStatus overlay_settings_menu_input(OverlaySettingsMenu *menu, OverlayMenu
 
 const CarafeConfig *overlay_settings_menu_config(const OverlaySettingsMenu *menu)
 {
-    return menu ? &menu->config : NULL;
+    return menu ? (menu->console ? &menu->console->current : &menu->config) : NULL;
 }
 
 RuntimeStatus overlay_settings_menu_render(const OverlaySettingsMenu *menu, OverlayFont *font,
@@ -336,6 +398,55 @@ RuntimeStatus overlay_settings_menu_render(const OverlaySettingsMenu *menu, Over
 {
     if (!menu)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (menu->console)
+        return overlay_console_menu_render(menu->console, font, surface);
     overlay_font_select_language(font, menu->config.language[0] ? menu->config.language : overlay_system_language());
     return overlay_render_menu_with_font(surface, font, "Carafe settings", menu->items, menu->count, menu->selected);
+}
+
+
+RuntimeStatus overlay_settings_menu_touch(OverlaySettingsMenu *menu, int x, int y, OverlayMenuAction *out_action)
+{
+    if (!menu || !out_action)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *out_action = OVERLAY_MENU_CONTINUE;
+    return menu->console ? overlay_console_menu_touch(menu->console, x, y, out_action) : RUNTIME_STATUS_NOT_SUPPORTED;
+}
+
+const CarafeConfig *overlay_settings_menu_start(const OverlaySettingsMenu *menu)
+{
+    return menu && menu->console ? &menu->console->start : NULL;
+}
+
+RuntimeStatus overlay_settings_menu_attach_registry(OverlaySettingsMenu *menu, RegistryStore *store,
+                                                     uint64_t local_machine, uint64_t current_user)
+{
+    if (!menu || !store || !local_machine || !current_user)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (!menu->console)
+        return RUNTIME_STATUS_NOT_SUPPORTED;
+    if (menu->console->registry)
+        return RUNTIME_STATUS_ALREADY_EXISTS;
+    menu->console->registry = store;
+    menu->console->roots[CARAFE_REG_HIVE_MACHINE] = local_machine;
+    menu->console->roots[CARAFE_REG_HIVE_USER] = current_user;
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus overlay_settings_menu_apply_registry(OverlaySettingsMenu *menu)
+{
+    if (!menu)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    return menu->console && menu->console->registry ? overlay_registry_apply(menu->console) :
+        RUNTIME_STATUS_NOT_SUPPORTED;
+}
+
+RuntimeStatus overlay_settings_menu_pad(OverlaySettingsMenu *menu, unsigned held, int stick_x, int stick_y,
+                                          uint64_t now_ns, OverlayMenuAction *out_action)
+{
+    if (!menu || !out_action)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *out_action = OVERLAY_MENU_CONTINUE;
+    return menu->console ? overlay_console_menu_pad(menu->console, held, stick_x, stick_y, now_ns, out_action) :
+        RUNTIME_STATUS_NOT_SUPPORTED;
 }

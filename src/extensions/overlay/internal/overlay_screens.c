@@ -7,10 +7,8 @@ enum {
     MENU_ROW_HEIGHT = OVERLAY_GLYPH_HEIGHT + 3 * OVERLAY_GLYPH_SPACING,
 };
 
-static const OverlayColor screen_background = {42, 13, 25, 255};
 static const OverlayColor screen_text = {255, 245, 248, 255};
 static const OverlayColor progress_fill = {240, 163, 181, 255};
-static const OverlayColor error_accent = {219, 110, 135, 255};
 static const OverlayColor menu_shade = {20, 7, 9, 128};
 static const OverlayColor menu_panel = {18, 6, 10, 235};
 static const OverlayColor menu_selection = {142, 40, 70, 255};
@@ -43,22 +41,6 @@ static int32_t font_height(int32_t available, int32_t divisor)
     if (height < MINIMUM_HEIGHT)
         return MINIMUM_HEIGHT;
     return height > MAXIMUM_SCREEN_FONT ? MAXIMUM_SCREEN_FONT : height;
-}
-
-RuntimeStatus overlay_render_error(OverlaySurface *surface, const char *title, const char *detail)
-{
-    if (!overlay_surface_valid(surface) || !title || !detail) {
-        return RUNTIME_STATUS_INVALID_ARGUMENT;
-    }
-    overlay_fill_rectangle(surface, full_surface(surface), screen_background);
-    OverlayRect panel = inset_surface(surface);
-    int32_t scale = text_scale(surface);
-    int32_t detail_top = panel.y + panel.height / 3;
-    OverlayRect title_box = {panel.x, panel.y, panel.width, detail_top - panel.y};
-    OverlayRect detail_box = {panel.x, detail_top, panel.width, panel.height - title_box.height};
-    overlay_draw_text(surface, title_box, title, scale, error_accent);
-    overlay_draw_text(surface, detail_box, detail, scale, screen_text);
-    return RUNTIME_STATUS_OK;
 }
 
 static RuntimeStatus draw_menu_rows(OverlaySurface *surface, OverlayFont *font, OverlayRect panel, int32_t scale,
@@ -130,15 +112,4 @@ RuntimeStatus overlay_render_menu(OverlaySurface *surface, const char *title, co
                                   size_t item_count, size_t selected_index)
 {
     return overlay_render_menu_with_font(surface, NULL, title, items, item_count, selected_index);
-}
-
-RuntimeStatus overlay_render_hud(OverlaySurface *surface, OverlayFont *font, const char *metrics)
-{
-    if (!overlay_surface_valid(surface) || !metrics)
-        return RUNTIME_STATUS_INVALID_ARGUMENT;
-    OverlayRect panel = inset_surface(surface);
-    panel.width /= 3;
-    panel.height /= 4;
-    overlay_fill_rectangle(surface, panel, menu_panel);
-    return overlay_font_draw(font, surface, panel, metrics, font_height(shorter_side(surface), 36), screen_text);
 }

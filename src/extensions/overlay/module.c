@@ -96,7 +96,7 @@ static void shutdown_overlay(RuntimeContext *runtime)
 static const char *const overlay_dependencies[] = {
     "file_system", "graphics",
 #ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
-    "config",
+    "config", "registry",
 #endif
     NULL
 };

@@ -191,6 +191,39 @@ bool overlay_finish_loading(RuntimeContext *runtime);
 /* Paints an error screen. Title and detail are borrowed for this call. */
 RuntimeStatus overlay_render_error(OverlaySurface *surface, const char *title, const char *detail);
 
+typedef enum OverlayErrorAction {
+    OVERLAY_ERROR_NO_ACTION,
+    OVERLAY_ERROR_RESTART,
+    OVERLAY_ERROR_EXIT,
+    OVERLAY_ERROR_SETTINGS,
+    OVERLAY_ERROR_REVERT,
+    OVERLAY_ERROR_KEEP,
+    OVERLAY_ERROR_RECOMMENDED
+} OverlayErrorAction;
+
+typedef struct OverlayErrorReport {
+    uint32_t code;
+    uint32_t elapsed_seconds;
+    uintptr_t native_pc;
+    const char *game_title;
+    const char *language;
+    const char *module;
+    const char *missing_dll;
+    const char *log_path;
+    bool native_failure;
+    bool thread_refused;
+    bool trial;
+    bool repeated;
+    bool settings_available;
+} OverlayErrorReport;
+
+/* Renders a diagnostic report and its focused action. All resources are borrowed. */
+RuntimeStatus overlay_render_error_report(OverlaySurface *surface, OverlayFont *font, const OverlaySurface *cover,
+                                           const OverlayErrorReport *report, size_t focused_action);
+
+/* Returns the action at the given visual index, or NO_ACTION if out of range. */
+OverlayErrorAction overlay_error_action(const OverlayErrorReport *report, size_t action_index);
+
 /* Blends an in-game menu over existing pixels. Select a row by index or pass SIZE_MAX for none. */
 RuntimeStatus overlay_render_menu(OverlaySurface *surface, const char *title, const char *const *items,
                                   size_t item_count, size_t selected_index);
@@ -198,6 +231,7 @@ RuntimeStatus overlay_render_menu(OverlaySurface *surface, const char *title, co
 #ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
 typedef struct CarafeConfig CarafeConfig;
 typedef struct OverlaySettingsMenu OverlaySettingsMenu;
+typedef struct RegistryStore RegistryStore;
 
 typedef enum OverlayMenuCommand {
     OVERLAY_MENU_UP,
@@ -205,17 +239,66 @@ typedef enum OverlayMenuCommand {
     OVERLAY_MENU_PREVIOUS_VALUE,
     OVERLAY_MENU_NEXT_VALUE,
     OVERLAY_MENU_CONFIRM,
-    OVERLAY_MENU_CANCEL
+    OVERLAY_MENU_CANCEL,
+    OVERLAY_MENU_PREVIOUS_TAB,
+    OVERLAY_MENU_NEXT_TAB,
+    OVERLAY_MENU_RESET,
+    OVERLAY_MENU_RESTART_COMMAND,
+    OVERLAY_MENU_TRIAL_TOGGLE,
+    OVERLAY_MENU_REMOVE,
+    OVERLAY_MENU_DISCARD_COMMAND,
+    OVERLAY_MENU_EDIT_COMMAND
 } OverlayMenuCommand;
 
 typedef enum OverlayMenuAction {
     OVERLAY_MENU_CONTINUE,
     OVERLAY_MENU_APPLY,
-    OVERLAY_MENU_DISCARD
+    OVERLAY_MENU_DISCARD,
+    OVERLAY_MENU_RESTART,
+    OVERLAY_MENU_TRIAL_RESTART,
+    OVERLAY_MENU_LIVE_CHANGE
 } OverlayMenuAction;
 
 /* Copies config into a caller-owned menu. Serialize access to menu functions. */
 RuntimeStatus overlay_settings_menu_create(const CarafeConfig *config, OverlaySettingsMenu **out_menu);
+
+typedef enum OverlayMenuFailure {
+    OVERLAY_MENU_FAILURE_NONE,
+    OVERLAY_MENU_FAILURE_CRASH,
+    OVERLAY_MENU_FAILURE_MEMORY,
+    OVERLAY_MENU_FAILURE_THREADS
+} OverlayMenuFailure;
+
+/* Parses the version 2 menu catalog and copies the packaged and started settings. */
+RuntimeStatus overlay_settings_menu_create_catalog(const CarafeConfig *base, const CarafeConfig *start,
+                                                     const char *catalog, size_t catalog_length,
+                                                     OverlayMenuFailure failure, OverlaySettingsMenu **out_menu);
+
+enum {
+    OVERLAY_MENU_PAD_UP = 1u << 0, OVERLAY_MENU_PAD_DOWN = 1u << 1,
+    OVERLAY_MENU_PAD_LEFT = 1u << 2, OVERLAY_MENU_PAD_RIGHT = 1u << 3,
+    OVERLAY_MENU_PAD_A = 1u << 4, OVERLAY_MENU_PAD_B = 1u << 5,
+    OVERLAY_MENU_PAD_X = 1u << 6, OVERLAY_MENU_PAD_Y = 1u << 7,
+    OVERLAY_MENU_PAD_L = 1u << 8, OVERLAY_MENU_PAD_R = 1u << 9,
+    OVERLAY_MENU_PAD_PLUS = 1u << 10, OVERLAY_MENU_PAD_MINUS = 1u << 11
+};
+
+/* Feeds held buttons and left-stick axes using a monotonic timestamp in nanoseconds. */
+RuntimeStatus overlay_settings_menu_pad(OverlaySettingsMenu *menu, unsigned held, int stick_x, int stick_y,
+                                          uint64_t now_ns, OverlayMenuAction *out_action);
+
+/* Activates the last rendered touch region at surface pixel coordinates. */
+RuntimeStatus overlay_settings_menu_touch(OverlaySettingsMenu *menu, int x, int y, OverlayMenuAction *out_action);
+
+/* Borrows the configuration to restore after a failed trial. */
+const CarafeConfig *overlay_settings_menu_start(const OverlaySettingsMenu *menu);
+
+/* Borrows a registry and its two mounted root keys until the menu is destroyed. */
+RuntimeStatus overlay_settings_menu_attach_registry(OverlaySettingsMenu *menu, RegistryStore *store,
+                                                     uint64_t local_machine, uint64_t current_user);
+
+/* Applies staged registry edits. Successful writes are removed from the pending list. */
+RuntimeStatus overlay_settings_menu_apply_registry(OverlaySettingsMenu *menu);
 
 /* Releases an owned menu. NULL is valid. */
 void overlay_settings_menu_destroy(OverlaySettingsMenu *menu);
@@ -232,8 +315,43 @@ RuntimeStatus overlay_settings_menu_render(const OverlaySettingsMenu *menu, Over
                                              OverlaySurface *surface);
 #endif
 
-/* Draws a translucent HUD panel containing caller-measured text with the supplied font. */
+/* Draws caller-measured HUD text with the supplied font. */
 RuntimeStatus overlay_render_hud(OverlaySurface *surface, OverlayFont *font, const char *metrics);
+
+typedef enum OverlayHudMode {
+    OVERLAY_HUD_OFF,
+    OVERLAY_HUD_FPS,
+    OVERLAY_HUD_COMPACT,
+    OVERLAY_HUD_FULL
+} OverlayHudMode;
+
+typedef struct OverlayHudMetrics {
+    OverlayHudMode mode;
+    bool dxvk_owns_hud;
+    uint32_t fps_tenths;
+    const char *api;
+    const char *version;
+    const char *device;
+    const char *memory;
+    const char *compiler;
+    const uint32_t *frame_times_us;
+    size_t frame_time_count;
+} OverlayHudMetrics;
+
+/* Draws the selected HUD mode unless DXVK owns it. Strings and timings are borrowed. */
+RuntimeStatus overlay_render_hud_metrics(OverlaySurface *surface, OverlayFont *font, const OverlayHudMetrics *metrics);
+
+typedef struct OverlayKeyboardVisual {
+    size_t row;
+    size_t column;
+    bool visible;
+    bool at_top;
+    bool shift;
+    bool caps;
+} OverlayKeyboardVisual;
+
+/* Renders the floating keyboard from a borrowed view state. Does not route input. */
+RuntimeStatus overlay_render_keyboard(OverlaySurface *surface, OverlayFont *font, const OverlayKeyboardVisual *state);
 
 /* Built-in overlay descriptor for explicit registration on hosts without ELF discovery. */
 extern const RuntimeModule overlay_module;

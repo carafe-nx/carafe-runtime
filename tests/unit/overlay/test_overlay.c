@@ -16,6 +16,7 @@ int render_loading_preview(int argc, char **argv);
 
 #ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
 #include "config.h"
+#include "registry.h"
 #endif
 
 struct GuestProcess {
@@ -349,7 +350,15 @@ static void test_shutdown_flush(void)
     assert(runtime_register_module(runtime, &graphics) == RUNTIME_STATUS_OK);
 #ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
     static const RuntimeModule logging = {.name = "logging"};
+    static const RuntimeModule synchronization = {.name = "synchronization"};
+    static const RuntimeModule processes = {.name = "processes"};
     assert(runtime_register_module(runtime, &logging) == RUNTIME_STATUS_OK);
+    assert(runtime_register_module(runtime, &synchronization) == RUNTIME_STATUS_OK);
+    assert(runtime_register_module(runtime, &processes) == RUNTIME_STATUS_OK);
+#if !defined(__ELF__)
+    assert(runtime_register_module(runtime, &carafe_config_module) == RUNTIME_STATUS_OK);
+    assert(runtime_register_module(runtime, &registry_module) == RUNTIME_STATUS_OK);
+#endif
 #endif
 #if defined(__ELF__)
     assert(runtime_discover_modules(runtime) == RUNTIME_STATUS_OK);
@@ -453,9 +462,8 @@ static void test_error_screen(void)
     uint8_t buffer[TEST_SURFACE_HEIGHT * TEST_STRIDE + TEST_PADDING];
     OverlaySurface surface = make_test_surface(buffer);
     assert(overlay_render_error(&surface, "Error", "Missing library") == RUNTIME_STATUS_OK);
-    assert(*pixel_at(&surface, 5, 5) == 219);
-    assert(*pixel_at(&surface, 5, 23) == 255);
-    assert(*pixel_at(&surface, 0, 0) == 42);
+    assert(pixel_at(&surface, 0, surface.height - 1)[0] == 20);
+    assert(pixel_at(&surface, 0, 0)[3] == 255);
     assert_guards(buffer);
 }
 
@@ -603,8 +611,13 @@ static void test_runtime_settings_menu(void)
 }
 #endif
 
+void test_console_ui(void);
+int render_console_previews(int argc, char **argv);
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "--ui-previews") == 0)
+        return render_console_previews(argc, argv);
     if (argc > 1)
         return render_loading_preview(argc, argv);
     test_normalization();
@@ -616,6 +629,7 @@ int main(int argc, char **argv)
     test_surface_clipping();
     test_loading_screen();
     test_error_screen();
+    test_console_ui();
     test_menu_screen();
     test_cover_blit_and_loading_steps();
     test_loading_picture();
