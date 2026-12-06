@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include "display_settings_abi.h"
 #include "lock_wait_abi.h"
+#include "thread_creation_abi.h"
 #include <string.h>
 #include "memory.h"
 
@@ -571,6 +572,27 @@ static void *reap_child_threads(void *argument)
     }
 }
 
+static int try_start_child_thread(WineChildLaunch *child, WineLiveChild *live, const pthread_attr_t *attributes)
+{
+    if (!child_reaper.accepting || child_reaper.stopping)
+        return EBUSY;
+    if (!child_reaper.started) {
+        int error = wine_bridge_try_thread_create(&child_reaper.thread, NULL, reap_child_threads, NULL);
+        if (error)
+            return error;
+        child_reaper.started = true;
+    }
+    pthread_t worker;
+    int error = wine_bridge_try_thread_create(&worker, attributes, run_child_thread, child);
+    if (!error) {
+        *live = (WineLiveChild){.next = child_reaper.live, .runtime = child->runtime,
+                                .process_id = child->client.process_id};
+        child_reaper.live = live;
+        ++child_reaper.running;
+    }
+    return error;
+}
+
 NTSTATUS wine_frontend_start_child_thread(WineChildLaunch *child)
 {
     WineLiveChild *live = calloc(1, sizeof(*live));
@@ -583,24 +605,14 @@ NTSTATUS wine_frontend_start_child_thread(WineChildLaunch *child)
         return STATUS_NO_MEMORY;
     }
     error = pthread_attr_setstacksize(&attributes, kernel_stack_size);
-    lock_child_reaper();
-    if (!error && (!child_reaper.accepting || child_reaper.stopping))
-        error = EBUSY;
-    if (!error && !child_reaper.started) {
-        error = pthread_create(&child_reaper.thread, NULL, reap_child_threads, NULL);
-        child_reaper.started = !error;
-    }
     if (!error) {
-        pthread_t worker;
-        error = pthread_create(&worker, &attributes, run_child_thread, child);
-        if (!error) {
-            *live = (WineLiveChild){.next = child_reaper.live, .runtime = child->runtime,
-                                    .process_id = child->client.process_id};
-            child_reaper.live = live;
-            ++child_reaper.running;
-        }
+        WineThreadCreationRetry retry = {0};
+        do {
+            lock_child_reaper();
+            error = try_start_child_thread(child, live, &attributes);
+            unlock_child_reaper();
+        } while (wine_bridge_wait_for_thread_slot(&retry, error));
     }
-    unlock_child_reaper();
     pthread_attr_destroy(&attributes);
     if (error)
         free(live);
