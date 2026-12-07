@@ -19,7 +19,7 @@
 #include "display_settings_abi.h"
 #include "../native_file_lookup.h"
 
-extern void horizon_trace(const char *format, ...);
+extern void carafe_runtime_tracef(const char *format, ...);
 
 _Static_assert(GUEST_PE32_MAGIC == IMAGE_NT_OPTIONAL_HDR32_MAGIC &&
                GUEST_PE32_PLUS_MAGIC == IMAGE_NT_OPTIONAL_HDR64_MAGIC, "Wine PE header magic");
@@ -121,7 +121,7 @@ RuntimeStatus wine_frontend_prepare_wine_profile(void)
     };
     for (size_t index = 0; index < ARRAY_SIZE(directories); ++index) {
         if (!ensure_directory(directories[index])) {
-            horizon_trace("[BOOT] cannot prepare Windows profile directory: %s", directories[index]);
+            carafe_runtime_tracef("[BOOT] cannot prepare Windows profile directory: %s", directories[index]);
             return RUNTIME_STATUS_IO_ERROR;
         }
     }

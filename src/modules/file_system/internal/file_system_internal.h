@@ -114,6 +114,7 @@ typedef struct FileSystemState {
     FileSystemSaveWorker save_worker;
 #endif
     FileSystemSectionBacking *sections;
+    size_t writable_section_count;
 } FileSystemState;
 
 RuntimeStatus file_system_start(RuntimeContext *runtime);
@@ -149,6 +150,8 @@ bool file_system_valid_utf8(const char *text);
 bool file_system_utf8_to_utf16(const char *text, uint16_t *out_text, size_t capacity, size_t *out_length);
 uint32_t file_system_uppercase(uint32_t character);
 uint32_t file_system_lowercase(uint32_t character);
+uint32_t file_system_utf8_case_hash(const char *text, uint32_t seed);
+bool file_system_section_stat_is_live(const FileSystemState *state, const char *path, const struct stat *info);
 
 FileSystemDeviceRoute *file_system_route(FileSystemState *state, const char *path, const char **out_suffix);
 FileSystemStatus file_system_register_builtin_devices(RuntimeContext *runtime);
@@ -175,9 +178,11 @@ FileSystemStatus file_system_dispatch(FileSystemState *state, GuestProcess *proc
 
 int file_system_cached_stat(FileSystemState *state, const char *path, struct stat *out_info);
 void file_system_invalidate_stats(FileSystemState *state);
+void file_system_invalidate_path_stats(FileSystemState *state, const char *path);
+void file_system_invalidate_file_stats(FileSystemState *state, const char *path, FileSystemIdentity identity);
 void file_system_invalidate_reads(FileSystemState *state, const FileSystemOpenFile *file);
 void file_system_note_mutation(FileSystemState *state, const char *path);
-void file_system_note_write(FileSystemState *state, const char *path, uint64_t bytes);
+void file_system_note_save_write(FileSystemState *state, const char *path, uint64_t bytes);
 typedef RuntimeStatus (*FileSystemSaveCommit)(void *context);
 FileSystemStatus file_system_commit_save_locked(FileSystemState *state, FileSystemSaveCommit commit, void *context);
 FileSystemStatus file_system_commit_mutations(FileSystemState *state);

@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "file_system_internal.h"
+#include "romfs_index.h"
 
 static const char resource_device[] = "\\Device\\CarafeResources";
 
@@ -94,13 +95,15 @@ static int path_exists(FileSystemState *state, const char *path)
 {
 #ifdef __SWITCH__
     FileSystemNativeEntryType entry = file_system_native_entry_type(path);
+#else
+    FileSystemNativeEntryType entry = file_system_romfs_entry_type(path);
+#endif
     if (entry == FILE_SYSTEM_NATIVE_ENTRY_FILE || entry == FILE_SYSTEM_NATIVE_ENTRY_DIRECTORY)
         return 0;
     if (entry == FILE_SYSTEM_NATIVE_ENTRY_MISSING) {
         errno = ENOENT;
         return -1;
     }
-#endif
     struct stat info;
     return state ? file_system_cached_stat(state, path, &info) : stat(path, &info);
 }
@@ -157,11 +160,15 @@ static FileSystemStatus resolve_components(FileSystemState *state, const char *r
     if (root_length >= capacity)
         return FILE_SYSTEM_NAME_TOO_LONG;
     memcpy(output, root, root_length + 1);
-    if (!*relative)
-        return FILE_SYSTEM_SUCCESS;
-    FileSystemStatus status = append_component(output, capacity, relative);
+    FileSystemStatus status = *relative ? append_component(output, capacity, relative) : FILE_SYSTEM_SUCCESS;
     if (status != FILE_SYSTEM_SUCCESS)
         return status;
+    FileSystemNativeEntryType indexed_type;
+    status = file_system_resolve_romfs_path(output, capacity, &indexed_type);
+    if (status != FILE_SYSTEM_NOT_SUPPORTED)
+        return status;
+    if (!*relative)
+        return FILE_SYSTEM_SUCCESS;
     if (path_exists(state, output) == 0)
         return FILE_SYSTEM_SUCCESS;
     if (errno != ENOENT)

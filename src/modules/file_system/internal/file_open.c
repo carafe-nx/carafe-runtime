@@ -125,7 +125,8 @@ static FileSystemStatus open_existing(FileSystemState *state, FileSystemOpenFile
     if (ftruncate(file->descriptor, 0))
         return file_system_status_from_errno(errno);
     file_system_invalidate_reads(state, file);
-    file_system_note_mutation(state, file->path);
+    file_system_invalidate_file_stats(state, file->path, file->identity);
+    file_system_note_save_write(state, file->path, 0);
     *action = disposition == FILE_SYSTEM_SUPERSEDE ? FILE_SYSTEM_SUPERSEDED : FILE_SYSTEM_OVERWRITTEN;
     return FILE_SYSTEM_SUCCESS;
 }

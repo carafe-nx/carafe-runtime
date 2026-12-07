@@ -11,6 +11,7 @@
 #include "memory.h"
 #include "runtime.h"
 #include "../../../src/modules/file_system/internal/file_system_internal.h"
+#include "../../../src/modules/file_system/internal/romfs_index.h"
 
 #define CHECK(condition) do { \
     if (!(condition)) { \
@@ -548,9 +549,39 @@ static void test_file_section(Fixture *fixture)
     static const MemoryProtection protection = MEMORY_PROTECTION_READ | MEMORY_PROTECTION_WRITE;
     FileSystemRequest write = {.handle = file, .arguments.write = {"map", 3, 0, 0}};
     execute(fixture, NULL, FILE_SYSTEM_OP_WRITE, write, FILE_SYSTEM_SUCCESS);
+    char section_path[FILE_SYSTEM_PATH_CAPACITY], alias_path[FILE_SYSTEM_PATH_CAPACITY];
+    char other_path[FILE_SYSTEM_PATH_CAPACITY];
+    join_path(section_path, fixture->drive_c, "section.bin");
+    join_path(alias_path, fixture->drive_c, "section-alias.bin");
+    join_path(other_path, fixture->drive_c, "stat-unrelated.bin");
+    ServerHandle other = open_path(fixture, NULL, "C:\\stat-unrelated.bin", READ_WRITE, ALL_SHARING, 0,
+                                    FILE_SYSTEM_CREATE_NEW, FILE_SYSTEM_SUCCESS);
+    FileSystemState *state = file_system_lock_state(fixture->runtime);
+    struct stat info;
+    CHECK(state && file_system_drain_writes(state) == FILE_SYSTEM_SUCCESS);
+    CHECK(!link(section_path, alias_path));
+    CHECK(!file_system_cached_stat(state, section_path, &info) && info.st_size == 3);
+    CHECK(!file_system_cached_stat(state, alias_path, &info) && info.st_size == 3);
+    file_system_unlock_state();
     SectionObject *section;
     CHECK(memory_section_create_file(fixture->runtime, NULL, file, MEMORY_PAGE_SIZE, protection,
                                      &section) == RUNTIME_STATUS_OK);
+    state = file_system_lock_state(fixture->runtime);
+    CHECK(state && state->sections);
+    CHECK(!file_system_cached_stat(state, section_path, &info) && info.st_size == MEMORY_PAGE_SIZE);
+    CHECK(!file_system_cached_stat(state, alias_path, &info) && info.st_size == MEMORY_PAGE_SIZE);
+    CHECK(!file_system_cached_stat(state, other_path, &info) && info.st_size == 0);
+    CHECK(!truncate(other_path, 1));
+    CHECK(!file_system_cached_stat(state, other_path, &info) && info.st_size == 0);
+    file_system_unlock_state();
+    write.handle = other;
+    execute(fixture, NULL, FILE_SYSTEM_OP_WRITE, write, FILE_SYSTEM_SUCCESS);
+    state = file_system_lock_state(fixture->runtime);
+    CHECK(state && file_system_drain_writes(state) == FILE_SYSTEM_SUCCESS);
+    CHECK(!file_system_cached_stat(state, other_path, &info) && info.st_size == 3);
+    file_system_unlock_state();
+    close_file(fixture, NULL, other);
+    CHECK(!unlink(other_path));
     GuestMemoryContext *memory;
     CHECK(memory_context_get(fixture->runtime, NULL, &memory) == RUNTIME_STATUS_OK);
     MemoryView view;
@@ -570,6 +601,7 @@ static void test_file_section(Fixture *fixture)
     CHECK(memory_section_unmap(memory, view.address) == RUNTIME_STATUS_OK);
     CHECK(memory_section_release(section) == RUNTIME_STATUS_OK);
     close_file(fixture, NULL, file);
+    CHECK(!unlink(alias_path));
 }
 
 static void test_export_descriptor(Fixture *fixture)
@@ -641,6 +673,7 @@ static void test_directory_read_layers(Fixture *fixture)
     CHECK(stream && fputs("asset", stream) >= 0 && !fclose(stream));
     stream = fopen(packaged_font, "wb");
     CHECK(stream && fputs("font", stream) >= 0 && !fclose(stream));
+    CHECK(file_system_index_romfs_root(packaged_root) == RUNTIME_STATUS_OK);
 
     FileSystemState *state = file_system_lock_state(fixture->runtime);
     CHECK(state);
@@ -685,6 +718,16 @@ static void test_directory_read_layers(Fixture *fixture)
     CHECK(file_system_nt_to_host(fixture->runtime, NULL, "C:\\Game\\asset.dat", false, resolved,
                                  sizeof(resolved)) == FILE_SYSTEM_SUCCESS);
     CHECK(!strcmp(resolved, packaged_only));
+    CHECK(file_system_romfs_entry_type(packaged_only) == FILE_SYSTEM_NATIVE_ENTRY_FILE);
+    CHECK(file_system_romfs_entry_type(packaged_directory) == FILE_SYSTEM_NATIVE_ENTRY_DIRECTORY);
+    char relocated[FILE_SYSTEM_PATH_CAPACITY];
+    join_path(relocated, fixture->root, "Relocated");
+    CHECK(!rename(packaged_root, relocated));
+    CHECK(file_system_nt_to_host(fixture->runtime, NULL, "C:\\game\\ASSET.DAT", false, resolved,
+                                 sizeof(resolved)) == FILE_SYSTEM_SUCCESS && !strcmp(resolved, packaged_only));
+    CHECK(file_system_nt_to_host(fixture->runtime, NULL, "C:\\game\\missing.dat", false, resolved,
+                                 sizeof(resolved)) == FILE_SYSTEM_NAME_NOT_FOUND);
+    CHECK(!rename(relocated, packaged_root));
     CHECK(file_system_nt_to_host(fixture->runtime, NULL, "C:\\Game\\asset.dat", true, resolved,
                                  sizeof(resolved)) == FILE_SYSTEM_SUCCESS);
     CHECK(!strncmp(resolved, fixture->drive_c, strlen(fixture->drive_c)));
@@ -706,6 +749,7 @@ static void test_directory_read_layers(Fixture *fixture)
         FILE_SYSTEM_OPEN_NON_DIRECTORY, FILE_SYSTEM_OPEN_EXISTING, FILE_SYSTEM_NOT_A_DIRECTORY) == SERVER_HANDLE_INVALID);
     CHECK(!unlink(resolved));
 
+    file_system_release_romfs_index();
     state = file_system_lock_state(fixture->runtime);
     CHECK(state);
     state->drive_c_read_layers[0] = NULL;

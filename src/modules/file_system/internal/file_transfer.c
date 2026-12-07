@@ -259,6 +259,7 @@ FileSystemStatus file_system_truncate_file_locked(FileSystemState *state, FileSy
     if (ftruncate(file->descriptor, native_size))
         return file_system_status_from_errno(errno);
     file_system_invalidate_reads(state, file);
-    file_system_note_mutation(state, file->path);
+    file_system_invalidate_file_stats(state, file->path, file->identity);
+    file_system_note_save_write(state, file->path, 0);
     return FILE_SYSTEM_SUCCESS;
 }

@@ -476,6 +476,23 @@ bool file_system_utf8_prefix(const char *path, const char *prefix, const char **
     return true;
 }
 
+uint32_t file_system_utf8_case_hash(const char *text, uint32_t seed)
+{
+    const uint32_t fnv_prime = UINT32_C(16777619);
+    uint32_t hash = seed;
+    while (*text) {
+        uint32_t character = next_character(&text);
+        if (character == FILE_SYSTEM_INVALID_UTF8)
+            character = (unsigned char)*text++;
+        if (character >= 'a' && character <= 'z')
+            character -= 'a' - 'A';
+        else if (character >= 0x80)
+            character = file_system_uppercase(character);
+        hash = (hash ^ character) * fnv_prime;
+    }
+    return hash;
+}
+
 bool file_system_utf8_equal(const char *first, const char *second)
 {
     const char *suffix;

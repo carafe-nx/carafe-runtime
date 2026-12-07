@@ -1,11 +1,76 @@
 #include <errno.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "logging.h"
+
+enum { WINE_TRACE_CAPACITY = 1023 };
+
+extern RuntimeContext *wine_bridge_active_runtime(void);
+int wine_nx_runtime_verbose;
+
+void carafe_runtime_trace(const char *message)
+{
+    if (!message)
+        return;
+    int saved_error = errno;
+    RuntimeContext *runtime = wine_bridge_active_runtime();
+    RuntimeStatus status = runtime ? logging_write(runtime, message) : RUNTIME_STATUS_NOT_FOUND;
+    if (status == RUNTIME_STATUS_NOT_FOUND || status == RUNTIME_STATUS_IO_ERROR)
+        (void)fprintf(stderr, "%s\n", message);
+    errno = saved_error;
+}
+
+static void write_formatted_trace(const char *format, va_list arguments)
+{
+    char message[WINE_TRACE_CAPACITY];
+    int saved_error = errno;
+    if (vsnprintf(message, sizeof(message), format, arguments) >= 0)
+        carafe_runtime_trace(message);
+    errno = saved_error;
+}
+
+void carafe_runtime_tracef(const char *format, ...)
+{
+    va_list arguments;
+    va_start(arguments, format);
+    write_formatted_trace(format, arguments);
+    va_end(arguments);
+}
+
+static bool is_legacy_runtime_trace(const char *format)
+{
+    static const char *const runtime_tags[] = {
+        "[BOOT]", "[CARAFE]", "[EXC]", "[FAIL]", "[EXIT]",
+        "[THREAD]", "[CHILD]", "[IO]", "[AFFINITY]", "[LIFECYCLE]", "[WOW64]"
+    };
+    if (format[0] != '[')
+        return false;
+    for (size_t index = 0; index < sizeof(runtime_tags) / sizeof(*runtime_tags); ++index) {
+        const char *tag = runtime_tags[index];
+        if (!strncmp(format, tag, strlen(tag)))
+            return true;
+    }
+    return false;
+}
+
+void horizon_trace(const char *format, ...)
+{
+    if (!format || (!wine_nx_runtime_verbose && !is_legacy_runtime_trace(format)))
+        return;
+    va_list arguments;
+    va_start(arguments, format);
+    write_formatted_trace(format, arguments);
+    va_end(arguments);
+}
+
+#ifdef __SWITCH__
 #include <limits.h>
 #include <pthread.h>
-#include <stdarg.h>
 #include <stdatomic.h>
-#include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <sys/iosupport.h>
 #include <time.h>
 #include <unistd.h>
@@ -21,12 +86,11 @@
 #include "display_settings_abi.h"
 #include "frontend_runtime_log.h"
 #include "../display_recovery.h"
-#include "logging.h"
 #include "named_pipes.h"
 #include "thread_creation_abi.h"
 #include "../protocol_internal.h"
 
-enum { WINE_TRANSPORT_PIPE_CAPACITY = NAMED_PIPE_DEFAULT_CAPACITY, WINE_TRACE_CAPACITY = 1023 };
+enum { WINE_TRANSPORT_PIPE_CAPACITY = NAMED_PIPE_DEFAULT_CAPACITY };
 
 enum { WINE_TICKS_PER_SECOND = 10000000, WINE_NANOSECONDS_PER_TICK = 100 };
 
@@ -295,7 +359,6 @@ int horizon_server_connect(void)
     return descriptor;
 }
 
-void horizon_trace(const char *format, ...);
 
 BOOL carafe_wine_use_fd_cache(void)
 {
@@ -377,7 +440,7 @@ static void report_unsupported_request(unsigned int opcode)
         return;
     unsigned int count = 1 + atomic_fetch_add_explicit(&occurrences[opcode], 1, memory_order_relaxed);
     if (count == 1)
-        horizon_trace("[WINE] wine_bridge: unsupported server request %u", opcode);
+        carafe_runtime_tracef("[WINE] wine_bridge: unsupported server request %u", opcode);
     else if (count && !(count & (count - 1)))
         horizon_trace("[WINE] wine_bridge: unsupported server request %u repeated %u times", opcode, count);
 }
@@ -441,18 +504,6 @@ int horizon_server_sync_call(unsigned int thread_id, const void *request, const 
     return 1;
 }
 
-void carafe_runtime_trace(const char *message)
-{
-    if (!message)
-        return;
-    int saved_error = errno;
-    RuntimeContext *runtime = wine_bridge_active_runtime();
-    RuntimeStatus status = runtime ? logging_write(runtime, message) : RUNTIME_STATUS_NOT_FOUND;
-    if (status == RUNTIME_STATUS_NOT_FOUND || status == RUNTIME_STATUS_IO_ERROR)
-        (void)fprintf(stderr, "%s\n", message);
-    errno = saved_error;
-}
-
 void carafe_runtime_publish_guest_exit(const char *message, uint32_t exit_code)
 {
     wine_bridge_set_guest_thread_wait_active(false);
@@ -471,21 +522,6 @@ void carafe_runtime_publish_guest_exit(const char *message, uint32_t exit_code)
 #endif
     if (status != RUNTIME_STATUS_OK)
         (void)fprintf(stderr, "%s\n", message);
-    errno = saved_error;
-}
-
-void horizon_trace(const char *format, ...)
-{
-    if (!format)
-        return;
-    char message[WINE_TRACE_CAPACITY];
-    int saved_error = errno;
-    va_list arguments;
-    va_start(arguments, format);
-    int written = vsnprintf(message, sizeof(message), format, arguments);
-    va_end(arguments);
-    if (written >= 0)
-        carafe_runtime_trace(message);
     errno = saved_error;
 }
 
@@ -519,5 +555,6 @@ void horizon_server_send_fd(int descriptor)
     WineBridgeConnection *connection = wine_bridge_current_connection();
     RuntimeStatus status = connection ? wine_bridge_server_send_fd(connection, descriptor) : RUNTIME_STATUS_NOT_FOUND;
     if (status != RUNTIME_STATUS_OK)
-        horizon_trace("wine_bridge: send descriptor %d (%s)", descriptor, runtime_status_to_string(status));
+        carafe_runtime_tracef("wine_bridge: send descriptor %d (%s)", descriptor, runtime_status_to_string(status));
 }
+#endif

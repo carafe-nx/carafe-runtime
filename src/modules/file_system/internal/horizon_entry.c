@@ -4,6 +4,7 @@
 
 #include "file_system.h"
 #include "horizon_entry.h"
+#include "romfs_index.h"
 
 bool file_system_native_path_fits(const char *path)
 {
@@ -24,6 +25,8 @@ FileSystemNativeEntryType file_system_native_entry_type(const char *path)
     };
     static const char sd_prefix[] = "sdmc:/";
     static const char save_prefix[] = "save:/";
+    if (path && !strncmp(path, "romfs:/", sizeof("romfs:/") - 1))
+        return file_system_romfs_entry_type(path);
     if (!path || !file_system_native_path_fits(path) || (strncmp(path, sd_prefix, sizeof(sd_prefix) - 1) &&
                   strncmp(path, save_prefix, sizeof(save_prefix) - 1)))
         return FILE_SYSTEM_NATIVE_ENTRY_UNKNOWN;

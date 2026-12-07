@@ -39,7 +39,8 @@ extern NTSTATUS wine_nx_set_fex_code_range(void *base, SIZE_T size, BOOL enable)
 extern NTSTATUS wine_nx_fex_protect_code(void *base, BOOL enable);
 extern void horizon_pin_current_thread(ULONG_PTR requested_mask);
 extern int horizon_mprotect(void *base, size_t size, int protection);
-extern void horizon_trace(const char *format, ...);
+extern void carafe_runtime_tracef(const char *format, ...);
+extern int wine_nx_runtime_verbose;
 extern void wine_bridge_present_loading(RuntimeContext *runtime, bool start, bool wait_for_picture);
 extern void wine_bridge_set_window_output(const CarafeConfig *config);
 extern void wine_frontend_open_child_launches(void);
@@ -90,16 +91,16 @@ static NTSTATUS map_guest_image(const char *path, const UNICODE_STRING *name, Gu
     if (status != STATUS_SUCCESS)
         return status;
     status = virtual_map_main_module(section, machine);
-    horizon_trace("[BOOT] mapped main image %p: %08x", main_module, (unsigned int)status);
+    carafe_runtime_tracef("[BOOT] mapped main image %p: %08x", main_module, (unsigned int)status);
     NTSTATUS closed = NtClose(section);
-    horizon_trace("[BOOT] closed main image section: %08x", (unsigned int)closed);
+    carafe_runtime_tracef("[BOOT] closed main image section: %08x", (unsigned int)closed);
     return status == STATUS_SUCCESS || status == STATUS_IMAGE_NOT_AT_BASE ? closed : status;
 }
 
 RuntimeStatus wine_frontend_report_startup_status(const char *step, NTSTATUS status)
 {
     startup_failure_code = (uint32_t)status;
-    horizon_trace("[BOOT] %s: %08x", step, (unsigned int)status);
+    carafe_runtime_tracef("[BOOT] %s: %08x", step, (unsigned int)status);
     return status == STATUS_SUCCESS ? RUNTIME_STATUS_OK :
            status == STATUS_NO_MEMORY ? RUNTIME_STATUS_OUT_OF_MEMORY :
            (status == STATUS_NOT_IMPLEMENTED || status == STATUS_IMAGE_MACHINE_TYPE_MISMATCH) ?
@@ -167,7 +168,7 @@ static RuntimeStatus enter_fex_guest(void *bridge, const TranslationGuest *guest
             return wine_frontend_report_startup_status("register WoW64 executable views", status);
     }
     NTSTATUS status = wine_frontend_enter_x86_thread(thread->suspend, teb);
-    horizon_trace("[WOW64] entry returned: %08x", (unsigned int)status);
+    carafe_runtime_tracef("[WOW64] entry returned: %08x", (unsigned int)status);
     return RUNTIME_STATUS_IO_ERROR;
 }
 
@@ -375,22 +376,22 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
     __wine_unixlib_handle = wine_nx_get_ntdll_unixlib_handle();
     wine_nx_syscall_dispatcher_ptr = __wine_syscall_dispatcher;
     wine_nx_unix_call_dispatcher_ptr = wine_nx_pe_unix_call_dispatcher;
-    horizon_trace("[BOOT] Wine virtual_init");
+    carafe_runtime_tracef("[BOOT] Wine virtual_init");
     RuntimeStatus status = logging_flush(launch->runtime);
     if (status != RUNTIME_STATUS_OK)
         return status;
     virtual_init();
-    horizon_trace("[BOOT] Wine virtual_alloc_first_thread_data");
+    carafe_runtime_tracef("[BOOT] Wine virtual_alloc_first_thread_data");
     status = logging_flush(launch->runtime);
     if (status != RUNTIME_STATUS_OK)
         return status;
     struct thread_data *thread = virtual_alloc_first_thread_data();
-    horizon_trace("[BOOT] Wine server_init_process");
+    carafe_runtime_tracef("[BOOT] Wine server_init_process");
     status = logging_flush(launch->runtime);
     if (status != RUNTIME_STATUS_OK)
         return status;
     server_init_process(thread);
-    horizon_trace("[BOOT] Wine init_environment");
+    carafe_runtime_tracef("[BOOT] Wine init_environment");
     status = logging_flush(launch->runtime);
     if (status != RUNTIME_STATUS_OK)
         return status;
@@ -403,17 +404,17 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
     if (nt_status != STATUS_SUCCESS)
         return wine_frontend_report_startup_status("allocate initial TEB/PEB", nt_status);
     TEB *teb = thread->teb;
-    horizon_trace("[BOOT] initial TEB %p PEB %p", teb, teb->Peb);
+    carafe_runtime_tracef("[BOOT] initial TEB %p PEB %p", teb, teb->Peb);
     wine_nx_set_active_pe_teb(teb);
     init_cpu_info();
     status = wine_frontend_configure_peb(launch, teb, nt_name.Buffer + PE_NT_PREFIX_LENGTH);
-    horizon_trace("[BOOT] configure initial PEB: %s", runtime_status_to_string(status));
+    carafe_runtime_tracef("[BOOT] configure initial PEB: %s", runtime_status_to_string(status));
     if (status != RUNTIME_STATUS_OK)
         return status;
     get_teb_data(thread)->syscall_table = KeServiceDescriptorTable;
     int clock_error = carafe_wine_start_user_shared_data_clock();
     if (clock_error) {
-        horizon_trace("[BOOT] shared data clock start: %d", clock_error);
+        carafe_runtime_tracef("[BOOT] shared data clock start: %d", clock_error);
         return clock_error == ENOMEM || clock_error == EAGAIN ? RUNTIME_STATUS_OUT_OF_MEMORY : RUNTIME_STATUS_IO_ERROR;
     }
     if (mode == GUEST_EXECUTION_WOW64_X86) {
@@ -449,7 +450,7 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
     if (nt_status != STATUS_SUCCESS)
         return wine_frontend_report_startup_status("complete initial process", nt_status);
     wine_bridge_present_loading(launch->runtime, false, true);
-    horizon_trace("[BOOT] enter PE %p", main_image_info.TransferAddress);
+    carafe_runtime_tracef("[BOOT] enter PE %p", main_image_info.TransferAddress);
     wine_bridge_set_guest_thread_wait_active(true);
     if (mode != GUEST_EXECUTION_NATIVE_ARM64)
         return wine_bridge_fex_enter(launch->runtime, wine_bridge_current_process(),
@@ -466,6 +467,9 @@ static RuntimeStatus run_guest(void *context, const WineFrontendLaunch *launch)
     status = wine_frontend_open_runtime_log(launch->runtime);
     if (status != RUNTIME_STATUS_OK)
         return status;
+    RuntimeStatus indexed = file_system_index_romfs();
+    if (indexed != RUNTIME_STATUS_OK && indexed != RUNTIME_STATUS_NOT_FOUND)
+        carafe_runtime_tracef("[BOOT] RomFS index unavailable: %s", runtime_status_to_string(indexed));
 #if CARAFE_ENABLE_ORCHESTRATOR
     bool balance = true;
 #if CARAFE_ENABLE_CONFIG
@@ -474,11 +478,11 @@ static RuntimeStatus run_guest(void *context, const WineFrontendLaunch *launch)
 #endif
     RuntimeStatus schedule_status = orchestrator_start_launch(launch->runtime, balance);
     if (schedule_status != RUNTIME_STATUS_OK)
-        horizon_trace("[BOOT] orchestrator unavailable: %s", runtime_status_to_string(schedule_status));
+        carafe_runtime_tracef("[BOOT] orchestrator unavailable: %s", runtime_status_to_string(schedule_status));
 #endif
     status = file_system_mount_title_save(true);
     if (status != RUNTIME_STATUS_OK) {
-        horizon_trace("[FAIL] cannot mount title save: %s", runtime_status_to_string(status));
+        carafe_runtime_tracef("[FAIL] cannot mount title save: %s", runtime_status_to_string(status));
         return status;
     }
     status = wine_bridge_display_settings_start(launch->runtime, launch->config);
@@ -488,7 +492,7 @@ static RuntimeStatus run_guest(void *context, const WineFrontendLaunch *launch)
 #if CARAFE_ENABLE_CONFIG
     if (launch->config) {
         if (launch->config->graphics.lsfg)
-            horizon_trace("[DISPLAY] LSFG requested but no LSFG backend is linked");
+            carafe_runtime_tracef("[DISPLAY] LSFG requested but no LSFG backend is linked");
         const char *large_pages = config_option(launch->config, "large-pages");
         if (large_pages && setenv("CARAFE_LARGE_GUEST_PAGES", large_pages, 1))
             return RUNTIME_STATUS_IO_ERROR;
@@ -496,18 +500,18 @@ static RuntimeStatus run_guest(void *context, const WineFrontendLaunch *launch)
 #endif
     wine_bridge_present_loading(launch->runtime, true, false);
     if (!launch->argc || !launch->argv[0][0]) {
-        horizon_trace("[BOOT] no guest executable in carafe.json or loader arguments");
+        carafe_runtime_tracef("[BOOT] no guest executable in carafe.json or loader arguments");
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }
     char packaged[FILE_SYSTEM_PATH_CAPACITY];
     const char *path = wine_frontend_resolve_guest_path(launch->argv[0], packaged, sizeof(packaged));
-    horizon_trace("[BOOT] guest %s", path);
+    carafe_runtime_tracef("[BOOT] guest %s", path);
     GuestMachine machine;
     GuestExecutionMode mode;
     NTSTATUS image_status = wine_frontend_read_guest_machine(path, &machine, &mode);
     if (image_status != STATUS_SUCCESS)
         return wine_frontend_report_startup_status("read guest PE header", image_status);
-    horizon_trace("[BOOT] PE machine %04x", (unsigned int)machine);
+    carafe_runtime_tracef("[BOOT] PE machine %04x", (unsigned int)machine);
     WCHAR name[FILE_SYSTEM_PATH_CAPACITY];
     if (!wine_frontend_guest_nt_path(path, name, ARRAY_SIZE(name)))
         return RUNTIME_STATUS_INVALID_ARGUMENT;
@@ -531,7 +535,7 @@ static RuntimeStatus run_guest(void *context, const WineFrontendLaunch *launch)
     wine_frontend_drain_children(status == RUNTIME_STATUS_OK ? EXIT_SUCCESS : wine_bridge_runtime_to_ntstatus(status));
     int clock_error = carafe_wine_stop_user_shared_data_clock();
     if (clock_error) {
-        horizon_trace("[BOOT] shared data clock stop: %d", clock_error);
+        carafe_runtime_tracef("[BOOT] shared data clock stop: %d", clock_error);
         if (status == RUNTIME_STATUS_OK)
             status = RUNTIME_STATUS_IO_ERROR;
     }
@@ -556,18 +560,21 @@ static RuntimeStatus run_guest(void *context, const WineFrontendLaunch *launch)
             status = destroyed;
     }
     if (status != RUNTIME_STATUS_OK)
-        horizon_trace("[BOOT] startup ended: %s", runtime_status_to_string(status));
+        carafe_runtime_tracef("[BOOT] startup ended: %s", runtime_status_to_string(status));
     return status;
 }
 
 static RuntimeStatus run_frontend(void *context, const WineFrontendLaunch *launch)
 {
+#if CARAFE_ENABLE_CONFIG
+    wine_nx_runtime_verbose = launch->config && launch->config->verbose;
+#endif
     startup_failure_code = 0;
     if (wine_bridge_display_recover_launch(launch))
         return RUNTIME_STATUS_OK;
     RuntimeStatus recovery = wine_bridge_native_error_start();
     if (recovery != RUNTIME_STATUS_OK && recovery != RUNTIME_STATUS_NOT_SUPPORTED)
-        horizon_trace("[BOOT] native error recovery unavailable: %s", runtime_status_to_string(recovery));
+        carafe_runtime_tracef("[BOOT] native error recovery unavailable: %s", runtime_status_to_string(recovery));
     RuntimeStatus status = run_guest(context, launch);
     wine_bridge_native_error_stop();
     if (status != RUNTIME_STATUS_OK)
@@ -580,6 +587,7 @@ static void shutdown_frontend(void *context, const WineFrontendLaunch *launch)
     (void)context;
     wine_bridge_display_settings_stop(launch->runtime);
     wine_frontend_release_registry();
+    file_system_release_romfs_index();
 }
 
 const WineFrontendOps *wine_bridge_linked_frontend(void)

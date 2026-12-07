@@ -139,6 +139,9 @@ static FileSystemStatus rename_checked(FileSystemState *state, const char *old_p
     bool moved = false;
     if (status == FILE_SYSTEM_SUCCESS)
         status = rename_host(old_path, new_path, replace, &moved);
+    file_system_invalidate_path_stats(state, old_path);
+    file_system_invalidate_path_stats(state, new_path);
+    file_system_note_save_write(state, moved ? new_path : old_path, 0);
     while (updates) {
         FileSystemRenameUpdate *update = updates;
         updates = update->next;
@@ -157,7 +160,6 @@ static FileSystemStatus rename_checked(FileSystemState *state, const char *old_p
 #endif
         free(update);
     }
-    file_system_note_mutation(state, moved ? new_path : old_path);
     return status;
 }
 

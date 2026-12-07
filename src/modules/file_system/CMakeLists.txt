@@ -3,6 +3,7 @@ carafe_add_module(
     SOURCES
         module.c
         internal/path_resolver.c
+        internal/romfs_index.c
         internal/directory_enum.c
         internal/file_locks.c
         internal/sd_cache.c

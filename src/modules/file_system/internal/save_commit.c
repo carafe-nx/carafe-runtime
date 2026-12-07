@@ -10,9 +10,8 @@ static bool is_save_path(const char *path)
     return path && !strncmp(path, "save:/", sizeof("save:/") - 1);
 }
 
-void file_system_note_write(FileSystemState *state, const char *path, uint64_t bytes)
+void file_system_note_save_write(FileSystemState *state, const char *path, uint64_t bytes)
 {
-    file_system_invalidate_stats(state);
     if (!is_save_path(path))
         return;
 #ifdef __SWITCH__
@@ -27,7 +26,8 @@ void file_system_note_write(FileSystemState *state, const char *path, uint64_t b
 
 void file_system_note_mutation(FileSystemState *state, const char *path)
 {
-    file_system_note_write(state, path, 0);
+    file_system_invalidate_path_stats(state, path);
+    file_system_note_save_write(state, path, 0);
 }
 
 static bool save_writer(const FileSystemOpenFile *file)

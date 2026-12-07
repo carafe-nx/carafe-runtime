@@ -11,7 +11,6 @@ extern "C" {
 
 #define FILE_SYSTEM_SWITCH_DRIVE_C "save:/switch/wine/drive_c"
 
-#ifdef __SWITCH__
 typedef enum FileSystemNativeEntryType {
     FILE_SYSTEM_NATIVE_ENTRY_UNKNOWN,
     FILE_SYSTEM_NATIVE_ENTRY_MISSING,
@@ -19,10 +18,17 @@ typedef enum FileSystemNativeEntryType {
     FILE_SYSTEM_NATIVE_ENTRY_DIRECTORY
 } FileSystemNativeEntryType;
 
-/* Queries the entry type of an absolute SD or NAND path without opening it.
+#ifdef __SWITCH__
+/* Queries the exact entry type of an indexed RomFS or native SD or NAND path.
  * Returns UNKNOWN when the path or error requires a full filesystem lookup.
  */
 FileSystemNativeEntryType file_system_native_entry_type(const char *path);
+
+/* Builds the index for the mounted romfs:/ device. */
+RuntimeStatus file_system_index_romfs(void);
+
+/* Drops the index before the RomFS device is unmounted. */
+void file_system_release_romfs_index(void);
 
 /* Mounts the current title's NAND save device. An existing mount is borrowed. */
 RuntimeStatus file_system_mount_title_save(bool create_if_missing);
@@ -41,6 +47,11 @@ enum {
 };
 
 typedef uint32_t FileSystemStatus;
+
+/* Resolves the spelling of an indexed path in place. On failure leaves path unchanged.
+ * Returns NOT_SUPPORTED for paths outside the index or requiring native traversal.
+ */
+FileSystemStatus file_system_resolve_romfs_path(char *path, size_t capacity, FileSystemNativeEntryType *out_type);
 
 /* Commit dirty NAND writes after draining and reopening the runtime's save writers. */
 FileSystemStatus file_system_commit_save_quiesced(RuntimeContext *runtime);
