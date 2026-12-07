@@ -152,6 +152,9 @@ void memory_heap_charge(RuntimeMemoryState *state, size_t size);
 void memory_heap_uncharge(RuntimeMemoryState *state, size_t size);
 RuntimeStatus memory_low_window_open(RuntimeMemoryState *state);
 void memory_low_window_close(RuntimeMemoryState *state);
+#ifdef __SWITCH__
+bool memory_compact_guest_overlaps(uint64_t address, size_t size);
+#endif
 
 RuntimeStatus memory_platform_reserve(MemoryAllocationRegion *region, bool top_down, uint64_t *out_resume);
 RuntimeStatus memory_platform_release(MemoryAllocationRegion *region);

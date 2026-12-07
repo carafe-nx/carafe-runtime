@@ -73,6 +73,12 @@ typedef struct MemorySectionBackingOps {
 
 extern const RuntimeModule carafe_module_memory;
 
+#ifdef __SWITCH__
+/* With virtmemLock held, report the compact guest window and stack end. Both outputs
+ * are zero on other profiles. Returns an error if the process layout cannot be read. */
+RuntimeStatus memory_switch_compact_guest_window(MemoryView *guest_window, uint64_t *stack_end);
+#endif
+
 /* NULL process selects context 0. Returned contexts are borrowed. Quiesce their
  * users before exit or destruction. Child contexts borrow the process identity
  * and take the exclusive WoW64 limit used by that guest's TEB. */

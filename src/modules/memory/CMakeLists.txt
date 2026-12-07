@@ -13,6 +13,8 @@ target_compile_definitions(carafe_module_memory PRIVATE _POSIX_C_SOURCE=200809L 
 
 if(CARAFE_SWITCH)
     target_sources(carafe_module_memory PRIVATE internal/mapping_descriptor_switch.c internal/platform_switch.c)
+    target_link_options(carafe_module_memory INTERFACE
+        "LINKER:--wrap=virtmemFindAslr" "LINKER:--wrap=virtmemFindStack" "LINKER:--wrap=virtmemFindCodeMemory")
 else()
     find_package(Threads REQUIRED)
     target_sources(carafe_module_memory PRIVATE internal/platform_linux.c)

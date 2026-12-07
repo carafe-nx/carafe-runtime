@@ -23,6 +23,8 @@ static size_t map_count;
 static size_t refuse_after;
 static size_t cleanup_errors;
 static bool virtmem_locked;
+static bool refuse_reservation;
+static unsigned int native_find_count;
 
 enum {
     COMPACT_GUEST_START = 0x200000,
@@ -38,6 +40,9 @@ enum {
 };
 
 void *__real_memalign(size_t alignment, size_t size);
+void *__wrap_virtmemFindAslr(size_t size, size_t guard);
+void *__wrap_virtmemFindStack(size_t size, size_t guard);
+void *__wrap_virtmemFindCodeMemory(size_t size, size_t guard);
 
 void *__wrap_memalign(size_t alignment, size_t size)
 {
@@ -63,6 +68,8 @@ void virtmemUnlock(void)
 VirtmemReservation *virtmemAddReservation(void *address, size_t size)
 {
     assert(virtmem_locked);
+    if (refuse_reservation)
+        return NULL;
     VirtmemReservation *reservation = malloc(sizeof(*reservation));
     assert(reservation);
     *reservation = (VirtmemReservation){reservations, (uintptr_t)address, size};
@@ -82,9 +89,10 @@ void virtmemRemoveReservation(VirtmemReservation *reservation)
     free(reservation);
 }
 
-void *virtmemFindCodeMemory(size_t size, size_t guard)
+static void *find_native_space(size_t size, size_t guard)
 {
     assert(virtmem_locked);
+    ++native_find_count;
     uint64_t address = NATIVE_PREFERRED_ADDRESS;
     for (VirtmemReservation *reservation = reservations; reservation;) {
         uint64_t end = reservation->address + reservation->size + guard;
@@ -96,6 +104,21 @@ void *virtmemFindCodeMemory(size_t size, size_t guard)
         }
     }
     return (void *)(uintptr_t)address;
+}
+
+void *virtmemFindAslr(size_t size, size_t guard)
+{
+    return find_native_space(size, guard);
+}
+
+void *virtmemFindStack(size_t size, size_t guard)
+{
+    return find_native_space(size, guard);
+}
+
+void *virtmemFindCodeMemory(size_t size, size_t guard)
+{
+    return find_native_space(size, guard);
 }
 
 Result svcQueryMemory(MemoryInfo *memory, uint32_t *page, uint64_t address)
@@ -142,6 +165,7 @@ bool envIsSyscallHinted(unsigned int number)
 Result svcMapProcessCodeMemory(Handle handle, uint64_t address, uint64_t source, size_t size)
 {
     assert(handle == CUR_PROCESS_HANDLE && !(address % MEMORY_PAGE_SIZE) && !(source % MEMORY_PAGE_SIZE));
+    assert(virtmem_locked == (address < COMPACT_NATIVE_START && address + size > COMPACT_GUEST_START));
     if (map_count == refuse_after)
         return (KernelError_InvalidMemoryState << 9) | Module_Kernel;
     const unsigned char *data = (const unsigned char *)(uintptr_t)source;
@@ -241,6 +265,26 @@ static void init_state(RuntimeMemoryState *state)
     assert(memory_low_window_open(state) == RUNTIME_STATUS_OK);
 }
 
+static void test_early_virtmem_finders(void)
+{
+    virtmemLock();
+    refuse_reservation = true;
+    assert(!__wrap_virtmemFindAslr(NATIVE_MAPPING_SIZE, MEMORY_PAGE_SIZE));
+    assert(!__wrap_virtmemFindStack(NATIVE_MAPPING_SIZE, MEMORY_PAGE_SIZE));
+    assert(!__wrap_virtmemFindCodeMemory(NATIVE_MAPPING_SIZE, MEMORY_PAGE_SIZE));
+    assert(native_find_count == 0 && !reservations);
+    refuse_reservation = false;
+    uintptr_t native = COMPACT_NATIVE_START + MEMORY_PAGE_SIZE;
+    assert((uintptr_t)__wrap_virtmemFindAslr(NATIVE_MAPPING_SIZE, MEMORY_PAGE_SIZE) == native);
+    assert((uintptr_t)__wrap_virtmemFindStack(NATIVE_MAPPING_SIZE, MEMORY_PAGE_SIZE) == native);
+    assert((uintptr_t)__wrap_virtmemFindCodeMemory(NATIVE_MAPPING_SIZE, MEMORY_PAGE_SIZE) == native);
+    assert(native_find_count == 3);
+    assert(reservations && !reservations->next);
+    assert(reservations->address == COMPACT_GUEST_START &&
+           reservations->size == COMPACT_NATIVE_START - COMPACT_GUEST_START);
+    virtmemUnlock();
+}
+
 static void test_compact_reservation(void)
 {
     RuntimeMemoryState state = {0};
@@ -259,7 +303,7 @@ static void test_compact_reservation(void)
     assert(memory_drop_region(region) == RUNTIME_STATUS_OK);
     native_mapping = (MemoryView){0};
     memory_low_window_close(&state);
-    assert(!reservations);
+    assert(reservations && !reservations->next && reservations->address == COMPACT_GUEST_START);
 }
 
 static void test_fragmented_commit(size_t ceiling, size_t size, bool fail_partway)
@@ -301,11 +345,12 @@ static void test_fragmented_commit(size_t ceiling, size_t size, bool fail_partwa
     }
     assert(end == COMPACT_GUEST_START + size && !state.heap.backing_bytes && !mapped_bytes);
     memory_low_window_close(&state);
-    assert(!reservations);
+    assert(reservations && !reservations->next && reservations->address == COMPACT_GUEST_START);
 }
 
 int main(void)
 {
+    test_early_virtmem_finders();
     test_compact_reservation();
     test_fragmented_commit(BACKING_UNIT, LARGE_COMMIT_SIZE, false);
     test_fragmented_commit(MEMORY_PAGE_SIZE, BACKING_UNIT, false);

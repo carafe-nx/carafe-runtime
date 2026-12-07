@@ -90,6 +90,8 @@ static NTSTATUS map_guest_image(const char *path, const UNICODE_STRING *name, Gu
     NTSTATUS status = wine_frontend_open_image_section(path, name, &section);
     if (status != STATUS_SUCCESS)
         return status;
+    if (machine == GUEST_MACHINE_X86)
+        hold_thread_local_pages();
     status = virtual_map_main_module(section, machine);
     carafe_runtime_tracef("[BOOT] mapped main image %p: %08x", main_module, (unsigned int)status);
     NTSTATUS closed = NtClose(section);

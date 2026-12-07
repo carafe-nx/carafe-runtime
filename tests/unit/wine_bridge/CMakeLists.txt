@@ -16,7 +16,21 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CARAFE_ENABLE_CONFIG AND CARAFE_ENABLE
     target_compile_definitions(test_wine_bridge PRIVATE CARAFE_TEST_SETTINGS_SAVE)
     target_link_options(test_wine_bridge PRIVATE "LINKER:--wrap=rename" "LINKER:--wrap=overlay_settings_menu_render")
 endif()
-add_test(NAME wine_bridge COMMAND test_wine_bridge)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(thread_creation_dir "${PROJECT_SOURCE_DIR}/src/wine_bridge/internal/switch_abi")
+    add_executable(test_thread_creation test_thread_creation.c "${thread_creation_dir}/thread_creation_abi.c")
+    target_compile_definitions(test_thread_creation PRIVATE __SWITCH__ _POSIX_C_SOURCE=200809L)
+    target_include_directories(test_thread_creation PRIVATE "${thread_creation_dir}" ../memory/platform
+        thread_creation_platform thread_creation_platform/wine/include
+        "${PROJECT_SOURCE_DIR}/src/modules/memory/public")
+    target_link_libraries(test_thread_creation PRIVATE carafe_core)
+    target_link_options(test_thread_creation PRIVATE "LINKER:--wrap=svcCreateThread" "LINKER:--wrap=pthread_create")
+    add_test(NAME wine_bridge COMMAND "${CMAKE_COMMAND}"
+        "-Dbridge=$<TARGET_FILE:test_wine_bridge>" "-Dthread_creation=$<TARGET_FILE:test_thread_creation>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/run_wine_bridge_tests.cmake")
+else()
+    add_test(NAME wine_bridge COMMAND test_wine_bridge)
+endif()
 set_tests_properties(wine_bridge PROPERTIES TIMEOUT 20)
 if(CARAFE_ENABLE_CONFIG AND CARAFE_ENABLE_OVERLAY)
     set(display_abi_dir "${PROJECT_SOURCE_DIR}/src/wine_bridge/internal/switch_abi")

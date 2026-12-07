@@ -33,7 +33,10 @@ enum {
     KernelError_OutOfMemory = 104,
     KernelError_ResourceExhausted = 103,
     KernelError_InvalidMemoryState = 106,
+    KernelError_OutOfResource = 132,
     MemType_Unmapped = 0,
+    MemType_ThreadLocal = 0x0c,
+    MemState_Type = 0xff,
     Perm_None = 0,
     Perm_R = 1,
     Perm_W = 2,
@@ -44,6 +47,7 @@ enum {
 #define R_FAILED(result) (!R_SUCCEEDED(result))
 #define R_MODULE(result) ((result) & 511u)
 #define R_DESCRIPTION(result) ((result) >> 9)
+#define MAKERESULT(module, description) ((Result)((module) | ((description) << 9)))
 
 Handle envGetOwnProcessHandle(void);
 bool envIsSyscallHinted(unsigned int number);
@@ -51,6 +55,8 @@ void virtmemLock(void);
 void virtmemUnlock(void);
 VirtmemReservation *virtmemAddReservation(void *address, size_t size);
 void virtmemRemoveReservation(VirtmemReservation *reservation);
+void *virtmemFindAslr(size_t size, size_t guard);
+void *virtmemFindStack(size_t size, size_t guard);
 void *virtmemFindCodeMemory(size_t size, size_t guard);
 Result svcQueryMemory(MemoryInfo *memory, uint32_t *page, uint64_t address);
 Result svcGetInfo(uint64_t *value, InfoType type, Handle handle, uint64_t id);

@@ -144,8 +144,13 @@ static RuntimeStatus map_code(uint64_t address, void *source, size_t size,
 {
     if (protection & MEMORY_PROTECTION_EXECUTE)
         armDCacheFlush(source, size);
+    bool compact_guest = memory_compact_guest_overlaps(address, size);
+    if (compact_guest)
+        virtmemLock();
     RuntimeStatus status = kernel_status(svcMapProcessCodeMemory(envGetOwnProcessHandle(), address,
                                                                 (uintptr_t)source, size));
+    if (compact_guest)
+        virtmemUnlock();
     if (status != RUNTIME_STATUS_OK)
         return status;
     *mapped = true;
@@ -544,6 +549,17 @@ RuntimeStatus memory_platform_backing_destroy(SectionObject *section)
     return RUNTIME_STATUS_OK;
 }
 
+static Result map_process_memory(void *address, Handle process, uint64_t source, size_t size)
+{
+    bool compact_guest = memory_compact_guest_overlaps((uintptr_t)address, size);
+    if (compact_guest)
+        virtmemLock();
+    Result result = svcMapProcessMemory(address, process, source, size);
+    if (compact_guest)
+        virtmemUnlock();
+    return result;
+}
+
 RuntimeStatus memory_platform_alias_map(MemoryAllocationRegion *region, size_t offset, MemoryProtection protection)
 {
     if (protection == MEMORY_PROTECTION_NONE)
@@ -552,7 +568,7 @@ RuntimeStatus memory_platform_alias_map(MemoryAllocationRegion *region, size_t o
         return RUNTIME_STATUS_NOT_SUPPORTED;
     uint64_t source = region->section->anonymous.anchor + offset;
     void *address = (void *)(uintptr_t)region->view.address;
-    RuntimeStatus status = kernel_status(svcMapProcessMemory(address, envGetOwnProcessHandle(),
+    RuntimeStatus status = kernel_status(map_process_memory(address, envGetOwnProcessHandle(),
                                                             source, region->view.size));
     if (status == RUNTIME_STATUS_OK)
         region->alias = (void *)(uintptr_t)source;
@@ -771,7 +787,7 @@ static RuntimeStatus set_shared_alias(MemoryAllocationRegion *region, bool map)
     void *address = (void *)(uintptr_t)region->view.address;
     Handle process = envGetOwnProcessHandle();
     uint64_t source = shared_source(region);
-    RuntimeStatus status = kernel_status(map ? svcMapProcessMemory(address, process, source, region->view.size) :
+    RuntimeStatus status = kernel_status(map ? map_process_memory(address, process, source, region->view.size) :
         svcUnmapProcessMemory(address, process, source, region->view.size));
     if (status == RUNTIME_STATUS_OK)
         region->shared_aliased = map;
