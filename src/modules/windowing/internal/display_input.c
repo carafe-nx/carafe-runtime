@@ -18,6 +18,9 @@ enum {
     WINDOWING_POINTER_SPEED = 1000,
     WINDOWING_LEFT_STICK_KEY_THRESHOLD = 12000,
     WINDOWING_POINTER_INTERVAL_LIMIT_NS = 50000000,
+    WINDOWING_RECENTER_INTERVAL_NS = 250000000,
+    WINDOWING_TAP_DURATION_NS = 250000000,
+    WINDOWING_TAP_RADIUS = 12,
     WINDOWING_NS_PER_SECOND = 1000000000
 };
 
@@ -81,6 +84,13 @@ static double clamp_motion(double motion)
     return motion < INT32_MIN ? INT32_MIN : motion > INT32_MAX ? INT32_MAX : motion;
 }
 
+static bool move_pointer_by(WindowingDisplayState *display, double delta_x, double delta_y)
+{
+    display->motion_x = clamp_motion(display->motion_x + delta_x);
+    display->motion_y = clamp_motion(display->motion_y + delta_y);
+    return place_pointer(display, display->x + delta_x, display->y + delta_y);
+}
+
 static int32_t add_wheel(int32_t accumulated, int32_t step)
 {
     int64_t total = (int64_t)accumulated + step;
@@ -100,10 +110,40 @@ static bool step_pointer(WindowingDisplayState *display, const WindowingSwitchPa
         elapsed_ns = WINDOWING_POINTER_INTERVAL_LIMIT_NS;
     double velocity = WINDOWING_POINTER_SPEED * strength * strength;
     double ratio = velocity * (double)elapsed_ns / WINDOWING_NS_PER_SECOND / deflection;
-    double delta_x = x * ratio, delta_y = y * ratio;
-    display->motion_x = clamp_motion(display->motion_x + delta_x);
-    display->motion_y = clamp_motion(display->motion_y + delta_y);
-    return place_pointer(display, display->x + delta_x, display->y + delta_y);
+    return move_pointer_by(display, x * ratio, y * ratio);
+}
+
+static bool update_touch_pointer(WindowingDisplayState *display, const WindowingDisplaySample *sample,
+                                 uint32_t *buttons)
+{
+    bool continuing_relative = display->touch_active && display->touch_relative;
+    display->touch_relative = continuing_relative || !display->cursor_visible ||
+                              display->now_ns < display->recenter_until_ns;
+    if (!display->touch_relative) {
+        bool moved = place_pointer(display, sample->touch_x, sample->touch_y);
+        display->placed |= moved;
+        *buttons |= WINDOWING_POINTER_LEFT;
+        return moved;
+    }
+
+    if (!continuing_relative) {
+        display->touch_anchor_x = display->touch_start_x = sample->touch_x;
+        display->touch_anchor_y = display->touch_start_y = sample->touch_y;
+        display->touch_start_ns = display->now_ns;
+        display->touch_dragged = display->touch_active;
+        return false;
+    }
+
+    double delta_x = (double)sample->touch_x - display->touch_anchor_x;
+    double delta_y = (double)sample->touch_y - display->touch_anchor_y;
+    if (!delta_x && !delta_y)
+        return false;
+    double offset_x = (double)sample->touch_x - display->touch_start_x;
+    double offset_y = (double)sample->touch_y - display->touch_start_y;
+    display->touch_anchor_x = sample->touch_x;
+    display->touch_anchor_y = sample->touch_y;
+    display->touch_dragged |= offset_x * offset_x + offset_y * offset_y > WINDOWING_TAP_RADIUS * WINDOWING_TAP_RADIUS;
+    return move_pointer_by(display, delta_x, delta_y);
 }
 
 static void mark_key(uint64_t *held, uint32_t key)
@@ -160,13 +200,10 @@ void windowing_update_display_locked(WindowingState *state, const WindowingDispl
         display->swallowed_buttons |= held;
     display->swallowed_buttons &= held;
     held &= ~display->swallowed_buttons;
-    bool moved = false;
+    bool tap = !sample->touching && display->touch_active && display->touch_relative && !display->touch_dragged &&
+               display->now_ns - display->touch_start_ns <= WINDOWING_TAP_DURATION_NS;
     uint32_t buttons = 0;
-    if (sample->touching && !touch_consumed) {
-        moved = place_pointer(display, sample->touch_x, sample->touch_y);
-        display->placed |= moved || !display->touch_active;
-        buttons |= WINDOWING_POINTER_LEFT;
-    }
+    bool moved = sample->touching && !touch_consumed && update_touch_pointer(display, sample, &buttons);
     display->touch_active = sample->touching && !touch_consumed;
     uint64_t keys[sizeof(display->held_keys) / sizeof(*display->held_keys)] = {0};
     uint32_t wheels = 0;
@@ -202,6 +239,10 @@ void windowing_update_display_locked(WindowingState *state, const WindowingDispl
     display->moved |= moved;
     display->pressed |= buttons & ~display->buttons;
     display->released |= display->buttons & ~buttons;
+    if (tap && !((buttons | display->buttons) & WINDOWING_POINTER_LEFT)) {
+        display->pressed |= WINDOWING_POINTER_LEFT;
+        display->released |= WINDOWING_POINTER_LEFT;
+    }
     display->buttons = buttons;
     for (size_t index = 0; index < sizeof(keys) / sizeof(*keys); ++index) {
         display->pressed_keys[index] |= keys[index] & ~display->held_keys[index];
@@ -322,8 +363,15 @@ static RuntimeStatus move_pointer(RuntimeContext *runtime, int32_t x, int32_t y,
     double pending_x = preserve_motion ? display->x - display->sent_x : 0;
     double pending_y = preserve_motion ? display->y - display->sent_y : 0;
     place_pointer(display, x + pending_x, y + pending_y);
-    if (preserve_motion)
+    if (preserve_motion) {
+        uint64_t now = display->now_ns;
+#ifdef __SWITCH__
+        now = armTicksToNs(armGetSystemTick());
+#endif
+        display->recenter_until_ns = now > UINT64_MAX - WINDOWING_RECENTER_INTERVAL_NS
+            ? UINT64_MAX : now + WINDOWING_RECENTER_INTERVAL_NS;
         display->moved |= x != (int32_t)display->x || y != (int32_t)display->y;
+    }
     display->sent_x = x;
     display->sent_y = y;
     windowing_unlock_state(state);

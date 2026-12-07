@@ -742,28 +742,88 @@ static void test_display_input(RuntimeContext *context)
     OK(windowing_pointer_follow(context, 5, 6));
     OK(windowing_take_display_input(context, &input));
     CHECK(input.x == 5 && input.y == 6 && !input.dx && !input.moved);
+}
 
-    sample.pad.right_x = 0;
-    sample.touching = true;
-    sample.touch_x = 25;
-    sample.touch_y = 500;
-    sample.now_ns += POLL_NS;
+static void poll_touch(RuntimeContext *context, const WindowingDisplaySample *sample, WindowingDisplayInput *input)
+{
+    OK(windowing_submit_display_sample(context, sample));
+    OK(windowing_take_display_input(context, input));
+}
+
+static void test_absolute_touch(RuntimeContext *context)
+{
+    WindowingDisplaySample sample = {.touching = true, .touch_x = 200, .touch_y = 150};
     OK(windowing_submit_display_sample(context, &sample));
     WindowingPointer pointer;
     OK(windowing_pointer_poll(context, &pointer));
-    CHECK(pointer.x == 25 && pointer.y == 500 && pointer.moved && pointer.buttons == WINDOWING_POINTER_LEFT);
+    CHECK(pointer.x == 200 && pointer.y == 150 && pointer.moved && pointer.buttons == WINDOWING_POINTER_LEFT);
+    WindowingDisplayInput input;
     OK(windowing_take_display_input(context, &input));
-    CHECK(input.placed && input.x == 25 && input.y == 500);
+    CHECK(input.placed && input.x == 200 && input.y == 150 && !input.dx && !input.dy);
+    CHECK(input.pressed == WINDOWING_POINTER_LEFT);
     sample.touching = false;
-    sample.now_ns += POLL_NS;
-    OK(windowing_submit_display_sample(context, &sample));
-    OK(windowing_take_display_input(context, &input));
+    poll_touch(context, &sample, &input);
     CHECK(input.released == WINDOWING_POINTER_LEFT);
     sample.touching = true;
-    sample.now_ns += POLL_NS;
-    OK(windowing_submit_display_sample(context, &sample));
+    poll_touch(context, &sample, &input);
+    CHECK(!input.placed && !input.moved && input.pressed == WINDOWING_POINTER_LEFT);
+    sample.touching = false;
+    poll_touch(context, &sample, &input);
+}
+
+static void test_relative_touch(RuntimeContext *context)
+{
+    enum { POLL_NS = 20000000, ONE_SECOND_NS = 1000000000 };
+    WindowingDisplaySample sample = {.touching = true, .touch_x = 200, .touch_y = 150};
+    WindowingDisplayInput input;
+    OK(windowing_set_cursor_visible(context, false));
+    for (unsigned int poll = 0; poll < 5; ++poll) {
+        OK(windowing_pointer_set_position(context, 640, 360));
+        sample.now_ns += POLL_NS;
+        poll_touch(context, &sample, &input);
+        CHECK(input.x == 640 && input.y == 360 && !input.placed && !input.moved && !input.dx && !input.dy);
+        CHECK(!input.buttons && !input.pressed && !input.released);
+    }
+
+    for (unsigned int step = 0; step < 5; ++step) {
+        sample.touch_x += 6;
+        sample.touch_y += 4;
+        OK(windowing_submit_display_sample(context, &sample));
+    }
     OK(windowing_take_display_input(context, &input));
-    CHECK(input.placed && !input.moved && input.pressed == WINDOWING_POINTER_LEFT);
+    CHECK(input.x == 670 && input.y == 380 && !input.placed && input.dx == 30 && input.dy == 20);
+    CHECK(!input.buttons && !input.pressed && !input.released);
+    sample.touching = false;
+    poll_touch(context, &sample, &input);
+    CHECK(!input.buttons && !input.pressed && !input.released);
+
+    sample.now_ns += ONE_SECOND_NS;
+    sample.touching = true;
+    poll_touch(context, &sample, &input);
+    CHECK(!input.placed && !input.buttons && !input.pressed && !input.released);
+    sample.now_ns += POLL_NS;
+    sample.touching = false;
+    poll_touch(context, &sample, &input);
+    CHECK(input.x == 670 && input.y == 380 && !input.placed && !input.dx && !input.dy);
+    CHECK(!input.buttons && input.pressed == WINDOWING_POINTER_LEFT && input.released == WINDOWING_POINTER_LEFT);
+    OK(windowing_take_display_input(context, &input));
+    CHECK(!input.buttons && !input.pressed && !input.released);
+
+    OK(windowing_set_cursor_visible(context, true));
+    OK(windowing_pointer_set_position(context, 640, 360));
+    sample.touching = true;
+    poll_touch(context, &sample, &input);
+    CHECK(input.x == 640 && input.y == 360 && !input.placed && !input.dx && !input.dy && !input.buttons);
+    sample.now_ns += ONE_SECOND_NS;
+    poll_touch(context, &sample, &input);
+    CHECK(!input.placed && !input.dx && !input.dy && !input.buttons);
+    sample.touching = false;
+    poll_touch(context, &sample, &input);
+    CHECK(!input.buttons && !input.pressed && !input.released);
+    OK(windowing_pointer_follow(context, 640, 360));
+    sample.touching = true;
+    poll_touch(context, &sample, &input);
+    CHECK(input.placed && input.x == 230 && input.y == 170 && input.buttons == WINDOWING_POINTER_LEFT);
 }
 
 static void test_floating_keyboard(RuntimeContext *context)
@@ -873,6 +933,9 @@ static void test_touch_hits_scaled_monitor(RuntimeContext *context)
 int main(void)
 {
     RuntimeContext *context = start_runtime();
+    test_relative_touch(context);
+    OK(runtime_destroy(context));
+    context = start_runtime();
     test_default_desktop_inheritance(context);
     test_desktop_locator(context);
     test_guest_isolation(context);
@@ -883,6 +946,7 @@ int main(void)
     test_input(context);
     test_raw_input_and_mouse_filters(context);
     test_hid_reports(context);
+    test_absolute_touch(context);
     test_display_input(context);
     test_pointer_clamps_to_scaled_display(context);
     test_touch_hits_scaled_monitor(context);

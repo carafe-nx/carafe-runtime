@@ -80,6 +80,9 @@ typedef struct WindowingDisplayState {
     uint32_t buttons, pressed, released;
     uint32_t pad_wheels;
     bool sampled, moved, placed, last_poll_moved, cursor_visible, touch_active;
+    bool touch_relative, touch_dragged;
+    int32_t touch_start_x, touch_start_y, touch_anchor_x, touch_anchor_y;
+    uint64_t touch_start_ns, recenter_until_ns;
 } WindowingDisplayState;
 
 struct WindowingState {
