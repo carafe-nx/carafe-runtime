@@ -21,7 +21,7 @@ typedef struct SwitchCompositor {
     uint32_t *overlay_pixels;
     GraphicsDisplayBounds overlay_bounds;
     uint64_t overlay_generation;
-    bool initialized, overlay_valid, vsync_disabled;
+    bool overlay_valid, vsync_disabled;
 } SwitchCompositor;
 
 static SwitchCompositor compositor;
@@ -105,6 +105,17 @@ static bool initialize_renderer(void)
     return glGetError() == GL_NO_ERROR;
 }
 
+static bool initialize_display(void)
+{
+    if (compositor.display != EGL_NO_DISPLAY)
+        return true;
+    EGLDisplay display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (display == EGL_NO_DISPLAY || !eglInitialize(display, NULL, NULL))
+        return false;
+    compositor.display = display;
+    return true;
+}
+
 static bool open_compositor(void)
 {
     static const EGLint config_attributes[] = {
@@ -115,10 +126,8 @@ static bool open_compositor(void)
         EGL_CONTEXT_MAJOR_VERSION_KHR, 3, EGL_CONTEXT_MINOR_VERSION_KHR, 2,
         EGL_CONTEXT_OPENGL_PROFILE_MASK_KHR, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT_KHR, EGL_NONE
     };
-    compositor.display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    if (compositor.display == EGL_NO_DISPLAY || !eglInitialize(compositor.display, NULL, NULL))
+    if (!initialize_display())
         return false;
-    compositor.initialized = true;
     EGLConfig config;
     EGLint config_count;
     if (!eglBindAPI(EGL_OPENGL_API) ||
@@ -142,15 +151,15 @@ static void reset_layer_texture(GraphicsLayer *layer)
 
 void graphics_switch_compositor_detach(GraphicsDisplay *display)
 {
-    if (compositor.initialized) {
-        if (compositor.surface != EGL_NO_SURFACE)
-            eglDestroySurface(compositor.display, compositor.surface);
-        if (compositor.context != EGL_NO_CONTEXT)
-            eglDestroyContext(compositor.display, compositor.context);
-        eglTerminate(compositor.display);
-    }
+    if (compositor.context != EGL_NO_CONTEXT && eglGetCurrentContext() == compositor.context &&
+        !eglMakeCurrent(compositor.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT))
+        eglReleaseThread();
+    if (compositor.surface != EGL_NO_SURFACE)
+        eglDestroySurface(compositor.display, compositor.surface);
+    if (compositor.context != EGL_NO_CONTEXT)
+        eglDestroyContext(compositor.display, compositor.context);
     free(compositor.overlay_pixels);
-    compositor = (SwitchCompositor){0};
+    compositor = (SwitchCompositor){.display = compositor.display};
     for (GraphicsLayer *layer = display->bottom; layer; layer = layer->next)
         reset_layer_texture(layer);
     for (GraphicsLayer *layer = display->retired; layer; layer = layer->next)
