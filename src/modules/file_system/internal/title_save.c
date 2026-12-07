@@ -179,8 +179,10 @@ RuntimeStatus file_system_stage_title_save(RuntimeContext *runtime, const char *
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     TitleSaveSnapshot snapshot = {path, data, size};
     RuntimeStatus status = write_title_save_snapshot(&snapshot, false);
-    if (status == RUNTIME_STATUS_OK)
-        file_system_note_write(state, path, size);
+    if (status == RUNTIME_STATUS_OK) {
+        file_system_invalidate_path_stats(state, path);
+        file_system_note_save_write(state, path, size);
+    }
     file_system_unlock_state();
     return status;
 }

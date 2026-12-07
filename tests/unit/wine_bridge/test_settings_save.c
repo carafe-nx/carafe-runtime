@@ -10,6 +10,7 @@
 #include "windowing.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -229,6 +230,11 @@ void test_settings_save(RuntimeContext *runtime)
     sample_pad(runtime, WINDOWING_SWITCH_RIGHT, 0);
     generation = wine_bridge_display_settings_generation();
     assert(renders == 1 && presents == open_presents);
+    FileSystemState *state = file_system_lock_state(runtime);
+    struct stat saved_info;
+    assert(state && file_system_cached_stat(state, CARAFE_CONFIG_SAVE_OVERRIDE_PATH, &saved_info) == -1 &&
+           errno == ENOENT);
+    file_system_unlock_state();
     frame_during_write = &frame;
     wine_bridge_display_settings_poll(runtime);
     frame_during_write = NULL;
@@ -240,8 +246,10 @@ void test_settings_save(RuntimeContext *runtime)
     size_t size = fread(json, 1, sizeof(json), file);
     assert(size > 0 && size < sizeof(json) && ferror(file) == 0 && fclose(file) == 0);
     assert(config_apply_override(settings, json, size) == RUNTIME_STATUS_OK && settings->graphics.frame_rate_limit == 30);
-    FileSystemState *state = file_system_lock_state(runtime);
+    state = file_system_lock_state(runtime);
     assert(state && state->save_dirty && state->save_dirty_bytes == size);
+    assert(file_system_cached_stat(state, CARAFE_CONFIG_SAVE_OVERRIDE_PATH, &saved_info) == 0 &&
+           saved_info.st_size >= 0 && (uint64_t)saved_info.st_size == size);
     file_system_unlock_state();
     assert(file_system_commit_save_quiesced(runtime) == FILE_SYSTEM_SUCCESS);
     wine_bridge_display_settings_stop(runtime);
