@@ -86,6 +86,29 @@ static RuntimeStatus serialize_for_save(const CarafeConfig *config, const Carafe
                   config_serialize(config, buffer, capacity, out_length);
 }
 
+static RuntimeStatus prepare_document(const CarafeConfig *config, CarafeConfig *validation, bool delta,
+                                      char **out_json, size_t *out_length)
+{
+    const CarafeConfig *base = delta ? validation : NULL;
+    size_t length;
+    RuntimeStatus status = serialize_for_save(config, base, NULL, 0, &length);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    char *json = malloc(length + 1);
+    if (!json)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    status = serialize_for_save(config, base, json, length + 1, &length);
+    if (status == RUNTIME_STATUS_OK)
+        status = delta ? config_apply_override(validation, json, length) : config_parse(json, length, validation);
+    if (status != RUNTIME_STATUS_OK) {
+        free(json);
+        return status;
+    }
+    *out_json = json;
+    *out_length = length;
+    return RUNTIME_STATUS_OK;
+}
+
 RuntimeStatus config_save(const char *path, const CarafeConfig *config)
 {
 #ifdef __SWITCH__
@@ -102,23 +125,16 @@ RuntimeStatus config_save(const char *path, const CarafeConfig *config)
     CarafeConfig *validation = malloc(sizeof(*validation));
     if (!validation)
         return RUNTIME_STATUS_OUT_OF_MEMORY;
-    const CarafeConfig *base = NULL;
+    bool delta = false;
     RuntimeStatus status = RUNTIME_STATUS_OK;
 #ifdef __SWITCH__
     status = config_load_title_base(NULL, validation);
-    base = validation;
+    delta = true;
 #endif
     size_t length;
-    if (status == RUNTIME_STATUS_OK)
-        status = serialize_for_save(config, base, NULL, 0, &length);
     char *json = NULL;
-    if (status == RUNTIME_STATUS_OK) {
-        json = malloc(length + 1);
-        status = json ? serialize_for_save(config, base, json, length + 1, &length) : RUNTIME_STATUS_OUT_OF_MEMORY;
-    }
-    if (status == RUNTIME_STATUS_OK) {
-        status = base ? config_apply_override(validation, json, length) : config_parse(json, length, validation);
-    }
+    if (status == RUNTIME_STATUS_OK)
+        status = prepare_document(config, validation, delta, &json, &length);
     free(validation);
     if (status == RUNTIME_STATUS_OK) {
 #ifdef __SWITCH__
@@ -132,6 +148,24 @@ RuntimeStatus config_save(const char *path, const CarafeConfig *config)
 }
 
 #ifdef __SWITCH__
+RuntimeStatus config_stage_title_override(RuntimeContext *runtime, const CarafeConfig *config, const CarafeConfig *base)
+{
+    if (!runtime || !config || !base)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    CarafeConfig *validation = malloc(sizeof(*validation));
+    if (!validation)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    *validation = *base;
+    char *json = NULL;
+    size_t length;
+    RuntimeStatus status = prepare_document(config, validation, true, &json, &length);
+    free(validation);
+    if (status == RUNTIME_STATUS_OK)
+        status = file_system_stage_title_save(runtime, CARAFE_CONFIG_SAVE_OVERRIDE_PATH, json, length);
+    free(json);
+    return status;
+}
+
 static const char title_settings_path[] = "save:/switch/wine/carafe";
 static const char trial_filename[] = "trial.txt";
 static const char failure_filename[] = "failures.txt";

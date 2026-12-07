@@ -381,6 +381,7 @@ RuntimeStatus overlay_menu_store_setting(OverlayConsoleMenu *menu, CarafeSetting
     setting->current = value;
     snprintf(setting->current_text, sizeof(setting->current_text), "%s", text);
     menu->changed_live |= setting->now;
+    ++menu->generation;
     return status;
 }
 
@@ -411,6 +412,10 @@ RuntimeStatus overlay_menu_store_binding(OverlayConsoleMenu *menu)
         ++index;
     if (index >= CARAFE_CONFIG_MAX_CONTROLLER_BINDINGS)
         return RUNTIME_STATUS_LIMIT_REACHED;
+    if (index < *count && bindings[index].code_count == (uint32_t)menu->picker_chord.count &&
+        memcmp(bindings[index].codes, menu->picker_chord.code,
+               bindings[index].code_count * sizeof(*bindings[index].codes)) == 0)
+        return RUNTIME_STATUS_OK;
     if (index == *count)
         ++*count;
     snprintf(bindings[index].source, sizeof(bindings[index].source), "%s", source);
@@ -419,6 +424,7 @@ RuntimeStatus overlay_menu_store_binding(OverlayConsoleMenu *menu)
     CarafeChord *chords = pad ? menu->catalog->pad_current : menu->catalog->key_current;
     chords[menu->picker_source] = menu->picker_chord;
     menu->changed_live = true;
+    ++menu->generation;
     return RUNTIME_STATUS_OK;
 }
 
@@ -504,7 +510,10 @@ RuntimeStatus overlay_menu_preset_apply(OverlayConsoleMenu *menu, const CarafePr
         for (int index = 0; index < preset->set_count; ++index) {
             const CarafeSet *entry = &preset->sets[index];
             CarafeSetting *setting = &menu->catalog->settings[entry->setting];
-            menu->changed_live |= setting->now && setting->current != entry->value;
+            if (setting->current != entry->value) {
+                menu->changed_live |= setting->now;
+                ++menu->generation;
+            }
             setting->current = entry->value;
             snprintf(setting->current_text, sizeof(setting->current_text), "%s", setting->values[entry->value].text);
         }

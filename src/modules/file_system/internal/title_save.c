@@ -141,9 +141,8 @@ typedef struct TitleSaveSnapshot {
     size_t size;
 } TitleSaveSnapshot;
 
-static RuntimeStatus replace_title_save_snapshot(void *context)
+static RuntimeStatus write_title_save_snapshot(const TitleSaveSnapshot *snapshot, bool commit)
 {
-    const TitleSaveSnapshot *snapshot = context;
     const char *path = snapshot->path;
     char candidate[FILE_SYSTEM_PATH_CAPACITY + sizeof(".carafe-new")];
     char previous[FILE_SYSTEM_PATH_CAPACITY + sizeof(".carafe-old")];
@@ -156,11 +155,33 @@ static RuntimeStatus replace_title_save_snapshot(void *context)
         if (!write_snapshot(candidate, snapshot->data, snapshot->size) || !publish_snapshot(candidate, path, previous)) {
             (void)remove(candidate);
             status = RUNTIME_STATUS_IO_ERROR;
-        } else if (R_FAILED(fsdevCommitDevice("save")))
+        } else if (commit && R_FAILED(fsdevCommitDevice("save")))
             status = RUNTIME_STATUS_IO_ERROR;
     }
     if (pthread_mutex_unlock(&save_mount_mutex))
         return RUNTIME_STATUS_INTERNAL_ERROR;
+    return status;
+}
+
+static RuntimeStatus replace_title_save_snapshot(void *context)
+{
+    return write_title_save_snapshot(context, true);
+}
+
+RuntimeStatus file_system_stage_title_save(RuntimeContext *runtime, const char *path, const void *data, size_t size)
+{
+    if (!canonical_save_file(path) || (!data && size))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (strlen(path) >= FILE_SYSTEM_PATH_CAPACITY)
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    FileSystemState *state = file_system_lock_state(runtime);
+    if (!state)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    TitleSaveSnapshot snapshot = {path, data, size};
+    RuntimeStatus status = write_title_save_snapshot(&snapshot, false);
+    if (status == RUNTIME_STATUS_OK)
+        file_system_note_write(state, path, size);
+    file_system_unlock_state();
     return status;
 }
 

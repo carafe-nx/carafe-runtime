@@ -10,7 +10,6 @@ bool config_option_value_valid(const CarafeConfigOptionSpec *specification, cons
 bool config_backend_option_valid(const char *name, const char *value);
 RuntimeStatus config_read_document(FILE *file, CarafeConfig *out_config, bool override);
 #ifdef __SWITCH__
-RuntimeStatus config_load_title_base(const char *path, CarafeConfig *out_config);
 bool config_volatile_title_root(char *root, size_t capacity);
 #endif
 

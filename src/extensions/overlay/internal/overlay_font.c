@@ -23,8 +23,30 @@ enum {
     PIXEL_BYTES = 4,
     UTF8_PAYLOAD_MASK = 0x3f,
     UTF8_CONTINUATION = 0x80,
-    UTF8_REPLACEMENT = 0xfffd
+    UTF8_REPLACEMENT = 0xfffd,
+    GLYPH_CACHE_SETS = 128,
+    GLYPH_CACHE_WAYS = 8,
+    GLYPH_CACHE_SET_BYTES = 8192
 };
+
+typedef struct RasterGlyph {
+    FT_Bitmap bitmap;
+    int left;
+    int top;
+} RasterGlyph;
+
+typedef struct CachedGlyph {
+    RasterGlyph raster;
+    FT_Face face;
+    FT_UInt index;
+    FT_UShort size;
+    uint64_t last_used;
+} CachedGlyph;
+
+typedef struct GlyphCacheSet {
+    CachedGlyph entries[GLYPH_CACHE_WAYS];
+    size_t bytes;
+} GlyphCacheSet;
 
 #ifdef CARAFE_OVERLAY_HAS_HARFBUZZ
 enum { LOADING_SHAPER_CAPACITY = 8 };
@@ -42,6 +64,8 @@ struct OverlayFont {
     FT_Face weights[OVERLAY_FONT_WEIGHT_COUNT];
     uint8_t *loading_mask;
     size_t mask_capacity;
+    GlyphCacheSet *glyph_cache;
+    uint64_t glyph_clock;
 #ifdef CARAFE_OVERLAY_HAS_HARFBUZZ
     hb_buffer_t *loading_buffer;
     LoadingShaper shapers[LOADING_SHAPER_CAPACITY];
@@ -227,6 +251,12 @@ void overlay_font_destroy(OverlayFont *font)
 #endif
     if (font->library)
         FT_Done_FreeType(font->library);
+    if (font->glyph_cache) {
+        for (size_t set = 0; set < GLYPH_CACHE_SETS; ++set)
+            for (size_t way = 0; way < GLYPH_CACHE_WAYS; ++way)
+                free(font->glyph_cache[set].entries[way].raster.bitmap.buffer);
+        free(font->glyph_cache);
+    }
     free(font->loading_mask);
     free(font);
 }
@@ -474,7 +504,7 @@ static bool has_loading_glyph(const LoadingGlyphIterator *iterator)
     return iterator->at < iterator->end;
 }
 
-static FT_GlyphSlot next_loading_glyph(LoadingGlyphIterator *iterator, int *x, int *y)
+static FT_GlyphSlot next_loading_glyph(LoadingGlyphIterator *iterator, int *x, int *y, FT_UInt *glyph)
 {
     FT_Face face = iterator->face;
 #ifdef CARAFE_OVERLAY_HAS_HARFBUZZ
@@ -485,10 +515,12 @@ static FT_GlyphSlot next_loading_glyph(LoadingGlyphIterator *iterator, int *x, i
         *y = floor_metric(iterator->baseline - position->y_offset);
         iterator->pen += position->x_advance;
         iterator->baseline += position->y_advance;
-        return FT_Load_Glyph(face, iterator->glyphs[index].codepoint, FT_LOAD_DEFAULT) ? NULL : face->glyph;
+        *glyph = iterator->glyphs[index].codepoint;
+        return FT_Load_Glyph(face, *glyph, FT_LOAD_DEFAULT) ? NULL : face->glyph;
     }
 #endif
     FT_UInt index = FT_Get_Char_Index(face, next_codepoint(&iterator->at));
+    *glyph = index;
     if (FT_Load_Glyph(face, index, FT_LOAD_DEFAULT))
         return NULL;
     FT_GlyphSlot slot = face->glyph;
@@ -521,7 +553,8 @@ static void measure_run(LoadingTextRun *run, LoadingGlyphIterator iterator)
     while (has_loading_glyph(&iterator)) {
         int x;
         int y;
-        FT_GlyphSlot slot = next_loading_glyph(&iterator, &x, &y);
+        FT_UInt glyph;
+        FT_GlyphSlot slot = next_loading_glyph(&iterator, &x, &y, &glyph);
         if (!slot)
             continue;
         FT_Glyph_Metrics metrics = slot->metrics;
@@ -544,10 +577,92 @@ static void measure_run(LoadingTextRun *run, LoadingGlyphIterator iterator)
     run->size = (OverlayTextSize){right - run->left, bottom - run->top};
 }
 
-static void store_glyph(uint8_t *mask, OverlayRect region, const FT_GlyphSlot slot, int x, int y)
+static GlyphCacheSet *glyph_cache_set(OverlayFont *font, FT_Face face, FT_UShort size, FT_UInt index)
 {
-    const FT_Bitmap *bitmap = &slot->bitmap;
-    if (bitmap->pixel_mode != FT_PIXEL_MODE_GRAY || bitmap->num_grays < 2)
+    if (!font->glyph_cache) {
+        font->glyph_cache = calloc(GLYPH_CACHE_SETS, sizeof(*font->glyph_cache));
+        if (!font->glyph_cache)
+            return NULL;
+    }
+    const uintptr_t key = (uintptr_t)face / sizeof(void *) ^ size;
+    const uint32_t hash = (uint32_t)key * UINT32_C(0x9e3779b9) + index * UINT32_C(0x85ebca6b);
+    return &font->glyph_cache[(hash ^ (hash >> 16)) % GLYPH_CACHE_SETS];
+}
+
+static void evict_glyph(GlyphCacheSet *set, CachedGlyph *entry)
+{
+    set->bytes -= (size_t)entry->raster.bitmap.width * entry->raster.bitmap.rows;
+    free(entry->raster.bitmap.buffer);
+    *entry = (CachedGlyph){0};
+}
+
+static CachedGlyph *cache_slot(GlyphCacheSet *set, size_t bytes)
+{
+    for (;;) {
+        CachedGlyph *empty = NULL;
+        CachedGlyph *oldest = NULL;
+        for (size_t way = 0; way < GLYPH_CACHE_WAYS; ++way) {
+            CachedGlyph *entry = &set->entries[way];
+            if (!entry->face)
+                empty = entry;
+            else if (!oldest || entry->last_used < oldest->last_used)
+                oldest = entry;
+        }
+        if (empty && set->bytes <= GLYPH_CACHE_SET_BYTES - bytes)
+            return empty;
+        evict_glyph(set, oldest);
+    }
+}
+
+static void cache_glyph(GlyphCacheSet *set, CachedGlyph key)
+{
+    const FT_Bitmap *bitmap = &key.raster.bitmap;
+    if (bitmap->pixel_mode != FT_PIXEL_MODE_GRAY || bitmap->num_grays < 2 ||
+        (bitmap->width && bitmap->rows > GLYPH_CACHE_SET_BYTES / bitmap->width))
+        return;
+    size_t bytes = (size_t)bitmap->width * bitmap->rows;
+    CachedGlyph *entry = cache_slot(set, bytes);
+    uint8_t *coverage = bytes ? malloc(bytes) : NULL;
+    if (bytes && !coverage)
+        return;
+    if (bytes) {
+        for (unsigned row = 0; row < bitmap->rows; ++row)
+            memcpy(coverage + (size_t)row * bitmap->width,
+                   bitmap->buffer + (ptrdiff_t)row * bitmap->pitch, bitmap->width);
+    }
+    key.raster.bitmap.buffer = coverage;
+    key.raster.bitmap.pitch = (int)bitmap->width;
+    *entry = key;
+    set->bytes += bytes;
+}
+
+static bool raster_glyph(OverlayFont *font, FT_GlyphSlot slot, FT_UInt index, RasterGlyph *out)
+{
+    FT_Face face = slot->face;
+    FT_UShort size = face->size->metrics.y_ppem;
+    GlyphCacheSet *set = glyph_cache_set(font, face, size, index);
+    uint64_t now = ++font->glyph_clock;
+    if (set) {
+        for (size_t way = 0; way < GLYPH_CACHE_WAYS; ++way) {
+            CachedGlyph *entry = &set->entries[way];
+            if (entry->face == face && entry->size == size && entry->index == index) {
+                entry->last_used = now;
+                *out = entry->raster;
+                return true;
+            }
+        }
+    }
+    if (FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL))
+        return false;
+    *out = (RasterGlyph){slot->bitmap, slot->bitmap_left, slot->bitmap_top};
+    if (set)
+        cache_glyph(set, (CachedGlyph){*out, face, index, size, now});
+    return true;
+}
+
+static void store_glyph(uint8_t *mask, OverlayRect region, const FT_Bitmap *bitmap, int x, int y)
+{
+    if (bitmap->pixel_mode != FT_PIXEL_MODE_GRAY || bitmap->num_grays < 2 || !bitmap->width || !bitmap->rows)
         return;
     for (unsigned row = 0; row < bitmap->rows; ++row) {
         int64_t target_y = (int64_t)y + row - region.y;
@@ -581,12 +696,14 @@ static void paint_run(OverlayFont *font, OverlaySurface *surface, OverlayRect re
     while (has_loading_glyph(&iterator)) {
         int x;
         int y;
-        FT_GlyphSlot slot = next_loading_glyph(&iterator, &x, &y);
+        FT_UInt glyph;
+        FT_GlyphSlot slot = next_loading_glyph(&iterator, &x, &y, &glyph);
         if (!slot)
             continue;
-        if (FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL) == 0)
-            store_glyph(font->loading_mask, region, slot, left - run->left + x + slot->bitmap_left,
-                        top - run->top + y + run->ascent - slot->bitmap_top);
+        RasterGlyph raster;
+        if (raster_glyph(font, slot, glyph, &raster))
+            store_glyph(font->loading_mask, region, &raster.bitmap, left - run->left + x + raster.left,
+                        top - run->top + y + run->ascent - raster.top);
     }
     for (int y = 0; y < region.height; ++y) {
         uint8_t *target = surface->pixels + (size_t)(region.y + y) * surface->stride + (size_t)region.x * PIXEL_BYTES;

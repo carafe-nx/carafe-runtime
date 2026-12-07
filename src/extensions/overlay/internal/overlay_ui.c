@@ -1,10 +1,14 @@
 #include "overlay_ui.h"
 
 #include <math.h>
-#include <stdio.h>
+#include <pthread.h>
 #include <string.h>
 
-enum { LINE_LIMIT = 512 };
+enum { LINE_LIMIT = 512, GRADIENT_STEPS = 256 };
+
+static pthread_once_t background_once = PTHREAD_ONCE_INIT;
+static uint16_t background_indices[OVERLAY_UI_HEIGHT][OVERLAY_UI_WIDTH];
+static uint32_t background_palette[2 * GRADIENT_STEPS];
 
 OverlayCanvas overlay_ui_canvas(OverlaySurface *surface, OverlayFont *font)
 {
@@ -55,23 +59,62 @@ static uint32_t mix(uint32_t from, uint32_t to, unsigned int amount) {
     return r << 16 | g << 8 | b;
 }
 
+static unsigned gradient_index(float delta_x, float delta_y, float reach)
+{
+    const float position = sqrtf(delta_x * delta_x + delta_y * delta_y) / reach;
+    return position < 0.45f
+        ? (unsigned)(position / 0.45f * (GRADIENT_STEPS - 1))
+        : GRADIENT_STEPS + (unsigned)(fminf((position - 0.45f) / 0.55f, 1.0f) * (GRADIENT_STEPS - 1));
+}
+
+static float gradient_reach(float center_x, float center_y, int height)
+{
+    const float bottom = height - center_y;
+    return sqrtf(center_x * center_x + bottom * bottom);
+}
+
+static void cache_background(void)
+{
+    const float center_x = OVERLAY_UI_WIDTH * 0.78f;
+    const float center_y = OVERLAY_UI_HEIGHT * 0.46f;
+    const float reach = gradient_reach(center_x, center_y, OVERLAY_UI_HEIGHT);
+    for (unsigned index = 0; index < GRADIENT_STEPS; ++index) {
+        background_palette[index] = mix(OVERLAY_UI_CENTER, OVERLAY_UI_MIDDLE, index);
+        background_palette[GRADIENT_STEPS + index] = mix(OVERLAY_UI_MIDDLE, OVERLAY_UI_EDGE, index);
+    }
+    for (int y = 0; y < OVERLAY_UI_HEIGHT; ++y)
+        for (int x = 0; x < OVERLAY_UI_WIDTH; ++x)
+            background_indices[y][x] = (uint16_t)gradient_index(x - center_x, y - center_y, reach);
+}
+
+static void draw_cached_background(OverlaySurface *surface, unsigned alpha)
+{
+    for (int y = 0; y < OVERLAY_UI_HEIGHT; ++y) {
+        uint8_t *pixel = surface->pixels + (size_t)y * surface->stride;
+        for (int x = 0; x < OVERLAY_UI_WIDTH; ++x, pixel += 4) {
+            uint32_t color = background_palette[background_indices[y][x]];
+            overlay_blend_pixel(pixel, overlay_ui_color(color, alpha));
+        }
+    }
+}
+
 void overlay_ui_background(OverlayCanvas *canvas, unsigned alpha)
 {
     OverlaySurface *surface = canvas->surface;
+    if (surface->width == OVERLAY_UI_WIDTH && surface->height == OVERLAY_UI_HEIGHT &&
+        pthread_once(&background_once, cache_background) == 0) {
+        draw_cached_background(surface, alpha);
+        return;
+    }
     const float center_x = surface->width * 0.78f;
     const float center_y = surface->height * 0.46f;
-    const float bottom = surface->height - center_y;
-    const float reach = sqrtf(center_x * center_x + bottom * bottom);
+    const float reach = gradient_reach(center_x, center_y, surface->height);
     for (int y = 0; y < surface->height; ++y) {
         uint8_t *pixel = surface->pixels + (size_t)y * surface->stride;
-        const float delta_y = y - center_y;
         for (int x = 0; x < surface->width; ++x, pixel += 4) {
-            const float delta_x = x - center_x;
-            const float position = sqrtf(delta_x * delta_x + delta_y * delta_y) / reach;
-            const uint32_t color = position < 0.45f
-                ? mix(OVERLAY_UI_CENTER, OVERLAY_UI_MIDDLE, (unsigned)(position / 0.45f * 255.0f))
-                : mix(OVERLAY_UI_MIDDLE, OVERLAY_UI_EDGE,
-                      (unsigned)(fminf((position - 0.45f) / 0.55f, 1.0f) * 255.0f));
+            const unsigned index = gradient_index(x - center_x, y - center_y, reach);
+            const uint32_t color = index < GRADIENT_STEPS ? mix(OVERLAY_UI_CENTER, OVERLAY_UI_MIDDLE, index) :
+                mix(OVERLAY_UI_MIDDLE, OVERLAY_UI_EDGE, index - GRADIENT_STEPS);
             overlay_blend_pixel(pixel, overlay_ui_color(color, alpha));
         }
     }
@@ -171,53 +214,59 @@ size_t overlay_ui_character_size(const char *text)
     return length;
 }
 
-static int flush(OverlayCanvas *canvas, char* line, size_t* used, const OverlayTextStyle* style, int x, int top,
-    int width) {
-    line[*used] = '\0';
-    overlay_ui_line(canvas, line, style, x, top, width);
-    *used = 0;
-    return top + style->line_height;
+static size_t wrap_token_length(const char *text)
+{
+    size_t length = overlay_ui_character_size(text);
+    if (*text == ' ' || (unsigned char)*text >= 0xE0)
+        return length;
+    while (text[length] && text[length] != ' ' && (unsigned char)text[length] < 0xE0) {
+        size_t next = overlay_ui_character_size(text + length);
+        if (length + next >= LINE_LIMIT)
+            break;
+        length += next;
+    }
+    return length;
 }
 
-int overlay_ui_wrap(OverlayCanvas *canvas, const char* text, const OverlayTextStyle* style, int x, int top, int width) {
+int overlay_ui_wrap(OverlayCanvas *canvas, const char *text, const OverlayTextStyle *style, int x, int top, int width)
+{
     char line[LINE_LIMIT];
-    char candidate[LINE_LIMIT];
+    char token[LINE_LIMIT];
     size_t used = 0;
-    const char* at = text;
-    while (*at != '\0') {
+    int64_t line_width = 0;
+    const int size = font_size(canvas, style->size);
+    const int space_width = overlay_font_measure_weight(canvas->font, " ", size, style->weight).width;
+    const float available = width * canvas->scale;
+    for (const char *at = text; *at;) {
         bool space = *at == ' ';
-        size_t length = overlay_ui_character_size(at);
-        const char* next = at + length;
-        bool wide = (unsigned char)*at >= 0xE0;
-        if (!space && !wide) {
-            while (*next != '\0' && *next != ' ' && (unsigned char)*next < 0xE0) {
-                next += overlay_ui_character_size(next);
+        size_t length = wrap_token_length(at);
+        memcpy(token, at, length);
+        token[length] = '\0';
+        at += length;
+        int token_width = space ? space_width :
+            overlay_font_measure_weight(canvas->font, token, size, style->weight).width;
+        if (used && (used + length >= LINE_LIMIT || line_width + token_width > available)) {
+            if (canvas->surface) {
+                line[used] = '\0';
+                overlay_ui_line(canvas, line, style, x, top, width);
             }
-            length = (size_t)(next - at);
+            top += style->line_height;
+            used = 0;
+            line_width = 0;
         }
-        if (space && used == 0) {
-            at = next;
+        if (!used && space)
             continue;
-        }
-        int written = snprintf(candidate, sizeof(candidate), "%.*s%.*s", (int)used, line, (int)length, at);
-        bool fits = written < (int)sizeof(candidate) && overlay_ui_text_width(canvas, candidate, style->size, style->weight) <= width;
-        if (!fits && used > 0) {
-            top = flush(canvas, line, &used, style, x, top, width);
-            if (space) {
-                at = next;
-                continue;
-            }
-            written = snprintf(candidate, sizeof(candidate), "%.*s", (int)length, at);
-        }
-        if (written >= (int)sizeof(candidate)) {
-            written = (int)sizeof(candidate) - 1;
-        }
-        memcpy(line, candidate, (size_t)written);
-        used = (size_t)written;
-        at = next;
+        if (canvas->surface)
+            memcpy(line + used, token, length);
+        used += length;
+        line_width += token_width;
     }
-    if (used > 0) {
-        top = flush(canvas, line, &used, style, x, top, width);
+    if (used) {
+        if (canvas->surface) {
+            line[used] = '\0';
+            overlay_ui_line(canvas, line, style, x, top, width);
+        }
+        top += style->line_height;
     }
     return top;
 }

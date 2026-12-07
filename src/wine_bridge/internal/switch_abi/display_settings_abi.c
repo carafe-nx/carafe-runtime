@@ -46,6 +46,7 @@ enum { SETTINGS_HUD_INTERVAL_NS = 1000000000, SETTINGS_HUD_SAMPLE_CAPACITY = 120
 #define SETTINGS_OSK_CHORD (WINDOWING_SWITCH_MINUS | WINDOWING_SWITCH_STICK_RIGHT)
 
 static pthread_mutex_t settings_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t settings_poll_lock = PTHREAD_MUTEX_INITIALIZER;
 static CarafeConfig *current_settings;
 static CarafeConfig *startup_settings_base;
 static RuntimeStatus startup_settings_base_status;
@@ -69,6 +70,10 @@ static atomic_uint settings_generation;
 static atomic_bool settings_visible;
 static atomic_bool hud_enabled;
 static bool healthy_launch_recorded;
+static struct {
+    uint32_t *pixels;
+    uint32_t width, height, generation;
+} settings_picture;
 
 static void report_settings_error(RuntimeContext *runtime, RuntimeStatus status, const char *description)
 {
@@ -82,11 +87,26 @@ static void unlock_settings(void)
         abort();
 }
 
+static void unlock_settings_poll(void)
+{
+    if (pthread_mutex_unlock(&settings_poll_lock))
+        abort();
+}
+
+static void release_settings_picture(void)
+{
+    free(settings_picture.pixels);
+    settings_picture.pixels = NULL;
+    settings_picture.width = settings_picture.height = settings_picture.generation = 0;
+}
+
 static void redraw_settings(void)
 {
+    bool visible = settings_menu || atomic_load_explicit(&hud_enabled, memory_order_relaxed);
+    if (!visible)
+        release_settings_picture();
     atomic_store_explicit(&menu_visible, settings_menu != NULL, memory_order_release);
-    atomic_store_explicit(&settings_visible, settings_menu || atomic_load_explicit(&hud_enabled, memory_order_relaxed),
-                          memory_order_release);
+    atomic_store_explicit(&settings_visible, visible, memory_order_release);
     atomic_fetch_add_explicit(&settings_generation, 1, memory_order_relaxed);
     redraw_pending = true;
 }
@@ -210,17 +230,19 @@ static void navigate_settings(RuntimeContext *runtime, const WindowingSwitchPad 
     bool down = hidGetTouchScreenStates(&touch, 1) != 0 && touch.count > 0;
     bool pressed_touch = down && !touching;
     touching = down;
-    OverlayMenuAction action;
+    uint32_t before = overlay_settings_menu_generation(settings_menu);
+    OverlayMenuAction action = OVERLAY_MENU_CONTINUE;
     if (pressed_touch) {
         RuntimeStatus touch_status = overlay_settings_menu_touch(settings_menu, touch.touches[0].x,
                                                                 touch.touches[0].y, &action);
-        if (touch_status == RUNTIME_STATUS_OK) {
-            pending_action = action;
-            redraw_settings();
+        if (touch_status != RUNTIME_STATUS_NOT_FOUND && touch_status != RUNTIME_STATUS_NOT_SUPPORTED) {
+            report_settings_error(runtime, touch_status, "wine_bridge: settings menu touch failed");
+            if (touch_status == RUNTIME_STATUS_OK)
+                pending_action = action;
+            if (overlay_settings_menu_generation(settings_menu) != before)
+                redraw_settings();
             return;
         }
-        if (touch_status != RUNTIME_STATUS_NOT_FOUND && touch_status != RUNTIME_STATUS_NOT_SUPPORTED)
-            report_settings_error(runtime, touch_status, "wine_bridge: settings menu touch failed");
     }
     RuntimeStatus status = overlay_settings_menu_pad(settings_menu, overlay_pad_buttons(held),
         pad->left_x, pad->left_y, armTicksToNs(armGetSystemTick()), &action);
@@ -241,7 +263,7 @@ static void navigate_settings(RuntimeContext *runtime, const WindowingSwitchPad 
     report_settings_error(runtime, status, "wine_bridge: settings menu input failed");
     if (status == RUNTIME_STATUS_OK && action != OVERLAY_MENU_CONTINUE)
         pending_action = action;
-    if (held || pad->left_x || pad->left_y || down || pending_action != OVERLAY_MENU_CONTINUE)
+    if (overlay_settings_menu_generation(settings_menu) != before)
         redraw_settings();
 }
 
@@ -265,7 +287,6 @@ static bool settings_capture(void *context, WindowingSwitchPad *pad, uint64_t no
         if (settings_menu && pending_action == OVERLAY_MENU_CONTINUE)
             pending_action = OVERLAY_MENU_DISCARD;
         consume_until_release = true;
-        redraw_settings();
     } else if (settings_menu && !consume_until_release && pending_action == OVERLAY_MENU_CONTINUE) {
         navigate_settings(runtime, pad, held);
     } else if (!settings_menu && !consume_until_release && chord_pressed(held, SETTINGS_OSK_CHORD) &&
@@ -300,7 +321,7 @@ RuntimeStatus wine_bridge_display_settings_start(RuntimeContext *runtime, const 
         return RUNTIME_STATUS_OUT_OF_MEMORY;
     *current_settings = *config;
     startup_settings_base = malloc(sizeof(*startup_settings_base));
-    startup_settings_base_status = startup_settings_base ? overlay_settings_load_startup_base(startup_settings_base) :
+    startup_settings_base_status = startup_settings_base ? config_load_title_base(NULL, startup_settings_base) :
                                                            RUNTIME_STATUS_OUT_OF_MEMORY;
     const char *dxvk_hud = config_hud_expression(config->graphics.hud);
     for (size_t index = 0; index < config->environment_count; ++index)
@@ -331,9 +352,14 @@ void wine_bridge_display_settings_stop(RuntimeContext *runtime)
 #ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
     report_settings_error(runtime, windowing_capture_pad(runtime, NULL, NULL),
                           "wine_bridge: could not release settings input capture");
-    if (pthread_mutex_lock(&settings_lock))
+    if (pthread_mutex_lock(&settings_poll_lock))
         return;
+    if (pthread_mutex_lock(&settings_lock)) {
+        unlock_settings_poll();
+        return;
+    }
     close_settings();
+    release_settings_picture();
     free(current_settings);
     current_settings = NULL;
     free(startup_settings_base);
@@ -352,6 +378,7 @@ void wine_bridge_display_settings_stop(RuntimeContext *runtime)
     healthy_launch_recorded = false;
     settings_registry = NULL;
     unlock_settings();
+    unlock_settings_poll();
 #else
     (void)runtime;
 #endif
@@ -365,22 +392,46 @@ static void reset_hud_measurement(void)
     frame_time_count = frame_time_position = 0;
 }
 
+static void apply_saved_menu_settings(const CarafeConfig *saved, CarafeConfigGraphics *graphics)
+{
+    *graphics = saved->graphics;
+    bool new_hud_enabled = saved->graphics.hud != CARAFE_CONFIG_HUD_OFF;
+    if (atomic_exchange_explicit(&hud_enabled, new_hud_enabled, memory_order_relaxed) != new_hud_enabled)
+        reset_hud_measurement();
+}
+
+static RuntimeStatus save_live_menu_action(RuntimeContext *runtime, WindowingPadProfile *input,
+                                          CarafeConfigGraphics *graphics)
+{
+    if (startup_settings_base_status != RUNTIME_STATUS_OK)
+        return startup_settings_base_status;
+    CarafeConfig *candidate = malloc(sizeof(*candidate));
+    if (!candidate)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    *candidate = *current_settings;
+    RuntimeStatus status = overlay_settings_menu_merge_live(settings_menu, candidate);
+    if (status == RUNTIME_STATUS_OK)
+        status = wine_frontend_pad_profile(&candidate->input, input);
+    if (status == RUNTIME_STATUS_OK) {
+        const CarafeConfig *base = startup_settings_base;
+        unlock_settings();
+        status = config_stage_title_override(runtime, candidate, base);
+        if (pthread_mutex_lock(&settings_lock))
+            abort();
+    }
+    if (status == RUNTIME_STATUS_OK) {
+        *current_settings = *candidate;
+        apply_saved_menu_settings(candidate, graphics);
+    }
+    free(candidate);
+    return status;
+}
+
 static RuntimeStatus save_menu_action(OverlayMenuAction action, WindowingPadProfile *input,
                                       CarafeConfigGraphics *graphics)
 {
     const CarafeConfig *staged = overlay_settings_menu_config(settings_menu);
-    CarafeConfig *live_candidate = NULL;
-    RuntimeStatus status = RUNTIME_STATUS_OK;
-    if (action == OVERLAY_MENU_LIVE_CHANGE) {
-        live_candidate = malloc(sizeof(*live_candidate));
-        if (!live_candidate)
-            return RUNTIME_STATUS_OUT_OF_MEMORY;
-        *live_candidate = *current_settings;
-        status = overlay_settings_menu_merge_live(settings_menu, live_candidate);
-        staged = live_candidate;
-    }
-    if (status == RUNTIME_STATUS_OK)
-        status = wine_frontend_pad_profile(&staged->input, input);
+    RuntimeStatus status = wine_frontend_pad_profile(&staged->input, input);
     const bool trial_restart = action == OVERLAY_MENU_TRIAL_RESTART;
     const bool had_trial = current_settings->legacy_trial_pending;
     if (status == RUNTIME_STATUS_OK && trial_restart && settings_registry)
@@ -389,37 +440,28 @@ static RuntimeStatus save_menu_action(OverlayMenuAction action, WindowingPadProf
         status = config_save_trial_snapshot(current_settings);
     if (status == RUNTIME_STATUS_OK)
         status = config_save(NULL, staged);
-    if (status == RUNTIME_STATUS_OK && action != OVERLAY_MENU_LIVE_CHANGE && settings_machine_key) {
+    if (status == RUNTIME_STATUS_OK && settings_machine_key) {
         status = overlay_settings_menu_apply_registry(settings_menu);
         if (status == RUNTIME_STATUS_OK)
             status = registry_flush_key(settings_registry, settings_machine_key);
         if (status == RUNTIME_STATUS_OK)
             status = registry_flush_key(settings_registry, settings_user_key);
     }
-    if (status != RUNTIME_STATUS_OK) {
-        free(live_candidate);
+    if (status != RUNTIME_STATUS_OK)
         return status;
-    }
     if (action == OVERLAY_MENU_RESTART && had_trial) {
         status = settings_registry ? registry_trial_commit(settings_registry) : RUNTIME_STATUS_OK;
         if (status == RUNTIME_STATUS_OK)
             status = config_clear_trial();
-        if (status != RUNTIME_STATUS_OK) {
-            free(live_candidate);
+        if (status != RUNTIME_STATUS_OK)
             return status;
-        }
     }
     *current_settings = *staged;
     current_settings->legacy_trial_pending = trial_restart || (had_trial && action != OVERLAY_MENU_RESTART);
     if (trial_restart)
         healthy_launch_recorded = true;
-    *graphics = staged->graphics;
-    if (atomic_exchange_explicit(&hud_enabled, staged->graphics.hud != CARAFE_CONFIG_HUD_OFF, memory_order_relaxed)
-        != (staged->graphics.hud != CARAFE_CONFIG_HUD_OFF))
-        reset_hud_measurement();
-    free(live_candidate);
-    if (action != OVERLAY_MENU_LIVE_CHANGE)
-        close_settings();
+    apply_saved_menu_settings(staged, graphics);
+    close_settings();
     redraw_settings();
     return RUNTIME_STATUS_OK;
 }
@@ -457,15 +499,20 @@ static RuntimeStatus toggle_keyboard(RuntimeContext *runtime)
 void wine_bridge_display_settings_poll(RuntimeContext *runtime)
 {
 #ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
-    if (pthread_mutex_lock(&settings_lock))
+    if (pthread_mutex_trylock(&settings_poll_lock))
         return;
+    if (pthread_mutex_lock(&settings_lock)) {
+        unlock_settings_poll();
+        return;
+    }
     record_healthy_launch(runtime);
     bool opened_menu = false;
     if (menu_open_pending) {
         RuntimeStatus opened = open_settings(OVERLAY_MENU_FAILURE_NONE);
         opened_menu = opened == RUNTIME_STATUS_OK;
         report_settings_error(runtime, opened, "wine_bridge: could not open settings menu");
-        redraw_settings();
+        if (opened_menu)
+            redraw_settings();
     }
     OverlayMenuAction action = settings_menu ? pending_action : OVERLAY_MENU_CONTINUE;
     CarafeConfigGraphics graphics = {0};
@@ -480,6 +527,8 @@ void wine_bridge_display_settings_poll(RuntimeContext *runtime)
         touching = false;
         consume_until_release = true;
         redraw_settings();
+    } else if (action == OVERLAY_MENU_LIVE_CHANGE) {
+        status = save_live_menu_action(runtime, &input, &graphics);
     } else if (action != OVERLAY_MENU_CONTINUE) {
         status = save_menu_action(action, &input, &graphics);
     }
@@ -488,6 +537,7 @@ void wine_bridge_display_settings_poll(RuntimeContext *runtime)
     pending_action = OVERLAY_MENU_CONTINUE;
     redraw_pending = osk_pending = menu_open_pending = false;
     unlock_settings();
+    unlock_settings_poll();
     if (opened_menu)
         report_settings_error(runtime, windowing_set_osk(runtime, false), "wine_bridge: could not hide keyboard");
     if (toggle_osk && !opened_menu) {
@@ -597,7 +647,8 @@ static void record_frame(bool vulkan)
         vulkan_presenting = vulkan;
         atomic_store_explicit(&dxvk_hud_visible, dxvk_hud_configured && vulkan, memory_order_relaxed);
         reset_hud_measurement();
-        atomic_fetch_add_explicit(&settings_generation, 1, memory_order_relaxed);
+        if (!settings_menu)
+            atomic_fetch_add_explicit(&settings_generation, 1, memory_order_relaxed);
     }
     if (!dxvk_hud_configured || !vulkan) {
         uint64_t now = armGetSystemTick();
@@ -615,7 +666,8 @@ static void record_frame(bool vulkan)
                 fps_tenths = (uint32_t)((uint64_t)frame_count * SETTINGS_HUD_INTERVAL_NS * SETTINGS_FPS_TENTHS / elapsed);
                 frame_count = 0;
                 hud_started = now;
-                atomic_fetch_add_explicit(&settings_generation, 1, memory_order_relaxed);
+                if (!settings_menu)
+                    atomic_fetch_add_explicit(&settings_generation, 1, memory_order_relaxed);
             }
         }
         last_frame = now;
@@ -649,11 +701,9 @@ uint32_t wine_bridge_display_settings_generation(void)
     return 0;
 }
 
-bool wine_bridge_display_settings_draw(const GraphicsFramebuffer *frame)
-{
 #ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
-    if (!wine_bridge_display_settings_generation() || pthread_mutex_lock(&settings_lock))
-        return false;
+static RuntimeStatus draw_settings_locked(const GraphicsFramebuffer *frame)
+{
     size_t stride = frame->stride_pixels * sizeof(*frame->pixels);
     OverlaySurface surface = {(uint8_t *)frame->pixels, (int32_t)frame->width, (int32_t)frame->height,
                               stride, stride * frame->height};
@@ -677,6 +727,80 @@ bool wine_bridge_display_settings_draw(const GraphicsFramebuffer *frame)
         };
         status = overlay_render_hud_metrics(&surface, settings_font, &metrics);
     }
+    return status;
+}
+
+static RuntimeStatus render_settings_picture(uint32_t width, uint32_t height, uint32_t generation)
+{
+    if (settings_picture.width != width || settings_picture.height != height) {
+        uint32_t *pixels = realloc(settings_picture.pixels, (size_t)width * height * sizeof(*pixels));
+        if (!pixels)
+            return RUNTIME_STATUS_OUT_OF_MEMORY;
+        settings_picture.pixels = pixels;
+        settings_picture.width = width;
+        settings_picture.height = height;
+        settings_picture.generation = 0;
+    }
+    if (settings_picture.generation == generation)
+        return RUNTIME_STATUS_OK;
+    const GraphicsFramebuffer frame = {settings_picture.pixels, width, height, width};
+    memset(frame.pixels, 0, (size_t)width * height * sizeof(*frame.pixels));
+    RuntimeStatus status = draw_settings_locked(&frame);
+    if (status == RUNTIME_STATUS_OK)
+        settings_picture.generation = generation;
+    return status;
+}
+
+static void copy_settings_picture(const GraphicsFramebuffer *frame, bool rgba)
+{
+    const uint32_t *source = settings_picture.pixels;
+    for (uint32_t row = 0; row < frame->height; ++row, source += frame->width) {
+        uint32_t *destination = frame->pixels + (size_t)row * frame->stride_pixels;
+        if (rgba)
+            memcpy(destination, source, (size_t)frame->width * sizeof(*source));
+        else {
+            enum { BLUE_RED_SHIFT = 16, BLUE_MASK = 0xff, RED_MASK = 0xff0000 };
+            const uint32_t other_channels = UINT32_C(0xff00ff00);
+            for (uint32_t column = 0; column < frame->width; ++column) {
+                uint32_t color = source[column];
+                destination[column] = (color & other_channels) | ((color & BLUE_MASK) << BLUE_RED_SHIFT) |
+                                      ((color & RED_MASK) >> BLUE_RED_SHIFT);
+            }
+        }
+    }
+}
+#endif
+
+uint32_t wine_bridge_display_settings_copy(const GraphicsFramebuffer *frame, bool rgba)
+{
+#ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
+    if (!frame || !frame->pixels || !frame->width || !frame->height || frame->stride_pixels < frame->width ||
+        frame->width > INT32_MAX || frame->height > INT32_MAX ||
+        frame->width > SIZE_MAX / sizeof(*frame->pixels) / frame->height || pthread_mutex_lock(&settings_lock))
+        return 0;
+    uint32_t generation = wine_bridge_display_settings_generation();
+    if (generation) {
+        RuntimeStatus status = render_settings_picture(frame->width, frame->height, generation);
+        if (status == RUNTIME_STATUS_OK)
+            copy_settings_picture(frame, rgba);
+        else
+            generation = 0;
+    }
+    unlock_settings();
+    return generation;
+#else
+    (void)frame;
+    (void)rgba;
+    return 0;
+#endif
+}
+
+bool wine_bridge_display_settings_draw(const GraphicsFramebuffer *frame)
+{
+#ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU
+    if (!wine_bridge_display_settings_generation() || pthread_mutex_lock(&settings_lock))
+        return false;
+    RuntimeStatus status = draw_settings_locked(frame);
     unlock_settings();
     return status == RUNTIME_STATUS_OK;
 #else
