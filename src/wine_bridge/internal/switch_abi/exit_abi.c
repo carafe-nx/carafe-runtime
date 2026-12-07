@@ -2,6 +2,10 @@
 #include <stdio.h>
 #include <switch/kernel/svc.h>
 #include <switch/services/applet.h>
+#ifdef __SWITCH__
+#include <switch/runtime/env.h>
+#include <switch/services/sm.h>
+#endif
 
 #include "file_system.h"
 #include "logging.h"
@@ -18,12 +22,71 @@ extern void wine_nx_input_thread_stop(void) __attribute__((weak));
 extern void wine_bridge_quiesce_live_settings(void);
 extern int horizon_registry_flush(void);
 extern uint32_t __nx_applet_exit_mode;
-#ifndef __SWITCH__
+enum { CMD_OPEN_APPLICATION_PROXY = 0, CMD_GET_SELF_CONTROLLER = 1, CMD_EXIT = 0 };
+
+#ifdef __SWITCH__
+static Result dispatch_applet_command(Service *session, uint32_t command, Handle process, Service *child)
+{
+    const uint64_t reserved = 0;
+    const bool send_process = process != INVALID_HANDLE;
+    return serviceDispatchImpl(session, command, send_process ? &reserved : NULL,
+        send_process ? sizeof(reserved) : 0, NULL, 0, (SfDispatchParams){
+            .in_send_pid = send_process,
+            .in_num_handles = send_process,
+            .in_handles = { process },
+            .out_num_objects = child != NULL,
+            .out_objects = child
+        });
+}
+#else
+typedef uint32_t Service;
+typedef uint32_t Handle;
+#define INVALID_HANDLE UINT32_C(0)
+#define CUR_PROCESS_HANDLE UINT32_C(0xffff8001)
+extern Result smInitialize(void);
+extern void smExit(void);
+extern Result smGetService(Service *service, const char *name);
+extern void serviceClose(Service *service);
+extern Handle envGetOwnProcessHandle(void);
+extern Result dispatch_applet_command(Service *session, uint32_t command, Handle process, Service *child);
 extern void appletExit(void);
 extern void svcExitProcess(void);
 #endif
 
 static atomic_bool leaving;
+
+static Result request_application_exit(Service *applet_oe)
+{
+    Service proxy;
+    Handle process = envGetOwnProcessHandle();
+    Result result = dispatch_applet_command(applet_oe, CMD_OPEN_APPLICATION_PROXY,
+        process == INVALID_HANDLE ? CUR_PROCESS_HANDLE : process, &proxy);
+    if (R_FAILED(result))
+        return result;
+    Service self_controller;
+    result = dispatch_applet_command(&proxy, CMD_GET_SELF_CONTROLLER, INVALID_HANDLE, &self_controller);
+    if (R_SUCCEEDED(result)) {
+        result = dispatch_applet_command(&self_controller, CMD_EXIT, INVALID_HANDLE, NULL);
+        serviceClose(&self_controller);
+    }
+    serviceClose(&proxy);
+    return result;
+}
+
+static Result request_home_menu_exit(void)
+{
+    Result result = smInitialize();
+    if (R_FAILED(result))
+        return result;
+    Service applet_oe;
+    result = smGetService(&applet_oe, "appletOE");
+    if (R_SUCCEEDED(result)) {
+        result = request_application_exit(&applet_oe);
+        serviceClose(&applet_oe);
+    }
+    smExit();
+    return result;
+}
 
 static void report_exit_error(RuntimeContext *runtime, const char *message)
 {
@@ -74,7 +137,8 @@ void wine_nx_leave_process(const char *why)
 #if CARAFE_ENABLE_OVERLAY
     if (restart) {
         if (R_SUCCEEDED(appletRestartProgram(NULL, 0))) {
-            svcExitProcess();
+            const int64_t restart_wait_ns = INT64_C(10000000000);
+            svcSleepThread(restart_wait_ns);
             return;
         }
         if (logging_publish(runtime, "wine_bridge: could not restart for guest failure") != RUNTIME_STATUS_OK)
@@ -83,5 +147,10 @@ void wine_nx_leave_process(const char *why)
 #endif
     __nx_applet_exit_mode = 1;
     appletExit();
-    svcExitProcess();
+    if (R_FAILED(request_home_menu_exit())) {
+        svcExitProcess();
+        return;
+    }
+    for (;;)
+        svcSleepThread(INT64_MAX);
 }

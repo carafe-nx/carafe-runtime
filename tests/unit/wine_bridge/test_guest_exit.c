@@ -3,11 +3,13 @@
 #endif
 
 #include <assert.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <switch/kernel/svc.h>
 #include <switch/services/applet.h>
 
 #include "display_recovery.h"
@@ -19,9 +21,16 @@ extern void carafe_runtime_publish_guest_exit(const char *message, uint32_t code
 extern void wine_nx_leave_process(const char *why);
 
 enum ExitEvent { PUBLISH_CODE, STOP_INPUT, RELEASE_TLS, DRAIN_SETTINGS, FLUSH_REGISTRY, COMMIT_SAVE,
-                 UNLOCK_EXIT, PUBLISH_EXIT, FLUSH_LOG, EXIT_HOME, RESTART, EXIT_PROCESS };
-static enum ExitEvent events[16];
+                 UNLOCK_EXIT, PUBLISH_EXIT, FLUSH_LOG, CLOSE_APPLET, OPEN_SM, OPEN_APPLET_OE, OPEN_PROXY,
+                 GET_SELF_CONTROLLER, REQUEST_EXIT, CLOSE_SELF_CONTROLLER, CLOSE_PROXY, CLOSE_APPLET_OE,
+                 CLOSE_SM, SLEEP_HOME, EXIT_PROCESS, RESTART, SLEEP_RESTART };
+enum ExitOutcome { HOME_MENU, IPC_FAILURE, GUEST_RESTART };
+enum Session { APPLET_OE = 1, APPLICATION_PROXY, SELF_CONTROLLER };
+static enum ExitEvent events[32];
 static size_t count;
+static jmp_buf home_wait;
+static bool fail_exit_request;
+static uint32_t process_handle;
 static RuntimeContext *runtime;
 static bool user_close;
 static const char report[] = "recovery.txt";
@@ -114,12 +123,99 @@ Result appletRestartProgram(const void *payload, size_t size)
 void appletExit(void)
 {
     assert(__nx_applet_exit_mode == 1);
-    record(EXIT_HOME);
+    record(CLOSE_APPLET);
+}
+
+Result smInitialize(void)
+{
+    record(OPEN_SM);
+    return 0;
+}
+
+Result smGetService(uint32_t *service, const char *name)
+{
+    assert(!strcmp(name, "appletOE"));
+    *service = APPLET_OE;
+    record(OPEN_APPLET_OE);
+    return 0;
+}
+
+uint32_t envGetOwnProcessHandle(void)
+{
+    return process_handle;
+}
+
+Result dispatch_applet_command(uint32_t *session, uint32_t command, uint32_t process, uint32_t *child)
+{
+    switch (*session) {
+    case APPLET_OE:
+        assert(command == 0 && process == (process_handle ? process_handle : UINT32_C(0xffff8001)) && child);
+        *child = APPLICATION_PROXY;
+        record(OPEN_PROXY);
+        return 0;
+    case APPLICATION_PROXY:
+        assert(command == 1 && !process && child);
+        *child = SELF_CONTROLLER;
+        record(GET_SELF_CONTROLLER);
+        return 0;
+    case SELF_CONTROLLER:
+        assert(command == 0 && !process && !child);
+        record(REQUEST_EXIT);
+        return fail_exit_request ? 1 : 0;
+    default:
+        abort();
+    }
+}
+
+void serviceClose(uint32_t *service)
+{
+    switch (*service) {
+    case SELF_CONTROLLER: record(CLOSE_SELF_CONTROLLER); break;
+    case APPLICATION_PROXY: record(CLOSE_PROXY); break;
+    case APPLET_OE: record(CLOSE_APPLET_OE); break;
+    default: abort();
+    }
+    *service = 0;
+}
+
+void smExit(void) { record(CLOSE_SM); }
+
+void svcSleepThread(int64_t nanoseconds)
+{
+    if (nanoseconds == INT64_C(10000000000)) {
+        record(SLEEP_RESTART);
+        return;
+    }
+    assert(nanoseconds == INT64_MAX);
+    record(SLEEP_HOME);
+    if (count >= 2 && events[count - 2] == SLEEP_HOME)
+        longjmp(home_wait, 1);
 }
 
 void svcExitProcess(void) { record(EXIT_PROCESS); }
 
-static void check_exit(uint32_t code, bool close_requested, bool restart)
+static void check_exit_events(enum ExitOutcome outcome)
+{
+    const enum ExitEvent shutdown[] = {PUBLISH_CODE, STOP_INPUT, RELEASE_TLS, DRAIN_SETTINGS,
+        FLUSH_REGISTRY, COMMIT_SAVE, UNLOCK_EXIT, PUBLISH_EXIT, FLUSH_LOG};
+    size_t offset = sizeof(shutdown) / sizeof(*shutdown);
+    assert(count >= offset && !memcmp(events, shutdown, sizeof(shutdown)));
+    if (outcome == GUEST_RESTART) {
+        assert(count == offset + 2 && events[offset] == RESTART && events[offset + 1] == SLEEP_RESTART);
+        return;
+    }
+    const enum ExitEvent exit_request[] = {CLOSE_APPLET, OPEN_SM, OPEN_APPLET_OE, OPEN_PROXY,
+        GET_SELF_CONTROLLER, REQUEST_EXIT, CLOSE_SELF_CONTROLLER, CLOSE_PROXY, CLOSE_APPLET_OE, CLOSE_SM};
+    size_t request_count = sizeof(exit_request) / sizeof(*exit_request);
+    assert(count >= offset + request_count && !memcmp(events + offset, exit_request, sizeof(exit_request)));
+    offset += request_count;
+    if (outcome == IPC_FAILURE)
+        assert(count == offset + 1 && events[offset] == EXIT_PROCESS);
+    else
+        assert(count == offset + 2 && events[offset] == SLEEP_HOME && events[offset + 1] == SLEEP_HOME);
+}
+
+static void check_exit(uint32_t code, bool close_requested, enum ExitOutcome outcome)
 {
     pid_t child = fork();
     assert(child >= 0);
@@ -132,15 +228,16 @@ static void check_exit(uint32_t code, bool close_requested, bool restart)
     assert(mkdtemp(directory) && chdir(directory) == 0);
     assert(runtime_create(&runtime) == RUNTIME_STATUS_OK);
     user_close = close_requested;
+    fail_exit_request = outcome == IPC_FAILURE;
+    process_handle = close_requested ? 0 : UINT32_C(0x1234);
     snprintf(marker, sizeof(marker), "[EXIT] NtTerminateProcess(self) exit_code=0x%08x", code);
     carafe_runtime_publish_guest_exit(marker, code);
-    wine_nx_leave_process("the program terminated itself");
+    if (setjmp(home_wait) == 0)
+        wine_nx_leave_process("the program terminated itself");
     wine_nx_leave_process("second call");
-    const enum ExitEvent expected[] = {PUBLISH_CODE, STOP_INPUT, RELEASE_TLS, DRAIN_SETTINGS, FLUSH_REGISTRY,
-        COMMIT_SAVE, UNLOCK_EXIT, PUBLISH_EXIT, FLUSH_LOG, restart ? RESTART : EXIT_HOME, EXIT_PROCESS};
-    assert(count == sizeof(expected) / sizeof(*expected) && !memcmp(events, expected, sizeof(expected)));
+    check_exit_events(outcome);
     WineDisplayRelaunch recovery = {0};
-    if (restart) {
+    if (outcome == GUEST_RESTART) {
         assert(wine_display_take_recovery(report, &recovery) == RUNTIME_STATUS_OK);
         assert(recovery.kind == WINE_DISPLAY_RELAUNCH_GUEST_FAILURE && recovery.code == code &&
                recovery.elapsed_seconds == 12);
@@ -152,10 +249,11 @@ static void check_exit(uint32_t code, bool close_requested, bool restart)
 
 int main(void)
 {
-    check_exit(0, false, false);
-    check_exit(1, false, false);
-    check_exit(3, false, true);
-    check_exit(UINT32_C(0xc0000005), false, true);
-    check_exit(UINT32_C(0xc0000005), true, false);
+    check_exit(0, false, HOME_MENU);
+    check_exit(1, false, HOME_MENU);
+    check_exit(0, false, IPC_FAILURE);
+    check_exit(3, false, GUEST_RESTART);
+    check_exit(UINT32_C(0xc0000005), false, GUEST_RESTART);
+    check_exit(UINT32_C(0xc0000005), true, HOME_MENU);
     return 0;
 }
