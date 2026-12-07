@@ -35,7 +35,7 @@ static const char save_prefix[] = SWITCH_WINE_DRIVE_C "/";
 static const char romfs_prefix[] = "romfs:/switch/wine/drive_c/";
 static const char title_directory[] = "sdmc:/switch/carafe";
 static const char standalone_log_directory[] = "sdmc:/switch/wine/logs";
-static const char runtime_log_name[] = "autorun_runtime.log";
+static const char runtime_log_name[] = "carafe-runtime.log";
 
 static RegistryStore *session_registry;
 static char runtime_log_path[FILE_SYSTEM_PATH_CAPACITY];

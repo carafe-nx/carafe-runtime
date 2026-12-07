@@ -134,7 +134,7 @@ static void check_cached_glyphs(OverlaySurface cold, OverlayFont *font)
 
 static const OverlayErrorReport error_report = {
     .code = 0xc0000005, .elapsed_seconds = 43, .game_title = "Windows game", .language = "en",
-    .module = "game.exe+0x0001C824", .log_path = "sdmc:/switch/wine/logs/autorun_runtime.log",
+    .module = "game.exe+0x0001C824", .log_path = "sdmc:/switch/wine/logs/carafe-runtime.log",
     .settings_available = true,
 };
 

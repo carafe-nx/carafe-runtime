@@ -1,8 +1,14 @@
 #include "log_sinks.h"
 
+#include <errno.h>
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/stat.h>
+#endif
 
 enum {
     MEBIBYTE = 1024 * 1024,
@@ -24,6 +30,8 @@ typedef enum LoggingPriority {
 } LoggingPriority;
 
 static char runtime_file_buffer[LOG_RUNTIME_BUFFER_BYTES];
+static const char runtime_basename[] = "carafe-runtime.log";
+static const char previous_basename[] = "carafe-runtime.prev.log";
 
 RuntimeStatus logging_merge_status(RuntimeStatus first, RuntimeStatus second)
 {
@@ -171,15 +179,76 @@ RuntimeStatus logging_sinks_report_dropped(LoggingSinks *sinks, unsigned int dro
     return write_budgeted(&sinks->runtime, sinks->sink_budget, LOGGING_URGENT, marker, (size_t)size);
 }
 
+static const char *path_basename(const char *path)
+{
+    const char *basename = path;
+    for (; *path; ++path) {
+        if (*path == '/' || *path == '\\') {
+            basename = path + 1;
+        }
+    }
+    return basename;
+}
+
+static unsigned char fold_ascii(unsigned char character)
+{
+    return character >= 'A' && character <= 'Z' ? (unsigned char)(character + ('a' - 'A')) : character;
+}
+
+static bool same_basename(const char *left, const char *right)
+{
+    while (*left && fold_ascii((unsigned char)*left) == fold_ascii((unsigned char)*right)) {
+        ++left;
+        ++right;
+    }
+    return *left == *right;
+}
+
+static RuntimeStatus rotate_runtime_log(const char *path, const char *previous_path)
+{
+#ifdef _WIN32
+    DWORD attributes = GetFileAttributesA(path);
+    if (attributes == INVALID_FILE_ATTRIBUTES)
+        return GetLastError() == ERROR_FILE_NOT_FOUND ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
+    if (attributes & FILE_ATTRIBUTE_DIRECTORY)
+        return RUNTIME_STATUS_IO_ERROR;
+    return MoveFileExA(path, previous_path, MOVEFILE_REPLACE_EXISTING) ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
+#else
+    struct stat info;
+    if (stat(path, &info) != 0)
+        return errno == ENOENT ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
+    if (!S_ISREG(info.st_mode))
+        return RUNTIME_STATUS_IO_ERROR;
+    if (rename(path, previous_path) == 0)
+        return RUNTIME_STATUS_OK;
+    if (errno != EEXIST || stat(previous_path, &info) != 0 || !S_ISREG(info.st_mode) ||
+        remove(previous_path) != 0 || rename(path, previous_path) != 0)
+        return RUNTIME_STATUS_IO_ERROR;
+    return RUNTIME_STATUS_OK;
+#endif
+}
+
 RuntimeStatus logging_sinks_open(LoggingSinks *sinks, const char *path, uint64_t budget_bytes)
 {
     if (sinks->runtime_path) {
         return RUNTIME_STATUS_ALREADY_EXISTS;
     }
     size_t path_size = strlen(path) + 1;
-    char *saved_path = malloc(path_size);
+    const char *basename = path_basename(path);
+    bool rotate = same_basename(basename, runtime_basename);
+    size_t directory_size = (size_t)(basename - path);
+    char *saved_path = malloc(rotate ? directory_size + sizeof(previous_basename) : path_size);
     if (!saved_path) {
         return RUNTIME_STATUS_OUT_OF_MEMORY;
+    }
+    if (rotate) {
+        memcpy(saved_path, path, directory_size);
+        memcpy(saved_path + directory_size, previous_basename, sizeof(previous_basename));
+        RuntimeStatus status = rotate_runtime_log(path, saved_path);
+        if (status != RUNTIME_STATUS_OK) {
+            free(saved_path);
+            return status;
+        }
     }
     memcpy(saved_path, path, path_size);
     FILE *file = fopen(path, "wb");
@@ -199,17 +268,6 @@ RuntimeStatus logging_sinks_open(LoggingSinks *sinks, const char *path, uint64_t
     return RUNTIME_STATUS_OK;
 }
 
-static const char *path_basename(const char *path)
-{
-    const char *basename = path;
-    for (; *path; ++path) {
-        if (*path == '/' || *path == '\\') {
-            basename = path + 1;
-        }
-    }
-    return basename;
-}
-
 RuntimeStatus logging_sinks_report_stream_limit(LoggingSinks *sinks, const char *tag, const char *file)
 {
     const char *path = sinks->runtime_path;
@@ -224,20 +282,6 @@ RuntimeStatus logging_sinks_report_stream_limit(LoggingSinks *sinks, const char 
         return RUNTIME_STATUS_INTERNAL_ERROR;
     }
     return logging_merge_status(logging_sinks_write(sinks, marker), RUNTIME_STATUS_LIMIT_REACHED);
-}
-
-static unsigned char fold_ascii(unsigned char character)
-{
-    return character >= 'A' && character <= 'Z' ? (unsigned char)(character + ('a' - 'A')) : character;
-}
-
-static bool same_basename(const char *left, const char *right)
-{
-    while (*left && fold_ascii((unsigned char)*left) == fold_ascii((unsigned char)*right)) {
-        ++left;
-        ++right;
-    }
-    return *left == *right;
 }
 
 static RuntimeStatus copy_startup_log(LoggingSink *sink, uint64_t budget, FILE *source)
@@ -301,7 +345,7 @@ RuntimeStatus logging_sinks_open_mirror(LoggingSinks *sinks, const char *path)
         return RUNTIME_STATUS_NOT_FOUND;
     }
     const char *basename = path_basename(path);
-    if (!*basename || same_basename(basename, "autorun_runtime.log") ||
+    if (!*basename || same_basename(basename, runtime_basename) || same_basename(basename, previous_basename) ||
         same_basename(basename, path_basename(sinks->runtime_path))) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }

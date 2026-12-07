@@ -52,10 +52,10 @@ int main(void)
     OK(runtime_create(&runtime));
     OK(runtime_register_module(runtime, &logging_module));
     OK(runtime_initialize(runtime));
-    EXPECT(logging_open(runtime, "autorun_runtime.log", COMBINED_BUDGET + 1u),
+    EXPECT(logging_open(runtime, "carafe-runtime.log", COMBINED_BUDGET + 1u),
            RUNTIME_STATUS_INVALID_ARGUMENT);
-    OK(logging_open(runtime, "autorun_runtime.log", 0));
-    EXPECT(logging_open_mirror(runtime, "./AUTORUN_RUNTIME.LOG"), RUNTIME_STATUS_INVALID_ARGUMENT);
+    OK(logging_open(runtime, "carafe-runtime.log", 0));
+    EXPECT(logging_open_mirror(runtime, "./CARAFE-RUNTIME.LOG"), RUNTIME_STATUS_INVALID_ARGUMENT);
     OK(logging_open_mirror(runtime, "game.log"));
 
     fill_log(runtime, NORMAL_LIMIT, "");

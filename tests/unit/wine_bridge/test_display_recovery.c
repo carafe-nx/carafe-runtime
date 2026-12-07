@@ -11,6 +11,7 @@
 #include "display_settings_abi.h"
 #include "file_system.h"
 #include "frontend_runtime_log.h"
+#include "frontend_settings.h"
 
 #define CHECK(condition) do { \
     if (!(condition)) { \
@@ -19,7 +20,7 @@
     } \
 } while (0)
 
-static const char log_path[] = "autorun_runtime.log";
+static const char log_path[] = "carafe-runtime.log";
 static char report_path[FILE_SYSTEM_PATH_CAPACITY];
 static unsigned shown;
 static WineDisplayRelaunch shown_recovery;
@@ -92,8 +93,64 @@ static void format_path(char *path, size_t capacity, const char *root, const cha
     CHECK(size >= 0 && (size_t)size < capacity);
 }
 
+static const char *const frontend_variables[] = {
+    "FEX_TSOENABLED", "FEX_SMCCHECKS", "FEX_X87REDUCEDPRECISION", "WINE_NX_FEX_WIDE_HOST", "WINE_NX_VERBOSE"
+};
+enum { FRONTEND_VARIABLE_COUNT = sizeof(frontend_variables) / sizeof(*frontend_variables) };
+
+static RuntimeStatus capture_frontend_variable(void *context, const char *name, const char *value)
+{
+    const char **values = context;
+    for (size_t index = 0; index < FRONTEND_VARIABLE_COUNT; ++index)
+        if (!strcmp(name, frontend_variables[index]))
+            values[index] = value;
+    return RUNTIME_STATUS_OK;
+}
+
+static void test_frontend_environment(void)
+{
+    static const char overrides[] =
+        "{\"debug\":{\"verbose\":true},\"options\":{\"fex-tso\":\"1\",\"fex-smc\":\"mtrack\",\"FEX_SMCCHECKS\":\"full\"},"
+        "\"environment\":{\"FEX_X87REDUCEDPRECISION\":\"0\",\"WINE_NX_FEX_WIDE_HOST\":\"0\"}}";
+    const char *const expected[][FRONTEND_VARIABLE_COUNT] = {
+        {"0", "none", "1", UINTPTR_MAX > UINT32_MAX ? "1" : "0", NULL},
+        {"1", "full", "0", "0", "1"}
+    };
+    CarafeConfig config = {0};
+    for (size_t pass = 0; pass < sizeof(expected) / sizeof(*expected); ++pass) {
+        for (size_t index = 0; index < FRONTEND_VARIABLE_COUNT; ++index)
+            CHECK(unsetenv(frontend_variables[index]) == 0);
+        if (pass)
+            CHECK(config_parse(overrides, sizeof(overrides) - 1, &config) == RUNTIME_STATUS_OK);
+        const char *guest[FRONTEND_VARIABLE_COUNT] = {0};
+        CHECK(wine_frontend_emit_environment(&config, capture_frontend_variable, guest) == RUNTIME_STATUS_OK);
+        CHECK(wine_frontend_apply_compatibility_environment(&config) == RUNTIME_STATUS_OK);
+        if (!pass) {
+            size_t count;
+            const CarafeConfigOptionSpec *catalog = config_option_catalog(&count);
+            for (size_t index = 0; index < count; ++index) {
+                if (strncmp(catalog[index].runtime_key, "FEX_", sizeof("FEX_") - 1))
+                    continue;
+                const char *host = getenv(catalog[index].runtime_key);
+                CHECK(host && !strcmp(host, catalog[index].values[catalog[index].default_index]));
+            }
+        }
+        for (size_t index = 0; index < FRONTEND_VARIABLE_COUNT; ++index) {
+            const char *value = expected[pass][index];
+            CHECK(value ? guest[index] && !strcmp(guest[index], value) : !guest[index]);
+            if (index + 1 < FRONTEND_VARIABLE_COUNT) {
+                const char *host = getenv(frontend_variables[index]);
+                CHECK(host && !strcmp(host, value));
+            }
+        }
+    }
+    for (size_t index = 0; index < FRONTEND_VARIABLE_COUNT; ++index)
+        CHECK(unsetenv(frontend_variables[index]) == 0);
+}
+
 void test_display_recovery(void)
 {
+    test_frontend_environment();
     char root[] = "trial-recovery-XXXXXX";
     CHECK(mkdtemp(root));
     const char *const directories[] = {"switch", "switch/wine", "switch/wine/carafe"};

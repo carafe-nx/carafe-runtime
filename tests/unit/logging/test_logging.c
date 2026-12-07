@@ -43,7 +43,7 @@ static const char second_mirror_path[] = "logging_test_second_mirror.log";
 static const char budget_marker[] = "[LOG] the log reached its 0 MiB budget; only terminal lines follow\n";
 static const char terminal_records[] = "[EXIT] final exit\n[LIFECYCLE] final status\n[LIFECYCLE] verdict ok\n";
 
-static RuntimeContext *start_runtime(uint64_t budget)
+static RuntimeContext *start_runtime_with_log(const char *path, uint64_t budget)
 {
     RuntimeContext *context;
     assert(runtime_create(&context) == RUNTIME_STATUS_OK);
@@ -53,8 +53,13 @@ static RuntimeContext *start_runtime(uint64_t budget)
     assert(runtime_register_module(context, &logging_module) == RUNTIME_STATUS_OK);
 #endif
     assert(runtime_initialize(context) == RUNTIME_STATUS_OK);
-    assert(logging_open(context, runtime_path, budget) == RUNTIME_STATUS_OK);
+    assert(logging_open(context, path, budget) == RUNTIME_STATUS_OK);
     return context;
+}
+
+static RuntimeContext *start_runtime(uint64_t budget)
+{
+    return start_runtime_with_log(runtime_path, budget);
 }
 
 static long file_size(const char *path)
@@ -160,7 +165,8 @@ static void test_mirror_rotation(void)
 {
     RuntimeContext *context = start_runtime(TEST_BUDGET);
     assert(logging_write(context, "startup") == RUNTIME_STATUS_OK);
-    assert(logging_open_mirror(context, "AUTORUN_RUNTIME.LOG") == RUNTIME_STATUS_INVALID_ARGUMENT);
+    assert(logging_open_mirror(context, "CARAFE-RUNTIME.LOG") == RUNTIME_STATUS_INVALID_ARGUMENT);
+    assert(logging_open_mirror(context, "CARAFE-RUNTIME.PREV.LOG") == RUNTIME_STATUS_INVALID_ARGUMENT);
     assert(logging_open_mirror(context, "./LOGGING_TEST_RUNTIME.LOG") == RUNTIME_STATUS_INVALID_ARGUMENT);
     assert(logging_open_mirror(context, mirror_path) == RUNTIME_STATUS_OK);
     check_file(mirror_path, "startup\n");
@@ -172,6 +178,34 @@ static void test_mirror_rotation(void)
     assert(runtime_destroy(context) == RUNTIME_STATUS_OK);
     check_file(mirror_path, "startup\nfirst mirror\n");
     check_file(second_mirror_path, "startup\nfirst mirror\nsecond mirror\n");
+}
+
+static void test_runtime_log_rotation(void)
+{
+    static const char current[] = "./carafe-runtime.log";
+    static const char previous[] = "./carafe-runtime.prev.log";
+    RuntimeContext *context = start_runtime_with_log(current, 0);
+    assert(logging_write(context, "first launch") == RUNTIME_STATUS_OK);
+    assert(runtime_destroy(context) == RUNTIME_STATUS_OK);
+
+    context = start_runtime_with_log(current, 0);
+    check_file(current, "");
+    check_file(previous, "first launch\n");
+    assert(logging_publish(context, "second launch") == RUNTIME_STATUS_OK);
+    assert(logging_suspend(context) == RUNTIME_STATUS_OK);
+    assert(logging_resume(context) == RUNTIME_STATUS_OK);
+    assert(runtime_destroy(context) == RUNTIME_STATUS_OK);
+    check_file(previous, "first launch\n");
+
+    context = start_runtime_with_log(current, 0);
+    check_file(previous, "second launch\n");
+    assert(runtime_destroy(context) == RUNTIME_STATUS_OK);
+    assert(remove(current) == 0);
+    context = start_runtime_with_log(current, 0);
+    assert(runtime_destroy(context) == RUNTIME_STATUS_OK);
+    check_file(previous, "second launch\n");
+    assert(remove(current) == 0);
+    assert(remove(previous) == 0);
 }
 
 static void test_mirror_startup_copy_budget(void)
@@ -406,6 +440,7 @@ int main(void)
     test_budget_and_terminal_records();
     test_exact_sink_cap();
     test_mirror_rotation();
+    test_runtime_log_rotation();
     test_mirror_startup_copy_budget();
     test_record_truncation();
     test_stream_splitting_and_lifecycle_flush();

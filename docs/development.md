@@ -28,6 +28,12 @@ explicitly for Carafe releases:
 Switch builds with `CARAFE_ENABLE_ORCHESTRATOR=ON` balance threads by default. Set
 `"options": {"orchestrator": "0"}` in `carafe.json` to disable placement for a title.
 
+The frontend passes the FEX defaults to both the host and guest environments.
+For example, `"options": {"fex-tso": "1"}` enables TSO for a title.
+A raw `FEX_` option takes precedence over its catalog alias, and an entry in
+`environment` takes precedence over both. Wide-host caches default to enabled
+when the host address space extends beyond 4 GiB.
+
 ## Output artifacts
 
 The build preserves the layout and archive formats used by `carafe` and
@@ -46,8 +52,11 @@ Symbolization tools should use the renamed ELF.
 With Wine Unix enabled, the Switch runtime takes the executable and arguments from the loader
 or `romfs:/carafe/carafe.json`. A standalone launch can also use `carafe.json` in its working
 directory. The startup path writes its runtime log to
-`sdmc:/switch/carafe/<title-id>/logs/autorun_runtime.log` when Horizon reports a title ID.
-Without a title ID it uses `sdmc:/switch/wine/logs/autorun_runtime.log`.
+`sdmc:/switch/carafe/<title-id>/logs/carafe-runtime.log` when Horizon reports a title ID.
+Without a title ID it uses `sdmc:/switch/wine/logs/carafe-runtime.log`.
+On startup, the runtime moves the last launch's log to `carafe-runtime.prev.log`
+in the same directory before opening a fresh log. Setting `"debug": {"verbose": true}` in
+`carafe.json` includes PE loader traces tagged `[NXLDR]`, `[NXDELAY]` and `[TR]`.
 The Switch CMake build writes `carafe-runtime.map` alongside its ELF in the build volume.
 
 Registry trial snapshots are written to NAND `save:/`. The old SD-card rollback file is

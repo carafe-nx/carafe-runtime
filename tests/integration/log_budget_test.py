@@ -46,7 +46,7 @@ def main():
         if not binary.is_file():
             binary = binary.with_suffix(".exe")
         subprocess.run([str(binary)], cwd=work, check=True)
-        combined_size = sum(verify_sink(work / name) for name in ("autorun_runtime.log", "game.log"))
+        combined_size = sum(verify_sink(work / name) for name in ("carafe-runtime.log", "game.log"))
         if combined_size > COMBINED_LIMIT:
             raise RuntimeError(f"combined log budget exceeded: {combined_size} bytes")
         print(f"log budget: {combined_size:,} bytes across both logs, within 512 MiB")

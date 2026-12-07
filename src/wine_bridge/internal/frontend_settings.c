@@ -1,9 +1,27 @@
 #include "frontend_settings.h"
 #include "graphics.h"
+#include "memory.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static const char wide_host_variable[] = "WINE_NX_FEX_WIDE_HOST";
+
+#if CARAFE_SWITCH_WINE_FRONTEND
+extern void horizon_get_address_space_limits(void **start, void **limit);
+#endif
+
+static const char *wide_host_default(void)
+{
+#if CARAFE_SWITCH_WINE_FRONTEND
+    void *start, *limit;
+    horizon_get_address_space_limits(&start, &limit);
+    return (uintptr_t)limit > MEMORY_WIDE_BASE ? "1" : "0";
+#else
+    return UINTPTR_MAX > UINT32_MAX ? "1" : "0";
+#endif
+}
 
 #if CARAFE_ENABLE_CONFIG
 static const char dll_overrides_variable[] = "WINEDLLOVERRIDES";
@@ -22,13 +40,15 @@ static RuntimeStatus emit_fex_options(const CarafeConfig *config, WineFrontendEn
         if (!is_fex_option(key) || config_option(config, key))
             continue;
         const char *value = config_option(config, catalog[index].name);
+        if (!value)
+            value = catalog[index].values[catalog[index].default_index];
         if (value) {
             RuntimeStatus status = emit(context, key, value);
             if (status != RUNTIME_STATUS_OK)
                 return status;
         }
     }
-    for (uint32_t index = 0; index < config->option_count; ++index) {
+    for (uint32_t index = 0; config && index < config->option_count; ++index) {
         const CarafeConfigOption *option = &config->options[index];
         if (is_fex_option(option->name)) {
             RuntimeStatus status = emit(context, option->name, option->value);
@@ -64,7 +84,29 @@ static const char *renderer_dll_overrides(const CarafeConfig *config)
 
 static RuntimeStatus emit_compatibility_defaults(WineFrontendEnvironmentSetting emit, void *context)
 {
-    static const struct { const char *name, *value; } defaults[] = {
+    const struct { const char *name, *value; } defaults[] = {
+        {wide_host_variable, wide_host_default()},
+#if !CARAFE_ENABLE_CONFIG
+        {"FEX_TSOENABLED", "0"},
+        {"FEX_MULTIBLOCK", "1"},
+        {"FEX_MAXINST", "1000"},
+        {"FEX_SMCCHECKS", "none"},
+        {"FEX_DISABLEL2CACHE", "1"},
+        {"FEX_DYNAMICL1CACHE", "1"},
+        {"FEX_X87REDUCEDPRECISION", "1"},
+        {"FEX_VECTORTSOENABLED", "0"},
+        {"FEX_MEMCPYSETTSOENABLED", "0"},
+        {"FEX_HALFBARRIERTSOENABLED", "1"},
+        {"FEX_STRICTINPROCESSSPLITLOCKS", "0"},
+        {"FEX_KERNELUNALIGNEDATOMICBACKPATCHING", "1"},
+        {"FEX_VOLATILEMETADATA", "1"},
+        {"FEX_MONOHACKS", "1"},
+        {"FEX_HIDEHYPERVISORBIT", "0"},
+        {"FEX_SMALLTSCSCALE", "1"},
+        {"FEX_HIDEHYBRID", "1"},
+        {"FEX_DYNAMICL1CACHEINCREASECOUNTHEURISTIC", "250"},
+        {"FEX_DYNAMICL1CACHEDECREASECOUNTHEURISTIC", "50"},
+#endif
         {"FEX_X87CONVERSIONROUNDING", "1"},
         {"FEX_X87FASTSTACK", "1"},
         {"FEX_FLAGSWITHOUTFLAGM", "1"},
@@ -101,11 +143,11 @@ RuntimeStatus wine_frontend_apply_compatibility_environment(const CarafeConfig *
     const char *overrides = renderer_dll_overrides(config);
     if (status == RUNTIME_STATUS_OK && overrides && setenv(dll_overrides_variable, overrides, 1))
         status = RUNTIME_STATUS_IO_ERROR;
-    if (status == RUNTIME_STATUS_OK && config)
+    if (status == RUNTIME_STATUS_OK)
         status = emit_fex_options(config, set_environment_option, NULL);
     for (uint32_t index = 0; status == RUNTIME_STATUS_OK && config && index < config->environment_count; ++index) {
         const CarafeConfigEnvironmentOverride *entry = &config->environment[index];
-        if ((is_fex_option(entry->name) ||
+        if ((is_fex_option(entry->name) || !strcmp(entry->name, wide_host_variable) ||
              !strcmp(entry->name, "NVK_SWITCH_CPU_WRITE_MEM_UNCACHED")) && setenv(entry->name, entry->value, 1))
             status = RUNTIME_STATUS_IO_ERROR;
     }
@@ -168,8 +210,10 @@ RuntimeStatus wine_frontend_emit_environment(const CarafeConfig *config,
     if (!emit)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
 #if CARAFE_ENABLE_CONFIG
-    if (!config)
-        return emit_compatibility_defaults(emit, context);
+    if (!config) {
+        RuntimeStatus status = emit_compatibility_defaults(emit, context);
+        return status == RUNTIME_STATUS_OK ? emit_fex_options(NULL, emit, context) : status;
+    }
     if (config->environment_count > CARAFE_CONFIG_MAX_ENVIRONMENT_OVERRIDES ||
         config->option_count > CARAFE_CONFIG_MAX_OPTIONS)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
@@ -187,6 +231,8 @@ RuntimeStatus wine_frontend_emit_environment(const CarafeConfig *config,
         .vsync = config->graphics.vsync
     };
     RuntimeStatus status = emit_compatibility_defaults(emit, context);
+    if (status == RUNTIME_STATUS_OK && config->verbose)
+        status = emit(context, "WINE_NX_VERBOSE", "1");
     const char *overrides = renderer_dll_overrides(config);
     if (status == RUNTIME_STATUS_OK && overrides)
         status = emit(context, dll_overrides_variable, overrides);

@@ -1,0 +1,47 @@
+Carafe: honor WINE_NX_VERBOSE for PE loader progress traces.
+LGPL-2.1-or-later, as the file it changes.
+
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -217,6 +217,26 @@
+ extern void wine_nx_runtime_trace( const char *msg );
+ #endif
+
++#ifdef __WINE_PE_BUILD
++static BOOL wine_nx_loader_verbose(void)
++{
++    static int verbose = -1;
++    static const WCHAR name[] = L"WINE_NX_VERBOSE";
++    int enabled = __atomic_load_n( &verbose, __ATOMIC_RELAXED );
++    PEB *peb;
++    WCHAR value;
++    SIZE_T length;
++
++    if (enabled >= 0) return enabled;
++    peb = NtCurrentTeb()->Peb;
++    if (!peb || !peb->ProcessParameters || !peb->ProcessParameters->Environment) return FALSE;
++    enabled = !RtlQueryEnvironmentVariable( NULL, name, ARRAY_SIZE(name) - 1, &value, 1, &length )
++              && length == 1 && value == '1';
++    __atomic_store_n( &verbose, enabled, __ATOMIC_RELAXED );
++    return enabled;
++}
++#endif
++
+ static void wine_nx_trace( const char *fmt, ... )
+ {
+ #if defined(__SWITCH__) || defined(__WINE_PE_BUILD)
+@@ -223,6 +243,14 @@
+     char buf[256];
+     va_list args;
+
++#ifdef __WINE_PE_BUILD
++    static const char load_tag[] = "[NXLDR]", delay_tag[] = "[NXDELAY]", import_tag[] = "[TR]";
++
++    if ((!strncmp( fmt, load_tag, sizeof(load_tag) - 1 ) ||
++         !strncmp( fmt, delay_tag, sizeof(delay_tag) - 1 ) ||
++         !strncmp( fmt, import_tag, sizeof(import_tag) - 1 )) && !wine_nx_loader_verbose()) return;
++#endif
++
+     va_start( args, fmt );
+     vsnprintf( buf, sizeof(buf) - 1, fmt, args );
+     va_end( args );
