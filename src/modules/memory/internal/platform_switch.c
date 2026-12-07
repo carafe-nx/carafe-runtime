@@ -228,18 +228,19 @@ static void *allocate_source(RuntimeMemoryState *state, size_t size, uint64_t ad
     return source;
 }
 
-static RuntimeStatus create_code_backing(MemoryAllocationRegion *region, MemoryCodeBacking **out_backing)
+static RuntimeStatus create_code_backing(MemoryAllocationRegion *region, size_t size,
+                                         MemoryCodeBacking **out_backing)
 {
     MemoryCodeBacking *backing = malloc(sizeof(*backing));
     if (!backing)
         return RUNTIME_STATUS_OUT_OF_MEMORY;
-    void *source = allocate_source(region->owner->state, region->view.size, region->view.address);
+    void *source = allocate_source(region->owner->state, size, region->view.address);
     if (!source) {
         free(backing);
         return RUNTIME_STATUS_OUT_OF_MEMORY;
     }
     *backing = (MemoryCodeBacking){.source = source, .address = region->view.address,
-                                   .size = region->view.size, .references = 1};
+                                   .size = size, .references = 1};
     *out_backing = backing;
     return RUNTIME_STATUS_OK;
 }
@@ -277,13 +278,74 @@ void memory_switch_discard_private_backing(MemoryAllocationRegion *region)
 
 static RuntimeStatus create_code_mapping(MemoryAllocationRegion *region, MemoryProtection protection)
 {
-    RuntimeStatus status = create_code_backing(region, &region->code_backing);
+    RuntimeStatus status = create_code_backing(region, region->view.size, &region->code_backing);
     if (status != RUNTIME_STATUS_OK)
         return status;
     status = map_region_code(region, protection);
     if (status != RUNTIME_STATUS_OK && !region->source_mapped)
         release_code_backing(region);
     return status;
+}
+
+static size_t smaller_backing_size(size_t size)
+{
+    size_t granularity = size > MEMORY_CODE_COMMIT_GRANULARITY ? MEMORY_CODE_COMMIT_GRANULARITY : MEMORY_PAGE_SIZE;
+    size_t smaller = (size / 2) & ~(granularity - 1);
+    return smaller > granularity ? smaller : granularity;
+}
+
+static RuntimeStatus map_backing_piece(MemoryAllocationRegion *region, size_t size, MemoryProtection protection)
+{
+    MemoryCodeBacking *backing;
+    RuntimeStatus status = create_code_backing(region, size, &backing);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    if (size < region->view.size) {
+        MemoryAllocationRegion *right;
+        status = memory_split_region(region, region->view.address + size, &right);
+        if (status != RUNTIME_STATUS_OK) {
+            release_backing(region->owner->state, backing);
+            return status;
+        }
+    }
+    region->code_backing = backing;
+    status = map_region_code(region, protection);
+    if (status != RUNTIME_STATUS_OK && !region->source_mapped)
+        release_code_backing(region);
+    return status;
+}
+
+static void rollback_backing_pieces(MemoryAllocationRegion *first, uint64_t end)
+{
+    for (MemoryAllocationRegion *region = first; region->owner && region->view.address < end; region = region->next) {
+        RuntimeStatus status = memory_switch_suspend_private_backing(region);
+        if (status != RUNTIME_STATUS_OK) {
+            memory_report_cleanup(status);
+            continue;
+        }
+        release_code_backing(region);
+        region->protection = MEMORY_PROTECTION_NONE;
+    }
+}
+
+static RuntimeStatus create_fragmented_code_mapping(MemoryAllocationRegion *first, MemoryProtection protection)
+{
+    const uint64_t end = memory_region_end(first);
+    size_t piece_size = smaller_backing_size(first->view.size);
+    for (MemoryAllocationRegion *region = first; region->owner && region->view.address < end;) {
+        size_t size = piece_size < region->view.size ? piece_size : region->view.size;
+        RuntimeStatus status = map_backing_piece(region, size, protection);
+        if (status == RUNTIME_STATUS_OK) {
+            region->protection = protection;
+            region = region->next;
+        } else if (status == RUNTIME_STATUS_OUT_OF_MEMORY && size > MEMORY_PAGE_SIZE && !region->source_mapped) {
+            piece_size = smaller_backing_size(size);
+        } else {
+            rollback_backing_pieces(first, end);
+            return status;
+        }
+    }
+    return RUNTIME_STATUS_OK;
 }
 
 static RuntimeStatus update_code_mapping(MemoryAllocationRegion *region, MemoryProtection protection)
@@ -319,6 +381,8 @@ RuntimeStatus memory_platform_protect(MemoryAllocationRegion *region, MemoryProt
         return RUNTIME_STATUS_NOT_SUPPORTED;
     RuntimeStatus status = region->code_backing ? update_code_mapping(region, protection)
                                                 : create_code_mapping(region, protection);
+    if (status == RUNTIME_STATUS_OUT_OF_MEMORY && !region->code_backing && region->view.size > MEMORY_PAGE_SIZE)
+        return create_fragmented_code_mapping(region, protection);
     if (status == RUNTIME_STATUS_OK)
         region->protection = protection;
     return status;
@@ -355,7 +419,8 @@ RuntimeStatus memory_platform_prepare_protection(MemoryAllocationRegion *region,
         if (status != RUNTIME_STATUS_OK)
             return status;
     }
-    return create_code_mapping(region, MEMORY_PROTECTION_NONE);
+    status = create_code_mapping(region, MEMORY_PROTECTION_NONE);
+    return status == RUNTIME_STATUS_OUT_OF_MEMORY && !region->code_backing ? RUNTIME_STATUS_OK : status;
 }
 
 RuntimeStatus memory_platform_advise(MemoryAllocationRegion *region, uint32_t advice)
@@ -727,7 +792,7 @@ static RuntimeStatus map_shared_copy(MemoryAllocationRegion *region, MemoryCodeB
 static RuntimeStatus create_shared_copy(MemoryAllocationRegion *region, MemoryProtection protection)
 {
     MemoryCodeBacking *backing;
-    RuntimeStatus status = create_code_backing(region, &backing);
+    RuntimeStatus status = create_code_backing(region, region->view.size, &backing);
     if (status != RUNTIME_STATUS_OK)
         return status;
     MemorySwitchAnchor *anchor = region->shared_anchor;

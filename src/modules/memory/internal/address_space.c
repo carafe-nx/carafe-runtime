@@ -261,13 +261,19 @@ static RuntimeStatus allocate_view(GuestMemoryContext *context, const MemoryAllo
     RuntimeStatus status = memory_claim_region(context, &request->placement, minimum_address, size, &region);
     if (status != RUNTIME_STATUS_OK)
         return status;
-    region->allocation_id = state->next_allocation_id++;
+    const uint64_t allocation_id = state->next_allocation_id++;
+    const MemoryView view = region->view;
+    region->allocation_id = allocation_id;
     status = memory_platform_protect(region, request->protection);
     if (status != RUNTIME_STATUS_OK) {
-        memory_report_cleanup(memory_drop_region(region));
+        do {
+            MemoryAllocationRegion *next = region->next;
+            memory_report_cleanup(memory_drop_region(region));
+            region = next;
+        } while (region->allocation_id == allocation_id);
         return status;
     }
-    *out_view = region->view;
+    *out_view = view;
     return RUNTIME_STATUS_OK;
 }
 

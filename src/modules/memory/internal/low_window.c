@@ -4,6 +4,8 @@
 #include <switch.h>
 
 #define MEMORY_RUNTIME_VIRTUAL_LIMIT UINT64_C(0x8000000000)
+#define MEMORY_COMPACT_NATIVE_WINDOW_MAX (UINT64_C(768) * 1024 * 1024)
+#define MEMORY_VIRTUAL_ALLOCATION_ALIGNMENT UINT64_C(0x10000)
 
 static bool memory_platform_active;
 
@@ -16,6 +18,30 @@ static RuntimeStatus query_range(InfoType address_type, InfoType size_type, Memo
         return RUNTIME_STATUS_IO_ERROR;
     range->end = range->start + size;
     return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus reserve_guest_window(RuntimeMemoryState *state, MemoryAddressRange range)
+{
+    if (range.start >= range.end)
+        return RUNTIME_STATUS_NOT_SUPPORTED;
+    virtmemLock();
+    state->low_window_reservation = virtmemAddReservation(
+        (void *)(uintptr_t)range.start, range.end - range.start);
+    virtmemUnlock();
+    return state->low_window_reservation ? RUNTIME_STATUS_OK : RUNTIME_STATUS_OUT_OF_MEMORY;
+}
+
+static RuntimeStatus reserve_compact_guest_window(RuntimeMemoryState *state)
+{
+    MemoryAddressRange stack;
+    RuntimeStatus status = query_range(InfoType_StackRegionAddress, InfoType_StackRegionSize, &stack);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    uint64_t native_size = (stack.end - stack.start) / 8 * 5;
+    if (native_size > MEMORY_COMPACT_NATIVE_WINDOW_MAX)
+        native_size = MEMORY_COMPACT_NATIVE_WINDOW_MAX;
+    stack.end = (stack.end - native_size) & ~(MEMORY_VIRTUAL_ALLOCATION_ALIGNMENT - 1);
+    return reserve_guest_window(state, stack);
 }
 
 RuntimeStatus memory_low_window_open(RuntimeMemoryState *state)
@@ -40,14 +66,15 @@ RuntimeStatus memory_low_window_open(RuntimeMemoryState *state)
             return status;
     }
 
-    if (state->address_range.start == MEMORY_LARGE_ALIGNMENT &&
+    if (state->address_range.end <= MEMORY_WIDE_BASE) {
+        status = reserve_compact_guest_window(state);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+    } else if (state->address_range.start == MEMORY_LARGE_ALIGNMENT &&
         state->address_range.end == MEMORY_RUNTIME_VIRTUAL_LIMIT) {
-        virtmemLock();
-        state->low_window_reservation = virtmemAddReservation(
-            (void *)(uintptr_t)state->address_range.start, MEMORY_WIDE_BASE - state->address_range.start);
-        virtmemUnlock();
-        if (!state->low_window_reservation)
-            return RUNTIME_STATUS_OUT_OF_MEMORY;
+        status = reserve_guest_window(state, (MemoryAddressRange){state->address_range.start, MEMORY_WIDE_BASE});
+        if (status != RUNTIME_STATUS_OK)
+            return status;
         state->native_minimum_address = MEMORY_WIDE_BASE;
     }
     memory_platform_active = true;

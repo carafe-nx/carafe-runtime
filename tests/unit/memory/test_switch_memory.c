@@ -1,0 +1,314 @@
+#undef NDEBUG
+#include <assert.h>
+#include <errno.h>
+#include <malloc.h>
+#include <stdlib.h>
+#include <switch.h>
+
+#include "memory_internal.h"
+
+struct VirtmemReservation {
+    VirtmemReservation *next;
+    uint64_t address;
+    size_t size;
+};
+
+static VirtmemReservation *reservations;
+static MemoryView native_mapping;
+static size_t backing_ceiling;
+static size_t mapped_bytes;
+static size_t largest_piece;
+static size_t smallest_piece;
+static size_t map_count;
+static size_t refuse_after;
+static size_t cleanup_errors;
+static bool virtmem_locked;
+
+enum {
+    COMPACT_GUEST_START = 0x200000,
+    COMPACT_NATIVE_START = 0x18140000,
+    COMPACT_STACK_END = 0x40000000,
+    NATIVE_MAPPING_SIZE = 0x400000,
+    LARGE_VIEW_SIZE = 0x84a0000,
+    LARGE_COMMIT_SIZE = 0x900000,
+    BACKING_UNIT = 0x10000,
+    COMPACT_VIEW_FLOOR = 0x7b60000,
+    COMPACT_VIEW_LIMIT = 0x14000000,
+    NATIVE_PREFERRED_ADDRESS = 0xc000000
+};
+
+void *__real_memalign(size_t alignment, size_t size);
+
+void *__wrap_memalign(size_t alignment, size_t size)
+{
+    if (size > backing_ceiling) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    return __real_memalign(alignment, size);
+}
+
+void virtmemLock(void)
+{
+    assert(!virtmem_locked);
+    virtmem_locked = true;
+}
+
+void virtmemUnlock(void)
+{
+    assert(virtmem_locked);
+    virtmem_locked = false;
+}
+
+VirtmemReservation *virtmemAddReservation(void *address, size_t size)
+{
+    assert(virtmem_locked);
+    VirtmemReservation *reservation = malloc(sizeof(*reservation));
+    assert(reservation);
+    *reservation = (VirtmemReservation){reservations, (uintptr_t)address, size};
+    reservations = reservation;
+    return reservation;
+}
+
+void virtmemRemoveReservation(VirtmemReservation *reservation)
+{
+    assert(virtmem_locked);
+    VirtmemReservation **found = &reservations;
+    while (*found != reservation) {
+        assert(*found);
+        found = &(*found)->next;
+    }
+    *found = reservation->next;
+    free(reservation);
+}
+
+void *virtmemFindCodeMemory(size_t size, size_t guard)
+{
+    assert(virtmem_locked);
+    uint64_t address = NATIVE_PREFERRED_ADDRESS;
+    for (VirtmemReservation *reservation = reservations; reservation;) {
+        uint64_t end = reservation->address + reservation->size + guard;
+        if (address < end && reservation->address < address + size + guard) {
+            address = end;
+            reservation = reservations;
+        } else {
+            reservation = reservation->next;
+        }
+    }
+    return (void *)(uintptr_t)address;
+}
+
+Result svcQueryMemory(MemoryInfo *memory, uint32_t *page, uint64_t address)
+{
+    *page = 0;
+    if (!native_mapping.size)
+        *memory = (MemoryInfo){0, MEMORY_WIDE_BASE, MemType_Unmapped};
+    else if (address < native_mapping.address)
+        *memory = (MemoryInfo){0, native_mapping.address, MemType_Unmapped};
+    else if (address < native_mapping.address + native_mapping.size)
+        *memory = (MemoryInfo){native_mapping.address, native_mapping.size, 1};
+    else {
+        uint64_t start = native_mapping.address + native_mapping.size;
+        *memory = (MemoryInfo){start, MEMORY_WIDE_BASE - start, MemType_Unmapped};
+    }
+    return 0;
+}
+
+Result svcGetInfo(uint64_t *value, InfoType type, Handle handle, uint64_t id)
+{
+    static const uint64_t values[] = {
+        [InfoType_AslrRegionAddress] = COMPACT_GUEST_START,
+        [InfoType_AslrRegionSize] = MEMORY_WIDE_BASE - COMPACT_GUEST_START,
+        [InfoType_HeapRegionAddress] = COMPACT_STACK_END,
+        [InfoType_HeapRegionSize] = 0x80000000,
+        [InfoType_StackRegionAddress] = COMPACT_GUEST_START,
+        [InfoType_StackRegionSize] = COMPACT_STACK_END - COMPACT_GUEST_START
+    };
+    assert(handle == CUR_PROCESS_HANDLE && id == 0 && (size_t)type < sizeof(values) / sizeof(values[0]));
+    *value = values[type];
+    return 0;
+}
+
+Handle envGetOwnProcessHandle(void)
+{
+    return CUR_PROCESS_HANDLE;
+}
+
+bool envIsSyscallHinted(unsigned int number)
+{
+    return number != 0;
+}
+
+Result svcMapProcessCodeMemory(Handle handle, uint64_t address, uint64_t source, size_t size)
+{
+    assert(handle == CUR_PROCESS_HANDLE && !(address % MEMORY_PAGE_SIZE) && !(source % MEMORY_PAGE_SIZE));
+    if (map_count == refuse_after)
+        return (KernelError_InvalidMemoryState << 9) | Module_Kernel;
+    const unsigned char *data = (const unsigned char *)(uintptr_t)source;
+    for (size_t page = 0; page < size; page += MEMORY_PAGE_SIZE)
+        assert(data[page] == 0);
+    mapped_bytes += size;
+    map_count++;
+    if (size > largest_piece)
+        largest_piece = size;
+    if (size < smallest_piece)
+        smallest_piece = size;
+    return 0;
+}
+
+Result svcUnmapProcessCodeMemory(Handle handle, uint64_t address, uint64_t source, size_t size)
+{
+    assert(handle == CUR_PROCESS_HANDLE && address && source && size <= mapped_bytes);
+    mapped_bytes -= size;
+    return 0;
+}
+
+Result svcSetProcessMemoryPermission(Handle handle, uint64_t address, size_t size, uint32_t protection)
+{
+    assert(handle == CUR_PROCESS_HANDLE && address && size && protection <= (Perm_R | Perm_W | Perm_X));
+    return 0;
+}
+
+Result svcMapProcessMemory(void *address, Handle handle, uint64_t source, size_t size)
+{
+    (void)address;
+    (void)handle;
+    (void)source;
+    (void)size;
+    abort();
+}
+
+Result svcUnmapProcessMemory(void *address, Handle handle, uint64_t source, size_t size)
+{
+    (void)address;
+    (void)handle;
+    (void)source;
+    (void)size;
+    abort();
+}
+
+void *memory_switch_anonymous_lock_source(int descriptor)
+{
+    (void)descriptor;
+    abort();
+}
+
+void memory_switch_anonymous_unlock_source(int descriptor, uint64_t anchor)
+{
+    (void)descriptor;
+    (void)anchor;
+    abort();
+}
+
+void armDCacheFlush(void *address, size_t size)
+{
+    assert(address && size);
+}
+
+void armICacheInvalidate(void *address, size_t size)
+{
+    assert(address && size);
+}
+
+void memory_report_cleanup(RuntimeStatus status)
+{
+    cleanup_errors += status != RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus memory_mapping_retain_locked(MemoryMappedSection *mapping)
+{
+    (void)mapping;
+    abort();
+}
+
+void memory_mapping_release_locked(MemoryMappedSection *mapping)
+{
+    (void)mapping;
+    abort();
+}
+
+RuntimeStatus memory_section_detach(MemoryAllocationRegion *region)
+{
+    (void)region;
+    abort();
+}
+
+static void init_state(RuntimeMemoryState *state)
+{
+    state->root.state = state;
+    state->regions.next = &state->regions;
+    state->regions.previous = &state->regions;
+    assert(memory_low_window_open(state) == RUNTIME_STATUS_OK);
+}
+
+static void test_compact_reservation(void)
+{
+    RuntimeMemoryState state = {0};
+    init_state(&state);
+    virtmemLock();
+    uint64_t native_address = (uintptr_t)virtmemFindCodeMemory(NATIVE_MAPPING_SIZE, 0);
+    virtmemUnlock();
+    native_mapping = (MemoryView){native_address, NATIVE_MAPPING_SIZE};
+
+    const MemoryPlacement placement = {.address_limit = COMPACT_VIEW_LIMIT, .alignment = BACKING_UNIT};
+    MemoryAllocationRegion *region;
+    assert(memory_claim_region(&state.root, &placement, COMPACT_VIEW_FLOOR, LARGE_VIEW_SIZE, &region) ==
+           RUNTIME_STATUS_OK);
+    assert(region->view.address == COMPACT_VIEW_FLOOR);
+    assert(native_mapping.address == COMPACT_NATIVE_START);
+    assert(memory_drop_region(region) == RUNTIME_STATUS_OK);
+    native_mapping = (MemoryView){0};
+    memory_low_window_close(&state);
+    assert(!reservations);
+}
+
+static void test_fragmented_commit(size_t ceiling, size_t size, bool fail_partway)
+{
+    static const MemoryProtection protection = MEMORY_PROTECTION_READ | MEMORY_PROTECTION_WRITE;
+    RuntimeMemoryState state = {0};
+    init_state(&state);
+    MemoryAllocationRegion *first;
+    const MemoryPlacement placement = {.address = COMPACT_GUEST_START};
+    assert(memory_claim_region(&state.root, &placement, 0, size, &first) == RUNTIME_STATUS_OK);
+    first->allocation_id = 1;
+    backing_ceiling = ceiling;
+    largest_piece = 0;
+    smallest_piece = SIZE_MAX;
+    map_count = 0;
+    refuse_after = fail_partway ? 2 : SIZE_MAX;
+    RuntimeStatus result = memory_platform_protect(first, protection);
+    if (fail_partway) {
+        assert(result == RUNTIME_STATUS_BUSY && map_count == refuse_after);
+        assert(state.heap.backing_bytes == 0 && mapped_bytes == 0 && cleanup_errors == 0);
+        for (MemoryAllocationRegion *region = first; region->owner; region = region->next) {
+            assert(region->protection == MEMORY_PROTECTION_NONE && !region->code_backing && !region->source_mapped);
+        }
+        memory_coalesce_regions(&state.regions, COMPACT_GUEST_START + size);
+        assert(state.regions.next == first && first->view.size == size);
+        refuse_after = SIZE_MAX;
+        assert(memory_platform_protect(first, protection) == RUNTIME_STATUS_OK);
+    } else {
+        assert(result == RUNTIME_STATUS_OK && map_count > 1);
+    }
+    assert(largest_piece == ceiling && smallest_piece <= ceiling);
+    assert(state.heap.backing_bytes == size && mapped_bytes == size);
+    uint64_t end = COMPACT_GUEST_START;
+    while (state.regions.next != &state.regions) {
+        MemoryAllocationRegion *region = state.regions.next;
+        assert(region->allocation_id == 1 && region->protection == protection && region->view.address == end);
+        end = memory_region_end(region);
+        assert(memory_drop_region(region) == RUNTIME_STATUS_OK);
+    }
+    assert(end == COMPACT_GUEST_START + size && !state.heap.backing_bytes && !mapped_bytes);
+    memory_low_window_close(&state);
+    assert(!reservations);
+}
+
+int main(void)
+{
+    test_compact_reservation();
+    test_fragmented_commit(BACKING_UNIT, LARGE_COMMIT_SIZE, false);
+    test_fragmented_commit(MEMORY_PAGE_SIZE, BACKING_UNIT, false);
+    test_fragmented_commit(MEMORY_PAGE_SIZE, BACKING_UNIT, true);
+    return 0;
+}
