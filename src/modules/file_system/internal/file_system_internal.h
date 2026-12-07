@@ -11,10 +11,12 @@
 #ifdef __SWITCH__
 #include <switch.h>
 #include "save_worker.h"
+#include "horizon_entry.h"
+#endif
+
 #define FILE_SYSTEM_SWITCH_SD_DRIVE_C "sdmc:/switch/wine/drive_c"
 #define FILE_SYSTEM_SWITCH_ROMFS_DRIVE_C "romfs:/switch/wine/drive_c"
 #define FILE_SYSTEM_SWITCH_RESOURCE_ROOT "romfs:/switch/wine/share/wine"
-#endif
 
 enum {
     FILE_SYSTEM_DRIVE_C_READ_LAYER_COUNT = 2,
@@ -180,7 +182,6 @@ typedef RuntimeStatus (*FileSystemSaveCommit)(void *context);
 FileSystemStatus file_system_commit_save_locked(FileSystemState *state, FileSystemSaveCommit commit, void *context);
 FileSystemStatus file_system_commit_mutations(FileSystemState *state);
 #ifdef __SWITCH__
-bool file_system_native_path_fits(const char *path);
 RuntimeStatus file_system_commit_save_device(void *context);
 RuntimeStatus file_system_run_title_save_action(FileSystemSaveCommit action, void *context);
 RuntimeStatus file_system_run_title_save_action_locked(FileSystemState *first, FileSystemSaveCommit action,

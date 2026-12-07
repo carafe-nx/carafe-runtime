@@ -1,5 +1,19 @@
 --- a/dlls/ntdll/unix/file.c
 +++ b/dlls/ntdll/unix/file.c
+@@ -2352,7 +2352,13 @@
+     /* Horizon has no fstatvfs, and its directories no descriptor: ask by unix
+      * name, which libnx answers with the SD card's free and total space. */
+     if ((status = server_get_unix_name( handle, &unix_name ))) return status;
++#ifdef CARAFE_WINE_RUNTIME
++    extern int horizon_statvfs( const char *path, struct statvfs *info );
++
++    if (!(ret = stat( unix_name, &st ))) ret = horizon_statvfs( unix_name, &stfs );
++#else
+     if (!(ret = stat( unix_name, &st ))) ret = statvfs( unix_name, &stfs );
++#endif
+     if (ret < 0) status = errno_to_status( errno );
+     free( unix_name );
+     if (status) return status;
 @@ -3024,6 +3024,17 @@
  
  #ifdef __SWITCH__
@@ -120,7 +134,7 @@
 -        if (!fstatat( root_fd, unix_name, &st, 0 )) return STATUS_SUCCESS;
 +        if (!lookup_path_exists_at( root_fd, unix_name )) return STATUS_SUCCESS;
 +#ifdef CARAFE_WINE_RUNTIME
-+        if (errno != ENOENT) return errno_to_status( errno );
++        if (errno != ENOENT && errno != EINVAL) return errno_to_status( errno );
 +#endif
      }
      if (check_case) goto not_found;  /* we want an exact match */

@@ -9,8 +9,9 @@
 extern "C" {
 #endif
 
-#ifdef __SWITCH__
 #define FILE_SYSTEM_SWITCH_DRIVE_C "save:/switch/wine/drive_c"
+
+#ifdef __SWITCH__
 typedef enum FileSystemNativeEntryType {
     FILE_SYSTEM_NATIVE_ENTRY_UNKNOWN,
     FILE_SYSTEM_NATIVE_ENTRY_MISSING,
@@ -279,6 +280,8 @@ FileSystemStatus file_system_nt_to_host(RuntimeContext *runtime, GuestProcess *p
  * Returns an errno value, with ENOENT indicating that the layer does not exist. */
 int file_system_native_layer_path(RuntimeContext *runtime, const char *path, bool from_read_layer,
                                   unsigned layer, char *out_path, size_t capacity);
+/* Returns the device root for a native C: layer, or the borrowed path for other volumes. */
+const char *file_system_native_volume_path(const char *path);
 FileSystemStatus file_system_host_to_nt(RuntimeContext *runtime, const char *path, char *out_path, size_t capacity);
 
 typedef struct FileSystemDescriptor {

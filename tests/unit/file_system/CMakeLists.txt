@@ -1,6 +1,13 @@
 add_executable(test_file_system test_file_system.c)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(save_worker_dir "${PROJECT_SOURCE_DIR}/src/modules/file_system/internal")
+    set(native_lookup_dir "${PROJECT_SOURCE_DIR}/src/wine_bridge/internal")
+    add_library(test_horizon_entry OBJECT test_horizon_entry.c "${save_worker_dir}/horizon_entry.c"
+                "${native_lookup_dir}/native_file_lookup.c")
+    target_include_directories(test_horizon_entry PRIVATE platform "${native_lookup_dir}")
+    target_compile_definitions(test_horizon_entry PRIVATE __SWITCH__ _POSIX_C_SOURCE=200809L)
+    target_link_libraries(test_horizon_entry PRIVATE carafe_module_file_system carafe_core)
+    target_link_libraries(test_file_system PRIVATE test_horizon_entry)
     set(display_abi_dir "${PROJECT_SOURCE_DIR}/src/wine_bridge/internal/switch_abi")
     target_sources(test_file_system PRIVATE test_save_lifecycle.c "${save_worker_dir}/save_worker.c"
                    "${display_abi_dir}/display_restart_abi.c")
