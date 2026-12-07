@@ -88,6 +88,13 @@ RuntimeStatus logging_stream_statistics(RuntimeContext *context, LoggingStream s
 RuntimeStatus logging_tick(RuntimeContext *context);
 RuntimeStatus logging_flush(RuntimeContext *context);
 
+/* Drains both streams and closes both sinks under the logging lock. Writes stop
+ * until resumed. Resume reopens the existing files in append mode with the same budgets.
+ * Returns IO_ERROR for a sink failure and NOT_FOUND for an inactive runtime.
+ */
+RuntimeStatus logging_suspend(RuntimeContext *context);
+RuntimeStatus logging_resume(RuntimeContext *context);
+
 /* Registers one provider per kind and borrows user_data until unregister or shutdown.
  * Serialize registration and removal with collection. An occupied kind returns ALREADY_EXISTS.
  * Removing or collecting a missing kind returns NOT_FOUND.

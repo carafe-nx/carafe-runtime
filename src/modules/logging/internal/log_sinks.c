@@ -173,7 +173,7 @@ RuntimeStatus logging_sinks_report_dropped(LoggingSinks *sinks, unsigned int dro
 
 RuntimeStatus logging_sinks_open(LoggingSinks *sinks, const char *path, uint64_t budget_bytes)
 {
-    if (sinks->runtime.file) {
+    if (sinks->runtime_path) {
         return RUNTIME_STATUS_ALREADY_EXISTS;
     }
     size_t path_size = strlen(path) + 1;
@@ -253,27 +253,44 @@ static RuntimeStatus copy_startup_log(LoggingSink *sink, uint64_t budget, FILE *
     return ferror(source) ? RUNTIME_STATUS_IO_ERROR : RUNTIME_STATUS_OK;
 }
 
-static RuntimeStatus close_sink(LoggingSink *sink)
+static RuntimeStatus suspend_sink(LoggingSink *sink)
 {
     int result = sink->file ? fclose(sink->file) : 0;
-    *sink = (LoggingSink){0};
+    sink->file = NULL;
     return result == 0 ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
+}
+
+static RuntimeStatus close_mirror(LoggingSinks *sinks)
+{
+    RuntimeStatus status = suspend_sink(&sinks->mirror);
+    sinks->mirror = (LoggingSink){0};
+    free(sinks->mirror_path);
+    sinks->mirror_path = NULL;
+    return status;
 }
 
 static RuntimeStatus replace_mirror(LoggingSinks *sinks, const char *path, FILE *source)
 {
-    RuntimeStatus status = close_sink(&sinks->mirror);
+    size_t path_size = strlen(path) + 1;
+    char *saved_path = malloc(path_size);
+    if (!saved_path)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    memcpy(saved_path, path, path_size);
+    RuntimeStatus status = close_mirror(sinks);
     if (status != RUNTIME_STATUS_OK) {
+        free(saved_path);
         return status;
     }
     sinks->mirror.file = fopen(path, "wb");
     if (!sinks->mirror.file) {
+        free(saved_path);
         return RUNTIME_STATUS_IO_ERROR;
     }
+    sinks->mirror_path = saved_path;
     status = copy_startup_log(&sinks->mirror, sinks->sink_budget, source);
     status = logging_merge_status(status, flush_sink(&sinks->mirror));
     if (status == RUNTIME_STATUS_IO_ERROR) {
-        return logging_merge_status(status, close_sink(&sinks->mirror));
+        return logging_merge_status(status, close_mirror(sinks));
     }
     return status;
 }
@@ -319,11 +336,39 @@ RuntimeStatus logging_sinks_publish(LoggingSinks *sinks)
     return status;
 }
 
+RuntimeStatus logging_sinks_suspend(LoggingSinks *sinks)
+{
+    RuntimeStatus status = suspend_sink(&sinks->runtime);
+    return logging_merge_status(status, suspend_sink(&sinks->mirror));
+}
+
+static RuntimeStatus resume_sink(LoggingSink *sink, const char *path, bool buffered)
+{
+    if (!path || sink->file)
+        return RUNTIME_STATUS_OK;
+    sink->file = fopen(path, "ab");
+    if (!sink->file)
+        return RUNTIME_STATUS_IO_ERROR;
+    if (buffered && setvbuf(sink->file, runtime_file_buffer, _IOFBF, sizeof(runtime_file_buffer)) != 0) {
+        (void)suspend_sink(sink);
+        return RUNTIME_STATUS_IO_ERROR;
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus logging_sinks_resume(LoggingSinks *sinks)
+{
+    RuntimeStatus status = resume_sink(&sinks->runtime, sinks->runtime_path, true);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    return resume_sink(&sinks->mirror, sinks->mirror_path, false);
+}
+
 RuntimeStatus logging_sinks_close(LoggingSinks *sinks)
 {
-    RuntimeStatus status = close_sink(&sinks->runtime);
-    status = logging_merge_status(status, close_sink(&sinks->mirror));
+    RuntimeStatus status = logging_sinks_suspend(sinks);
     free(sinks->runtime_path);
+    free(sinks->mirror_path);
     *sinks = (LoggingSinks){0};
     return status;
 }

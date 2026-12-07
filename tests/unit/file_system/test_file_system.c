@@ -795,7 +795,20 @@ static void test_quiesced_save_commit(Fixture *runtime_fixture)
         CHECK(!rmdir("save:"));
 }
 
+static void test_native_volume_paths(void)
+{
+    CHECK(!strcmp(file_system_native_volume_path("romfs:/switch/wine/drive_c/users/default"), "save:/"));
+    CHECK(!strcmp(file_system_native_volume_path("sdmc:/switch/wine/drive_c"), "save:/"));
+    CHECK(!strcmp(file_system_native_volume_path("save:/switch/wine/drive_c/windows"), "save:/"));
+    const char *const other_paths[] = {
+        "sdmc:/Games/example", "romfs:/switch/wine/drive_cache", "romfs:/switch/wine/share", "ums0:/Games"
+    };
+    for (size_t index = 0; index < sizeof(other_paths) / sizeof(*other_paths); ++index)
+        CHECK(file_system_native_volume_path(other_paths[index]) == other_paths[index]);
+}
+
 #ifdef CARAFE_TEST_SAVE_LIFECYCLE
+void test_horizon_reparse_probe(void);
 void test_save_lifecycle(RuntimeContext *runtime);
 void test_restart_save_commit(RuntimeContext *runtime);
 #endif
@@ -813,7 +826,9 @@ int main(void)
     test_namespace_handle_without_data_access(&fixture);
     test_cache_and_mutation(&fixture);
     test_quiesced_save_commit(&fixture);
+    test_native_volume_paths();
 #ifdef CARAFE_TEST_SAVE_LIFECYCLE
+    test_horizon_reparse_probe();
     test_save_lifecycle(fixture.runtime);
     test_restart_save_commit(fixture.runtime);
 #endif

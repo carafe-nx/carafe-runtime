@@ -9,8 +9,9 @@
 extern "C" {
 #endif
 
-#ifdef __SWITCH__
 #define FILE_SYSTEM_SWITCH_DRIVE_C "save:/switch/wine/drive_c"
+
+#ifdef __SWITCH__
 typedef enum FileSystemNativeEntryType {
     FILE_SYSTEM_NATIVE_ENTRY_UNKNOWN,
     FILE_SYSTEM_NATIVE_ENTRY_MISSING,
@@ -46,6 +47,11 @@ FileSystemStatus file_system_commit_save_quiesced(RuntimeContext *runtime);
 
 /* Reports whether the applet lifecycle worker received an application exit request. */
 bool file_system_exit_requested(RuntimeContext *runtime);
+
+/* Changes the save worker's applet exit lock and optionally reports its prior state.
+ * No-op on hosts. Returns IO_ERROR if Horizon rejects the lock change.
+ */
+RuntimeStatus file_system_set_exit_lock(RuntimeContext *runtime, bool locked, bool *previous);
 
 #define FILE_SYSTEM_SUCCESS UINT32_C(0)
 #define FILE_SYSTEM_PENDING UINT32_C(0x00000103)
@@ -279,6 +285,8 @@ FileSystemStatus file_system_nt_to_host(RuntimeContext *runtime, GuestProcess *p
  * Returns an errno value, with ENOENT indicating that the layer does not exist. */
 int file_system_native_layer_path(RuntimeContext *runtime, const char *path, bool from_read_layer,
                                   unsigned layer, char *out_path, size_t capacity);
+/* Returns the device root for a native C: layer, or the borrowed path for other volumes. */
+const char *file_system_native_volume_path(const char *path);
 FileSystemStatus file_system_host_to_nt(RuntimeContext *runtime, const char *path, char *out_path, size_t capacity);
 
 typedef struct FileSystemDescriptor {

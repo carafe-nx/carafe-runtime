@@ -214,3 +214,12 @@ const char *wine_frontend_runtime_log_path(void)
 {
     return runtime_log_path[0] ? runtime_log_path : NULL;
 }
+
+RuntimeStatus wine_frontend_locate_recovery(char *path, size_t capacity)
+{
+    uint64_t program_id;
+    if (R_FAILED(svcGetInfo(&program_id, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)) || !program_id)
+        return RUNTIME_STATUS_NOT_FOUND;
+    int length = snprintf(path, capacity, "%s/%016" PRIx64 "/carafe-error.txt", title_directory, program_id);
+    return length < 0 || (size_t)length >= capacity ? RUNTIME_STATUS_LIMIT_REACHED : RUNTIME_STATUS_OK;
+}

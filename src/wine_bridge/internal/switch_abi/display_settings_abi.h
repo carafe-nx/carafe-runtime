@@ -3,6 +3,7 @@
 
 #include "wine_bridge.h"
 #include "display_restart_abi.h"
+#include "display_relaunch_abi.h"
 
 RuntimeStatus wine_bridge_display_settings_start(RuntimeContext *runtime, const CarafeConfig *config);
 void wine_bridge_display_settings_stop(RuntimeContext *runtime);
@@ -20,6 +21,8 @@ RuntimeStatus wine_bridge_native_error_start(void);
 void wine_bridge_native_error_stop(void);
 void wine_bridge_native_error_report(uint32_t code, uintptr_t pc);
 bool wine_bridge_display_recover_launch(const WineFrontendLaunch *launch);
+void wine_bridge_display_show_recovery(const WineFrontendLaunch *launch, const WineDisplayRelaunch *relaunch,
+                                       const char *log_path);
 void wine_bridge_display_settings_record_frame(void);
 __attribute__((visibility("hidden")))
 void wine_bridge_display_settings_record_vulkan_frame(void);

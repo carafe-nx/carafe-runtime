@@ -342,6 +342,23 @@ static void test_published_record_and_continued_logging(void)
     assert(runtime_destroy(context) == RUNTIME_STATUS_OK);
 }
 
+static void test_suspend_and_resume(void)
+{
+    RuntimeContext *context = start_runtime(0);
+    assert(logging_open_mirror(context, mirror_path) == RUNTIME_STATUS_OK);
+    assert(logging_write(context, "before restart") == RUNTIME_STATUS_OK);
+    assert(logging_feed_stream(context, LOGGING_STANDARD_OUTPUT, "partial", 7) == RUNTIME_STATUS_OK);
+    assert(logging_suspend(context) == RUNTIME_STATUS_OK);
+    check_file(runtime_path, "before restart\n[STDOUT] partial\n");
+    check_file(mirror_path, "before restart\n[STDOUT] partial\n");
+    assert(logging_write(context, "must not appear") == RUNTIME_STATUS_NOT_FOUND);
+    assert(logging_resume(context) == RUNTIME_STATUS_OK);
+    assert(logging_write(context, "after failed restart") == RUNTIME_STATUS_OK);
+    assert(runtime_destroy(context) == RUNTIME_STATUS_OK);
+    check_file(runtime_path, "before restart\n[STDOUT] partial\nafter failed restart\n");
+    check_file(mirror_path, "before restart\n[STDOUT] partial\nafter failed restart\n");
+}
+
 int main(void)
 {
     test_budget_and_terminal_records();
@@ -353,6 +370,7 @@ int main(void)
     test_stream_length_and_line_cap();
     test_diagnostic_providers();
     test_published_record_and_continued_logging();
+    test_suspend_and_resume();
     assert(remove(runtime_path) == 0);
     assert(remove(mirror_path) == 0);
     assert(remove(second_mirror_path) == 0);

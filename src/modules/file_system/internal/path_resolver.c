@@ -362,6 +362,16 @@ static bool native_root_suffix(const char *path, const char *root, const char **
     return true;
 }
 
+const char *file_system_native_volume_path(const char *path)
+{
+    const char *suffix;
+    if (native_root_suffix(path, FILE_SYSTEM_SWITCH_DRIVE_C, &suffix) ||
+        native_root_suffix(path, FILE_SYSTEM_SWITCH_SD_DRIVE_C, &suffix) ||
+        native_root_suffix(path, FILE_SYSTEM_SWITCH_ROMFS_DRIVE_C, &suffix))
+        return "save:/";
+    return path;
+}
+
 int file_system_native_layer_path(RuntimeContext *runtime, const char *path, bool from_read_layer,
                                   unsigned layer, char *out_path, size_t capacity)
 {

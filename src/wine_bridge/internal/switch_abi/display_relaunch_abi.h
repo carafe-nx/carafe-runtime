@@ -7,7 +7,8 @@
 
 typedef enum WineDisplayRelaunchKind {
     WINE_DISPLAY_RELAUNCH_TRIAL = 1,
-    WINE_DISPLAY_RELAUNCH_NATIVE_FAULT
+    WINE_DISPLAY_RELAUNCH_NATIVE_FAULT,
+    WINE_DISPLAY_RELAUNCH_GUEST_FAILURE
 } WineDisplayRelaunchKind;
 
 typedef struct WineDisplayRelaunch {

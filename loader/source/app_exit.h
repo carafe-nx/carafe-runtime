@@ -8,4 +8,4 @@ enum {
 
 void NX_NORETURN appExitToHomeMenu(Handle process);
 
-Result appRestartProgram(Handle process);
+Result appRestartProgramPreservingLaunchParameters(Handle process);

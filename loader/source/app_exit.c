@@ -5,8 +5,6 @@
 #define CMD_GET_APPLICATION_FUNCTIONS 20
 #define CMD_EXIT 0
 #define CMD_EXECUTE_PROGRAM 120
-#define CMD_CLEAR_USER_CHANNEL 121
-#define PROGRAM_SPECIFY_KIND_RESTART 2
 #define RESTART_WAIT_NS 10000000000LL
 
 static Result openProxy(Service* applet_oe, Service* proxy, Handle process) {
@@ -56,14 +54,11 @@ static Result requestRestartProgram(Service* proxy) {
         .out_objects = &functions,
     );
     if (R_SUCCEEDED(rc)) {
-        rc = serviceDispatch(&functions, CMD_CLEAR_USER_CHANNEL);
-        if (R_SUCCEEDED(rc)) {
-            const struct {
-                u32 kind;
-                u64 value;
-            } in = { PROGRAM_SPECIFY_KIND_RESTART, 0 };
-            rc = serviceDispatchIn(&functions, CMD_EXECUTE_PROGRAM, in);
-        }
+        const struct {
+            u32 kind;
+            u64 value;
+        } in = { AppletProgramSpecifyKind_RestartProgram, 0 };
+        rc = serviceDispatchIn(&functions, CMD_EXECUTE_PROGRAM, in);
         serviceClose(&functions);
     }
     return rc;
@@ -94,7 +89,7 @@ void NX_NORETURN appExitToHomeMenu(Handle process) {
     sleepForever();
 }
 
-Result appRestartProgram(Handle process) {
+Result appRestartProgramPreservingLaunchParameters(Handle process) {
     Result rc = smInitialize();
     if (R_FAILED(rc)) {
         return rc;

@@ -5,8 +5,8 @@
                                        exit_code );
              snprintf( buf, sizeof(buf), "[EXIT] NtTerminateProcess(self) exit_code=0x%08x", (unsigned)exit_code );
 +#ifdef CARAFE_WINE_RUNTIME
-+            extern void carafe_runtime_publish_guest_exit( const char * );
-+            carafe_runtime_publish_guest_exit( buf );
++            extern void carafe_runtime_publish_guest_exit( const char *, unsigned int );
++            carafe_runtime_publish_guest_exit( buf, exit_code );
 +#else
              wine_nx_runtime_trace( buf );
 +#endif

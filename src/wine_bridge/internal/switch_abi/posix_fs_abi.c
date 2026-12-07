@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/iosupport.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <windef.h>
@@ -108,6 +109,11 @@ int horizon_stat_open_file(const char *path, struct stat *info)
                                                   FILE_SYSTEM_NAME_NOT_FOUND;
     errno = saved_error;
     return status == FILE_SYSTEM_SUCCESS ? 0 : -1;
+}
+
+int horizon_statvfs(const char *path, struct statvfs *info)
+{
+    return statvfs(file_system_native_volume_path(path), info);
 }
 
 const char *horizon_drive_c_lookup_root(void)

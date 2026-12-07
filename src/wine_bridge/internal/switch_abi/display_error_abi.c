@@ -1,6 +1,5 @@
 #include "display_settings_abi.h"
 #include "display_relaunch_abi.h"
-#include "frontend_runtime_log.h"
 #include "../wine_bridge_internal.h"
 
 #if CARAFE_ENABLE_OVERLAY
@@ -173,7 +172,7 @@ bool wine_bridge_display_draw_error(const GraphicsFramebuffer *frame)
 
 #if CARAFE_ENABLE_OVERLAY
 static void show_error(const WineFrontendLaunch *launch, RuntimeStatus failure, uint32_t code,
-                       const char *log_path, const WineDisplayRelaunch *native)
+                       const char *log_path, const WineDisplayRelaunch *recovery)
 {
     if (appletGetAppletType() == AppletType_None)
         return;
@@ -181,11 +180,11 @@ static void show_error(const WineFrontendLaunch *launch, RuntimeStatus failure, 
     WineErrorPanel panel = {.report = {.code = code ? code : wine_bridge_runtime_to_ntstatus(failure),
         .log_path = log_path, .game_title = launch->argc ? launch->argv[0] : "Carafe",
         .elapsed_seconds = wine_bridge_display_elapsed_seconds()}};
-    if (native) {
-        panel.report.code = native->code;
-        panel.report.native_failure = true;
-        panel.report.native_pc = native->pc;
-        panel.report.elapsed_seconds = native->elapsed_seconds;
+    if (recovery) {
+        panel.report.code = recovery->code;
+        panel.report.native_failure = recovery->kind == WINE_DISPLAY_RELAUNCH_NATIVE_FAULT;
+        panel.report.native_pc = recovery->pc;
+        panel.report.elapsed_seconds = recovery->elapsed_seconds;
     }
 #if CARAFE_ENABLE_CONFIG
     if (launch->config) {
@@ -219,20 +218,6 @@ static void show_error(const WineFrontendLaunch *launch, RuntimeStatus failure, 
     overlay_font_destroy(panel.font);
 }
 
-static WineDisplayRelaunch take_relaunch(void)
-{
-    WineDisplayRelaunch launch = {0};
-    AppletStorage storage;
-    if (R_FAILED(appletPopLaunchParameter(&storage, AppletLaunchParameterKind_UserChannel)))
-        return launch;
-    s64 size;
-    if (R_FAILED(appletStorageGetSize(&storage, &size)) || size != sizeof(launch) ||
-        R_FAILED(appletStorageRead(&storage, 0, &launch, sizeof(launch))) ||
-        launch.magic != WINE_DISPLAY_RELAUNCH_MAGIC)
-        launch = (WineDisplayRelaunch){0};
-    appletStorageClose(&storage);
-    return launch;
-}
 #endif
 
 void wine_bridge_display_show_error(const WineFrontendLaunch *launch, RuntimeStatus failure,
@@ -248,27 +233,14 @@ void wine_bridge_display_show_error(const WineFrontendLaunch *launch, RuntimeSta
 #endif
 }
 
-bool wine_bridge_display_recover_launch(const WineFrontendLaunch *launch)
-{
 #if CARAFE_ENABLE_OVERLAY
-    if (appletGetAppletType() == AppletType_None)
-        return false;
-    const WineDisplayRelaunch relaunch = take_relaunch();
-    bool crashed_trial = false;
-#if CARAFE_ENABLE_CONFIG
-    crashed_trial = launch->config && launch->config->legacy_trial_pending &&
-                    relaunch.kind != WINE_DISPLAY_RELAUNCH_TRIAL;
-#endif
-    bool native_failure = relaunch.kind == WINE_DISPLAY_RELAUNCH_NATIVE_FAULT;
-    if (!native_failure && !crashed_trial)
-        return false;
-    RuntimeStatus status = wine_frontend_locate_runtime_log();
-    const char *log_path = status == RUNTIME_STATUS_OK ? wine_frontend_runtime_log_path() : NULL;
+void wine_bridge_display_show_recovery(const WineFrontendLaunch *launch, const WineDisplayRelaunch *relaunch,
+                                       const char *log_path)
+{
+    RuntimeStatus failure = relaunch->kind == WINE_DISPLAY_RELAUNCH_GUEST_FAILURE &&
+                            relaunch->code == WINE_BRIDGE_STATUS_NO_MEMORY ?
+                            RUNTIME_STATUS_OUT_OF_MEMORY : RUNTIME_STATUS_IO_ERROR;
     (void)wine_bridge_display_settings_start(launch->runtime, launch->config);
-    show_error(launch, RUNTIME_STATUS_IO_ERROR, 0, log_path, native_failure ? &relaunch : NULL);
-    return true;
-#else
-    (void)launch;
-    return false;
-#endif
+    show_error(launch, failure, relaunch->code, log_path, relaunch);
 }
+#endif

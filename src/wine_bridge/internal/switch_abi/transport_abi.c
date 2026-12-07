@@ -18,6 +18,9 @@
 #include <winternl.h>
 #include <wine/server.h>
 
+#include "display_settings_abi.h"
+#include "frontend_runtime_log.h"
+#include "../display_recovery.h"
 #include "logging.h"
 #include "named_pipes.h"
 #include "thread_creation_abi.h"
@@ -450,12 +453,22 @@ void carafe_runtime_trace(const char *message)
     errno = saved_error;
 }
 
-void carafe_runtime_publish_guest_exit(const char *message)
+void carafe_runtime_publish_guest_exit(const char *message, uint32_t exit_code)
 {
     wine_bridge_set_guest_thread_wait_active(false);
     int saved_error = errno;
     RuntimeContext *runtime = wine_bridge_active_runtime();
     RuntimeStatus status = runtime ? logging_publish(runtime, message) : RUNTIME_STATUS_NOT_FOUND;
+#if CARAFE_ENABLE_OVERLAY
+    char path[FILE_SYSTEM_PATH_CAPACITY];
+    RuntimeStatus located = wine_frontend_locate_recovery(path, sizeof(path));
+    RuntimeStatus recorded = wine_display_record_guest_failure(located == RUNTIME_STATUS_OK ? path : NULL,
+                                                               exit_code, wine_bridge_display_elapsed_seconds());
+    if (recorded != RUNTIME_STATUS_OK && recorded != RUNTIME_STATUS_NOT_FOUND)
+        (void)logging_write(runtime, "wine_bridge: could not record failed guest exit");
+#else
+    (void)exit_code;
+#endif
     if (status != RUNTIME_STATUS_OK)
         (void)fprintf(stderr, "%s\n", message);
     errno = saved_error;

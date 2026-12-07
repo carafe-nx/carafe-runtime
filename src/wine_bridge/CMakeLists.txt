@@ -7,6 +7,7 @@ add_library(carafe_wine_bridge OBJECT
     internal/fd_transport.c
     internal/frontend_entry.c
     internal/frontend_settings.c
+    internal/display_recovery.c
     internal/hid_devices.c
     internal/hid_preparsed.c
     internal/native_file_lookup.c
