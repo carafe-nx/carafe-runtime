@@ -123,7 +123,7 @@ static uint32_t queue_bits(const WindowingThread *thread)
     if (thread->window_count && windowing_find_paint(thread, 0)) {
         bits |= WINDOWING_QUEUE_PAINT;
     }
-    if (windowing_queue_next_timer_deadline_locked(thread) <= thread->guest->state->clock_ms) {
+    if (windowing_queue_next_timer_deadline_locked(thread, 0) <= thread->guest->state->clock_ms) {
         bits |= WINDOWING_QUEUE_TIMER;
     }
     return bits;
@@ -343,7 +343,7 @@ RuntimeStatus windowing_post_quit(RuntimeContext *context, GuestProcess *process
     return status;
 }
 
-static bool code_matches(const WindowingMessageFilter *filter, uint32_t code)
+bool windowing_queue_code_matches(const WindowingMessageFilter *filter, uint32_t code)
 {
     return (!filter->first_code && !filter->last_code) ||
            (code >= filter->first_code && code <= filter->last_code);
@@ -376,7 +376,7 @@ static bool take_queued_message(WindowingThread *thread, WindowingMessageList *l
     }
     while (*link) {
         WindowingMessage *message = &(*link)->message;
-        if ((message->category & filter->categories) && code_matches(filter, message->code) &&
+        if ((message->category & filter->categories) && windowing_queue_code_matches(filter, message->code) &&
             window_matches(thread->guest, filter->window, message->window)) {
             *out_message = *message;
             if (filter->remove && !(filter->acknowledge_input && message->input_id)) {
@@ -445,7 +445,7 @@ static bool read_message(WindowingThread *thread, const WindowingMessageFilter *
     if ((filter->categories & WINDOWING_QUEUE_INPUT) && take_queued_message(thread, &thread->input, filter, out_message)) {
         return true;
     }
-    if ((filter->categories & WINDOWING_QUEUE_PAINT) && code_matches(filter, WINDOWING_WM_PAINT)) {
+    if ((filter->categories & WINDOWING_QUEUE_PAINT) && windowing_queue_code_matches(filter, WINDOWING_WM_PAINT)) {
         WindowingWindow *paint = windowing_find_paint(thread, filter->window);
         if (paint) {
             if (filter->remove)
@@ -455,7 +455,7 @@ static bool read_message(WindowingThread *thread, const WindowingMessageFilter *
             return true;
         }
     }
-    return (filter->categories & WINDOWING_QUEUE_TIMER) && code_matches(filter, WINDOWING_WM_TIMER) &&
+    return (filter->categories & WINDOWING_QUEUE_TIMER) &&
            windowing_queue_take_timer_locked(thread, filter, out_message);
 }
 
@@ -502,7 +502,7 @@ RuntimeStatus windowing_get_queue_status(RuntimeContext *context, GuestProcess *
     status = windowing_thread_get(guest, thread_id, &thread);
     if (status == RUNTIME_STATUS_OK) {
         *out_status = (WindowingQueueStatus){ thread->wake_bits, thread->changed_bits,
-                                             windowing_queue_next_timer_deadline_locked(thread) };
+                                             windowing_queue_next_timer_deadline_locked(thread, guest->state->clock_ms) };
         acknowledge_changes(thread, acknowledge_mask);
     }
     windowing_unlock_state(guest->state);

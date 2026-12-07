@@ -34,7 +34,15 @@ WineBridgeNtStatus wire_user_position_window(WireFrame *frame);
 WineBridgeNtStatus wire_user_send_message(WireFrame *frame);
 WineBridgeNtStatus wire_user_reply_message(WireFrame *frame);
 WineBridgeNtStatus wire_user_get_message_result(WireFrame *frame);
-bool wire_user_limit_send_wait(WireFrame *frame);
+typedef enum WireQueueDeadline {
+    WIRE_QUEUE_WAIT_ORIGINAL,
+    WIRE_QUEUE_WAIT_TIMER,
+    WIRE_QUEUE_WAIT_SEND
+} WireQueueDeadline;
+
+uint64_t wire_user_clock_ms(void);
+RuntimeStatus wire_user_advance_timers(RuntimeContext *runtime);
+RuntimeStatus wire_user_limit_queue_wait(WireFrame *frame, uint64_t *timeout_ns, WireQueueDeadline *deadline);
 WineBridgeNtStatus wire_user_queue_status(WireFrame *frame, bool set);
 WineBridgeNtStatus wire_user_redraw_window(WireFrame *frame);
 WineBridgeNtStatus wire_user_send_hardware_message(WireFrame *frame);

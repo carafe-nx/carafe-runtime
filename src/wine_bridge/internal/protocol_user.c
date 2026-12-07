@@ -57,13 +57,15 @@ static WineBridgeNtStatus window_timer(WireFrame *frame, bool set)
     const WireSetWinTimerRequest *create = &frame->input.set_win_timer;
     const WireKillWinTimerRequest *cancel = &frame->input.kill_win_timer;
     uint32_t message = set ? create->msg : cancel->msg;
-    if (message != WINDOWING_WM_TIMER)
+    if (message != WINDOWING_WM_TIMER && message != WINDOWING_WM_SYSTIMER)
         return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
     if (frame->data.size)
         return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
 
-    WindowingTimer timer = {.identifier = set ? create->id : cancel->id};
+    WindowingTimer timer = {.identifier = set ? create->id : cancel->id, .message = message};
     RuntimeStatus status = wire_user_optional_window(frame, set ? create->win : cancel->win, &timer.window);
+    if (status == RUNTIME_STATUS_OK)
+        status = wire_user_advance_timers(frame->connection->runtime);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
     if (!timer.window)

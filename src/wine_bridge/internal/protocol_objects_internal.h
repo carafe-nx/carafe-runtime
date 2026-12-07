@@ -110,6 +110,9 @@ __attribute__((visibility("hidden")))
 RuntimeStatus wire_object_reference_waitable(WireFrame *frame, uint32_t cookie, uint32_t access,
                                           ServerObject **out_object);
 __attribute__((visibility("hidden")))
+RuntimeStatus wire_object_reference_waitable_handle(WireFrame *frame, const WireHandle *handle, uint32_t access,
+                                                    ServerObject **out_object);
+__attribute__((visibility("hidden")))
 WineBridgeNtStatus wire_object_run_event(WireFrame *frame, ServerObject *object);
 __attribute__((visibility("hidden")))
 WineBridgeNtStatus wire_object_run_mutex(WireFrame *frame, ServerObject *object);

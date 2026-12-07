@@ -85,7 +85,7 @@ static RuntimeStatus dispatch_queue(RuntimeContext *context, GuestProcess *proce
     case WINDOWING_SET_TIMER:
         return windowing_set_timer(context, process, &input->timer, &output->value);
     case WINDOWING_KILL_TIMER:
-        return windowing_kill_timer(context, process, input->timer.thread_id, input->timer.window, input->timer.identifier);
+        return windowing_kill_timer_message(context, process, &input->timer);
     default:
         return RUNTIME_STATUS_NOT_SUPPORTED;
     }

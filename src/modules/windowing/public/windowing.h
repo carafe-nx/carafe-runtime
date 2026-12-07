@@ -396,6 +396,7 @@ enum WindowingMessageCode {
     WINDOWING_WM_KEYDOWN = 0x0100,
     WINDOWING_WM_KEYUP = 0x0101,
     WINDOWING_WM_TIMER = 0x0113,
+    WINDOWING_WM_SYSTIMER = 0x0118,
     WINDOWING_WM_MOUSEMOVE = 0x0200,
     WINDOWING_WM_LEFT_DOWN = 0x0201,
     WINDOWING_WM_LEFT_UP = 0x0202,
@@ -458,6 +459,7 @@ RuntimeStatus windowing_accept_input(RuntimeContext *, GuestProcess *, uint32_t 
 
 typedef struct WindowingQueueStatus {
     uint32_t wake_bits, changed_bits;
+    /* Earliest future expiration, or WINDOWING_NO_TIMER_DEADLINE. */
     uint64_t next_timer_ms;
 } WindowingQueueStatus;
 
@@ -493,9 +495,11 @@ typedef struct WindowingTimer {
     uint32_t thread_id;
     WindowingHandle window;
     uint64_t identifier, period_ms, callback;
+    uint32_t message;
 } WindowingTimer;
 
-/* Set replaces a timer. For thread timers, unknown IDs allocate a new ID.
+/* Set replaces a timer with the same window, identifier and message.
+ * A zero message selects WM_TIMER. For thread timers, unknown IDs allocate a new ID.
  * The event pump sets its monotonic millisecond clock before the first timer
  * and advances it at each deadline. Removing a timer message reschedules it. */
 RuntimeStatus windowing_set_timer(RuntimeContext *, GuestProcess *, const WindowingTimer *, uint64_t *out_identifier);

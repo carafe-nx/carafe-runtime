@@ -12,7 +12,9 @@ struct WindowingQueuedMessage {
 };
 
 __attribute__((visibility("hidden")))
-uint64_t windowing_queue_next_timer_deadline_locked(const WindowingThread *thread);
+uint64_t windowing_queue_next_timer_deadline_locked(const WindowingThread *thread, uint64_t after_ms);
+__attribute__((visibility("hidden")))
+bool windowing_queue_code_matches(const WindowingMessageFilter *filter, uint32_t code);
 __attribute__((visibility("hidden")))
 void windowing_queue_drop_timers_locked(WindowingThread *thread, WindowingHandle handle);
 __attribute__((visibility("hidden")))

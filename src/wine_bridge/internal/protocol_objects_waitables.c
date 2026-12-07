@@ -100,9 +100,16 @@ RuntimeStatus wire_object_reference_waitable(WireFrame *frame, uint32_t cookie, 
     RuntimeStatus status = wire_lookup(frame, cookie, WIRE_HANDLE_ANY, &handle);
     if (status != RUNTIME_STATUS_OK)
         return status;
-    if (handle.kind != WIRE_HANDLE_WAITABLE && handle.kind != WIRE_HANDLE_PROCESS && handle.kind != WIRE_HANDLE_THREAD)
+    return wire_object_reference_waitable_handle(frame, &handle, access, out_object);
+}
+
+RuntimeStatus wire_object_reference_waitable_handle(WireFrame *frame, const WireHandle *handle, uint32_t access,
+                                                    ServerObject **out_object)
+{
+    if (handle->kind != WIRE_HANDLE_WAITABLE && handle->kind != WIRE_HANDLE_PROCESS && handle->kind != WIRE_HANDLE_THREAD)
         return RUNTIME_STATUS_NOT_SUPPORTED;
-    status = processes_handle_lookup(frame->connection->runtime, wire_pid(frame), handle.native, access, out_object);
+    RuntimeStatus status = processes_handle_lookup(frame->connection->runtime, wire_pid(frame), handle->native,
+                                                  access, out_object);
     if (status == RUNTIME_STATUS_OK && !synchronization_wait_queue(*out_object)) {
         server_object_release(*out_object);
         *out_object = NULL;

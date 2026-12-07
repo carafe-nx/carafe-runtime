@@ -12,6 +12,9 @@
 
 enum { WINDOWING_DEFAULT_DPI = 96 };
 
+__attribute__((visibility("hidden")))
+RuntimeStatus windowing_kill_timer_message(RuntimeContext *, GuestProcess *, const WindowingTimer *);
+
 #ifdef __SWITCH__
 #include <switch.h>
 #endif

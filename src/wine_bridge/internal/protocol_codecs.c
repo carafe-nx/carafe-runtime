@@ -3,7 +3,6 @@
 
 #include "protocol_codec_internal.h"
 #include "protocol_objects_internal.h"
-#include "protocol_user_internal.h"
 
 WineBridgeNtStatus wire_io_get_result(WireFrame *frame);
 
@@ -335,15 +334,8 @@ static WineBridgeNtStatus dispatch_wire(WineBridgeConnection *connection, const 
     frame.reply = reply;
     if (fixed.size)
         memcpy((unsigned char *)&frame.input + sizeof(*header), fixed.data, fixed.size);
-    bool send_wait_limited = header->opcode == WIRE_SELECT && wire_user_limit_send_wait(&frame);
     wire_expire_mapping_fd(&frame);
     WineBridgeNtStatus status = layout->dispatch(&frame);
-    if (send_wait_limited && status == WIRE_STATUS_TIMEOUT) {
-        RuntimeStatus cleared = windowing_set_queue_mask(connection->runtime, connection->process,
-                                                         connection->thread_id, 0, 0);
-        if (cleared != RUNTIME_STATUS_OK)
-            status = wire_status(cleared);
-    }
     if (fixed_reply_size)
         memcpy(reply->fixed, (const unsigned char *)&frame.output + sizeof(WineBridgeReplyHeader), fixed_reply_size);
     free(allocation);

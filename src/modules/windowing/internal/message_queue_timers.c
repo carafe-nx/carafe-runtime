@@ -8,11 +8,11 @@ struct WindowingTimerEntry {
     uint64_t deadline;
 };
 
-uint64_t windowing_queue_next_timer_deadline_locked(const WindowingThread *thread)
+uint64_t windowing_queue_next_timer_deadline_locked(const WindowingThread *thread, uint64_t after_ms)
 {
     uint64_t deadline = WINDOWING_NO_TIMER_DEADLINE;
     for (const WindowingTimerEntry *timer = thread->timers; timer; timer = timer->next) {
-        if (timer->deadline < deadline) {
+        if (timer->deadline > after_ms && timer->deadline < deadline) {
             deadline = timer->deadline;
         }
     }
@@ -46,7 +46,8 @@ bool windowing_queue_take_timer_locked(WindowingThread *thread, const WindowingM
     for (WindowingTimerEntry *timer = thread->timers; timer; timer = timer->next) {
         bool matches = !filter->window || filter->window == timer->timer.window ||
                        (filter->window == WINDOWING_THREAD_MESSAGES && !timer->timer.window);
-        if (matches && timer->deadline <= now && (!ready || timer->deadline < ready->deadline)) {
+        if (matches && windowing_queue_code_matches(filter, timer->timer.message) &&
+            timer->deadline <= now && (!ready || timer->deadline < ready->deadline)) {
             ready = timer;
         }
     }
@@ -54,7 +55,7 @@ bool windowing_queue_take_timer_locked(WindowingThread *thread, const WindowingM
         return false;
     }
     *out_message = (WindowingMessage){ .window = ready->timer.window, .parameter = ready->timer.identifier,
-        .detail = ready->timer.callback, .time_ms = now, .code = WINDOWING_WM_TIMER, .category = WINDOWING_QUEUE_TIMER };
+        .detail = ready->timer.callback, .time_ms = now, .code = ready->timer.message, .category = WINDOWING_QUEUE_TIMER };
     if (filter->remove) {
         uint64_t until_next = ready->timer.period_ms - (now - ready->deadline) % ready->timer.period_ms;
         ready->deadline = future_deadline(now, until_next);
@@ -62,19 +63,21 @@ bool windowing_queue_take_timer_locked(WindowingThread *thread, const WindowingM
     return true;
 }
 
-static WindowingTimerEntry **timer_link(WindowingThread *thread, WindowingHandle handle, uint64_t identifier)
+static WindowingTimerEntry **timer_link(WindowingThread *thread, WindowingHandle handle, uint64_t identifier,
+                                       uint32_t message)
 {
     WindowingTimerEntry **link = &thread->timers;
-    while (*link && ((*link)->timer.window != handle || (*link)->timer.identifier != identifier)) {
+    while (*link && ((*link)->timer.window != handle || (*link)->timer.identifier != identifier ||
+                     (*link)->timer.message != message)) {
         link = &(*link)->next;
     }
     return link;
 }
 
-static uint64_t available_timer_id(WindowingThread *thread)
+static uint64_t available_timer_id(WindowingThread *thread, uint32_t message)
 {
     for (uint64_t identifier = 1; identifier <= WINDOWING_TIMER_LIMIT; ++identifier) {
-        if (!*timer_link(thread, 0, identifier)) {
+        if (!*timer_link(thread, 0, identifier, message)) {
             return identifier;
         }
     }
@@ -84,8 +87,10 @@ static uint64_t available_timer_id(WindowingThread *thread)
 static RuntimeStatus create_timer(WindowingThread *thread, const WindowingTimer *request, uint64_t *out_identifier)
 {
     WindowingTimer timer = *request;
+    if (!timer.message)
+        timer.message = WINDOWING_WM_TIMER;
     timer.thread_id = thread->thread_id;
-    WindowingTimerEntry **link = timer_link(thread, timer.window, timer.identifier);
+    WindowingTimerEntry **link = timer_link(thread, timer.window, timer.identifier, timer.message);
     if (!*link) {
         size_t count = 0;
         for (const WindowingTimerEntry *entry = thread->timers; entry; entry = entry->next) {
@@ -95,7 +100,7 @@ static RuntimeStatus create_timer(WindowingThread *thread, const WindowingTimer 
             return RUNTIME_STATUS_LIMIT_REACHED;
         }
         if (!timer.window) {
-            timer.identifier = available_timer_id(thread);
+            timer.identifier = available_timer_id(thread, timer.message);
             if (!timer.identifier) {
                 return RUNTIME_STATUS_LIMIT_REACHED;
             }
@@ -115,7 +120,8 @@ static RuntimeStatus create_timer(WindowingThread *thread, const WindowingTimer 
 RuntimeStatus windowing_set_timer(RuntimeContext *context, GuestProcess *process, const WindowingTimer *timer,
                                  uint64_t *out_identifier)
 {
-    if (!timer || !timer->period_ms || timer->period_ms == WINDOWING_NO_TIMER_DEADLINE || !out_identifier) {
+    if (!timer || (timer->message && timer->message != WINDOWING_WM_TIMER && timer->message != WINDOWING_WM_SYSTIMER) ||
+        !timer->period_ms || timer->period_ms == WINDOWING_NO_TIMER_DEADLINE || !out_identifier) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }
     WindowingGuest *guest;
@@ -132,8 +138,7 @@ RuntimeStatus windowing_set_timer(RuntimeContext *context, GuestProcess *process
     return status;
 }
 
-RuntimeStatus windowing_kill_timer(RuntimeContext *context, GuestProcess *process, uint32_t thread_id,
-                                  WindowingHandle window, uint64_t identifier)
+RuntimeStatus windowing_kill_timer_message(RuntimeContext *context, GuestProcess *process, const WindowingTimer *timer)
 {
     WindowingGuest *guest;
     RuntimeStatus status = windowing_lock_guest(context, process, &guest);
@@ -141,9 +146,10 @@ RuntimeStatus windowing_kill_timer(RuntimeContext *context, GuestProcess *proces
         return status;
     }
     WindowingThread *thread;
-    status = windowing_queue_target_thread_locked(guest, thread_id, window, &thread);
+    status = windowing_queue_target_thread_locked(guest, timer->thread_id, timer->window, &thread);
     if (status == RUNTIME_STATUS_OK) {
-        WindowingTimerEntry **link = timer_link(thread, window, identifier);
+        uint32_t message = timer->message ? timer->message : WINDOWING_WM_TIMER;
+        WindowingTimerEntry **link = timer_link(thread, timer->window, timer->identifier, message);
         if (*link) {
             WindowingTimerEntry *timer = *link;
             *link = timer->next;
@@ -155,6 +161,13 @@ RuntimeStatus windowing_kill_timer(RuntimeContext *context, GuestProcess *proces
     }
     windowing_unlock_state(guest->state);
     return status;
+}
+
+RuntimeStatus windowing_kill_timer(RuntimeContext *context, GuestProcess *process, uint32_t thread_id,
+                                  WindowingHandle window, uint64_t identifier)
+{
+    const WindowingTimer timer = {.thread_id = thread_id, .window = window, .identifier = identifier};
+    return windowing_kill_timer_message(context, process, &timer);
 }
 
 static bool new_timer_due(const WindowingThread *thread, uint64_t previous, uint64_t now)

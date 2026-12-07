@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <pthread.h>
 #include <time.h>
@@ -42,8 +43,8 @@ enum {
     WIRE_SEND_PAYLOAD_LIMIT = 16 * 1024 * 1024,
     WIRE_SEND_TICKS_PER_SECOND = 10000000,
     WIRE_SEND_NS_PER_TICK = 100,
-    WIRE_SEND_SELECT_APC_BYTES = 40,
-    WIRE_SEND_SELECT_WAIT = 1
+    WIRE_TICKS_PER_MILLISECOND = 10000,
+    WIRE_NS_PER_MILLISECOND = 1000000
 };
 
 static const uint32_t raw_input_usages[WINDOWING_RAW_TYPE_COUNT] = {
@@ -145,6 +146,30 @@ static uint64_t send_clock_ticks(void)
 #endif
 }
 
+uint64_t wire_user_clock_ms(void)
+{
+    static _Atomic uint64_t high_water_ms;
+    uint64_t ticks = send_clock_ticks();
+    uint64_t previous = atomic_load_explicit(&high_water_ms, memory_order_relaxed);
+    if (ticks == UINT64_MAX)
+        return previous;
+    uint64_t now = ticks / WIRE_TICKS_PER_MILLISECOND;
+    while (now > previous) {
+        if (atomic_compare_exchange_weak_explicit(&high_water_ms, &previous, now,
+                                                  memory_order_relaxed, memory_order_relaxed))
+            return now;
+    }
+    return previous;
+}
+
+RuntimeStatus wire_user_advance_timers(RuntimeContext *runtime)
+{
+    lock_sends();
+    RuntimeStatus status = windowing_advance_timers(runtime, wire_user_clock_ms());
+    unlock_sends();
+    return status;
+}
+
 static WireSentMessage **find_outgoing_send(WireFrame *frame)
 {
     WireSentMessage **link = &sent_messages;
@@ -178,46 +203,37 @@ static RuntimeStatus take_windowing_send(WireFrame *frame, WireSentMessage *send
     return windowing_take_send_result(send->runtime, frame->connection->process, send->sender, send->token, result);
 }
 
-bool wire_user_limit_send_wait(WireFrame *frame)
+RuntimeStatus wire_user_limit_queue_wait(WireFrame *frame, uint64_t *timeout_ns, WireQueueDeadline *deadline)
 {
-    WireSelectRequest *request = &frame->input.select;
-    uint32_t operation[2];
-    if (request->size != sizeof(operation) || frame->data.size < WIRE_SEND_SELECT_APC_BYTES + sizeof(operation))
-        return false;
-    memcpy(operation, (const uint8_t *)frame->data.data + WIRE_SEND_SELECT_APC_BYTES, sizeof(operation));
-    if (operation[0] != WIRE_SEND_SELECT_WAIT)
-        return false;
+    WineBridgeConnection *connection = frame->connection;
+    RuntimeStatus status = wire_user_advance_timers(connection->runtime);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingQueueStatus queue;
+    status = windowing_get_queue_status(connection->runtime, connection->process, connection->thread_id, 0, &queue);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    if (queue.next_timer_ms != WINDOWING_NO_TIMER_DEADLINE) {
+        uint64_t now = wire_user_clock_ms();
+        uint64_t remaining = queue.next_timer_ms > now ? queue.next_timer_ms - now : 0;
+        if (remaining <= UINT64_MAX / WIRE_NS_PER_MILLISECOND && remaining * WIRE_NS_PER_MILLISECOND < *timeout_ns) {
+            *timeout_ns = remaining * WIRE_NS_PER_MILLISECOND;
+            *deadline = WIRE_QUEUE_WAIT_TIMER;
+        }
+    }
     lock_sends();
     const WireSentMessage *send = *find_outgoing_send(frame);
-    uint64_t deadline = send ? send->deadline : UINT64_MAX;
+    uint64_t send_deadline = send ? send->deadline : UINT64_MAX;
     unlock_sends();
-    if (deadline >= INT64_MAX)
-        return false;
-    WireHandle handle;
-    if (wire_lookup(frame, operation[1], WIRE_HANDLE_WAITABLE, &handle) != RUNTIME_STATUS_OK)
-        return false;
-    ServerObject *waited, *queue;
-    if (processes_handle_lookup(frame->connection->runtime, wire_pid(frame), handle.native, WIRE_SYNCHRONIZE, &waited)
-        != RUNTIME_STATUS_OK)
-        return false;
-    bool limited = false;
-    RuntimeStatus status = windowing_get_queue_waitable(frame->connection->runtime, frame->connection->process,
-                                                        frame->connection->thread_id, &queue);
-    if (status == RUNTIME_STATUS_OK) {
-        if (waited == queue) {
-            uint64_t wait;
-            uint64_t now = send_clock_ticks();
-            uint64_t ticks = deadline > now ? deadline - now : 0;
-            uint64_t remaining = ticks > UINT64_MAX / WIRE_SEND_NS_PER_TICK ? UINT64_MAX : ticks * WIRE_SEND_NS_PER_TICK;
-            if (wire_timeout(request->timeout, true, &wait) == RUNTIME_STATUS_OK && remaining <= wait) {
-                request->timeout = -(int64_t)deadline;
-                limited = true;
-            }
+    if (send_deadline < INT64_MAX) {
+        uint64_t remaining;
+        status = wire_timeout(-(int64_t)send_deadline, true, &remaining);
+        if (status == RUNTIME_STATUS_OK && remaining <= *timeout_ns) {
+            *timeout_ns = remaining;
+            *deadline = WIRE_QUEUE_WAIT_SEND;
         }
-        server_object_release(queue);
     }
-    server_object_release(waited);
-    return limited;
+    return status;
 }
 
 WineBridgeNtStatus wire_user_get_queue_handle(WireFrame *frame)
@@ -234,7 +250,7 @@ WineBridgeNtStatus wire_user_get_queue_handle(WireFrame *frame)
     server_object_release(waitable);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
-    WireHandle handle = {.kind = WIRE_HANDLE_WAITABLE, .native = native};
+    WireHandle handle = {.kind = WIRE_HANDLE_WAITABLE, .native = native, .identity = frame->connection->thread_id};
     status = wire_publish(frame, handle, false, &frame->output.get_msg_queue_handle.handle);
     if (status != RUNTIME_STATUS_OK) {
         RuntimeStatus cleanup = processes_handle_close(frame->connection->runtime, wire_pid(frame), native);
@@ -246,6 +262,9 @@ WineBridgeNtStatus wire_user_get_queue_handle(WireFrame *frame)
 
 WineBridgeNtStatus wire_user_queue_status(WireFrame *frame, bool set)
 {
+    RuntimeStatus status = wire_user_advance_timers(frame->connection->runtime);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
     WindowingServerQueueRequest request = {.thread_id = frame->connection->thread_id};
     if (set) {
         request.wake_mask = frame->input.set_queue_mask.wake_mask & WINDOWING_QUEUE_ALL;
@@ -533,6 +552,9 @@ WineBridgeNtStatus wire_user_get_message(WireFrame *frame)
     }
     WindowingMessage result;
     bool sent;
+    RuntimeStatus status = wire_user_advance_timers(frame->connection->runtime);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
     lock_sends();
     WineBridgeNtStatus answer = take_wire_message(frame, &request, &result, &sent);
     unlock_sends();
@@ -546,7 +568,7 @@ WineBridgeNtStatus wire_user_get_message(WireFrame *frame)
     if (answer != WINE_BRIDGE_STATUS_SUCCESS)
         return answer;
     WireGetMessageReply *output = &frame->output.get_message;
-    RuntimeStatus status = wire_user_export_window(frame, result.window, &output->win);
+    status = wire_user_export_window(frame, result.window, &output->win);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
     output->msg = result.code;

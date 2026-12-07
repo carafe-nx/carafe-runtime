@@ -4,6 +4,7 @@
 #include "named_pipes.h"
 
 #include "protocol_objects_internal.h"
+#include "protocol_user_internal.h"
 
 enum {
     WIRE_APC_RESULT_SIZE = 40,
@@ -42,7 +43,7 @@ typedef struct WireAsyncApcResult {
 } WireAsyncApcResult;
 
 static RuntimeStatus select_handles(WireFrame *frame, SynchronizationSelectRequest *request, ServerObject **objects,
-                                    const uint8_t *operation, size_t size)
+                                    const uint8_t *operation, size_t size, bool *waits_on_queue)
 {
     if (!size)
         return RUNTIME_STATUS_OK;
@@ -63,9 +64,14 @@ static RuntimeStatus select_handles(WireFrame *frame, SynchronizationSelectReque
         memcpy(handles, operation, size);
         request->wait_all = opcode == WIRE_SELECT_WAIT_ALL;
         for (size_t index = 0; index < size / sizeof(*handles); ++index) {
-            RuntimeStatus status = wire_object_reference_waitable(frame, handles[index], WIRE_SYNCHRONIZE, &objects[index]);
+            WireHandle handle;
+            RuntimeStatus status = wire_lookup(frame, handles[index], WIRE_HANDLE_ANY, &handle);
+            if (status == RUNTIME_STATUS_OK)
+                status = wire_object_reference_waitable_handle(frame, &handle, WIRE_SYNCHRONIZE, &objects[index]);
             if (status != RUNTIME_STATUS_OK)
                 return status;
+            if (handle.kind == WIRE_HANDLE_WAITABLE && handle.identity == frame->connection->thread_id)
+                *waits_on_queue = true;
             ++request->count;
         }
         return RUNTIME_STATUS_OK;
@@ -203,29 +209,46 @@ static RuntimeStatus retry_pipe_write(WireFrame *frame, const AsyncOperation *op
     return status;
 }
 
-static WineBridgeNtStatus wait_for_selection(WireFrame *frame, SynchronizationSelectRequest request, AsyncQueue *queue)
+static WineBridgeNtStatus wait_for_selection(WireFrame *frame, SynchronizationSelectRequest request, AsyncQueue *queue,
+                                             bool waits_on_queue)
 {
+    bool timer_elapsed = false;
     for (;;) {
+        RuntimeStatus status = wire_timeout(frame->input.select.timeout, true, &request.timeout_nanoseconds);
+        if (status != RUNTIME_STATUS_OK)
+            return wire_status(status);
+        if (timer_elapsed && !request.timeout_nanoseconds)
+            return WIRE_STATUS_TIMEOUT;
+        WireQueueDeadline deadline = WIRE_QUEUE_WAIT_ORIGINAL;
+        if (waits_on_queue) {
+            status = wire_user_limit_queue_wait(frame, &request.timeout_nanoseconds, &deadline);
+            if (status != RUNTIME_STATUS_OK)
+                return wire_status(status);
+        }
         SynchronizationWaitResult result;
         WineBridgeNtStatus answer = wire_call(frame, true, SYNCHRONIZATION_SELECT, &request, sizeof(request),
                                               &result, sizeof(result), NULL);
         if (answer != WINE_BRIDGE_STATUS_SUCCESS)
             return answer;
+        timer_elapsed = result.reason == SYNCHRONIZATION_TIMED_OUT && deadline == WIRE_QUEUE_WAIT_TIMER;
+        if (timer_elapsed)
+            continue;
+        if (result.reason == SYNCHRONIZATION_TIMED_OUT && deadline == WIRE_QUEUE_WAIT_SEND) {
+            status = windowing_set_queue_mask(frame->connection->runtime, frame->connection->process,
+                                              frame->connection->thread_id, 0, 0);
+            return status == RUNTIME_STATUS_OK ? WIRE_STATUS_TIMEOUT : wire_status(status);
+        }
         if (result.reason == SYNCHRONIZATION_THREAD_STOPPED) {
             answer = wait_for_resume(frame);
             if (answer != WINE_BRIDGE_STATUS_SUCCESS)
                 return answer;
-            RuntimeStatus status = wire_timeout(frame->input.select.timeout, true, &request.timeout_nanoseconds);
-            if (status != RUNTIME_STATUS_OK)
-                return wire_status(status);
             continue;
         }
         if (result.reason != SYNCHRONIZATION_KERNEL_APC || result.apc != WINE_BRIDGE_ASYNC_APC)
             return select_result(result);
         AsyncOperation operation;
         AsyncResult completion;
-        RuntimeStatus status = async_queue_take_ready(queue, wire_pid(frame), frame->connection->thread_id,
-                                                       &operation, &completion);
+        status = async_queue_take_ready(queue, wire_pid(frame), frame->connection->thread_id, &operation, &completion);
         if (status == RUNTIME_STATUS_OK) {
             if (frame->reply->capacity < WIRE_APC_CALL_SIZE) {
                 status = async_queue_set_result(queue, wire_pid(frame), operation.id,
@@ -246,9 +269,6 @@ static WineBridgeNtStatus wait_for_selection(WireFrame *frame, SynchronizationSe
         if (status != RUNTIME_STATUS_OK && status != RUNTIME_STATUS_NOT_FOUND)
             return wire_status(status);
         request.signal = NULL;
-        status = wire_timeout(frame->input.select.timeout, true, &request.timeout_nanoseconds);
-        if (status != RUNTIME_STATUS_OK)
-            return wire_status(status);
     }
 }
 
@@ -268,19 +288,18 @@ WineBridgeNtStatus wire_object_select_wait(WireFrame *frame)
         return suspend_with_context(frame, (const uint8_t *)frame->data.data + WIRE_APC_RESULT_SIZE, context_size);
     }
     ServerObject *objects[SYNCHRONIZATION_MAX_WAIT_OBJECTS];
+    bool waits_on_queue = false;
     SynchronizationSelectRequest request = {.objects = objects, .alertable = (input->flags & WIRE_SELECT_ALERTABLE) != 0};
     RuntimeStatus status = wire_object_current_sync_thread(frame, &request.thread);
     const uint8_t *operation = (const uint8_t *)frame->data.data + WIRE_APC_RESULT_SIZE;
     if (status == RUNTIME_STATUS_OK)
-        status = wire_timeout(input->timeout, true, &request.timeout_nanoseconds);
-    if (status == RUNTIME_STATUS_OK)
-        status = select_handles(frame, &request, objects, operation, input->size);
+        status = select_handles(frame, &request, objects, operation, input->size, &waits_on_queue);
     AsyncQueue *queue = async_io_runtime_queue(frame->connection->runtime);
     if (status == RUNTIME_STATUS_OK)
         status = finish_async_apc(frame, queue);
     WineBridgeNtStatus answer = wire_status(status);
     if (status == RUNTIME_STATUS_OK)
-        answer = wait_for_selection(frame, request, queue);
+        answer = wait_for_selection(frame, request, queue, waits_on_queue);
     uint32_t selection[2];
     if (answer == WINE_BRIDGE_STATUS_SUCCESS && input->size == sizeof(selection)) {
         memcpy(selection, operation, sizeof(selection));

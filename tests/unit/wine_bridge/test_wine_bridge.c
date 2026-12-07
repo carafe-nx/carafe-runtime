@@ -2896,37 +2896,72 @@ static void test_wire_completion_wait(RuntimeContext *runtime, const TestGuest *
     raw_close(connection, closing_wait[1]);
 }
 
-static void test_wire_window_timers(RuntimeContext *runtime, WineBridgeConnection *connection, uint32_t window)
+static void wait_for_timer_queue(WineBridgeConnection *connection, uint32_t queue_handle, uint32_t event)
 {
-    enum { SET_WIN_TIMER = 126, KILL_WIN_TIMER = 127, GET_MESSAGE = 122, REMOVE = 1, QUEUE_SHIFT = 16,
-           TIMER_RATE_MS = 15, FIRST_DEADLINE_MS = TIMER_RATE_MS, SECOND_DEADLINE_MS = 2 * TIMER_RATE_MS };
-    const uint32_t get[] = {REMOVE | (WINDOWING_QUEUE_TIMER << QUEUE_SHIFT), 0, 0,
-                           WINDOWING_WM_TIMER, WINDOWING_WM_TIMER, 0, 0, 0, 0};
+    enum { SELECT_WAIT = 1 };
+    const uint32_t previous_apc[10] = {0};
+    uint32_t wait[] = {SELECT_WAIT, queue_handle, queue_handle};
+    if (event)
+        wait[1] = event;
+    uint32_t size = (event ? 3 : 2) * sizeof(*wait);
+    uint32_t select[] = {0, 0, 0, 0, 0, size, 0};
+    const int64_t timeout = WIRE_INFINITE;
+    memcpy(select + 3, &timeout, sizeof(timeout));
+    const WineBridgeBytes data[] = {{previous_apc, sizeof(previous_apc)}, {wait, size}};
+    uint32_t reply[2];
+    expect_raw(connection, PROTOCOL_SELECT, select, 7, data, 2, reply, 2, NULL, 0, event ? 1 : NT_SUCCESS, 0);
+}
+
+static void test_wire_window_timers(WineBridgeConnection *connection, uint32_t window)
+{
+    enum { REMOVE = 1, QUEUE_SHIFT = 16, TIMER_RATE_MS = 15 };
+    const uint32_t unused[] = {0};
+    const uint32_t mask[] = {WINDOWING_QUEUE_TIMER, WINDOWING_QUEUE_TIMER, 0};
+    const uint32_t create_event[] = {PROTOCOL_MAX_EVENT_ACCESS, 1, 0};
+    uint32_t queue[2], event[2], bits[2];
+    RAW(connection, WIRE_GET_MSG_QUEUE_HANDLE, unused, queue);
+    RAW(connection, WIRE_SET_QUEUE_MASK, mask, bits);
+    RAW(connection, PROTOCOL_CREATE_EVENT, create_event, event);
+    uint32_t get[] = {REMOVE | (WINDOWING_QUEUE_TIMER << QUEUE_SHIFT), 0,
+                      WINDOWING_WM_TIMER, WINDOWING_WM_TIMER, 0, 0, 0, 0, 0};
     uint32_t message[12];
-    const uint32_t set_window[] = {window, WINDOWING_WM_TIMER, TIMER_RATE_MS, 0x76543210, 0x12345678,
-                                   0x89abcdef, 0xfedcba98};
+    uint32_t set_window[] = {window, WINDOWING_WM_TIMER, TIMER_RATE_MS, 0x76543210, 0x12345678,
+                             0x89abcdef, 0xfedcba98};
     uint32_t timer_id[2];
-    RAW(connection, SET_WIN_TIMER, set_window, timer_id);
+    RAW(connection, WIRE_SET_WIN_TIMER, set_window, timer_id);
     CHECK(!memcmp(timer_id, set_window + 3, sizeof(timer_id)));
-    expect_raw(connection, GET_MESSAGE, get, 9, NULL, 0, message, 12, NULL, 0, ASYNC_STATUS_PENDING, 0);
-    OK(windowing_advance_timers(runtime, FIRST_DEADLINE_MS));
-    RAW(connection, GET_MESSAGE, get, message);
+    wait_for_timer_queue(connection, queue[0], 0);
+    RAW(connection, WIRE_GET_MESSAGE, get, message);
     CHECK(message[0] == window && message[1] == WINDOWING_WM_TIMER);
     CHECK(!memcmp(message + 2, set_window + 3, 4 * sizeof(uint32_t)));
 
-    const uint32_t kill_window[] = {window, timer_id[0], timer_id[1], WINDOWING_WM_TIMER, 0};
-    expect_raw(connection, KILL_WIN_TIMER, kill_window, 5, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
-    expect_raw(connection, KILL_WIN_TIMER, kill_window, 5, NULL, 0, NULL, 0, NULL, 0, NT_INVALID_PARAMETER, 0);
+    set_window[1] = WINDOWING_WM_SYSTIMER;
+    RAW(connection, WIRE_SET_WIN_TIMER, set_window, timer_id);
+    uint32_t kill_window[] = {window, timer_id[0], timer_id[1], WINDOWING_WM_TIMER, 0};
+    expect_raw(connection, WIRE_KILL_WIN_TIMER, kill_window, 5, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    expect_raw(connection, WIRE_KILL_WIN_TIMER, kill_window, 5, NULL, 0, NULL, 0, NULL, 0, NT_INVALID_PARAMETER, 0);
+    wait_for_timer_queue(connection, queue[0], event[0]);
+    expect_raw(connection, WIRE_GET_MESSAGE, get, 9, NULL, 0, message, 12, NULL, 0, ASYNC_STATUS_PENDING, 0);
+    get[2] = get[3] = WINDOWING_WM_SYSTIMER;
+    RAW(connection, WIRE_GET_MESSAGE, get, message);
+    CHECK(message[0] == window && message[1] == WINDOWING_WM_SYSTIMER);
+    CHECK(!memcmp(message + 2, set_window + 3, 4 * sizeof(uint32_t)));
+    kill_window[3] = WINDOWING_WM_SYSTIMER;
+    expect_raw(connection, WIRE_KILL_WIN_TIMER, kill_window, 5, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
 
     const uint32_t set_thread[] = {0, WINDOWING_WM_TIMER, TIMER_RATE_MS, 0, 0, 0, 0};
-    RAW(connection, SET_WIN_TIMER, set_thread, timer_id);
+    RAW(connection, WIRE_SET_QUEUE_MASK, mask, bits);
+    RAW(connection, WIRE_SET_WIN_TIMER, set_thread, timer_id);
     CHECK(timer_id[0] != 0 && timer_id[1] == 0);
-    OK(windowing_advance_timers(runtime, SECOND_DEADLINE_MS));
-    RAW(connection, GET_MESSAGE, get, message);
+    wait_for_timer_queue(connection, queue[0], event[0]);
+    get[2] = get[3] = WINDOWING_WM_TIMER;
+    RAW(connection, WIRE_GET_MESSAGE, get, message);
     CHECK(!message[0] && message[1] == WINDOWING_WM_TIMER && !memcmp(message + 2, timer_id, sizeof(timer_id)));
-    expect_raw(connection, GET_MESSAGE, get, 9, NULL, 0, message, 12, NULL, 0, ASYNC_STATUS_PENDING, 0);
     const uint32_t kill_thread[] = {0, timer_id[0], timer_id[1], WINDOWING_WM_TIMER, 0};
-    expect_raw(connection, KILL_WIN_TIMER, kill_thread, 5, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    expect_raw(connection, WIRE_KILL_WIN_TIMER, kill_thread, 5, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    expect_raw(connection, WIRE_GET_MESSAGE, get, 9, NULL, 0, message, 12, NULL, 0, ASYNC_STATUS_PENDING, 0);
+    raw_close(connection, event[0]);
+    raw_close(connection, queue[0]);
 }
 
 static void test_wire_send_message(RuntimeContext *runtime, const TestGuest *parent, const TestGuest *receiver,
@@ -3203,7 +3238,7 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     uint32_t window[6];
     RAW(connection, PROTOCOL_CREATE_WINDOW, create_window, window);
     CHECK(window[4] == 88);
-    test_wire_window_timers(runtime, connection, window[0]);
+    test_wire_window_timers(connection, window[0]);
     test_wire_send_message(runtime, parent, &guest, desktop[0], window[0]);
     const uint32_t key_down[] = {window[0], 1, 0x0001001b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     uint32_t hardware_reply[6];
