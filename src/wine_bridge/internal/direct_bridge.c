@@ -6,18 +6,24 @@ RuntimeStatus wine_bridge_set_fex_callbacks(RuntimeContext *runtime,
     return translation_register_fex_bridge(runtime, operations, context);
 }
 
+static RuntimeStatus guest_memory_context(RuntimeContext *runtime, GuestProcess *process,
+                                          GuestMemoryContext **out_context)
+{
+    return memory_context_get(runtime, processes_guest_memory_pid(process) ? process : NULL, out_context);
+}
+
 RuntimeStatus wine_bridge_mmap(RuntimeContext *runtime, GuestProcess *process, const MemoryAllocationRequest *request,
                             MemoryView *out_view)
 {
     GuestMemoryContext *memory;
-    RuntimeStatus status = memory_context_get(runtime, process, &memory);
+    RuntimeStatus status = guest_memory_context(runtime, process, &memory);
     return status == RUNTIME_STATUS_OK ? memory_allocate(memory, request, out_view) : status;
 }
 
 RuntimeStatus wine_bridge_munmap(RuntimeContext *runtime, GuestProcess *process, MemoryView view)
 {
     GuestMemoryContext *memory;
-    RuntimeStatus status = memory_context_get(runtime, process, &memory);
+    RuntimeStatus status = guest_memory_context(runtime, process, &memory);
     return status == RUNTIME_STATUS_OK ? memory_release(memory, view) : status;
 }
 
@@ -25,7 +31,7 @@ RuntimeStatus wine_bridge_mprotect(RuntimeContext *runtime, GuestProcess *proces
                                 MemoryProtection protection)
 {
     GuestMemoryContext *memory;
-    RuntimeStatus status = memory_context_get(runtime, process, &memory);
+    RuntimeStatus status = guest_memory_context(runtime, process, &memory);
     return status == RUNTIME_STATUS_OK ? memory_protect(memory, view, protection) : status;
 }
 

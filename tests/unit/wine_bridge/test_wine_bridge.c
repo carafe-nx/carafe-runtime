@@ -409,6 +409,25 @@ static void test_overlapped_pipe(RuntimeContext *runtime, TestGuest *server, sem
     OK(named_pipes_close(runtime, server->process, pipe.handle));
 }
 
+static void test_direct_guest_mapping(RuntimeContext *runtime, const TestGuest *root, const TestGuest *child)
+{
+    const MemoryAllocationRequest request = {
+        .placement = {.address_limit = MEMORY_WIDE_BASE, .flags = MEMORY_PLACEMENT_WOW64},
+        .size = 2 * MEMORY_PAGE_SIZE,
+        .protection = MEMORY_PROTECTION_READ | MEMORY_PROTECTION_WRITE
+    };
+    MemoryView root_view, child_view;
+    OK(wine_bridge_mmap(runtime, root->process, &request, &root_view));
+    OK(wine_bridge_mmap(runtime, child->process, &request, &child_view));
+    CHECK(root_view.address + root_view.size <= MEMORY_WIDE_BASE);
+    CHECK(child_view.address + child_view.size <= MEMORY_WIDE_BASE);
+    CHECK(wine_bridge_munmap(runtime, child->process, root_view) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(wine_bridge_munmap(runtime, root->process, child_view) == RUNTIME_STATUS_NOT_FOUND);
+    OK(wine_bridge_mprotect(runtime, root->process, root_view, MEMORY_PROTECTION_READ));
+    OK(wine_bridge_munmap(runtime, root->process, root_view));
+    OK(wine_bridge_munmap(runtime, child->process, child_view));
+}
+
 static void test_file_backing(RuntimeContext *runtime, const TestGuest *guest)
 {
     char path[] = "/tmp/carafe-wine-bridge-section-XXXXXX";
@@ -3729,6 +3748,7 @@ int main(void)
     test_wire_file_mapping(runtime, &wow64_root, MEMORY_SEC_IMAGE, GUEST_MACHINE_ARM64);
     test_wire_file_mapping(runtime, &wow64_root, MEMORY_SEC_IMAGE, GUEST_MACHINE_X86);
     TestGuest wow64_child = create_guest(runtime, wow64_root.object.id, GUEST_MACHINE_X86, NULL, NULL);
+    test_direct_guest_mapping(runtime, &wow64_root, &wow64_child);
     test_wire_file_mapping(runtime, &wow64_child, MEMORY_SEC_IMAGE, GUEST_MACHINE_ARM64);
     test_wire_file_mapping(runtime, &wow64_child, MEMORY_SEC_IMAGE, GUEST_MACHINE_X86);
     test_wire_file_mapping_coherence(runtime, &wow64_child);

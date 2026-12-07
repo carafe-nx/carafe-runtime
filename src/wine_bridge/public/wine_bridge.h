@@ -219,7 +219,7 @@ typedef struct WineBridgeNsiQuery {
     uint32_t interface_index;
 } WineBridgeNsiQuery;
 
-/* Direct VM operations take the owner of the view. NULL process selects context zero. */
+/* Direct VM operations take the owner of the view. NULL and the root process select context zero. */
 RuntimeStatus wine_bridge_mmap(RuntimeContext *runtime, GuestProcess *process, const MemoryAllocationRequest *request,
                             MemoryView *out_view);
 RuntimeStatus wine_bridge_munmap(RuntimeContext *runtime, GuestProcess *process, MemoryView view);
