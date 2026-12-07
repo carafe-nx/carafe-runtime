@@ -3153,7 +3153,6 @@ static void test_wire_raw_mouse_keyboard(WineBridgeConnection *connection, uint3
     CHECK(mouse.hardware.raw_input[0] == 0 && mouse.hardware.raw_input[1] == 1 &&
           mouse.hardware.raw_input[3] == MOUSE_USAGE);
     CHECK(mouse.report[1] == 1 && !mouse.report[3] && !mouse.report[4]);
-    expect_raw(connection, WIRE_ACCEPT_HARDWARE_MESSAGE, &mouse.hardware.id, 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
 
     const uint32_t drag[] = {0, 0, 88, 88, 0, 0x8001, 0, 0, 0, 0, 0, 0, 0};
     RAW(connection, WIRE_SEND_HARDWARE_MESSAGE, drag, position);
@@ -3176,10 +3175,28 @@ static void test_wire_raw_mouse_keyboard(WineBridgeConnection *connection, uint3
     CHECK(keyboard.hardware.raw_input[0] == 1 && keyboard.hardware.raw_input[1] == 2 &&
           keyboard.hardware.raw_input[3] == KEYBOARD_USAGE);
     CHECK(keyboard.report[0] == 0x1e && keyboard.report[1] == 0x00410000 && keyboard.report[2] == WINDOWING_WM_KEYDOWN);
-    expect_raw(connection, WIRE_ACCEPT_HARDWARE_MESSAGE, &keyboard.hardware.id, 1,
-               NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
-    const uint32_t get_legacy[] = {1, window, WINDOWING_WM_KEYDOWN, WINDOWING_WM_MOUSEHWHEEL, 0, 0, 0, 0, 0};
-    expect_raw(connection, WIRE_GET_MESSAGE, get_legacy, 9, NULL, 0, message, 12, NULL, 0, WIRE_STATUS_PENDING, 0);
+    const uint32_t get_input[] = {1, window, WINDOWING_WM_INPUT, WINDOWING_WM_MOUSEHWHEEL, 0, 0, 0, 0, 0};
+    expect_raw(connection, WIRE_GET_MESSAGE, get_input, 9, NULL, 0, message, 12, NULL, 0, WIRE_STATUS_PENDING, 0);
+
+    const WireRawInputRegistration touch_mouse = {.usage = MOUSE_USAGE, .target = window};
+    const WineBridgeBytes touch_registration = {&touch_mouse, sizeof(touch_mouse)};
+    expect_raw(connection, WIRE_UPDATE_RAWINPUT_DEVICES, registration, 1, &touch_registration, 1,
+               NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    const uint32_t up[] = {window, 0, 0, 0, 0, WINDOWING_MOUSE_LEFT_UP, 0, 0, 0, 0, 0, 0, 0};
+    RAW(connection, WIRE_SEND_HARDWARE_MESSAGE, down, position);
+    RAW(connection, WIRE_SEND_HARDWARE_MESSAGE, up, position);
+    const uint32_t expected[] = {WINDOWING_WM_INPUT, WINDOWING_WM_MOUSEMOVE, WINDOWING_WM_LEFT_DOWN,
+                                 WINDOWING_WM_INPUT, WINDOWING_WM_LEFT_UP};
+    for (size_t index = 0; index < sizeof(expected) / sizeof(*expected); ++index) {
+        size_t size = expected[index] == WINDOWING_WM_INPUT ? sizeof(mouse) : sizeof(mouse.hardware);
+        expect_raw(connection, WIRE_GET_MESSAGE, get_input, 9, NULL, 0, message, 12, &mouse, sizeof(mouse),
+                   NT_SUCCESS, size);
+        CHECK(message[0] == window && message[1] == expected[index] && mouse.hardware.id);
+        if (expected[index] != WINDOWING_WM_INPUT)
+            expect_raw(connection, WIRE_ACCEPT_HARDWARE_MESSAGE, &mouse.hardware.id, 1,
+                       NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    }
+    expect_raw(connection, WIRE_GET_MESSAGE, get_input, 9, NULL, 0, message, 12, NULL, 0, WIRE_STATUS_PENDING, 0);
     expect_raw(connection, WIRE_UPDATE_RAWINPUT_DEVICES, registration, 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
 }
 
@@ -3468,7 +3485,6 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     CHECK(received[0] == child[0] && received[1] == WINDOWING_WM_INPUT && received[6] == 7);
     CHECK(hardware.raw_input[0] == 2 && hardware.raw_input[1] == wine_hid_rawinput_handle &&
           hardware.raw_input[3] == raw_gamepad.usage && raw_message[sizeof(hardware) + 8 + 11] == 1);
-    expect_raw(connection, WIRE_ACCEPT_HARDWARE_MESSAGE, &hardware.id, 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
     pad.buttons = WINDOWING_SWITCH_A;
     OK(windowing_submit_pad(runtime, &pad));
     uint32_t get_buffer[] = {24, 0, 0}, buffer_reply[4];

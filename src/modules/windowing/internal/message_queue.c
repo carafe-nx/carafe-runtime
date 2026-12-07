@@ -349,6 +349,22 @@ bool windowing_queue_code_matches(const WindowingMessageFilter *filter, uint32_t
            (code >= filter->first_code && code <= filter->last_code);
 }
 
+static bool queued_message_matches(const WindowingMessageFilter *filter, const WindowingMessage *message)
+{
+    enum { WM_NCMOUSEMOVE = 0x00a0, WM_LBUTTONDBLCLK = 0x0203, WM_NCLBUTTONDBLCLK = 0x00a3 };
+    uint32_t code = message->code;
+    if (windowing_queue_code_matches(filter, code))
+        return true;
+    if (message->category != WINDOWING_QUEUE_MOUSE_MOVE && message->category != WINDOWING_QUEUE_MOUSE_BUTTON)
+        return false;
+    if (windowing_queue_code_matches(filter, code - WINDOWING_WM_MOUSEMOVE + WM_NCMOUSEMOVE))
+        return true;
+    if (code != WINDOWING_WM_LEFT_DOWN && code != WINDOWING_WM_RIGHT_DOWN)
+        return false;
+    return windowing_queue_code_matches(filter, code - WINDOWING_WM_LEFT_DOWN + WM_LBUTTONDBLCLK) ||
+           windowing_queue_code_matches(filter, code - WINDOWING_WM_LEFT_DOWN + WM_NCLBUTTONDBLCLK);
+}
+
 static bool window_matches(WindowingGuest *guest, WindowingHandle requested, WindowingHandle candidate)
 {
     if (requested == WINDOWING_THREAD_MESSAGES) {
@@ -376,10 +392,10 @@ static bool take_queued_message(WindowingThread *thread, WindowingMessageList *l
     }
     while (*link) {
         WindowingMessage *message = &(*link)->message;
-        if ((message->category & filter->categories) && windowing_queue_code_matches(filter, message->code) &&
+        if ((message->category & filter->categories) && queued_message_matches(filter, message) &&
             window_matches(thread->guest, filter->window, message->window)) {
             *out_message = *message;
-            if (filter->remove && !(filter->acknowledge_input && message->input_id)) {
+            if (filter->remove && !(filter->acknowledge_input && message->input_id && !message->raw_size)) {
                 windowing_queue_remove_locked(thread, list, link);
             }
             return true;

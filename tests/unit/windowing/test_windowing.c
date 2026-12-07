@@ -604,6 +604,67 @@ static void test_input(RuntimeContext *context)
     OK(runtime_notify_process_exited(context, &guest));
 }
 
+static void test_raw_input_and_mouse_filters(RuntimeContext *context)
+{
+    enum { WM_NCMOUSEMOVE = 0x00a0, WM_NCLBUTTONDBLCLK = 0x00a3, WM_NCRBUTTONDBLCLK = 0x00a6,
+           WM_LBUTTONDBLCLK = 0x0203, WM_RBUTTONDBLCLK = 0x0206 };
+    GuestProcess guest = { 502 };
+    bind_guest(context, &guest);
+    WindowingUserWindowRequest request = {.thread_id = FIRST_THREAD};
+    WindowingDesktopLocator locator;
+    OK(windowing_register_class(context, &guest, &(WindowingClassRegistration){.atom = 41}, &request.atom, &locator));
+    WindowingUserWindowResult window;
+    OK(windowing_create_user_window(context, &guest, &request, &window));
+    const WindowingRawInputRegistration registrations[WINDOWING_RAW_TYPE_COUNT] = {
+        [WINDOWING_RAW_MOUSE] = {.device = 1, .target = window.handle, .input_sink = true}
+    };
+    OK(windowing_register_raw_input(context, &guest, registrations));
+    const WindowingHardwareInput mouse = {.window = window.handle, .origin = WINDOWING_INPUT_HARDWARE,
+        .flags = WINDOWING_MOUSE_MOVE | WINDOWING_MOUSE_LEFT_DOWN | WINDOWING_MOUSE_RIGHT_DOWN};
+    WindowingCursorPosition position;
+    OK(windowing_send_hardware_input(context, &guest, FIRST_THREAD, &mouse, &position));
+
+    WindowingMessageFilter filter = {.thread_id = FIRST_THREAD, .categories = WINDOWING_QUEUE_INPUT,
+                                     .acknowledge_input = true};
+    WindowingMessage message;
+    OK(windowing_get_message(context, &guest, &filter, &message));
+    CHECK(message.code == WINDOWING_WM_INPUT && message.raw_size && message.input_id);
+    uint32_t raw_id = message.input_id;
+    filter.remove = true;
+    OK(windowing_get_message(context, &guest, &filter, &message));
+    CHECK(message.code == WINDOWING_WM_INPUT && message.input_id == raw_id);
+    OK(windowing_get_message(context, &guest, &filter, &message));
+    CHECK(message.code == WINDOWING_WM_MOUSEMOVE);
+    uint32_t move_id = message.input_id;
+    filter.first_code = filter.last_code = WM_NCMOUSEMOVE;
+    OK(windowing_get_message(context, &guest, &filter, &message));
+    CHECK(message.code == WINDOWING_WM_MOUSEMOVE && message.input_id == move_id);
+    OK(windowing_accept_input(context, &guest, FIRST_THREAD, move_id));
+
+    const struct { uint32_t down, client_double_click, nonclient_double_click; } buttons[] = {
+        {WINDOWING_WM_RIGHT_DOWN, WM_RBUTTONDBLCLK, WM_NCRBUTTONDBLCLK},
+        {WINDOWING_WM_LEFT_DOWN, WM_LBUTTONDBLCLK, WM_NCLBUTTONDBLCLK}
+    };
+    for (size_t index = 0; index < sizeof(buttons) / sizeof(*buttons); ++index) {
+        filter.first_code = filter.last_code = buttons[index].client_double_click;
+        OK(windowing_get_message(context, &guest, &filter, &message));
+        CHECK(message.code == buttons[index].down);
+        uint32_t button_id = message.input_id;
+        filter.first_code = filter.last_code = buttons[index].nonclient_double_click;
+        OK(windowing_get_message(context, &guest, &filter, &message));
+        CHECK(message.code == buttons[index].down && message.input_id == button_id);
+        OK(windowing_accept_input(context, &guest, FIRST_THREAD, button_id));
+    }
+    filter.first_code = filter.last_code = 0;
+    CHECK(windowing_get_message(context, &guest, &filter, &message) == RUNTIME_STATUS_NOT_FOUND);
+    OK(windowing_post_message(context, &guest, FIRST_THREAD, &(WindowingMessage){.code = WINDOWING_WM_LEFT_DOWN}));
+    filter.categories = WINDOWING_QUEUE_POSTED;
+    filter.first_code = filter.last_code = WM_LBUTTONDBLCLK;
+    CHECK(windowing_get_message(context, &guest, &filter, &message) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(take_message(context, &guest, FIRST_THREAD).code == WINDOWING_WM_LEFT_DOWN);
+    OK(runtime_notify_process_exited(context, &guest));
+}
+
 static void test_hid_reports(RuntimeContext *context)
 {
     const WindowingHidDescription *legacy = windowing_hid_description(WINDOWING_HID_LEGACY_GAMEPAD);
@@ -820,6 +881,7 @@ int main(void)
     test_clipboard_and_hooks(context);
     test_surface_selection(context);
     test_input(context);
+    test_raw_input_and_mouse_filters(context);
     test_hid_reports(context);
     test_display_input(context);
     test_pointer_clamps_to_scaled_display(context);
