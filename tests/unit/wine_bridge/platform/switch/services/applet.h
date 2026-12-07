@@ -6,7 +6,20 @@
 
 typedef int64_t s64;
 typedef int32_t Result;
+#define R_SUCCEEDED(result) ((result) == 0)
 #define R_FAILED(result) ((result) != 0)
+
+typedef enum AppletHookType {
+    AppletHookType_OnFocusState,
+    AppletHookType_OnOperationMode,
+    AppletHookType_OnExitRequest
+} AppletHookType;
+
+typedef struct AppletHookCookie {
+    struct AppletHookCookie *next;
+    void (*callback)(AppletHookType, void *);
+    void *param;
+} AppletHookCookie;
 
 typedef enum AppletType { AppletType_None, AppletType_Application } AppletType;
 typedef enum AppletLaunchParameterKind { AppletLaunchParameterKind_UserChannel = 1 } AppletLaunchParameterKind;
