@@ -285,16 +285,27 @@ static RuntimeStatus draw_overlay(const GraphicsDisplayOverlay *overlay, uint64_
     return RUNTIME_STATUS_OK;
 }
 
+static bool bind_compositor(void)
+{
+    if (compositor.surface == EGL_NO_SURFACE && !open_compositor())
+        return false;
+    return eglMakeCurrent(compositor.display, compositor.surface, compositor.surface, compositor.context);
+}
+
+static bool prepare_renderer(bool vsync_disabled)
+{
+    EGLint interval = vsync_disabled ? COMPOSITOR_SWAP_IMMEDIATE : COMPOSITOR_SWAP_SYNCHRONIZED;
+    if ((!compositor.program || compositor.vsync_disabled != vsync_disabled) &&
+        !eglSwapInterval(compositor.display, interval))
+        return false;
+    compositor.vsync_disabled = vsync_disabled;
+    return compositor.program || initialize_renderer();
+}
+
 static RuntimeStatus draw_frame(GraphicsDisplay *display, const GraphicsDisplayOverlay *overlay, uint64_t generation)
 {
-    if (!compositor.program || compositor.vsync_disabled != display->vsync_disabled) {
-        EGLint interval = display->vsync_disabled ? COMPOSITOR_SWAP_IMMEDIATE : COMPOSITOR_SWAP_SYNCHRONIZED;
-        if (!eglSwapInterval(compositor.display, interval))
-            return RUNTIME_STATUS_IO_ERROR;
-        compositor.vsync_disabled = display->vsync_disabled;
-    }
-    if (!compositor.program && !initialize_renderer())
-        return RUNTIME_STATUS_IO_ERROR;
+    if (display->editing)
+        return RUNTIME_STATUS_BUSY;
     for (GraphicsLayer *layer = display->retired; layer; layer = layer->next) {
         if (layer->native_texture)
             glDeleteTextures(1, &layer->native_texture);
@@ -305,8 +316,7 @@ static RuntimeStatus draw_frame(GraphicsDisplay *display, const GraphicsDisplayO
     for (GraphicsLayer *layer = display->bottom; layer; layer = layer->next)
         draw_layer(layer);
     RuntimeStatus status = draw_overlay(overlay, generation);
-    if (status == RUNTIME_STATUS_OK &&
-        (glGetError() != GL_NO_ERROR || !eglSwapBuffers(compositor.display, compositor.surface)))
+    if (status == RUNTIME_STATUS_OK && glGetError() != GL_NO_ERROR)
         status = RUNTIME_STATUS_IO_ERROR;
     return status;
 }
@@ -314,15 +324,23 @@ static RuntimeStatus draw_frame(GraphicsDisplay *display, const GraphicsDisplayO
 RuntimeStatus graphics_switch_composite(GraphicsDisplay *display, const GraphicsDisplayOverlay *overlay,
                                         uint64_t generation)
 {
-    if (compositor.surface == EGL_NO_SURFACE && !open_compositor())
-        return RUNTIME_STATUS_IO_ERROR;
-    if (!eglMakeCurrent(compositor.display, compositor.surface, compositor.surface, compositor.context))
-        return RUNTIME_STATUS_IO_ERROR;
-    RuntimeStatus status = draw_frame(display, overlay, generation);
-    if (!eglMakeCurrent(compositor.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)) {
-        eglReleaseThread();
-        return RUNTIME_STATUS_IO_ERROR;
+    bool vsync_disabled = display->vsync_disabled;
+    graphics_unlock();
+    RuntimeStatus status = RUNTIME_STATUS_IO_ERROR;
+    if (bind_compositor()) {
+        if (prepare_renderer(vsync_disabled)) {
+            graphics_relock();
+            status = draw_frame(display, overlay, generation);
+            graphics_unlock();
+            if (status == RUNTIME_STATUS_OK && !eglSwapBuffers(compositor.display, compositor.surface))
+                status = RUNTIME_STATUS_IO_ERROR;
+        }
+        if (!eglMakeCurrent(compositor.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)) {
+            eglReleaseThread();
+            status = RUNTIME_STATUS_IO_ERROR;
+        }
     }
+    graphics_relock();
     return status;
 }
 

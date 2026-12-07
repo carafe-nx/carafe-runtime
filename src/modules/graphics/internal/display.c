@@ -39,9 +39,10 @@ static void append_layer(GraphicsDisplay *display, GraphicsLayer *layer)
 
 void graphics_display_detach(GraphicsEngine *engine)
 {
+    if (engine->display.frame_in_flight)
+        abort();
 #if defined(__SWITCH__)
     graphics_switch_compositor_detach(&engine->display);
-    engine->display.overlay_framebuffer = false;
 #endif
     if (engine->display.framebuffer_open) {
         engine->backend.close_framebuffer(engine->backend_context);
@@ -219,43 +220,39 @@ static void draw_layer(const GraphicsLayer *layer, const GraphicsFramebuffer *fr
     }
 }
 
-RuntimeStatus graphics_present_display(GraphicsEngine *engine, const GraphicsDisplayOverlay *overlay)
+static void end_framebuffer(GraphicsEngine *engine)
 {
-    GraphicsDisplay *display = &engine->display;
-    if (display->editing || engine->screen_source != GRAPHICS_SURFACE_NONE ||
-        (!display->compositor_enabled && !display->fallback.pixels))
-        return RUNTIME_STATUS_OK;
-    uint64_t generation = overlay ? overlay->generation(overlay->context) : 0;
-    if (!display->dirty && generation == display->overlay_generation)
-        return RUNTIME_STATUS_OK;
+    bool asynchronous = engine->display.frame_in_flight;
+    if (asynchronous)
+        graphics_unlock();
+    engine->backend.end_framebuffer(engine->backend_context);
+    if (asynchronous)
+        graphics_relock();
+}
+
+static RuntimeStatus present_frame(GraphicsEngine *engine, const GraphicsDisplayOverlay *overlay,
+                                   uint64_t generation)
+{
 #if defined(__SWITCH__)
+    GraphicsDisplay *display = &engine->display;
     bool switch_compositor = display->presenter_started && !display->compositor_failed &&
                              engine->backend.open_framebuffer == graphics_platform_backend.open_framebuffer;
-    bool prefer_framebuffer = switch_compositor && overlay && overlay->prefer_framebuffer &&
-                              overlay->prefer_framebuffer(overlay->context);
-    if (display->overlay_framebuffer && !prefer_framebuffer)
-        graphics_display_detach(engine);
-    if (prefer_framebuffer && !display->framebuffer_open) {
-        graphics_switch_compositor_detach(display);
-        release_retired_layers(display);
-        display->overlay_framebuffer = true;
-    }
-    if (switch_compositor && !display->framebuffer_open && !prefer_framebuffer) {
+    if (switch_compositor && !display->framebuffer_open) {
         RuntimeStatus status = graphics_switch_composite(display, overlay, generation);
-        if (status == RUNTIME_STATUS_OK) {
+        if (status == RUNTIME_STATUS_OK || status == RUNTIME_STATUS_BUSY) {
             release_retired_layers(display);
-            display->dirty = false;
-            display->overlay_generation = generation;
-            if (overlay && overlay->presented)
-                overlay->presented(overlay->context);
-            return RUNTIME_STATUS_OK;
+            return status;
         }
         graphics_switch_compositor_detach(display);
         release_retired_layers(display);
         display->compositor_failed = true;
         (void)logging_write(engine->runtime, "graphics: EGL compositor failed, using the VI framebuffer");
     }
+#else
+    (void)generation;
 #endif
+    if (engine->display.editing)
+        return RUNTIME_STATUS_BUSY;
     RuntimeStatus status = open_framebuffer(engine);
     if (status != RUNTIME_STATUS_OK)
         return status;
@@ -265,18 +262,35 @@ RuntimeStatus graphics_present_display(GraphicsEngine *engine, const GraphicsDis
         return status;
     if (!frame.pixels || frame.width != GRAPHICS_DISPLAY_WIDTH || frame.height != GRAPHICS_DISPLAY_HEIGHT ||
         frame.stride_pixels < frame.width) {
-        engine->backend.end_framebuffer(engine->backend_context);
+        end_framebuffer(engine);
         return RUNTIME_STATUS_INTERNAL_ERROR;
     }
-    draw_background(&display->fallback, &frame);
-    for (GraphicsLayer *layer = display->bottom; layer; layer = layer->next)
+    draw_background(&engine->display.fallback, &frame);
+    for (GraphicsLayer *layer = engine->display.bottom; layer; layer = layer->next)
         draw_layer(layer, &frame);
     if (overlay)
         overlay->draw(overlay->context, &frame, NULL);
-    engine->backend.end_framebuffer(engine->backend_context);
+    end_framebuffer(engine);
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus graphics_present_display(GraphicsEngine *engine, const GraphicsDisplayOverlay *overlay)
+{
+    GraphicsDisplay *display = &engine->display;
+    if (display->editing || engine->screen_source != GRAPHICS_SURFACE_NONE ||
+        (!display->compositor_enabled && !display->fallback.pixels))
+        return RUNTIME_STATUS_OK;
+    uint64_t generation = overlay ? overlay->generation(overlay->context) : 0;
+    if (!display->dirty && generation == display->overlay_generation)
+        return RUNTIME_STATUS_OK;
+    display->dirty = false;
+    RuntimeStatus status = present_frame(engine, overlay, generation);
+    if (status != RUNTIME_STATUS_OK) {
+        display->dirty = true;
+        return status == RUNTIME_STATUS_BUSY ? RUNTIME_STATUS_OK : status;
+    }
     if (overlay && overlay->presented)
         overlay->presented(overlay->context);
-    display->dirty = false;
     display->overlay_generation = generation;
     return RUNTIME_STATUS_OK;
 }

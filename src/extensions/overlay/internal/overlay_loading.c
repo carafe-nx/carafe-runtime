@@ -32,7 +32,9 @@ enum {
     LOADING_LANGUAGE_CAPACITY = 64,
     MENU_TEXT_CAPACITY = 16,
     NANOSECONDS_PER_MILLISECOND = 1000000,
-    BYTES_PER_MEBIBYTE = 1024 * 1024
+    BYTES_PER_MEBIBYTE = 1024 * 1024,
+    VULKAN_FRAMES_SHOWN = 30,
+    LOADING_PIXEL_BYTES = 4
 };
 
 #define PACKAGED_SPLASH "romfs:/carafe/loading/NintendoLogo.png"
@@ -63,6 +65,7 @@ typedef struct OverlayLoadingProgress {
     uint64_t started_at;
     uint64_t last_progress_at;
     uint64_t bytes_read;
+    unsigned vulkan_frames;
     bool override_menu;
     bool menu_available;
     OverlayLoadingRevision visible;
@@ -72,6 +75,8 @@ static _Atomic(RuntimeContext *) loading_runtime;
 static atomic_uint loading_step = ATOMIC_VAR_INIT(OVERLAY_LOADING_COMPLETE);
 static OverlayLoadingAssets assets;
 static OverlayLoadingProgress progress;
+static OverlaySurface cached_picture;
+static uint64_t cached_generation;
 static uint64_t generation;
 
 static bool lock_loading(void)
@@ -161,6 +166,9 @@ static void load_assets(void)
 
 static void unload_assets(void)
 {
+    free(cached_picture.pixels);
+    cached_picture = (OverlaySurface){0};
+    cached_generation = 0;
     overlay_cover_destroy(assets.cover);
     overlay_font_destroy(assets.font);
     free(assets.splash.pixels);
@@ -217,20 +225,25 @@ RuntimeContext *overlay_active_loading_runtime(void)
     return overlay_loading_active(runtime) ? runtime : NULL;
 }
 
+static bool advance_loading_locked(RuntimeContext *runtime, OverlayLoadingStep step)
+{
+    if (overlay_loading_step(runtime) >= step)
+        return false;
+    atomic_store_explicit(&loading_step, (unsigned)step, memory_order_release);
+    if (step == OVERLAY_LOADING_FIRST_PICTURE)
+        progress.last_progress_at = monotonic_ms();
+    if (step == OVERLAY_LOADING_COMPLETE) {
+        unload_assets();
+        atomic_store_explicit(&loading_runtime, NULL, memory_order_release);
+    }
+    return true;
+}
+
 bool overlay_advance_loading(RuntimeContext *runtime, OverlayLoadingStep step)
 {
     if (!runtime || step <= OVERLAY_LOADING_WINDOWS || step > OVERLAY_LOADING_COMPLETE || !lock_loading())
         return false;
-    bool advanced = overlay_loading_step(runtime) < step;
-    if (advanced) {
-        atomic_store_explicit(&loading_step, (unsigned)step, memory_order_release);
-        if (step == OVERLAY_LOADING_FIRST_PICTURE)
-            progress.last_progress_at = monotonic_ms();
-        if (step == OVERLAY_LOADING_COMPLETE) {
-            unload_assets();
-            atomic_store_explicit(&loading_runtime, NULL, memory_order_release);
-        }
-    }
+    bool advanced = advance_loading_locked(runtime, step);
     unlock_loading();
     return advanced;
 }
@@ -251,6 +264,18 @@ static RuntimeStatus lock_active_loading(RuntimeContext *runtime)
         return RUNTIME_STATUS_NOT_FOUND;
     }
     return RUNTIME_STATUS_OK;
+}
+
+bool overlay_loading_vulkan_frame_presented(RuntimeContext *runtime)
+{
+    if (lock_active_loading(runtime) != RUNTIME_STATUS_OK)
+        return false;
+    (void)advance_loading_locked(runtime, OVERLAY_LOADING_FIRST_PICTURE);
+    bool complete = ++progress.vulkan_frames == VULKAN_FRAMES_SHOWN;
+    if (complete)
+        (void)advance_loading_locked(runtime, OVERLAY_LOADING_COMPLETE);
+    unlock_loading();
+    return complete;
 }
 
 RuntimeStatus overlay_loading_set_bytes_read(RuntimeContext *runtime, uint64_t bytes_read)
@@ -300,20 +325,17 @@ static OverlayLoadingPicture current_picture(RuntimeContext *runtime)
     };
 }
 
-uint64_t overlay_loading_generation(RuntimeContext *runtime)
+static uint64_t picture_generation(const OverlayLoadingPicture *picture)
 {
-    if (lock_active_loading(runtime) != RUNTIME_STATUS_OK)
-        return 0;
-    OverlayLoadingPicture picture = current_picture(runtime);
-    uint64_t stall_seconds = picture.idle_ms / OVERLAY_LOADING_SECOND_MS;
-    uint64_t movie_ms = picture.elapsed_ms - picture.elapsed_ms % OVERLAY_LOADING_MOVIE_STEP_MS;
+    uint64_t stall_seconds = picture->idle_ms / OVERLAY_LOADING_SECOND_MS;
+    uint64_t movie_ms = picture->elapsed_ms - picture->elapsed_ms % OVERLAY_LOADING_MOVIE_STEP_MS;
     OverlayLoadingRevision revision = {
-        .elapsed_seconds = picture.elapsed_ms / OVERLAY_LOADING_SECOND_MS,
+        .elapsed_seconds = picture->elapsed_ms / OVERLAY_LOADING_SECOND_MS,
         .stall_seconds = stall_seconds >= OVERLAY_LOADING_STALL_SECONDS ? stall_seconds : 0,
-        .read_mebibytes = picture.bytes_read / BYTES_PER_MEBIBYTE,
-        .movie_frame = overlay_movie_frame_index(picture.movie, movie_ms),
-        .step = picture.step,
-        .menu_available = picture.menu_available
+        .read_mebibytes = picture->bytes_read / BYTES_PER_MEBIBYTE,
+        .movie_frame = overlay_movie_frame_index(picture->movie, movie_ms),
+        .step = picture->step,
+        .menu_available = picture->menu_available
     };
     OverlayLoadingRevision previous = progress.visible;
     if (revision.elapsed_seconds != previous.elapsed_seconds || revision.stall_seconds != previous.stall_seconds ||
@@ -322,7 +344,15 @@ uint64_t overlay_loading_generation(RuntimeContext *runtime)
         progress.visible = revision;
         ++generation;
     }
-    uint64_t result = generation;
+    return generation;
+}
+
+uint64_t overlay_loading_generation(RuntimeContext *runtime)
+{
+    if (lock_active_loading(runtime) != RUNTIME_STATUS_OK)
+        return 0;
+    OverlayLoadingPicture picture = current_picture(runtime);
+    uint64_t result = picture_generation(&picture);
     unlock_loading();
     return result;
 }
@@ -337,6 +367,63 @@ RuntimeStatus overlay_render_runtime_loading(RuntimeContext *runtime, OverlaySur
     load_assets();
     OverlayLoadingPicture picture = current_picture(runtime);
     status = overlay_paint_loading(surface, &picture);
+    unlock_loading();
+    return status;
+}
+
+static RuntimeStatus update_cached_picture(RuntimeContext *runtime, const OverlaySurface *destination)
+{
+    if (cached_picture.width != destination->width || cached_picture.height != destination->height) {
+        size_t stride = (size_t)destination->width * LOADING_PIXEL_BYTES;
+        size_t size = stride * (size_t)destination->height;
+        uint8_t *pixels = realloc(cached_picture.pixels, size);
+        if (!pixels)
+            return RUNTIME_STATUS_OUT_OF_MEMORY;
+        cached_picture = (OverlaySurface){pixels, destination->width, destination->height, stride, size};
+        cached_generation = 0;
+    }
+    load_assets();
+    OverlayLoadingPicture picture = current_picture(runtime);
+    uint64_t revision = picture_generation(&picture);
+    if (cached_generation == revision)
+        return RUNTIME_STATUS_OK;
+    RuntimeStatus status = overlay_paint_loading(&cached_picture, &picture);
+    if (status == RUNTIME_STATUS_OK)
+        cached_generation = revision;
+    return status;
+}
+
+static void copy_cached_picture(OverlaySurface *destination, bool rgba)
+{
+    for (int32_t row = 0; row < destination->height; ++row) {
+        const uint8_t *source = cached_picture.pixels + (size_t)row * cached_picture.stride;
+        uint8_t *pixels = destination->pixels + (size_t)row * destination->stride;
+        if (rgba) {
+            memcpy(pixels, source, cached_picture.stride);
+        } else {
+            for (size_t column = 0; column < cached_picture.stride; column += LOADING_PIXEL_BYTES) {
+                pixels[column] = source[column + 2];
+                pixels[column + 1] = source[column + 1];
+                pixels[column + 2] = source[column];
+                pixels[column + 3] = source[column + 3];
+            }
+        }
+    }
+}
+
+RuntimeStatus overlay_copy_loading_picture(RuntimeContext *runtime, OverlaySurface *surface, bool rgba,
+                                           uint64_t *out_generation)
+{
+    if (!out_generation || !overlay_surface_valid(surface))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    RuntimeStatus status = lock_active_loading(runtime);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    status = update_cached_picture(runtime, surface);
+    if (status == RUNTIME_STATUS_OK) {
+        copy_cached_picture(surface, rgba);
+        *out_generation = cached_generation;
+    }
     unlock_loading();
     return status;
 }

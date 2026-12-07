@@ -50,6 +50,9 @@ typedef struct FakeGraphics {
     pthread_cond_t present_condition;
     bool block_present;
     bool entered_present;
+    bool block_framebuffer_end;
+    bool entered_framebuffer_end;
+    bool requested_frame_while_blocked;
     uint32_t *framebuffer;
     uint32_t last_pixel;
     unsigned int framebuffer_frames, framebuffer_opens, framebuffer_closes;
@@ -209,6 +212,10 @@ static void end_framebuffer(void *context)
 {
     FakeGraphics *backend = context;
     CHECK(pthread_mutex_lock(&backend->present_lock) == 0);
+    backend->entered_framebuffer_end = true;
+    CHECK(pthread_cond_broadcast(&backend->present_condition) == 0);
+    while (backend->block_framebuffer_end)
+        CHECK(pthread_cond_wait(&backend->present_condition, &backend->present_lock) == 0);
     backend->last_pixel = backend->framebuffer[0];
     ++backend->framebuffer_frames;
     CHECK(pthread_cond_broadcast(&backend->present_condition) == 0);
@@ -424,9 +431,14 @@ static void test_frontend_owned_swapchains_and_first_picture(void)
     CHECK_OK(graphics_reserve_window(runtime, &window, &native_window));
     CHECK_OK(graphics_reserve_window(runtime, &window, &native_window));
     CHECK_OK(graphics_take_window(runtime, window.window));
+    GraphicsSurfaceSource source;
+    CHECK_OK(graphics_screen_source(runtime, &source));
+    CHECK(source == GRAPHICS_SURFACE_VULKAN && !backend->publication_count);
     CHECK(graphics_publish_external_frame(runtime, window.window, GRAPHICS_SURFACE_VULKAN, false) ==
           RUNTIME_STATUS_NOT_FOUND);
     CHECK_OK(graphics_cancel_window_take(runtime, window.window));
+    CHECK_OK(graphics_screen_source(runtime, &source));
+    CHECK(source == GRAPHICS_SURFACE_NONE);
     CHECK(!backend->publication_count);
     CHECK_OK(graphics_take_window(runtime, window.window));
     CHECK_OK(graphics_observe_swapchain(runtime, window.window, FIRST_NATIVE_SWAPCHAIN, &first));
@@ -681,18 +693,69 @@ static void test_display_layers_framebuffer_and_exclusive_gl(void)
     CHECK(backend->framebuffer_closes == 2);
 }
 
-static unsigned int wait_for_display(FakeGraphics *backend, unsigned int previous_frame, uint32_t pixel)
+static struct timespec display_test_deadline(void)
 {
     enum { DISPLAY_TEST_TIMEOUT_SECONDS = 5 };
     struct timespec deadline;
     CHECK(timespec_get(&deadline, TIME_UTC) == TIME_UTC);
     deadline.tv_sec += DISPLAY_TEST_TIMEOUT_SECONDS;
+    return deadline;
+}
+
+static unsigned int wait_for_display(FakeGraphics *backend, unsigned int previous_frame, uint32_t pixel)
+{
+    struct timespec deadline = display_test_deadline();
     CHECK(pthread_mutex_lock(&backend->present_lock) == 0);
     while (backend->framebuffer_frames <= previous_frame || backend->last_pixel != pixel)
         CHECK(pthread_cond_timedwait(&backend->present_condition, &backend->present_lock, &deadline) == 0);
     unsigned int observed = backend->framebuffer_frames;
     CHECK(pthread_mutex_unlock(&backend->present_lock) == 0);
     return observed;
+}
+
+#define TEST_PENDING_FRAME_PIXEL UINT32_C(0xffaabbcc)
+
+static void *request_frame_while_blocked(void *context)
+{
+    FakeGraphics *backend = context;
+    CHECK_OK(graphics_framebuffer_present(backend->runtime, NULL));
+    GraphicsFramebuffer fallback;
+    CHECK_OK(graphics_framebuffer_lock(backend->runtime, &fallback));
+    fallback.pixels[0] = TEST_PENDING_FRAME_PIXEL;
+    CHECK_OK(graphics_framebuffer_unlock(backend->runtime));
+    CHECK(pthread_mutex_lock(&backend->present_lock) == 0);
+    backend->requested_frame_while_blocked = true;
+    CHECK(pthread_cond_broadcast(&backend->present_condition) == 0);
+    CHECK(pthread_mutex_unlock(&backend->present_lock) == 0);
+    return NULL;
+}
+
+static void test_presenter_releases_lock_during_frame_submission(void)
+{
+    Fixture fixture;
+    initialize_fixture(&fixture);
+    FakeGraphics *backend = &fixture.backend;
+    backend->block_framebuffer_end = true;
+    CHECK_OK(graphics_compositor_start(backend->runtime, NULL));
+
+    struct timespec deadline = display_test_deadline();
+    CHECK(pthread_mutex_lock(&backend->present_lock) == 0);
+    while (!backend->entered_framebuffer_end)
+        CHECK(pthread_cond_timedwait(&backend->present_condition, &backend->present_lock, &deadline) == 0);
+
+    pthread_t requester;
+    CHECK(pthread_create(&requester, NULL, request_frame_while_blocked, backend) == 0);
+    while (!backend->requested_frame_while_blocked)
+        CHECK(pthread_cond_timedwait(&backend->present_condition, &backend->present_lock, &deadline) == 0);
+    CHECK(backend->framebuffer_frames == 0);
+    backend->block_framebuffer_end = false;
+    CHECK(pthread_cond_broadcast(&backend->present_condition) == 0);
+    CHECK(pthread_mutex_unlock(&backend->present_lock) == 0);
+
+    CHECK(pthread_join(requester, NULL) == 0);
+    CHECK_OK(graphics_compositor_present_now(backend->runtime));
+    CHECK(wait_for_display(backend, 1, TEST_PENDING_FRAME_PIXEL) == 2);
+    finish_fixture(&fixture);
 }
 
 static void test_presenter_schedules_layer_and_fallback_frames(void)
@@ -789,6 +852,7 @@ int main(void)
     test_shared_memory_and_guest_exit();
     test_direct_submission_mesa_observer_and_config();
     test_display_layers_framebuffer_and_exclusive_gl();
+    test_presenter_releases_lock_during_frame_submission();
     test_presenter_schedules_layer_and_fallback_frames();
     test_presenter_refreshes_idle_overlay();
     return EXIT_SUCCESS;

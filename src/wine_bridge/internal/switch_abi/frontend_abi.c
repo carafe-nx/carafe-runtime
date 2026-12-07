@@ -41,7 +41,7 @@ extern void horizon_pin_current_thread(ULONG_PTR requested_mask);
 extern int horizon_mprotect(void *base, size_t size, int protection);
 extern void carafe_runtime_tracef(const char *format, ...);
 extern int wine_nx_runtime_verbose;
-extern void wine_bridge_present_loading(RuntimeContext *runtime, bool start, bool wait_for_picture);
+extern void wine_bridge_present_loading(RuntimeContext *runtime, bool start);
 extern void wine_bridge_set_window_output(const CarafeConfig *config);
 extern void wine_frontend_open_child_launches(void);
 extern void wine_frontend_drain_children(uint32_t exit_code);
@@ -449,7 +449,6 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
     SERVER_END_REQ;
     if (nt_status != STATUS_SUCCESS)
         return wine_frontend_report_startup_status("complete initial process", nt_status);
-    wine_bridge_present_loading(launch->runtime, false, true);
     carafe_runtime_tracef("[BOOT] enter PE %p", main_image_info.TransferAddress);
     wine_bridge_set_guest_thread_wait_active(true);
     if (mode != GUEST_EXECUTION_NATIVE_ARM64)
@@ -498,7 +497,7 @@ static RuntimeStatus run_guest(void *context, const WineFrontendLaunch *launch)
             return RUNTIME_STATUS_IO_ERROR;
     }
 #endif
-    wine_bridge_present_loading(launch->runtime, true, false);
+    wine_bridge_present_loading(launch->runtime, true);
     if (!launch->argc || !launch->argv[0][0]) {
         carafe_runtime_tracef("[BOOT] no guest executable in carafe.json or loader arguments");
         return RUNTIME_STATUS_INVALID_ARGUMENT;
@@ -525,7 +524,7 @@ static RuntimeStatus run_guest(void *context, const WineFrontendLaunch *launch)
     wine_frontend_open_child_launches();
     status = connect_root(launch->runtime, machine, &nt_name, &process, &thread, &connection);
     if (status == RUNTIME_STATUS_OK) {
-        wine_bridge_present_loading(launch->runtime, false, false);
+        wine_bridge_present_loading(launch->runtime, false);
         status = launch_wine(launch, path, nt_name, machine, mode);
         wine_bridge_set_guest_thread_wait_active(false);
     }

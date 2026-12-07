@@ -164,6 +164,11 @@ RuntimeStatus overlay_render_loading(OverlaySurface *surface, const char *title,
 /* Renders the active runtime loading step using the packaged title, font and cover when present. */
 RuntimeStatus overlay_render_runtime_loading(RuntimeContext *runtime, OverlaySurface *surface);
 
+/* Copies a cached loading picture into the caller's RGBA or BGRA surface and returns its visual revision.
+ * Returns NOT_FOUND when loading is inactive. */
+RuntimeStatus overlay_copy_loading_picture(RuntimeContext *runtime, OverlaySurface *surface, bool rgba,
+                                           uint64_t *out_generation);
+
 /* Renders the provided step, title and optional cover and font. Resources are borrowed for the call. */
 RuntimeStatus overlay_render_loading_step(OverlaySurface *surface, OverlayLoadingStep step,
                                           const char *title, const char *language,
@@ -175,6 +180,9 @@ OverlayLoadingStep overlay_loading_step(RuntimeContext *runtime);
 /* Advances a runtime's loading state to a later step. Returns true if it changed. */
 bool overlay_advance_loading(RuntimeContext *runtime, OverlayLoadingStep step);
 
+/* Records a successful Vulkan presentation. Returns true when the loading handoff completes. */
+bool overlay_loading_vulkan_frame_presented(RuntimeContext *runtime);
+
 /* Publishes cumulative bytes read. An increase restarts the stall timer. Returns NOT_FOUND when inactive. */
 RuntimeStatus overlay_loading_set_bytes_read(RuntimeContext *runtime, uint64_t bytes_read);
 
@@ -184,7 +192,7 @@ RuntimeStatus overlay_loading_set_menu_available(RuntimeContext *runtime, bool a
 /* Returns a visual revision for presentation callbacks, or zero when not loading. */
 uint64_t overlay_loading_generation(RuntimeContext *runtime);
 
-/* Loading starts with the runtime. Only a published guest picture or a visible dialog ends it. */
+/* Loading starts with the runtime and remains visible until the display handoff. */
 bool overlay_loading_active(RuntimeContext *runtime);
 bool overlay_finish_loading(RuntimeContext *runtime);
 

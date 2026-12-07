@@ -39,6 +39,9 @@ enum {
 static const char settings_path[] = "games/settings.ini";
 static const char new_file_path[] = "games/new.ini";
 
+static OverlaySurface make_test_surface(uint8_t *buffer);
+static void assert_guards(const uint8_t *buffer);
+
 typedef struct TestEntry {
     bool present;
     OverlayEntryKind kind;
@@ -381,11 +384,35 @@ static void test_shutdown_flush(void)
     assert(overlay_loading_step(runtime) == OVERLAY_LOADING_GAME);
     assert(!overlay_advance_loading(runtime, OVERLAY_LOADING_GAME));
     assert(!overlay_advance_loading(runtime, OVERLAY_LOADING_WINDOWS));
-    assert(overlay_advance_loading(runtime, OVERLAY_LOADING_FIRST_PICTURE));
+    uint64_t game_generation = overlay_loading_generation(runtime);
+    uint8_t picture_buffer[TEST_SURFACE_HEIGHT * TEST_STRIDE + TEST_PADDING];
+    OverlaySurface loading_picture = make_test_surface(picture_buffer);
+    uint64_t picture_generation = 0;
+    assert(overlay_copy_loading_picture(runtime, &loading_picture, true, &picture_generation) == RUNTIME_STATUS_OK);
+    assert(picture_generation >= game_generation);
+    assert(loading_picture.pixels[3] == 255);
+    assert_guards(picture_buffer);
+    assert(overlay_loading_step(runtime) == OVERLAY_LOADING_GAME);
+
+    assert(!overlay_loading_vulkan_frame_presented(runtime));
     assert(overlay_loading_step(runtime) == OVERLAY_LOADING_FIRST_PICTURE);
+    game_generation = picture_generation;
+    assert(overlay_copy_loading_picture(runtime, &loading_picture, false, &picture_generation) == RUNTIME_STATUS_OK);
+    assert(picture_generation > game_generation);
+    assert_guards(picture_buffer);
+    enum { LOADING_HANDOFF_FRAMES = 30 };
+    for (unsigned frame = 2; frame < LOADING_HANDOFF_FRAMES; ++frame) {
+        assert(!overlay_loading_vulkan_frame_presented(runtime));
+        assert(overlay_loading_step(runtime) == OVERLAY_LOADING_FIRST_PICTURE);
+    }
+    assert(overlay_copy_loading_picture(runtime, &loading_picture, false, &picture_generation) == RUNTIME_STATUS_OK);
     assert(!overlay_finish_loading(NULL));
-    assert(overlay_finish_loading(runtime));
+    assert(overlay_loading_vulkan_frame_presented(runtime));
+    assert(overlay_loading_step(runtime) == OVERLAY_LOADING_COMPLETE);
+    assert(!overlay_loading_vulkan_frame_presented(runtime));
     assert(!overlay_loading_active(runtime) && !overlay_finish_loading(runtime));
+    assert(overlay_copy_loading_picture(runtime, &loading_picture, false, &picture_generation) ==
+           RUNTIME_STATUS_NOT_FOUND);
     assert(overlay_loading_generation(runtime) == 0);
     assert(overlay_loading_set_bytes_read(runtime, 1) == RUNTIME_STATUS_NOT_FOUND);
     assert(overlay_loading_set_menu_available(runtime, false) == RUNTIME_STATUS_NOT_FOUND);

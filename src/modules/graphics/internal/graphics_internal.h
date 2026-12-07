@@ -22,11 +22,12 @@ typedef struct GraphicsDisplay {
     pthread_t editor;
     pthread_t presenter;
     size_t layer_bytes;
+    size_t screen_claim_waiters;
     uint64_t overlay_generation;
     RuntimeStatus present_status;
     bool compositor_enabled, framebuffer_open, editing, dirty, fallback_dirty;
     bool presenter_started, frame_requested, presenter_stopping, compositor_failed, vsync_disabled;
-    bool overlay_framebuffer;
+    bool frame_in_flight;
 } GraphicsDisplay;
 
 typedef struct GraphicsWindowReservation {
@@ -73,6 +74,8 @@ extern const GraphicsBackendOps graphics_platform_backend;
 
 GraphicsEngine *graphics_engine(RuntimeContext *runtime);
 RuntimeStatus graphics_lock(RuntimeContext *runtime, GraphicsEngine **out_engine);
+RuntimeStatus graphics_lock_for_screen_claim(RuntimeContext *runtime, GraphicsEngine **out_engine);
+void graphics_relock(void);
 void graphics_unlock(void);
 RuntimeStatus graphics_wait_for_framebuffer(GraphicsEngine *engine);
 RuntimeStatus graphics_start_presenter(GraphicsEngine *engine, const GraphicsDisplayOverlay *overlay);

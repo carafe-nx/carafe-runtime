@@ -140,7 +140,7 @@ RuntimeStatus graphics_take_window(RuntimeContext *runtime, GraphicsWindow windo
     if (!graphics_window_valid(window))
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     GraphicsEngine *engine;
-    RuntimeStatus status = graphics_lock(runtime, &engine);
+    RuntimeStatus status = graphics_lock_for_screen_claim(runtime, &engine);
     if (status != RUNTIME_STATUS_OK)
         return status;
     GraphicsWindowReservation *reservation = *graphics_reservation_link(engine, window);
@@ -236,6 +236,19 @@ RuntimeStatus graphics_active_surface(RuntimeContext *runtime, GraphicsPublicati
     if (status != RUNTIME_STATUS_OK)
         return status;
     *out_publication = engine->active;
+    graphics_unlock();
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus graphics_screen_source(RuntimeContext *runtime, GraphicsSurfaceSource *out_source)
+{
+    if (!out_source)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    GraphicsEngine *engine;
+    RuntimeStatus status = graphics_lock(runtime, &engine);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    *out_source = engine->screen_source;
     graphics_unlock();
     return RUNTIME_STATUS_OK;
 }

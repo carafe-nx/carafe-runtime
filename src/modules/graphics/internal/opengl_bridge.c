@@ -4,7 +4,7 @@ static RuntimeStatus acquire_window(RuntimeContext *runtime, const GraphicsWindo
                                     void **out_native_window)
 {
     GraphicsEngine *engine;
-    RuntimeStatus status = graphics_lock(runtime, &engine);
+    RuntimeStatus status = graphics_lock_for_screen_claim(runtime, &engine);
     if (status != RUNTIME_STATUS_OK)
         return status;
 

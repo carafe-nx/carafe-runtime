@@ -46,10 +46,40 @@ void graphics_unlock(void)
     unlock_mutex(&graphics_lock_state);
 }
 
+void graphics_relock(void)
+{
+    if (pthread_mutex_lock(&graphics_lock_state) != 0)
+        abort();
+}
+
 void graphics_wake_idle_waiters(void)
 {
     if (pthread_cond_broadcast(&graphics_present_idle) != 0)
         abort();
+}
+
+RuntimeStatus graphics_lock_for_screen_claim(RuntimeContext *runtime, GraphicsEngine **out_engine)
+{
+    RuntimeStatus status = graphics_lock(runtime, out_engine);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    GraphicsDisplay *display = &(*out_engine)->display;
+    if (display->frame_in_flight && !display->presenter_stopping) {
+        ++display->screen_claim_waiters;
+        while (display->frame_in_flight && !display->presenter_stopping) {
+            if (pthread_cond_wait(&graphics_present_idle, &graphics_lock_state) != 0) {
+                status = RUNTIME_STATUS_INTERNAL_ERROR;
+                break;
+            }
+        }
+        if (!--display->screen_claim_waiters)
+            graphics_wake_idle_waiters();
+    }
+    if (display->presenter_stopping)
+        status = RUNTIME_STATUS_BUSY;
+    if (status != RUNTIME_STATUS_OK)
+        graphics_unlock();
+    return status;
 }
 
 RuntimeStatus graphics_wait_for_framebuffer(GraphicsEngine *engine)
@@ -85,9 +115,13 @@ static void *present_display_frames(void *context)
 {
     GraphicsEngine *engine = context;
     GraphicsDisplay *display = &engine->display;
-    if (pthread_mutex_lock(&graphics_lock_state) != 0)
-        abort();
+    graphics_relock();
     while (!display->presenter_stopping) {
+        if (display->screen_claim_waiters) {
+            if (pthread_cond_wait(&graphics_present_idle, &graphics_lock_state) != 0)
+                abort();
+            continue;
+        }
         while (!display->frame_requested && !display->presenter_stopping) {
             int error = wait_for_display_frame(&display->overlay);
             if (error == ETIMEDOUT)
@@ -98,8 +132,10 @@ static void *present_display_frames(void *context)
         if (display->presenter_stopping)
             break;
         display->frame_requested = false;
+        display->frame_in_flight = true;
         const GraphicsDisplayOverlay *overlay = display->overlay.draw ? &display->overlay : NULL;
         display->present_status = graphics_present_display(engine, overlay);
+        display->frame_in_flight = false;
         graphics_wake_idle_waiters();
         if (display->present_status != RUNTIME_STATUS_OK)
             (void)logging_write(engine->runtime, "graphics: display presentation failed");
@@ -154,7 +190,7 @@ RuntimeStatus graphics_compositor_present_now(RuntimeContext *runtime)
         status = RUNTIME_STATUS_NOT_SUPPORTED;
     else {
         graphics_request_frame(engine);
-        while (display->frame_requested && !display->presenter_stopping) {
+        while ((display->frame_requested || display->frame_in_flight) && !display->presenter_stopping) {
             if (pthread_cond_wait(&graphics_present_idle, &graphics_lock_state) != 0) {
                 graphics_unlock();
                 return RUNTIME_STATUS_INTERNAL_ERROR;
@@ -171,8 +207,11 @@ RuntimeStatus graphics_compositor_set_vsync(RuntimeContext *runtime, bool enable
     GraphicsEngine *engine;
     RuntimeStatus status = graphics_lock(runtime, &engine);
     if (status == RUNTIME_STATUS_OK) {
-        engine->display.vsync_disabled = !enabled;
-        graphics_request_frame(engine);
+        if (engine->display.vsync_disabled == enabled) {
+            engine->display.vsync_disabled = !enabled;
+            engine->display.dirty = true;
+            graphics_request_frame(engine);
+        }
         graphics_unlock();
     }
     return status;
@@ -340,6 +379,10 @@ static void shutdown_graphics(RuntimeContext *runtime)
         graphics_unlock();
         if (pthread_join(presenter, NULL) != 0 || graphics_lock(runtime, &engine) != RUNTIME_STATUS_OK)
             abort();
+        while (engine->display.screen_claim_waiters) {
+            if (pthread_cond_wait(&graphics_present_idle, &graphics_lock_state) != 0)
+                abort();
+        }
     }
     graphics_surface_cleanup(engine, NULL);
     graphics_memory_cleanup(engine, NULL);

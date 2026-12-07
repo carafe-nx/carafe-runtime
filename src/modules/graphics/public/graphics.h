@@ -50,8 +50,6 @@ typedef struct GraphicsDisplayOverlay {
     void (*presented)(void *context);
     /* Returns milliseconds to the next idle refresh, or zero to wait for an explicit frame request. */
     uint32_t (*refresh_interval_ms)(void *context);
-    /* Selects VI framebuffer presentation while the opaque overlay is active. */
-    bool (*prefer_framebuffer)(void *context);
 } GraphicsDisplayOverlay;
 
 typedef struct GraphicsPublication {
@@ -275,6 +273,9 @@ RuntimeStatus graphics_publish_gdi(RuntimeContext *runtime, GraphicsWindow windo
 RuntimeStatus graphics_arm_window_picture(RuntimeContext *runtime, GraphicsWindow window);
 RuntimeStatus graphics_window_picture_presented(RuntimeContext *runtime, GraphicsWindow window);
 RuntimeStatus graphics_active_surface(RuntimeContext *runtime, GraphicsPublication *out_publication);
+
+/* Reports the native display source independently of publication, or NONE when unclaimed. */
+RuntimeStatus graphics_screen_source(RuntimeContext *runtime, GraphicsSurfaceSource *out_source);
 
 /* Export owns one driver reference. Retain adds an owned reference for the
  * supplied process, which need not be the exporter. Exit releases its refs.

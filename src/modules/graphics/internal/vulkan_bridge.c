@@ -165,7 +165,7 @@ RuntimeStatus graphics_swapchain_create(RuntimeContext *runtime, const GraphicsS
         !out_swapchain)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     GraphicsEngine *engine;
-    RuntimeStatus status = graphics_lock(runtime, &engine);
+    RuntimeStatus status = graphics_lock_for_screen_claim(runtime, &engine);
     if (status != RUNTIME_STATUS_OK)
         return status;
     GraphicsWindowReservation *reservation = *graphics_reservation_link(engine, request->window);

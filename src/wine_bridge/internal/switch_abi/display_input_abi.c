@@ -86,18 +86,24 @@ static void display_frame_presented(void *context)
     notify_applet_running();
 }
 
+#if CARAFE_ENABLE_OVERLAY
+static void loading_dismissed(RuntimeContext *runtime, const char *reason)
+{
+    char marker[LOADING_MARKER_CAPACITY];
+    int length = snprintf(marker, sizeof(marker), "[CARAFE] loading screen hidden after %" PRIu64 " s: %s",
+                          loading_seconds(), reason);
+    RuntimeStatus status = length < 0 || (size_t)length >= sizeof(marker) ? RUNTIME_STATUS_INTERNAL_ERROR :
+                           logging_publish(runtime, marker);
+    report_display_error(runtime, status, "wine_bridge: first picture marker publication failed");
+    wine_nx_fb_present();
+}
+#endif
+
 static void dismiss_loading(RuntimeContext *runtime, const char *reason)
 {
 #if CARAFE_ENABLE_OVERLAY
-    if (overlay_finish_loading(runtime)) {
-        char marker[LOADING_MARKER_CAPACITY];
-        int length = snprintf(marker, sizeof(marker), "[CARAFE] loading screen hidden after %" PRIu64 " s: %s",
-                              loading_seconds(), reason);
-        RuntimeStatus status = length < 0 || (size_t)length >= sizeof(marker) ? RUNTIME_STATUS_INTERNAL_ERROR :
-                               logging_publish(runtime, marker);
-        report_display_error(runtime, status, "wine_bridge: first picture marker publication failed");
-        wine_nx_fb_present();
-    }
+    if (overlay_loading_active(runtime) && overlay_finish_loading(runtime))
+        loading_dismissed(runtime, reason);
 #else
     (void)runtime;
     (void)reason;
@@ -134,18 +140,23 @@ void *wine_nx_fb_lock(int *width, int *height, int *stride_pixels)
     return frame.pixels;
 }
 
+#if CARAFE_ENABLE_OVERLAY
+static uint64_t loading_generation(RuntimeContext *runtime)
+{
+    report_display_error(runtime, overlay_loading_set_bytes_read(runtime, wine_bridge_loading_bytes_read(runtime)),
+                         "wine_bridge: loading read progress update failed");
+    return overlay_loading_generation(runtime);
+}
+#endif
+
 static uint64_t overlay_generation(void *context)
 {
 #if CARAFE_ENABLE_OVERLAY
     uint32_t error = wine_bridge_display_error_generation();
     if (error)
         return (UINT64_C(1) << 63) | ((uint64_t)error << 32) | wine_bridge_display_settings_generation();
-    if (overlay_loading_active(context)) {
-        uint64_t bytes_read = wine_bridge_loading_bytes_read(context);
-        report_display_error(context, overlay_loading_set_bytes_read(context, bytes_read),
-                             "wine_bridge: loading read progress update failed");
-        return (overlay_loading_generation(context) << 1) | 1;
-    }
+    if (overlay_loading_active(context))
+        return (loading_generation(context) << 1) | 1;
 #endif
     uint64_t generation = 0;
     RuntimeStatus status = windowing_display_generation(context, &generation);
@@ -163,11 +174,6 @@ static uint32_t loading_refresh_interval(void *context)
 {
     enum { LOADING_REFRESH_MILLISECONDS = 100 };
     return overlay_loading_active(context) ? LOADING_REFRESH_MILLISECONDS : 0;
-}
-
-static bool loading_prefers_framebuffer(void *context)
-{
-    return overlay_loading_active(context);
 }
 #endif
 
@@ -212,13 +218,12 @@ static GraphicsDisplayOverlay display_overlay(RuntimeContext *runtime)
     return (GraphicsDisplayOverlay){.generation = overlay_generation, .draw = draw_overlay, .context = runtime,
                                     .presented = display_frame_presented,
 #if CARAFE_ENABLE_OVERLAY
-                                    .refresh_interval_ms = loading_refresh_interval,
-                                    .prefer_framebuffer = loading_prefers_framebuffer
+                                    .refresh_interval_ms = loading_refresh_interval
 #endif
     };
 }
 
-void wine_bridge_present_loading(RuntimeContext *runtime, bool start, bool wait_for_picture)
+void wine_bridge_present_loading(RuntimeContext *runtime, bool start)
 {
 #if CARAFE_ENABLE_OVERLAY
     if (start) {
@@ -233,14 +238,11 @@ void wine_bridge_present_loading(RuntimeContext *runtime, bool start, bool wait_
             return;
         }
     }
-    if (wait_for_picture)
-        (void)overlay_advance_loading(runtime, OVERLAY_LOADING_FIRST_PICTURE);
     report_display_error(runtime, graphics_compositor_present_now(runtime),
                          "wine_bridge: loading screen presentation failed");
 #else
     (void)runtime;
     (void)start;
-    (void)wait_for_picture;
 #endif
 }
 
@@ -443,9 +445,13 @@ void wine_nx_window_picture_presented(uintptr_t window, unsigned int process, in
     RuntimeStatus status = graphics_publish_external_frame(runtime, owner, GRAPHICS_SURFACE_VULKAN, primary);
     report_display_error(runtime, status, "wine_bridge: Vulkan picture publication failed");
     if (status == RUNTIME_STATUS_OK) {
-        dismiss_loading(runtime, "Vulkan frames");
-        if (!submitted)
+        if (!submitted) {
+#if CARAFE_ENABLE_OVERLAY
+            if (overlay_loading_active(runtime) && overlay_loading_vulkan_frame_presented(runtime))
+                loading_dismissed(runtime, "Vulkan frames");
+#endif
             notify_applet_running();
+        }
     } else if (primary)
         atomic_store_explicit(&picture_pending, true, memory_order_release);
 }
@@ -457,6 +463,10 @@ void wine_nx_gl_picture_presented(uintptr_t window)
                                                             false);
     report_display_error(runtime, status, "wine_bridge: OpenGL picture publication failed");
     if (status == RUNTIME_STATUS_OK) {
+#if CARAFE_ENABLE_OVERLAY
+        if (overlay_loading_active(runtime))
+            (void)overlay_advance_loading(runtime, OVERLAY_LOADING_FIRST_PICTURE);
+#endif
         dismiss_loading(runtime, "the game drew its picture");
         display_frame_presented(runtime);
     }
@@ -503,8 +513,14 @@ void wine_nx_screen_dialog_shown(unsigned int thread)
 void wine_nx_screen_input_waits(unsigned int thread)
 {
     if (thread && atomic_compare_exchange_strong_explicit(&startup_dialog_thread, &thread, 0,
-                                                           memory_order_acq_rel, memory_order_acquire))
-        dismiss_loading(wine_bridge_active_runtime(), "the game is drawing its windows");
+                                                           memory_order_acq_rel, memory_order_acquire)) {
+        RuntimeContext *runtime = wine_bridge_active_runtime();
+        GraphicsSurfaceSource source;
+        RuntimeStatus status = graphics_screen_source(runtime, &source);
+        report_display_error(runtime, status, "wine_bridge: dialog screen source unavailable");
+        if (status == RUNTIME_STATUS_OK && source == GRAPHICS_SURFACE_NONE)
+            dismiss_loading(runtime, "the game is drawing its windows");
+    }
 }
 
 void wine_nx_cursor_clip(int left, int top, int right, int bottom)
@@ -580,23 +596,60 @@ void wine_nx_input_take(struct input_snapshot *out)
     out->hwheel = input.horizontal_wheel;
 }
 
-unsigned int wine_nx_osk_copy(int screen_width, int screen_height, void *pixels, int stride, int rgba)
+#if CARAFE_ENABLE_OVERLAY
+static bool loading_uses_osk(RuntimeContext *runtime)
+{
+    if (!overlay_loading_active(runtime) || wine_bridge_display_settings_menu_visible())
+        return false;
+    GraphicsSurfaceSource source;
+    RuntimeStatus status = graphics_screen_source(runtime, &source);
+    report_display_error(runtime, status, "wine_bridge: loading screen source unavailable");
+    return status == RUNTIME_STATUS_OK && source == GRAPHICS_SURFACE_VULKAN;
+}
+
+static uint32_t loading_osk_generation(uint64_t revision)
+{
+    const uint32_t loading_namespace = UINT32_C(1) << 30;
+    return revision ? loading_namespace | ((uint32_t)revision & (loading_namespace - 1)) : 0;
+}
+#endif
+
+static unsigned int copy_full_screen_osk(RuntimeContext *runtime, int width, int height, void *pixels,
+                                         size_t stride, bool rgba)
 {
     extern uint32_t wine_bridge_display_settings_copy(const GraphicsFramebuffer *frame, bool rgba);
+    if (stride / sizeof(uint32_t) < (size_t)width || stride % sizeof(uint32_t) ||
+        stride > SIZE_MAX / (size_t)height)
+        return 0;
+#if CARAFE_ENABLE_OVERLAY
+    if (loading_uses_osk(runtime)) {
+        OverlaySurface surface = {pixels, width, height, stride, stride * (size_t)height};
+        uint64_t revision;
+        RuntimeStatus status = overlay_copy_loading_picture(runtime, &surface, rgba, &revision);
+        if (status == RUNTIME_STATUS_OK)
+            return loading_osk_generation(revision);
+        report_display_error(runtime, status, "wine_bridge: loading overlay copy failed");
+    }
+#else
+    (void)runtime;
+#endif
+    if (!wine_bridge_display_settings_generation())
+        return 0;
+    const GraphicsFramebuffer frame = {pixels, (uint32_t)width, (uint32_t)height,
+                                       (uint32_t)(stride / sizeof(uint32_t))};
+    return wine_bridge_display_settings_copy(&frame, rgba);
+}
+
+unsigned int wine_nx_osk_copy(int screen_width, int screen_height, void *pixels, int stride, int rgba)
+{
     if (screen_width <= 0 || screen_height <= 0 || stride <= 0 || !pixels)
         return 0;
     RuntimeContext *runtime = wine_bridge_active_runtime();
     uint32_t generation = 0;
     RuntimeStatus status = windowing_osk_copy(runtime, (uint32_t)screen_width, (uint32_t)screen_height,
                                               pixels, (size_t)stride, rgba != 0, &generation);
-    uint32_t settings_generation = wine_bridge_display_settings_generation();
-    if (status == RUNTIME_STATUS_NOT_FOUND && settings_generation &&
-        (size_t)stride / sizeof(uint32_t) >= (size_t)screen_width &&
-        !(stride % (int)sizeof(uint32_t))) {
-        const GraphicsFramebuffer frame = {pixels, (uint32_t)screen_width, (uint32_t)screen_height,
-                                           (uint32_t)stride / sizeof(uint32_t)};
-        return wine_bridge_display_settings_copy(&frame, rgba != 0);
-    }
+    if (status == RUNTIME_STATUS_NOT_FOUND)
+        return copy_full_screen_osk(runtime, screen_width, screen_height, pixels, (size_t)stride, rgba != 0);
     report_display_error(runtime, status, "wine_bridge: on-screen keyboard copy failed");
     return generation;
 }
@@ -605,25 +658,37 @@ int wine_nx_osk_frame(int screen_width, int screen_height, struct wine_nx_osk_fr
 {
     if (!frame || screen_width <= 0 || screen_height <= 0)
         return 0;
+    RuntimeContext *runtime = wine_bridge_active_runtime();
     WindowingOskFrame overlay;
-    if (windowing_osk_frame(wine_bridge_active_runtime(), (uint32_t)screen_width, (uint32_t)screen_height,
-                            &overlay) != RUNTIME_STATUS_OK) {
-        uint32_t generation = wine_bridge_display_settings_generation();
-        if (!generation)
-            return 0;
-        *frame = (struct wine_nx_osk_frame){0, 0, screen_width, screen_height, generation};
+    if (windowing_osk_frame(runtime, (uint32_t)screen_width, (uint32_t)screen_height, &overlay) == RUNTIME_STATUS_OK) {
+        dismiss_loading(runtime, "the program opened the keyboard");
+        *frame = (struct wine_nx_osk_frame){overlay.x, overlay.y, (int)overlay.width, (int)overlay.height,
+                                          overlay.generation};
         return 1;
     }
-    *frame = (struct wine_nx_osk_frame){overlay.x, overlay.y, (int)overlay.width, (int)overlay.height,
-                                      overlay.generation};
+    uint32_t generation = 0;
+#if CARAFE_ENABLE_OVERLAY
+    if (loading_uses_osk(runtime))
+        generation = loading_osk_generation(loading_generation(runtime));
+#endif
+    if (!generation)
+        generation = wine_bridge_display_settings_generation();
+    if (!generation)
+        return 0;
+    *frame = (struct wine_nx_osk_frame){0, 0, screen_width, screen_height, generation};
     return 1;
 }
 
 int wine_nx_osk_visible(void)
 {
+    RuntimeContext *runtime = wine_bridge_active_runtime();
+#if CARAFE_ENABLE_OVERLAY
+    if (loading_uses_osk(runtime))
+        return 1;
+#endif
     WindowingOskState state;
     return wine_bridge_display_settings_generation() != 0 ||
-           (windowing_get_osk(wine_bridge_active_runtime(), &state) == RUNTIME_STATUS_OK && state.visible);
+           (windowing_get_osk(runtime, &state) == RUNTIME_STATUS_OK && state.visible);
 }
 
 int wine_nx_osk_translucent(void)
@@ -639,8 +704,8 @@ unsigned int wine_nx_osk_blend_copy(int width, int height, void *pixels, int str
     uint32_t generation = 0;
     RuntimeStatus status = windowing_osk_copy_blended(runtime, (uint32_t)width, (uint32_t)height,
                                                       pixels, (size_t)stride, full_size != 0, &generation);
-    if (status == RUNTIME_STATUS_NOT_FOUND && wine_bridge_display_settings_generation())
-        return wine_nx_osk_copy(width, height, pixels, stride, 0);
+    if (status == RUNTIME_STATUS_NOT_FOUND)
+        return copy_full_screen_osk(runtime, width, height, pixels, (size_t)stride, false);
     report_display_error(runtime, status, "wine_bridge: translucent on-screen keyboard copy failed");
     return generation;
 }
