@@ -26,7 +26,9 @@ static const Result invalid_memory_state = MAKERESULT(Module_Kernel, KernelError
 static uint64_t thread_pages[MODEL_QUOTA];
 static unsigned int creates, closes, sleeps;
 static uint64_t time_ns;
-static bool memory_locked, compact_profile = true;
+static bool memory_locked;
+static uint64_t guest_end = GUEST_END, native_end = STACK_END;
+static uint64_t collision_page = CONFLICT_PAGE;
 static bool fail_next_query_after_create;
 static unsigned int forced_collisions, forced_quota;
 
@@ -44,23 +46,23 @@ void virtmemUnlock(void)
     memory_locked = false;
 }
 
-RuntimeStatus memory_switch_compact_guest_window(MemoryView *guest_window, uint64_t *stack_end)
+RuntimeStatus memory_switch_compact_guest_window(MemoryView *guest_window, uint64_t *scan_end)
 {
     assert(memory_locked);
-    *guest_window = compact_profile ? (MemoryView){GUEST_START, GUEST_END - GUEST_START} : (MemoryView){0};
-    *stack_end = compact_profile ? STACK_END : 0;
+    *guest_window = guest_end ? (MemoryView){GUEST_START, guest_end - GUEST_START} : (MemoryView){0};
+    *scan_end = native_end;
     return RUNTIME_STATUS_OK;
 }
 
 Result svcQueryMemory(MemoryInfo *memory, uint32_t *page, uint64_t address)
 {
-    assert(memory_locked && compact_profile);
+    assert(memory_locked && guest_end);
     if (fail_next_query_after_create && creates) {
         fail_next_query_after_create = false;
         return invalid_memory_state;
     }
     *page = 0;
-    uint64_t start = 0, end = STACK_END;
+    uint64_t start = 0, end = native_end;
     for (Handle handle = 0; handle < MODEL_QUOTA; ++handle) {
         uint64_t mapped = thread_pages[handle];
         if (!mapped)
@@ -80,7 +82,7 @@ Result svcQueryMemory(MemoryInfo *memory, uint32_t *page, uint64_t address)
 
 static uint64_t native_tls_page(void)
 {
-    for (uint64_t page = GUEST_END; page < STACK_END; page += MEMORY_PAGE_SIZE) {
+    for (uint64_t page = guest_end; page < native_end; page += MEMORY_PAGE_SIZE) {
         size_t used = 0;
         for (Handle handle = 0; handle < MODEL_QUOTA; ++handle)
             used += thread_pages[handle] == page;
@@ -93,7 +95,7 @@ static uint64_t native_tls_page(void)
 
 Result svcCreateThread(Handle *handle, ThreadFunc entry, void *argument, void *stack, s32 priority, s32 cpu)
 {
-    assert(memory_locked == compact_profile && entry && stack && priority >= 0);
+    assert(memory_locked == (guest_end != 0) && entry && stack && priority >= 0);
     (void)argument;
     (void)cpu;
     ++creates;
@@ -105,7 +107,7 @@ Result svcCreateThread(Handle *handle, ThreadFunc entry, void *argument, void *s
         if (thread_pages[slot])
             continue;
         if (forced_collisions) {
-            thread_pages[slot] = CONFLICT_PAGE;
+            thread_pages[slot] = collision_page;
             --forced_collisions;
         } else {
             thread_pages[slot] = native_tls_page();
@@ -187,12 +189,12 @@ static void test_collision_retries(void)
     assert(creates == 1 && closes == 1 && sleeps == 0);
 
     reset_counters();
-    compact_profile = false;
+    guest_end = 0;
     forced_collisions = 1;
     assert(create_guest_thread(&handle) == 0);
     assert(thread_pages[handle] == CONFLICT_PAGE && creates == 1 && closes == 0);
     assert(svcCloseHandle(handle) == 0);
-    compact_profile = true;
+    guest_end = GUEST_END;
 }
 
 static void test_quota_retry(void)
@@ -247,10 +249,25 @@ static void test_holders(void)
     forced_quota = 1;
     Handle handle = INVALID_HANDLE;
     assert(create_guest_thread(&handle) == 0);
-    assert(creates == 2 && sleeps == 1 && closes == 1 && active_model_threads() == 2);
+    assert(creates == 2 && sleeps == 0 && closes == 1 && active_model_threads() == 2);
     wine_bridge_set_guest_thread_wait_active(false);
     assert(active_model_threads() == 1 && closes == 2);
     assert(svcCloseHandle(handle) == 0);
+}
+
+static void test_wide_profile_threads(void)
+{
+    guest_end = MEMORY_WIDE_BASE;
+    native_end = UINT64_C(0x8000000000);
+    collision_page = guest_end - MEMORY_PAGE_SIZE;
+    thread_pages[0] = guest_end;
+    reset_counters();
+    forced_collisions = 1;
+    Handle handle = INVALID_HANDLE;
+    assert(create_guest_thread(&handle) == 0);
+    assert(creates == 2 && closes == 1 && sleeps == 0 && thread_pages[handle] == guest_end);
+    assert(svcCloseHandle(handle) == 0);
+    test_holders();
 }
 
 int main(void)
@@ -258,6 +275,7 @@ int main(void)
     test_collision_retries();
     test_quota_retry();
     test_holders();
+    test_wide_profile_threads();
     assert(active_model_threads() == 0);
     return 0;
 }

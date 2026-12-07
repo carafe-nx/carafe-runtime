@@ -4,6 +4,8 @@
 #include <malloc.h>
 #include <stdlib.h>
 #include <switch.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "memory_internal.h"
 
@@ -25,6 +27,9 @@ static size_t cleanup_errors;
 static bool virtmem_locked;
 static bool refuse_reservation;
 static unsigned int native_find_count;
+static const uint64_t wide_profile_end = UINT64_C(0x8000000000);
+static uint64_t aslr_start = MEMORY_LOW_BASE;
+static uint64_t aslr_end = MEMORY_WIDE_BASE;
 
 enum {
     COMPACT_GUEST_START = 0x200000,
@@ -139,9 +144,9 @@ Result svcQueryMemory(MemoryInfo *memory, uint32_t *page, uint64_t address)
 
 Result svcGetInfo(uint64_t *value, InfoType type, Handle handle, uint64_t id)
 {
-    static const uint64_t values[] = {
-        [InfoType_AslrRegionAddress] = COMPACT_GUEST_START,
-        [InfoType_AslrRegionSize] = MEMORY_WIDE_BASE - COMPACT_GUEST_START,
+    const uint64_t values[] = {
+        [InfoType_AslrRegionAddress] = aslr_start,
+        [InfoType_AslrRegionSize] = aslr_end - aslr_start,
         [InfoType_HeapRegionAddress] = COMPACT_STACK_END,
         [InfoType_HeapRegionSize] = 0x80000000,
         [InfoType_StackRegionAddress] = COMPACT_GUEST_START,
@@ -285,6 +290,52 @@ static void test_early_virtmem_finders(void)
     virtmemUnlock();
 }
 
+static void test_wide_profile(uint64_t start)
+{
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child) {
+        int status;
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        return;
+    }
+    aslr_start = start;
+    aslr_end = wide_profile_end;
+    MemoryView guest;
+    uint64_t native_end;
+    bool low_layout = start == MEMORY_LOW_BASE;
+    uintptr_t expected = low_layout ? MEMORY_WIDE_BASE + MEMORY_PAGE_SIZE : NATIVE_PREFERRED_ADDRESS;
+    virtmemLock();
+    assert(memory_switch_compact_guest_window(&guest, &native_end) == RUNTIME_STATUS_OK);
+    assert(guest.address == MEMORY_LOW_BASE && guest.address + guest.size == MEMORY_WIDE_BASE);
+    assert(native_end == wide_profile_end);
+    assert(memory_compact_guest_overlaps(MEMORY_WIDE_BASE - MEMORY_PAGE_SIZE, MEMORY_PAGE_SIZE));
+    assert(!memory_compact_guest_overlaps(MEMORY_WIDE_BASE, MEMORY_PAGE_SIZE));
+    if (low_layout) {
+        refuse_reservation = true;
+        assert(!__wrap_virtmemFindStack(NATIVE_MAPPING_SIZE, MEMORY_PAGE_SIZE) && !native_find_count);
+        refuse_reservation = false;
+    }
+    assert((uintptr_t)__wrap_virtmemFindAslr(NATIVE_MAPPING_SIZE, MEMORY_PAGE_SIZE) == expected);
+    assert((uintptr_t)__wrap_virtmemFindStack(NATIVE_MAPPING_SIZE, MEMORY_PAGE_SIZE) == expected);
+    assert((uintptr_t)__wrap_virtmemFindCodeMemory(NATIVE_MAPPING_SIZE, MEMORY_PAGE_SIZE) == expected);
+    virtmemUnlock();
+    RuntimeMemoryState state = {0};
+    init_state(&state);
+    assert(state.native_minimum_address == (low_layout ? MEMORY_WIDE_BASE : 0));
+    if (low_layout)
+        assert(reservations && !reservations->next && reservations->address == guest.address &&
+               reservations->size == guest.size);
+    else
+        assert(!reservations);
+    memory_low_window_close(&state);
+    assert(!reservations);
+    virtmemLock();
+    assert((uintptr_t)__wrap_virtmemFindAslr(NATIVE_MAPPING_SIZE, MEMORY_PAGE_SIZE) == expected);
+    virtmemUnlock();
+    _exit(0);
+}
+
 static void test_compact_reservation(void)
 {
     RuntimeMemoryState state = {0};
@@ -350,6 +401,8 @@ static void test_fragmented_commit(size_t ceiling, size_t size, bool fail_partwa
 
 int main(void)
 {
+    test_wide_profile(MEMORY_LOW_BASE);
+    test_wide_profile(UINT64_C(0x8000000));
     test_early_virtmem_finders();
     test_compact_reservation();
     test_fragmented_commit(BACKING_UNIT, LARGE_COMMIT_SIZE, false);

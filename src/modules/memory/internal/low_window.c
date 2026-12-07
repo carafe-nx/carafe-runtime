@@ -9,11 +9,12 @@
 #define MEMORY_VIRTUAL_ALLOCATION_ALIGNMENT UINT64_C(0x10000)
 
 static bool memory_platform_active;
-static bool compact_profile_checked;
-static MemoryView compact_guest_window;
-static uint64_t compact_stack_end;
-static VirtmemReservation *compact_reservation;
-static atomic_bool compact_window_active;
+static bool profile_checked;
+static MemoryView protected_guest_window;
+static uint64_t native_tls_end;
+static bool reserve_low_addresses;
+static VirtmemReservation *guest_reservation;
+static atomic_bool guest_window_active;
 
 static RuntimeStatus query_range(InfoType address_type, InfoType size_type, MemoryAddressRange *range)
 {
@@ -26,23 +27,18 @@ static RuntimeStatus query_range(InfoType address_type, InfoType size_type, Memo
     return RUNTIME_STATUS_OK;
 }
 
-static RuntimeStatus reserve_guest_window(RuntimeMemoryState *state, MemoryAddressRange range)
-{
-    if (range.start >= range.end)
-        return RUNTIME_STATUS_NOT_SUPPORTED;
-    virtmemLock();
-    state->low_window_reservation = virtmemAddReservation(
-        (void *)(uintptr_t)range.start, range.end - range.start);
-    virtmemUnlock();
-    return state->low_window_reservation ? RUNTIME_STATUS_OK : RUNTIME_STATUS_OUT_OF_MEMORY;
-}
-
-static RuntimeStatus read_compact_guest_window(void)
+static RuntimeStatus read_guest_window(void)
 {
     MemoryAddressRange address_range;
     RuntimeStatus status = query_range(InfoType_AslrRegionAddress, InfoType_AslrRegionSize, &address_range);
     if (status != RUNTIME_STATUS_OK)
         return status;
+    if (address_range.end == MEMORY_RUNTIME_VIRTUAL_LIMIT) {
+        protected_guest_window = (MemoryView){MEMORY_LOW_BASE, MEMORY_WIDE_BASE - MEMORY_LOW_BASE};
+        native_tls_end = address_range.end;
+        reserve_low_addresses = address_range.start == MEMORY_LOW_BASE;
+        return RUNTIME_STATUS_OK;
+    }
     if (address_range.end > MEMORY_WIDE_BASE)
         return RUNTIME_STATUS_OK;
 
@@ -57,41 +53,42 @@ static RuntimeStatus read_compact_guest_window(void)
     if (guest_end <= stack.start)
         return RUNTIME_STATUS_NOT_SUPPORTED;
 
-    compact_guest_window = (MemoryView){stack.start, guest_end - stack.start};
-    compact_stack_end = stack.end;
-    atomic_store_explicit(&compact_window_active, true, memory_order_release);
+    protected_guest_window = (MemoryView){stack.start, guest_end - stack.start};
+    native_tls_end = stack.end;
+    reserve_low_addresses = true;
     return RUNTIME_STATUS_OK;
 }
 
-RuntimeStatus memory_switch_compact_guest_window(MemoryView *guest_window, uint64_t *stack_end)
+RuntimeStatus memory_switch_compact_guest_window(MemoryView *guest_window, uint64_t *native_end)
 {
-    if (!compact_profile_checked) {
-        RuntimeStatus status = read_compact_guest_window();
+    if (!profile_checked) {
+        RuntimeStatus status = read_guest_window();
         if (status != RUNTIME_STATUS_OK)
             return status;
-        compact_profile_checked = true;
+        profile_checked = true;
+        atomic_store_explicit(&guest_window_active, protected_guest_window.size != 0, memory_order_release);
     }
-    *guest_window = compact_guest_window;
-    *stack_end = compact_stack_end;
+    *guest_window = protected_guest_window;
+    *native_end = native_tls_end;
     return RUNTIME_STATUS_OK;
 }
 
 bool memory_compact_guest_overlaps(uint64_t address, size_t size)
 {
-    return atomic_load_explicit(&compact_window_active, memory_order_acquire) && size &&
-           address < compact_guest_window.address + compact_guest_window.size &&
-           (address >= compact_guest_window.address || size > compact_guest_window.address - address);
+    return atomic_load_explicit(&guest_window_active, memory_order_acquire) && size &&
+           address < protected_guest_window.address + protected_guest_window.size &&
+           (address >= protected_guest_window.address || size > protected_guest_window.address - address);
 }
 
-static RuntimeStatus reserve_compact_guest_window(void)
+static RuntimeStatus reserve_guest_window(void)
 {
     MemoryView guest_window;
-    uint64_t stack_end;
-    RuntimeStatus status = memory_switch_compact_guest_window(&guest_window, &stack_end);
-    if (status != RUNTIME_STATUS_OK || !guest_window.size || compact_reservation)
+    uint64_t native_end;
+    RuntimeStatus status = memory_switch_compact_guest_window(&guest_window, &native_end);
+    if (status != RUNTIME_STATUS_OK || !reserve_low_addresses || guest_reservation)
         return status;
-    compact_reservation = virtmemAddReservation((void *)(uintptr_t)guest_window.address, guest_window.size);
-    return compact_reservation ? RUNTIME_STATUS_OK : RUNTIME_STATUS_OUT_OF_MEMORY;
+    guest_reservation = virtmemAddReservation((void *)(uintptr_t)guest_window.address, guest_window.size);
+    return guest_reservation ? RUNTIME_STATUS_OK : RUNTIME_STATUS_OUT_OF_MEMORY;
 }
 
 void *__real_virtmemFindAslr(size_t size, size_t guard);
@@ -100,17 +97,17 @@ void *__real_virtmemFindCodeMemory(size_t size, size_t guard);
 
 void *__wrap_virtmemFindAslr(size_t size, size_t guard)
 {
-    return reserve_compact_guest_window() == RUNTIME_STATUS_OK ? __real_virtmemFindAslr(size, guard) : NULL;
+    return reserve_guest_window() == RUNTIME_STATUS_OK ? __real_virtmemFindAslr(size, guard) : NULL;
 }
 
 void *__wrap_virtmemFindStack(size_t size, size_t guard)
 {
-    return reserve_compact_guest_window() == RUNTIME_STATUS_OK ? __real_virtmemFindStack(size, guard) : NULL;
+    return reserve_guest_window() == RUNTIME_STATUS_OK ? __real_virtmemFindStack(size, guard) : NULL;
 }
 
 void *__wrap_virtmemFindCodeMemory(size_t size, size_t guard)
 {
-    return reserve_compact_guest_window() == RUNTIME_STATUS_OK ? __real_virtmemFindCodeMemory(size, guard) : NULL;
+    return reserve_guest_window() == RUNTIME_STATUS_OK ? __real_virtmemFindCodeMemory(size, guard) : NULL;
 }
 
 RuntimeStatus memory_low_window_open(RuntimeMemoryState *state)
@@ -135,19 +132,15 @@ RuntimeStatus memory_low_window_open(RuntimeMemoryState *state)
             return status;
     }
 
-    if (state->address_range.end <= MEMORY_WIDE_BASE) {
-        virtmemLock();
-        status = reserve_compact_guest_window();
-        virtmemUnlock();
-        if (status != RUNTIME_STATUS_OK)
-            return status;
-    } else if (state->address_range.start == MEMORY_LARGE_ALIGNMENT &&
-        state->address_range.end == MEMORY_RUNTIME_VIRTUAL_LIMIT) {
-        status = reserve_guest_window(state, (MemoryAddressRange){state->address_range.start, MEMORY_WIDE_BASE});
-        if (status != RUNTIME_STATUS_OK)
-            return status;
+    virtmemLock();
+    status = reserve_guest_window();
+    if (state->address_range.end == MEMORY_RUNTIME_VIRTUAL_LIMIT && guest_reservation) {
+        state->low_window_reservation = guest_reservation;
         state->native_minimum_address = MEMORY_WIDE_BASE;
     }
+    virtmemUnlock();
+    if (status != RUNTIME_STATUS_OK)
+        return status;
     memory_platform_active = true;
     return RUNTIME_STATUS_OK;
 }
@@ -157,6 +150,8 @@ void memory_low_window_close(RuntimeMemoryState *state)
     if (state->low_window_reservation) {
         virtmemLock();
         virtmemRemoveReservation(state->low_window_reservation);
+        state->low_window_reservation = NULL;
+        guest_reservation = NULL;
         virtmemUnlock();
     }
     memory_platform_active = false;

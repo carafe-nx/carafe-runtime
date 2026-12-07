@@ -120,9 +120,9 @@ static Result create_thread_with_safe_tls(Handle *handle, ThreadFunc entry, void
 static Result create_thread(Handle *handle, ThreadFunc entry, void *argument, void *stack, s32 priority, s32 cpu)
 {
     MemoryView guest;
-    uint64_t stack_end;
+    uint64_t native_end;
     virtmemLock();
-    RuntimeStatus status = memory_switch_compact_guest_window(&guest, &stack_end);
+    RuntimeStatus status = memory_switch_compact_guest_window(&guest, &native_end);
     if (status == RUNTIME_STATUS_OK && guest.size) {
         Result result = create_thread_with_safe_tls(handle, entry, argument, stack, priority, cpu, guest);
         virtmemUnlock();
@@ -142,12 +142,15 @@ static Result close_tls_holder(void)
     return result;
 }
 
-static void release_tls_holders(bool release_all)
+static bool release_tls_holders(bool release_all)
 {
     Result result = 0;
+    bool released = false;
     virtmemLock();
     while (thread_local_holder_count) {
         result = close_tls_holder();
+        if (R_SUCCEEDED(result))
+            released = true;
         if (!release_all || R_FAILED(result))
             break;
     }
@@ -156,6 +159,7 @@ static void release_tls_holders(bool release_all)
     virtmemUnlock();
     if (R_FAILED(result))
         horizon_trace("[TLS] could not close page holder: %#x", result);
+    return released;
 }
 
 static void tls_holder_entry(void *argument)
@@ -163,10 +167,10 @@ static void tls_holder_entry(void *argument)
     (void)argument;
 }
 
-static Result populate_tls_holders(MemoryView guest, uint64_t stack_end)
+static Result populate_tls_holders(MemoryView guest, uint64_t native_end)
 {
     const uint64_t native_start = guest.address + guest.size;
-    Result result = scan_thread_local_pages(native_start, stack_end, &scanned_pages);
+    Result result = scan_thread_local_pages(native_start, native_end, &scanned_pages);
     if (R_FAILED(result))
         return result;
     size_t native_pages = scanned_pages.count;
@@ -179,7 +183,7 @@ static Result populate_tls_holders(MemoryView guest, uint64_t stack_end)
                                              HOLDER_PRIORITY, HOLDER_DEFAULT_CPU, guest);
         if (R_FAILED(result))
             break;
-        result = scan_thread_local_pages(native_start, stack_end, &scanned_pages);
+        result = scan_thread_local_pages(native_start, native_end, &scanned_pages);
         if (R_SUCCEEDED(result) && scanned_pages.count > native_pages)
             thread_local_holders[thread_local_holder_count++] = created;
         else
@@ -201,16 +205,16 @@ static Result populate_tls_holders(MemoryView guest, uint64_t stack_end)
 void hold_thread_local_pages(void)
 {
     MemoryView guest;
-    uint64_t stack_end;
+    uint64_t native_end;
     size_t holders = 0;
     Result result = 0;
     virtmemLock();
     if (!thread_local_hold_attempted) {
-        if (memory_switch_compact_guest_window(&guest, &stack_end) != RUNTIME_STATUS_OK)
+        if (memory_switch_compact_guest_window(&guest, &native_end) != RUNTIME_STATUS_OK)
             result = invalid_memory_state;
         else if (guest.size) {
             thread_local_hold_attempted = true;
-            result = populate_tls_holders(guest, stack_end);
+            result = populate_tls_holders(guest, native_end);
             holders = thread_local_holder_count;
         }
     }
@@ -232,12 +236,13 @@ bool wine_bridge_wait_for_thread_slot(WineThreadCreationRetry *retry, bool quota
         (&wine_nx_quit_requested && __atomic_load_n(&wine_nx_quit_requested, __ATOMIC_RELAXED)) ||
         __atomic_load_n(&horizon_lifecycle.tebs, __ATOMIC_RELAXED) <= 0)
         return false;
+    if (release_tls_holders(false))
+        return true;
     const uint64_t now = armTicksToNs(armGetSystemTick());
     if (!retry->started)
         retry->started = now;
     else if (now - retry->started >= thread_wait_timeout_ns)
         return false;
-    release_tls_holders(false);
     svcSleepThread(THREAD_WAIT_STEP_NS);
     return true;
 }

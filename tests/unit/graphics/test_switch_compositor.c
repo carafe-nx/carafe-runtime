@@ -3,6 +3,7 @@
 
 #include <EGL/egl.h>
 #include <assert.h>
+#include <stdlib.h>
 #include <switch.h>
 
 struct NWindow {
@@ -14,6 +15,8 @@ static bool display_initialized;
 static bool context_live;
 static unsigned int display_initializations;
 static unsigned int compositor_frames;
+static bool graphics_locked = true;
+static unsigned int display_terminations;
 static EGLContext current_context;
 static int display_handle, config_handle, context_handle;
 
@@ -45,7 +48,8 @@ EGLBoolean eglInitialize(EGLDisplay display, EGLint *major, EGLint *minor)
 
 EGLBoolean eglTerminate(EGLDisplay display)
 {
-    assert(display == &display_handle);
+    assert(display == &display_handle && display_initialized && !context_live && !native_window.has_surface);
+    ++display_terminations;
     display_initialized = false;
     return EGL_TRUE;
 }
@@ -138,8 +142,43 @@ EGLBoolean eglReleaseThread(void)
     return EGL_TRUE;
 }
 
-void graphics_unlock(void) {}
-void graphics_relock(void) {}
+void graphics_unlock(void)
+{
+    assert(graphics_locked);
+    graphics_locked = false;
+}
+
+void graphics_relock(void)
+{
+    assert(!graphics_locked);
+    graphics_locked = true;
+}
+
+static void draw_overlay_pixels(void *context, const GraphicsFramebuffer *frame, GraphicsDisplayBounds *bounds)
+{
+    unsigned int *draws = context;
+    assert(!graphics_locked && frame->pixels && frame->pixels[0] == 0);
+    frame->pixels[0] = ++*draws;
+    *bounds = (GraphicsDisplayBounds){0, 0, 1, 1};
+}
+
+static void test_overlay_draw_lock(void)
+{
+    GraphicsDisplay display = {0};
+    unsigned int draws = 0;
+    GraphicsDisplayOverlay overlay = {.context = &draws, .draw = draw_overlay_pixels};
+    assert(graphics_switch_composite(&display, &overlay, 0) == RUNTIME_STATUS_OK);
+    assert(graphics_switch_composite(&display, &overlay, 0) == RUNTIME_STATUS_OK);
+    assert(draws == 1 && graphics_locked);
+    assert(graphics_switch_composite(&display, &overlay, 1) == RUNTIME_STATUS_OK);
+    assert(draws == 2 && graphics_locked);
+    graphics_switch_compositor_detach(&display);
+}
+
+static void check_final_egl_shutdown(void)
+{
+    assert(!display_initialized && display_terminations == 1);
+}
 
 static void test_shared_display_survives_compositor_handoff(void)
 {
@@ -174,6 +213,9 @@ static void test_shared_display_survives_compositor_handoff(void)
 
 int main(void)
 {
+    assert(atexit(check_final_egl_shutdown) == 0);
     test_shared_display_survives_compositor_handoff();
+    test_overlay_draw_lock();
+    assert(display_initialized && !display_terminations);
     return 0;
 }

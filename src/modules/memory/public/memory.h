@@ -11,6 +11,7 @@ extern "C" {
 
 #define MEMORY_PAGE_SIZE UINT64_C(0x1000)
 #define MEMORY_LARGE_ALIGNMENT UINT64_C(0x200000)
+#define MEMORY_LOW_BASE UINT64_C(0x200000)
 #define MEMORY_WIDE_BASE UINT64_C(0x100000000)
 
 typedef struct GuestMemoryContext GuestMemoryContext;
@@ -74,9 +75,9 @@ typedef struct MemorySectionBackingOps {
 extern const RuntimeModule carafe_module_memory;
 
 #ifdef __SWITCH__
-/* With virtmemLock held, report the compact guest window and stack end. Both outputs
- * are zero on other profiles. Returns an error if the process layout cannot be read. */
-RuntimeStatus memory_switch_compact_guest_window(MemoryView *guest_window, uint64_t *stack_end);
+/* With virtmemLock held, report the protected guest range and exclusive native TLS
+ * scan limit. Both are zero on unsupported profiles. Returns layout query errors. */
+RuntimeStatus memory_switch_compact_guest_window(MemoryView *guest_window, uint64_t *native_end);
 #endif
 
 /* NULL process selects context 0. Returned contexts are borrowed. Quiesce their

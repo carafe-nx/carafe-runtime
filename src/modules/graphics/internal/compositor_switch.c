@@ -105,6 +105,13 @@ static bool initialize_renderer(void)
     return glGetError() == GL_NO_ERROR;
 }
 
+static void quit_display(void)
+{
+    eglTerminate(compositor.display);
+    compositor.display = EGL_NO_DISPLAY;
+    eglReleaseThread();
+}
+
 static bool initialize_display(void)
 {
     if (compositor.display != EGL_NO_DISPLAY)
@@ -112,6 +119,10 @@ static bool initialize_display(void)
     EGLDisplay display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (display == EGL_NO_DISPLAY || !eglInitialize(display, NULL, NULL))
         return false;
+    if (atexit(quit_display) != 0) {
+        eglTerminate(display);
+        return false;
+    }
     compositor.display = display;
     return true;
 }
@@ -238,7 +249,7 @@ static void clear_overlay_pixels(void)
                (bounds->right - bounds->left) * sizeof(*compositor.overlay_pixels));
 }
 
-static RuntimeStatus update_overlay(const GraphicsDisplayOverlay *overlay)
+static RuntimeStatus render_overlay_pixels(const GraphicsDisplayOverlay *overlay)
 {
     if (!compositor.overlay_pixels) {
         compositor.overlay_pixels = calloc((size_t)GRAPHICS_DISPLAY_WIDTH * GRAPHICS_DISPLAY_HEIGHT,
@@ -254,34 +265,29 @@ static RuntimeStatus update_overlay(const GraphicsDisplayOverlay *overlay)
     if (bounds.left > bounds.right || bounds.right > frame.width ||
         bounds.top > bounds.bottom || bounds.bottom > frame.height)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
-    GraphicsDisplayBounds previous = compositor.overlay_bounds;
     compositor.overlay_bounds = bounds;
+    return RUNTIME_STATUS_OK;
+}
+
+static void upload_overlay(GraphicsDisplayBounds previous)
+{
+    GraphicsDisplayBounds bounds = compositor.overlay_bounds;
     if (bounds.left == bounds.right || bounds.top == bounds.bottom)
-        return RUNTIME_STATUS_OK;
+        return;
     if (!compositor.overlay_texture)
         allocate_texture(&compositor.overlay_texture);
     glBindTexture(GL_TEXTURE_2D, compositor.overlay_texture);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, frame.stride_pixels);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, GRAPHICS_DISPLAY_WIDTH);
     uint32_t width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
-    const uint32_t *pixels = frame.pixels + (size_t)bounds.top * frame.stride_pixels + bounds.left;
+    const uint32_t *pixels = compositor.overlay_pixels + (size_t)bounds.top * GRAPHICS_DISPLAY_WIDTH + bounds.left;
     if (width == previous.right - previous.left && height == previous.bottom - previous.top)
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     else
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-    return RUNTIME_STATUS_OK;
 }
 
-static RuntimeStatus draw_overlay(const GraphicsDisplayOverlay *overlay, uint64_t generation)
+static void draw_overlay(void)
 {
-    if (!overlay)
-        return RUNTIME_STATUS_OK;
-    if (!compositor.overlay_valid || compositor.overlay_generation != generation) {
-        RuntimeStatus status = update_overlay(overlay);
-        if (status != RUNTIME_STATUS_OK)
-            return status;
-        compositor.overlay_valid = true;
-        compositor.overlay_generation = generation;
-    }
     const GraphicsDisplayBounds *bounds = &compositor.overlay_bounds;
     uint32_t width = bounds->right - bounds->left;
     uint32_t height = bounds->bottom - bounds->top;
@@ -291,7 +297,6 @@ static RuntimeStatus draw_overlay(const GraphicsDisplayOverlay *overlay, uint64_
                      width, height, width, height, false);
         glDisable(GL_BLEND);
     }
-    return RUNTIME_STATUS_OK;
 }
 
 static bool bind_compositor(void)
@@ -311,7 +316,7 @@ static bool prepare_renderer(bool vsync_disabled)
     return compositor.program || initialize_renderer();
 }
 
-static RuntimeStatus draw_frame(GraphicsDisplay *display, const GraphicsDisplayOverlay *overlay, uint64_t generation)
+static RuntimeStatus draw_frame(GraphicsDisplay *display, const GraphicsDisplayOverlay *overlay)
 {
     if (display->editing)
         return RUNTIME_STATUS_BUSY;
@@ -324,9 +329,28 @@ static RuntimeStatus draw_frame(GraphicsDisplay *display, const GraphicsDisplayO
     draw_background(display);
     for (GraphicsLayer *layer = display->bottom; layer; layer = layer->next)
         draw_layer(layer);
-    RuntimeStatus status = draw_overlay(overlay, generation);
-    if (status == RUNTIME_STATUS_OK && glGetError() != GL_NO_ERROR)
-        status = RUNTIME_STATUS_IO_ERROR;
+    if (overlay)
+        draw_overlay();
+    return glGetError() == GL_NO_ERROR ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
+}
+
+static RuntimeStatus composite_frame(GraphicsDisplay *display, const GraphicsDisplayOverlay *overlay, uint64_t generation)
+{
+    bool update = overlay && (!compositor.overlay_valid || generation != compositor.overlay_generation);
+    GraphicsDisplayBounds previous = compositor.overlay_bounds;
+    if (update) {
+        RuntimeStatus status = render_overlay_pixels(overlay);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+    }
+    graphics_relock();
+    if (update) {
+        upload_overlay(previous);
+        compositor.overlay_valid = true;
+        compositor.overlay_generation = generation;
+    }
+    RuntimeStatus status = draw_frame(display, overlay);
+    graphics_unlock();
     return status;
 }
 
@@ -338,9 +362,7 @@ RuntimeStatus graphics_switch_composite(GraphicsDisplay *display, const Graphics
     RuntimeStatus status = RUNTIME_STATUS_IO_ERROR;
     if (bind_compositor()) {
         if (prepare_renderer(vsync_disabled)) {
-            graphics_relock();
-            status = draw_frame(display, overlay, generation);
-            graphics_unlock();
+            status = composite_frame(display, overlay, generation);
             if (status == RUNTIME_STATUS_OK && !eglSwapBuffers(compositor.display, compositor.surface))
                 status = RUNTIME_STATUS_IO_ERROR;
         }
