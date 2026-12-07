@@ -12,6 +12,8 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,11 +27,14 @@ struct FsFileSystem {
 };
 
 static FsFileSystem save_device = {.mounted = true};
-static unsigned base_loads, commits, copied_during_write, renders, presents;
+static unsigned base_loads, commits, renders, presents;
 static int configured_rate;
 static uint64_t now;
 static HidTouchScreenState touch;
-static GraphicsFramebuffer *frame_during_write;
+static _Thread_local void *staging_destination;
+static _Thread_local bool pause_render;
+static pthread_barrier_t in_copy, in_save;
+static atomic_bool pause_save;
 
 Result svcGetInfo(uint64_t *id, int type, int handle, uint64_t argument)
 {
@@ -148,20 +153,40 @@ RuntimeStatus wine_bridge_display_trial_restart(RuntimeContext *runtime)
 uint32_t wine_bridge_display_settings_copy(const GraphicsFramebuffer *frame, bool rgba);
 
 int __real_rename(const char *from, const char *to);
+static void synchronize(pthread_barrier_t *barrier)
+{
+    int result = pthread_barrier_wait(barrier);
+    assert(!result || result == PTHREAD_BARRIER_SERIAL_THREAD);
+}
+
 int __wrap_rename(const char *from, const char *to)
 {
-    if (frame_during_write && strcmp(to, CARAFE_CONFIG_SAVE_OVERRIDE_PATH) == 0) {
-        uint32_t generation = wine_bridge_display_settings_generation();
-        assert(wine_bridge_display_settings_copy(frame_during_write, true) == generation && generation != 0);
-        ++copied_during_write;
+    if (!strcmp(to, CARAFE_CONFIG_SAVE_OVERRIDE_PATH) && atomic_exchange(&pause_save, false)) {
+        synchronize(&in_save);
+        synchronize(&in_save);
     }
     return __real_rename(from, to);
+}
+
+void *test_settings_memcpy(void *destination, const void *source, size_t size)
+{
+    if (staging_destination && destination == staging_destination) {
+        staging_destination = NULL;
+        synchronize(&in_copy);
+        synchronize(&in_copy);
+    }
+    return memcpy(destination, source, size);
 }
 
 RuntimeStatus __real_overlay_settings_menu_render(const OverlaySettingsMenu *, OverlayFont *, OverlaySurface *);
 RuntimeStatus __wrap_overlay_settings_menu_render(const OverlaySettingsMenu *menu, OverlayFont *font,
                                                  OverlaySurface *surface)
 {
+    if (pause_render) {
+        pause_render = false;
+        synchronize(&in_copy);
+        synchronize(&in_copy);
+    }
     ++renders;
     return __real_overlay_settings_menu_render(menu, font, surface);
 }
@@ -185,6 +210,17 @@ static void sample_pad(RuntimeContext *runtime, uint64_t buttons, int16_t stick_
     assert(windowing_submit_display_sample(runtime, &sample) == RUNTIME_STATUS_OK);
 }
 
+static void *capture_during_render_and_copy(void *context)
+{
+    for (unsigned phase = 0; phase < 2; ++phase) {
+        synchronize(&in_copy);
+        sample_pad(context, 0, 0);
+        wine_bridge_display_settings_record_frame();
+        synchronize(&in_copy);
+    }
+    return NULL;
+}
+
 void test_settings_save(RuntimeContext *runtime)
 {
     const int cwd = open(".", O_RDONLY);
@@ -195,6 +231,7 @@ void test_settings_save(RuntimeContext *runtime)
     assert(file && fwrite(catalog, 1, sizeof(catalog) - 1, file) == sizeof(catalog) - 1 && fclose(file) == 0);
     CarafeConfig *settings = malloc(sizeof(*settings));
     assert(settings && config_defaults(settings) == RUNTIME_STATUS_OK);
+    settings->graphics.hud = CARAFE_CONFIG_HUD_FPS;
     assert(overlay_finish_loading(runtime));
     assert(wine_bridge_display_settings_start(runtime, settings) == RUNTIME_STATUS_OK && base_loads == 1);
     sample_pad(runtime, SETTINGS_MENU_CHORD, 0);
@@ -202,13 +239,19 @@ void test_settings_save(RuntimeContext *runtime)
     sample_pad(runtime, 0, 0);
     uint32_t generation = wine_bridge_display_settings_generation();
     assert(wine_bridge_display_settings_menu_visible() && generation != 0);
-    enum { WIDTH = 320, HEIGHT = 180, STRIDE = WIDTH + 1 };
+    enum { WIDTH = 319, HEIGHT = 180, STRIDE = WIDTH + 2 };
     uint32_t *pixels = calloc(STRIDE * HEIGHT, sizeof(*pixels));
     uint32_t *bgra_pixels = calloc(STRIDE * HEIGHT, sizeof(*bgra_pixels));
     assert(pixels && bgra_pixels);
     GraphicsFramebuffer frame = {pixels, WIDTH, HEIGHT, STRIDE};
     GraphicsFramebuffer bgra = {bgra_pixels, WIDTH, HEIGHT, STRIDE};
+    pthread_t capture;
+    assert(pthread_barrier_init(&in_copy, NULL, 2) == 0);
+    assert(pthread_create(&capture, NULL, capture_during_render_and_copy, runtime) == 0);
+    staging_destination = pixels;
+    pause_render = true;
     assert(wine_bridge_display_settings_copy(&frame, true) == generation && renders == 1);
+    assert(!staging_destination && pthread_join(capture, NULL) == 0 && pthread_barrier_destroy(&in_copy) == 0);
     assert(wine_bridge_display_settings_copy(&bgra, false) == generation && renders == 1);
     for (size_t y = 0; y < HEIGHT; ++y) {
         for (size_t x = 0; x < WIDTH; ++x) {
@@ -216,6 +259,8 @@ void test_settings_save(RuntimeContext *runtime)
             uint32_t rgba = pixels[offset];
             assert(bgra_pixels[offset] == ((rgba & 0xff00ff00u) | ((rgba & 255u) << 16) | ((rgba >> 16) & 255u)));
         }
+        for (size_t x = WIDTH; x < STRIDE; ++x)
+            assert(!pixels[y * STRIDE + x] && !bgra_pixels[y * STRIDE + x]);
     }
     unsigned open_presents = presents;
     sample_pad(runtime, WINDOWING_SWITCH_PLUS, 1);
@@ -228,18 +273,23 @@ void test_settings_save(RuntimeContext *runtime)
     touch.count = 0;
     assert(wine_bridge_display_settings_generation() == generation && presents == open_presents);
     sample_pad(runtime, WINDOWING_SWITCH_RIGHT, 0);
-    generation = wine_bridge_display_settings_generation();
     assert(renders == 1 && presents == open_presents);
     FileSystemState *state = file_system_lock_state(runtime);
     struct stat saved_info;
     assert(state && file_system_cached_stat(state, CARAFE_CONFIG_SAVE_OVERRIDE_PATH, &saved_info) == -1 &&
            errno == ENOENT);
     file_system_unlock_state();
-    frame_during_write = &frame;
+    assert(pthread_barrier_init(&in_save, NULL, 2) == 0);
+    atomic_store(&pause_save, true);
     wine_bridge_display_settings_poll(runtime);
-    frame_during_write = NULL;
-    assert(wine_bridge_display_settings_generation() == generation && renders == 2);
-    assert(copied_during_write == 1 && base_loads == 1 && commits == 0 && configured_rate == 30);
+    synchronize(&in_save);
+    assert(wine_bridge_display_settings_generation() != generation);
+    generation = wine_bridge_display_settings_generation();
+    assert(wine_bridge_display_settings_copy(&frame, true) == generation && renders == 2);
+    assert(base_loads == 1 && commits == 0 && configured_rate == 30);
+    synchronize(&in_save);
+    wine_bridge_display_settings_stop(runtime);
+    assert(pthread_barrier_destroy(&in_save) == 0);
     file = fopen(CARAFE_CONFIG_SAVE_OVERRIDE_PATH, "rb");
     assert(file);
     char json[512];
@@ -252,7 +302,6 @@ void test_settings_save(RuntimeContext *runtime)
            saved_info.st_size >= 0 && (uint64_t)saved_info.st_size == size);
     file_system_unlock_state();
     assert(file_system_commit_save_quiesced(runtime) == FILE_SYSTEM_SUCCESS);
-    wine_bridge_display_settings_stop(runtime);
     free(pixels);
     free(bgra_pixels);
     free(settings);

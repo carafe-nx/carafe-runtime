@@ -10,6 +10,22 @@ enum { WINE_TRACE_CAPACITY = 1023 };
 
 extern RuntimeContext *wine_bridge_active_runtime(void);
 int wine_nx_runtime_verbose;
+static _Thread_local uint32_t root_exit_code;
+
+uint32_t wine_bridge_guest_exit_code(void)
+{
+    return root_exit_code;
+}
+
+void carafe_runtime_publish_guest_exit(const char *message, uint32_t exit_code)
+{
+    int saved_error = errno;
+    root_exit_code = exit_code;
+    RuntimeContext *runtime = wine_bridge_active_runtime();
+    if (!runtime || logging_publish(runtime, message) != RUNTIME_STATUS_OK)
+        (void)fprintf(stderr, "%s\n", message);
+    errno = saved_error;
+}
 
 void carafe_runtime_trace(const char *message)
 {
@@ -83,11 +99,7 @@ void horizon_trace(const char *format, ...)
 #include <winternl.h>
 #include <wine/server.h>
 
-#include "display_settings_abi.h"
-#include "frontend_runtime_log.h"
-#include "../display_recovery.h"
 #include "named_pipes.h"
-#include "thread_creation_abi.h"
 #include "../protocol_internal.h"
 
 enum { WINE_TRANSPORT_PIPE_CAPACITY = NAMED_PIPE_DEFAULT_CAPACITY };
@@ -502,27 +514,6 @@ int horizon_server_sync_call(unsigned int thread_id, const void *request, const 
     memcpy(&message, &output, sizeof(output));
     memcpy(reply, &message, sizeof(message));
     return 1;
-}
-
-void carafe_runtime_publish_guest_exit(const char *message, uint32_t exit_code)
-{
-    wine_bridge_set_guest_thread_wait_active(false);
-    int saved_error = errno;
-    RuntimeContext *runtime = wine_bridge_active_runtime();
-    RuntimeStatus status = runtime ? logging_publish(runtime, message) : RUNTIME_STATUS_NOT_FOUND;
-#if CARAFE_ENABLE_OVERLAY
-    char path[FILE_SYSTEM_PATH_CAPACITY];
-    RuntimeStatus located = wine_frontend_locate_recovery(path, sizeof(path));
-    RuntimeStatus recorded = wine_display_record_guest_failure(located == RUNTIME_STATUS_OK ? path : NULL,
-                                                               exit_code, wine_bridge_display_elapsed_seconds());
-    if (recorded != RUNTIME_STATUS_OK && recorded != RUNTIME_STATUS_NOT_FOUND)
-        (void)logging_write(runtime, "wine_bridge: could not record failed guest exit");
-#else
-    (void)exit_code;
-#endif
-    if (status != RUNTIME_STATUS_OK)
-        (void)fprintf(stderr, "%s\n", message);
-    errno = saved_error;
 }
 
 int horizon_async_any_ready(void)

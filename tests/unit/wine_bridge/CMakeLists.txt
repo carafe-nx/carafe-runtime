@@ -26,6 +26,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CARAFE_ENABLE_CONFIG AND CARAFE_ENABLE
     set_source_files_properties("${settings_abi}" "${config_storage}" PROPERTIES
         COMPILE_DEFINITIONS "__SWITCH__;config_save=test_switch_config_save;config_is_switch_save_path=test_switch_config_is_save_path")
     set_source_files_properties("${title_save}" PROPERTIES COMPILE_DEFINITIONS "__SWITCH__")
+    set_property(SOURCE "${settings_abi}" APPEND PROPERTY COMPILE_DEFINITIONS memcpy=test_settings_memcpy)
     target_compile_definitions(test_wine_bridge PRIVATE CARAFE_TEST_SETTINGS_SAVE)
     target_link_options(test_wine_bridge PRIVATE "LINKER:--wrap=rename" "LINKER:--wrap=overlay_settings_menu_render")
 endif()
@@ -38,9 +39,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         "${PROJECT_SOURCE_DIR}/src/modules/memory/public")
     target_link_libraries(test_thread_creation PRIVATE carafe_core)
     target_link_options(test_thread_creation PRIVATE "LINKER:--wrap=svcCreateThread" "LINKER:--wrap=pthread_create")
-    add_test(NAME wine_bridge COMMAND "${CMAKE_COMMAND}"
-        "-Dbridge=$<TARGET_FILE:test_wine_bridge>" "-Dthread_creation=$<TARGET_FILE:test_thread_creation>"
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/run_wine_bridge_tests.cmake")
+    add_executable(test_guest_exit test_guest_exit.c "${thread_creation_dir}/exit_abi.c"
+        "${thread_creation_dir}/transport_abi.c" "${PROJECT_SOURCE_DIR}/src/wine_bridge/internal/display_recovery.c")
+    target_include_directories(test_guest_exit PRIVATE ../file_system/platform "${thread_creation_dir}"
+        "${PROJECT_SOURCE_DIR}/src/wine_bridge/internal" "$<TARGET_PROPERTY:carafe_wine_bridge,INCLUDE_DIRECTORIES>")
+    target_link_libraries(test_guest_exit PRIVATE carafe_core)
+    target_compile_definitions(test_guest_exit PRIVATE CARAFE_ENABLE_OVERLAY=1 _POSIX_C_SOURCE=200809L)
+    add_test(NAME wine_bridge COMMAND sh -ec [["$1" && "$2" && exec "$3"]] sh
+        $<TARGET_FILE:test_wine_bridge> $<TARGET_FILE:test_thread_creation> $<TARGET_FILE:test_guest_exit>)
 else()
     add_test(NAME wine_bridge COMMAND test_wine_bridge)
 endif()

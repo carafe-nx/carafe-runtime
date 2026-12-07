@@ -43,6 +43,7 @@ add_library(carafe_wine_bridge OBJECT
 if(CARAFE_SWITCH AND CARAFE_ENABLE_WINE_UNIX)
     file(GLOB switch_abi_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/internal/switch_abi/*.c")
     target_sources(carafe_wine_bridge PRIVATE ${switch_abi_sources})
+    target_link_options(carafe_wine_bridge INTERFACE "LINKER:--require-defined=wine_nx_leave_process")
     target_compile_definitions(carafe_wine_bridge PRIVATE CARAFE_SWITCH_WINE_FRONTEND=1)
     target_link_options(carafe_wine_bridge INTERFACE "LINKER:--wrap=pthread_create" "LINKER:--wrap=svcCreateThread")
     if(CARAFE_ENABLE_OVERLAY)
