@@ -5,3 +5,8 @@ target_include_directories(test_wine_bridge PRIVATE "${PROJECT_SOURCE_DIR}/src/w
 target_compile_definitions(test_wine_bridge PRIVATE _POSIX_C_SOURCE=200809L)
 add_test(NAME wine_bridge COMMAND test_wine_bridge)
 set_tests_properties(wine_bridge PROPERTIES TIMEOUT 20)
+if(CARAFE_ENABLE_CONFIG AND CARAFE_ENABLE_OVERLAY)
+    set(display_abi_dir "${PROJECT_SOURCE_DIR}/src/wine_bridge/internal/switch_abi")
+    target_sources(test_wine_bridge PRIVATE test_display_recovery.c "${display_abi_dir}/display_recovery_abi.c")
+    target_include_directories(test_wine_bridge PRIVATE platform "${display_abi_dir}")
+endif()

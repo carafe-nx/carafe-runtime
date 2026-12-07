@@ -235,7 +235,7 @@ void fixedImageClaim(const char* argv) {
             snprintf(line, sizeof(line), "restarting the program (%u of %u)", attempt + 1, RELAUNCH_MAX);
             logLine(line, false);
             fsFsClose(&save);
-            const Result rc = appRestartProgram(CUR_PROCESS_HANDLE);
+            const Result rc = appRestartProgramPreservingLaunchParameters(CUR_PROCESS_HANDLE);
             snprintf(line, sizeof(line), "the system did not restart the program (0x%x); starting anyway", rc);
             logLine(line, false);
             return;

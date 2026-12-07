@@ -271,6 +271,23 @@ RuntimeStatus logging_flush(RuntimeContext *context)
     return unlock_logging(flush_logging(true));
 }
 
+RuntimeStatus logging_suspend(RuntimeContext *context)
+{
+    RuntimeStatus status = lock_active_runtime(context);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    status = flush_logging(true);
+    return unlock_logging(logging_merge_status(status, logging_sinks_suspend(&runtime_logging.sinks)));
+}
+
+RuntimeStatus logging_resume(RuntimeContext *context)
+{
+    RuntimeStatus status = lock_active_runtime(context);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    return unlock_logging(logging_sinks_resume(&runtime_logging.sinks));
+}
+
 static bool valid_diagnostic_kind(LoggingDiagnosticKind kind)
 {
     return (unsigned int)kind < LOGGING_DIAGNOSTIC_KIND_COUNT;

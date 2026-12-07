@@ -28,6 +28,13 @@ typedef struct SaveLifecycleFixture {
     atomic_uint commits;
     atomic_uint unlocks;
     unsigned log_flushes;
+    unsigned log_suspends;
+    unsigned log_resumes;
+    unsigned restart_unlocks;
+    unsigned restart_relocks;
+    bool log_suspended;
+    bool restart_locked;
+    bool fail_restart;
     unsigned restarts;
     unsigned errors;
     bool fail_join;
@@ -106,7 +113,8 @@ Result appletUnlockExit(void)
 Result appletRestartProgram(const void *payload, size_t size)
 {
     CHECK(atomic_load(&active->commits) == active->restarts + 1);
-    CHECK(active->log_flushes == active->restarts + 1);
+    CHECK(active->log_suspended && !active->restart_locked);
+    CHECK(active->log_suspends == active->restarts + 1 && active->restart_unlocks == active->restarts + 1);
     ++active->restarts;
     active->restart_size = size;
     if (size) {
@@ -115,7 +123,7 @@ Result appletRestartProgram(const void *payload, size_t size)
     } else {
         CHECK(!payload);
     }
-    return 0;
+    return active->fail_restart ? 1 : 0;
 }
 
 int __real_pthread_join(pthread_t thread, void **result);
@@ -141,8 +149,46 @@ RuntimeStatus __wrap_logging_flush(RuntimeContext *runtime)
 {
     if (!active || active->runtime != runtime)
         return __real_logging_flush(runtime);
-    CHECK(atomic_load(&active->commits) == active->log_flushes + 1);
+    CHECK(active->fail_commit && atomic_load(&active->commits) == active->log_flushes + active->restarts + 1);
     ++active->log_flushes;
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus __real_logging_suspend(RuntimeContext *runtime);
+RuntimeStatus __wrap_logging_suspend(RuntimeContext *runtime)
+{
+    if (!active || active->runtime != runtime)
+        return __real_logging_suspend(runtime);
+    CHECK(atomic_load(&active->commits) == active->log_suspends + 1 && !active->fail_commit);
+    active->log_suspended = true;
+    ++active->log_suspends;
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus __real_logging_resume(RuntimeContext *runtime);
+RuntimeStatus __wrap_logging_resume(RuntimeContext *runtime)
+{
+    if (!active || active->runtime != runtime)
+        return __real_logging_resume(runtime);
+    CHECK(active->log_suspended);
+    active->log_suspended = false;
+    ++active->log_resumes;
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus __real_file_system_set_exit_lock(RuntimeContext *, bool, bool *);
+RuntimeStatus __wrap_file_system_set_exit_lock(RuntimeContext *runtime, bool locked, bool *previous)
+{
+    if (!active || active->runtime != runtime)
+        return __real_file_system_set_exit_lock(runtime, locked, previous);
+    CHECK(active->log_suspended);
+    if (previous)
+        *previous = active->restart_locked;
+    if (locked)
+        ++active->restart_relocks;
+    else
+        ++active->restart_unlocks;
+    active->restart_locked = locked;
     return RUNTIME_STATUS_OK;
 }
 
@@ -199,16 +245,23 @@ void test_save_lifecycle(RuntimeContext *runtime)
 
 void test_restart_save_commit(RuntimeContext *runtime)
 {
-    SaveLifecycleFixture fixture = {.runtime = runtime};
+    SaveLifecycleFixture fixture = {.runtime = runtime, .restart_locked = true};
     active = &fixture;
     CHECK(wine_bridge_display_restart(runtime) == RUNTIME_STATUS_OK);
     CHECK(fixture.restart_size == 0);
+    fixture.restart_locked = true;
+    fixture.log_suspended = false;
     CHECK(wine_bridge_display_trial_restart(runtime) == RUNTIME_STATUS_OK);
     CHECK(fixture.restart_size == sizeof(fixture.relaunch));
     CHECK(fixture.relaunch.magic == WINE_DISPLAY_RELAUNCH_MAGIC && fixture.relaunch.kind == WINE_DISPLAY_RELAUNCH_TRIAL);
+    fixture.restart_locked = true;
+    fixture.log_suspended = false;
+    fixture.fail_restart = true;
+    CHECK(wine_bridge_display_trial_restart(runtime) == RUNTIME_STATUS_IO_ERROR);
+    CHECK(fixture.restart_locked && !fixture.log_suspended && fixture.restart_relocks == 1 && fixture.log_resumes == 1);
     fixture.fail_commit = true;
     CHECK(wine_bridge_display_restart(runtime) == RUNTIME_STATUS_IO_ERROR);
     CHECK(wine_bridge_display_trial_restart(runtime) == RUNTIME_STATUS_IO_ERROR);
-    CHECK(fixture.restarts == 2 && fixture.log_flushes == 4 && fixture.errors == 2);
+    CHECK(fixture.restarts == 3 && fixture.log_suspends == 3 && fixture.log_flushes == 2 && fixture.errors == 2);
     active = NULL;
 }

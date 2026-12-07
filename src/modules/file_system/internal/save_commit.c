@@ -188,6 +188,24 @@ FileSystemStatus file_system_commit_save_quiesced(RuntimeContext *runtime)
     return status;
 }
 
+RuntimeStatus file_system_set_exit_lock(RuntimeContext *runtime, bool locked, bool *previous)
+{
+#ifdef __SWITCH__
+    FileSystemState *state = file_system_lock_state(runtime);
+    if (!state)
+        return RUNTIME_STATUS_NOT_FOUND;
+    RuntimeStatus status = file_system_save_worker_set_exit_lock(&state->save_worker, locked, previous);
+    file_system_unlock_state();
+    return status;
+#else
+    (void)runtime;
+    (void)locked;
+    if (previous)
+        *previous = false;
+    return RUNTIME_STATUS_OK;
+#endif
+}
+
 bool file_system_exit_requested(RuntimeContext *runtime)
 {
 #ifdef __SWITCH__

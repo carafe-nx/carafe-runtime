@@ -48,6 +48,11 @@ FileSystemStatus file_system_commit_save_quiesced(RuntimeContext *runtime);
 /* Reports whether the applet lifecycle worker received an application exit request. */
 bool file_system_exit_requested(RuntimeContext *runtime);
 
+/* Changes the save worker's applet exit lock and optionally reports its prior state.
+ * No-op on hosts. Returns IO_ERROR if Horizon rejects the lock change.
+ */
+RuntimeStatus file_system_set_exit_lock(RuntimeContext *runtime, bool locked, bool *previous);
+
 #define FILE_SYSTEM_SUCCESS UINT32_C(0)
 #define FILE_SYSTEM_PENDING UINT32_C(0x00000103)
 #define FILE_SYSTEM_NO_MORE_FILES UINT32_C(0x80000006)

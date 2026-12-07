@@ -15,7 +15,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(test_file_system PRIVATE CARAFE_TEST_SAVE_LIFECYCLE=1 CARAFE_ENABLE_OVERLAY=1)
     target_link_options(test_file_system PRIVATE
         "LINKER:--wrap=pthread_join" "LINKER:--wrap=file_system_commit_save_quiesced"
-        "LINKER:--wrap=logging_write" "LINKER:--wrap=logging_flush")
+        "LINKER:--wrap=logging_write" "LINKER:--wrap=logging_flush"
+        "LINKER:--wrap=logging_suspend" "LINKER:--wrap=logging_resume" "LINKER:--wrap=file_system_set_exit_lock")
 endif()
 target_compile_definitions(test_file_system PRIVATE _POSIX_C_SOURCE=200809L _FILE_OFFSET_BITS=64)
 target_link_libraries(test_file_system PRIVATE carafe_module_file_system carafe_module_async_io

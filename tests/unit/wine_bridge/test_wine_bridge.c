@@ -3720,6 +3720,10 @@ static void test_menu_chord(RuntimeContext *runtime)
     OK(windowing_capture_pad(runtime, NULL, NULL));
 }
 
+#if CARAFE_ENABLE_CONFIG && CARAFE_ENABLE_OVERLAY
+void test_display_recovery(void);
+#endif
+
 int main(void)
 {
     CHECK(!wine_bridge_active_runtime() && !wine_bridge_current_process());
@@ -3734,6 +3738,9 @@ int main(void)
     CHECK(wine_bridge_active_runtime() == runtime && !wine_bridge_current_process());
     OK(wine_bridge_start(runtime, 0, NULL));
     test_native_file_lookup(runtime);
+#if CARAFE_ENABLE_CONFIG && CARAFE_ENABLE_OVERLAY
+    test_display_recovery();
+#endif
     CHECK(wine_bridge_server_protocol_version() == 963);
     check_runtime_ports(runtime);
     sem_t ready;
