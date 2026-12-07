@@ -4,7 +4,6 @@
 
 #include <errno.h>
 #include <limits.h>
-#include <malloc.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,7 +47,7 @@ static int close_section_file(struct _reent *reent, void *data)
 static void *allocate_section_source(MemorySwitchAnonymousFile *file)
 {
     if (!file->source) {
-        file->source = memalign(MEMORY_PAGE_SIZE, file->size);
+        file->source = memory_switch_allocate_backing(MEMORY_PAGE_SIZE, file->size);
         if (file->source)
             memset(file->source, 0, file->size);
     }

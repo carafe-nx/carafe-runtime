@@ -178,10 +178,10 @@ static int timed_open(struct _reent *reentrancy, void *descriptor, const char *p
         return -1;
     bool created;
     int result = open_save(reentrancy, descriptor, path, flags, mode, &created);
+    if (created || (flags & O_TRUNC) || (result < 0 && (flags & O_CREAT)))
+        file_system_note_save_tree_change();
     if (result < 0)
         return result;
-    if (created)
-        file_system_note_save_tree_change();
     if (sidecar)
         return result;
     if (created || (flags & O_TRUNC)) {

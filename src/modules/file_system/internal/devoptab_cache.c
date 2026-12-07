@@ -6,21 +6,15 @@
 #include <string.h>
 #include <sys/iosupport.h>
 #include <switch/runtime/devices/fs_dev.h>
-#ifdef __NEWLIB__
-#include <malloc.h>
-#endif
 
 #include "file_system_internal.h"
 #include "logging.h"
+#include "memory.h"
 
 enum {
     CHUNKS_PER_FILE = 8,
     MEBIBYTE = 1024 * 1024,
-    MIN_CHUNKS = 32 * MEBIBYTE / FILE_SYSTEM_READ_BLOCK,
-    MAX_CHUNKS = 192 * MEBIBYTE / FILE_SYSTEM_READ_BLOCK,
-    FREE_HEAP_FLOOR = 512 * MEBIBYTE,
-    HEAP_SHARE = 3,
-    RESIZE_INTERVAL_SECONDS = 5,
+    MAX_CHUNKS = 32 * MEBIBYTE / FILE_SYSTEM_READ_BLOCK,
     HANDLE_SLOTS = 1024,
     HANDLE_BUCKETS = 256,
     CURSOR_LOCKS = 64,
@@ -84,11 +78,11 @@ static const char *const device_paths[DEVICE_COUNT] = {"sdmc:/", "romfs:/", "sav
 static CachedDevice devices[DEVICE_COUNT];
 static pthread_once_t device_locks_once = PTHREAD_ONCE_INIT;
 static ReadChunk pool[MAX_CHUNKS];
-static size_t pool_limit = MIN_CHUNKS;
+static atomic_bool pool_disabled;
 static size_t next_chunk;
 static pthread_mutex_t pool_mutex = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t loading_bytes_read;
-static const char cache_summary[] = "[SDCACHE] %s read/stat cache: 128 KB chunks, 8 per file, 32 to 192 MB shared";
+static const char cache_summary[] = "[SDCACHE] %s read/stat cache: 128 KiB chunks, 8 per file, up to 32 MiB shared";
 
 static void acquire(pthread_mutex_t *mutex)
 {
@@ -143,49 +137,54 @@ static pthread_mutex_t *cursor_mutex(CachedDevice *device, void *descriptor)
     return &device->cursor_mutex[descriptor_hash(descriptor) % CURSOR_LOCKS];
 }
 
-static void resize_pool(void)
+static void discard_chunk(ReadChunk *chunk)
 {
-#ifdef __NEWLIB__
-    static time_t next_check;
-    struct timespec now;
-    if (clock_gettime(CLOCK_MONOTONIC, &now) || now.tv_sec < next_check)
-        return;
-    next_check = now.tv_sec + RESIZE_INTERVAL_SECONDS;
-    extern char *fake_heap_start, *fake_heap_end;
-    struct mallinfo heap = mallinfo();
-    size_t arena = (size_t)heap.arena;
-    size_t total = (uintptr_t)fake_heap_end - (uintptr_t)fake_heap_start;
-    size_t room = (size_t)heap.fordblks + (total > arena ? total - arena : 0);
-    for (size_t index = 0; index < MAX_CHUNKS; ++index)
-        if (pool[index].data)
-            room += FILE_SYSTEM_READ_BLOCK;
-    size_t target = room > FREE_HEAP_FLOOR ? (room - FREE_HEAP_FLOOR) / HEAP_SHARE / FILE_SYSTEM_READ_BLOCK : 0;
-    pool_limit = target < MIN_CHUNKS ? MIN_CHUNKS : target > MAX_CHUNKS ? MAX_CHUNKS : target;
-    for (size_t index = pool_limit; index < MAX_CHUNKS; ++index) {
-        if (!pool[index].borrowers && pool[index].data) {
-            free(pool[index].data);
-            pool[index] = (ReadChunk){0};
-        }
+    chunk->owner = 0;
+    if (!chunk->borrowers) {
+        free(chunk->data);
+        *chunk = (ReadChunk){0};
     }
-#endif
+}
+
+static void return_chunk(ReadChunk *chunk)
+{
+    if (!--chunk->borrowers && !chunk->owner)
+        discard_chunk(chunk);
+}
+
+size_t file_system_reclaim_cache(void)
+{
+    size_t freed = 0;
+    acquire(&pool_mutex);
+    pool_disabled = true;
+    for (size_t index = 0; index < MAX_CHUNKS; ++index) {
+        if (!pool[index].data)
+            continue;
+        if (!pool[index].borrowers)
+            freed += FILE_SYSTEM_READ_BLOCK;
+        discard_chunk(&pool[index]);
+    }
+    release(&pool_mutex);
+    return freed;
 }
 
 static ReadChunk *reserve_chunk(ReadChunk *previous, uint64_t owner)
 {
-    resize_pool();
+    if (pool_disabled)
+        return NULL;
     ReadChunk *chunk = previous;
-    if (!chunk || chunk >= pool + pool_limit || chunk->borrowers || chunk->owner != owner) {
+    if (!chunk || chunk->borrowers || chunk->owner != owner) {
         size_t examined = 0;
         do {
-            next_chunk %= pool_limit;
+            next_chunk %= MAX_CHUNKS;
             chunk = &pool[next_chunk++];
-            if (++examined == pool_limit && chunk->borrowers)
+            if (++examined == MAX_CHUNKS && chunk->borrowers)
                 return NULL;
         } while (chunk->borrowers);
     }
     if (!chunk->data)
         chunk->data = malloc(FILE_SYSTEM_READ_BLOCK);
-    chunk->owner = 0;
+    chunk->owner = chunk->data ? owner : 0;
     return chunk->data ? chunk : NULL;
 }
 
@@ -204,13 +203,8 @@ static void discard_handle(CachedHandle *handle)
     acquire(&pool_mutex);
     for (size_t index = 0; index < CHUNKS_PER_FILE; ++index) {
         ReadChunk *chunk = handle->chunks[index];
-        if (chunk && chunk->owner == handle->serial) {
-            chunk->owner = 0;
-            if (!chunk->borrowers) {
-                free(chunk->data);
-                *chunk = (ReadChunk){0};
-            }
-        }
+        if (chunk && chunk->owner == handle->serial)
+            discard_chunk(chunk);
     }
     handle->descriptor = NULL;
     release(&pool_mutex);
@@ -258,12 +252,10 @@ static int cached_open(struct _reent *reentrancy, void *descriptor, const char *
     CachedDevice *device = calling_device(reentrancy);
     acquire(&device->mutex);
     int result = device->native->open_r(reentrancy, descriptor, path, flags, mode);
+    if (flags & (O_CREAT | O_TRUNC))
+        changed_tree(device);
     if (result >= 0) {
         unsigned bucket = path_bucket(path);
-        if (flags & O_CREAT)
-            changed_tree(device);
-        else if (flags & O_TRUNC)
-            changed_file(device, bucket);
         CachedHandle *handle = device->available;
         if (handle)
             device->available = handle->next;
@@ -329,12 +321,12 @@ static ReadChunk *borrow_chunk(CachedDevice *device, struct _reent *reentrancy, 
         count = device->native->read_r(reentrancy, handle->descriptor, chunk->data, FILE_SYSTEM_READ_BLOCK);
     acquire(&pool_mutex);
     if (count < 0) {
-        --chunk->borrowers;
+        chunk->owner = 0;
+        return_chunk(chunk);
         release(&pool_mutex);
         return NULL;
     }
     handle->chunks[slot] = chunk;
-    chunk->owner = handle->serial;
     chunk->offset = aligned;
     chunk->size = (size_t)count;
     chunk->generation = generation;
@@ -357,7 +349,7 @@ static ssize_t collect_read(CachedDevice *device, struct _reent *reentrancy, Cac
             break;
         if (offset && offset >= chunk->size) {
             acquire(&pool_mutex);
-            --chunk->borrowers;
+            return_chunk(chunk);
             release(&pool_mutex);
             break;
         }
@@ -384,7 +376,7 @@ static ssize_t cached_read(struct _reent *reentrancy, void *descriptor, char *bu
     acquire(&device->mutex);
     CachedHandle *handle = *handle_slot(device, descriptor);
     off_t start = -1;
-    if (handle && length && length < FILE_SYSTEM_DIRECT_IO)
+    if (handle && length && length < FILE_SYSTEM_DIRECT_IO && !pool_disabled)
         start = device->native->seek_r(reentrancy, descriptor, 0, SEEK_CUR);
     ssize_t count = 0;
     if (start >= 0 && (uint64_t)start <= INT64_MAX - length)
@@ -403,13 +395,8 @@ static ssize_t cached_read(struct _reent *reentrancy, void *descriptor, char *bu
     }
     if (slice_count) {
         acquire(&pool_mutex);
-        for (size_t index = 0; index < slice_count; ++index) {
-            ReadChunk *chunk = slices[index].chunk;
-            if (!--chunk->borrowers && !chunk->owner) {
-                free(chunk->data);
-                *chunk = (ReadChunk){0};
-            }
-        }
+        for (size_t index = 0; index < slice_count; ++index)
+            return_chunk(slices[index].chunk);
         release(&pool_mutex);
     }
     return count;
@@ -581,6 +568,7 @@ void file_system_install_device_caches(void)
 {
     if (pthread_once(&device_locks_once, initialize_device_locks))
         abort();
+    memory_switch_set_cache_reclaimer(file_system_reclaim_cache);
     for (size_t index = 0; index < DEVICE_COUNT; ++index) {
         CachedDevice *device = &devices[index];
         int slot = FindDevice(device_paths[index]);
@@ -651,13 +639,7 @@ void file_system_restore_device_caches(void)
         device->handle_count = 0;
         release(&device->mutex);
     }
-    acquire(&pool_mutex);
-    for (size_t index = 0; index < MAX_CHUNKS; ++index) {
-        pool[index].owner = 0;
-        if (!pool[index].borrowers) {
-            free(pool[index].data);
-            pool[index] = (ReadChunk){0};
-        }
-    }
-    release(&pool_mutex);
+    memory_switch_set_cache_reclaimer(NULL);
+    file_system_reclaim_cache();
+    pool_disabled = false;
 }

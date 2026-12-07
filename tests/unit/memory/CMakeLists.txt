@@ -6,6 +6,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         "${memory_dir}/internal/free_range.c"
         "${memory_dir}/internal/low_window.c"
         "${memory_dir}/internal/native_heap.c"
+        "${memory_dir}/internal/switch_backing_heap.c"
         "${memory_dir}/internal/platform_switch.c")
     target_include_directories(test_switch_memory PRIVATE platform "${memory_dir}/internal"
         "${memory_dir}/public")

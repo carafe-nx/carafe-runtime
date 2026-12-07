@@ -127,8 +127,8 @@ static bool update_touch_pointer(WindowingDisplayState *display, const Windowing
     }
 
     if (!continuing_relative) {
-        display->touch_anchor_x = display->touch_start_x = sample->touch_x;
-        display->touch_anchor_y = display->touch_start_y = sample->touch_y;
+        display->touch_anchor_x = sample->touch_x;
+        display->touch_anchor_y = sample->touch_y;
         display->touch_start_ns = display->now_ns;
         display->touch_dragged = display->touch_active;
         return false;
@@ -138,11 +138,11 @@ static bool update_touch_pointer(WindowingDisplayState *display, const Windowing
     double delta_y = (double)sample->touch_y - display->touch_anchor_y;
     if (!delta_x && !delta_y)
         return false;
-    double offset_x = (double)sample->touch_x - display->touch_start_x;
-    double offset_y = (double)sample->touch_y - display->touch_start_y;
+    if (!display->touch_dragged && delta_x * delta_x + delta_y * delta_y <= WINDOWING_TAP_RADIUS * WINDOWING_TAP_RADIUS)
+        return false;
+    display->touch_dragged = true;
     display->touch_anchor_x = sample->touch_x;
     display->touch_anchor_y = sample->touch_y;
-    display->touch_dragged |= offset_x * offset_x + offset_y * offset_y > WINDOWING_TAP_RADIUS * WINDOWING_TAP_RADIUS;
     return move_pointer_by(display, delta_x, delta_y);
 }
 

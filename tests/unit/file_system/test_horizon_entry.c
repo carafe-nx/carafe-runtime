@@ -9,6 +9,7 @@
 #include <switch/runtime/devices/fs_dev.h>
 
 #include "native_file_lookup.h"
+#include "memory.h"
 #include "../../../src/modules/file_system/internal/file_system_internal.h"
 
 #define CHECK(condition) do { \
@@ -22,6 +23,19 @@ static FsFileSystem save_device;
 static RuntimeContext *staging_runtime;
 static unsigned staged_publications;
 static unsigned native_queries, native_reads, native_stats, native_fstats;
+static bool fail_after_open, allocate_during_read, fail_next_allocation;
+static unsigned backing_allocations;
+
+void *__real_memalign(size_t alignment, size_t size);
+void *__wrap_memalign(size_t alignment, size_t size)
+{
+    ++backing_allocations;
+    if (fail_next_allocation) {
+        fail_next_allocation = false;
+        return NULL;
+    }
+    return __real_memalign(alignment, size);
+}
 
 FsFileSystem *fsdevGetDeviceFileSystem(const char *name)
 {
@@ -96,6 +110,12 @@ Result fsFsGetEntryType(FsFileSystem *file_system, const char *path, FsDirEntryT
 {
     CHECK(file_system == &save_device);
     ++native_queries;
+    if (!strcmp(path, "/partial-open")) {
+        if (access("save:/partial-open", F_OK))
+            return MAKERESULT(2, 1);
+        *type = FsDirEntryType_File;
+        return 0;
+    }
     if (strchr(path, '?'))
         return MAKERESULT(2, 6004);
     *type = FsDirEntryType_Dir;
@@ -114,6 +134,11 @@ void test_horizon_reparse_probe(void)
 static int device_open(struct _reent *reentrancy, void *descriptor, const char *path, int flags, int mode)
 {
     *(int *)descriptor = open(path, flags, mode);
+    if (*(int *)descriptor >= 0 && fail_after_open) {
+        CHECK(!close(*(int *)descriptor));
+        reentrancy->_errno = EIO;
+        return -1;
+    }
     reentrancy->_errno = errno;
     return *(int *)descriptor < 0 ? -1 : 0;
 }
@@ -128,6 +153,15 @@ static ssize_t device_read(struct _reent *reentrancy, void *descriptor, char *da
 {
     (void)reentrancy;
     ++native_reads;
+    if (allocate_during_read) {
+        CHECK(size == FILE_SYSTEM_READ_BLOCK);
+        allocate_during_read = false;
+        unsigned calls = backing_allocations;
+        fail_next_allocation = true;
+        void *backing = memory_switch_allocate_backing(MEMORY_PAGE_SIZE, MEMORY_PAGE_SIZE);
+        CHECK(backing && backing_allocations == calls + 2);
+        free(backing);
+    }
     return read(*(int *)descriptor, data, size);
 }
 
@@ -341,6 +375,52 @@ static void check_other_devices(const devoptab_t *save, struct _reent *reentranc
     CHECK(native_reads == reads);
 }
 
+static void check_partial_open(RuntimeContext *runtime, const devoptab_t *device, struct _reent *reentrancy,
+                               void *descriptor, int flags)
+{
+    const char *path = "save:/partial-open";
+    struct stat info;
+    CHECK(file_system_lookup_entry_type(runtime, path) == FILE_SYSTEM_NATIVE_ENTRY_MISSING);
+    CHECK(device->stat_r(reentrancy, path, &info) == -1 && reentrancy->_errno == ENOENT);
+    if (flags & O_TRUNC) {
+        int seed = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        CHECK(seed >= 0 && write(seed, "X", 1) == 1 && !close(seed));
+    }
+    fail_after_open = true;
+    CHECK(device->open_r(reentrancy, descriptor, path, O_RDWR | flags, 0600) == -1 && reentrancy->_errno == EIO);
+    fail_after_open = false;
+    CHECK(file_system_lookup_entry_type(runtime, path) == FILE_SYSTEM_NATIVE_ENTRY_FILE);
+    CHECK(!device->stat_r(reentrancy, path, &info) && !info.st_size);
+    CHECK(!device->unlink_r(reentrancy, path));
+}
+
+static void check_shared_cache_limit(void)
+{
+    enum { CACHE_BYTES = 32 * 1024 * 1024, CHUNKS_PER_FILE = 8,
+           OPEN_FILES = 1 + CACHE_BYTES / FILE_SYSTEM_READ_BLOCK / CHUNKS_PER_FILE };
+    const char *path = "sdmc:/cache-limit";
+    int seed = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(seed >= 0 && !ftruncate(seed, FILE_SYSTEM_READ_BLOCK * CHUNKS_PER_FILE) && !close(seed));
+    file_system_install_device_caches();
+    const devoptab_t *device = devoptab_list[1];
+    struct _reent reentrancy = {.deviceData = device->deviceData};
+    int descriptors[OPEN_FILES];
+    for (size_t index = 0; index < OPEN_FILES; ++index) {
+        CHECK(!device->open_r(&reentrancy, &descriptors[index], path, O_RDONLY, 0));
+        for (off_t block = 0; block < CHUNKS_PER_FILE; ++block) {
+            off_t offset = block * FILE_SYSTEM_READ_BLOCK;
+            char byte;
+            CHECK(device->seek_r(&reentrancy, &descriptors[index], offset, SEEK_SET) == offset);
+            CHECK(device->read_r(&reentrancy, &descriptors[index], &byte, 1) == 1 && !byte);
+        }
+    }
+    CHECK(file_system_reclaim_cache() == CACHE_BYTES && !file_system_reclaim_cache());
+    for (size_t index = 0; index < OPEN_FILES; ++index)
+        CHECK(!device->close_r(&reentrancy, &descriptors[index]));
+    file_system_restore_device_caches();
+    CHECK(!unlink(path));
+}
+
 void test_device_read_cache(RuntimeContext *runtime)
 {
     enum { BLOCK = 1024, READS = 1000, FILE_BYTES = BLOCK * BLOCK };
@@ -414,6 +494,15 @@ void test_device_read_cache(RuntimeContext *runtime)
     CHECK(!device->fstat_r(&reentrancy, reader, &info) && info.st_size == 1);
     check_other_devices(device, &reentrancy, writer);
     CHECK(!device->utimes_r(&reentrancy, path, NULL));
+    allocate_during_read = true;
+    CHECK(!device->seek_r(&reentrancy, reader, 0, SEEK_SET));
+    CHECK(device->read_r(&reentrancy, reader, block, 1) == 1 && block[0] == 'Z' && !allocate_during_read);
+    reads = native_reads;
+    for (unsigned index = 0; index < 2; ++index) {
+        CHECK(!device->seek_r(&reentrancy, reader, 0, SEEK_SET));
+        CHECK(device->read_r(&reentrancy, reader, block, 1) == 1 && block[0] == 'Z');
+    }
+    CHECK(native_reads == reads + 2 && !file_system_reclaim_cache());
     probe_missing(runtime, queries);
     CHECK(!device->close_r(&reentrancy, reader) && !device->close_r(&reentrancy, writer));
     CHECK(!device->mkdir_r(&reentrancy, "save:/dir", 0700));
@@ -427,11 +516,14 @@ void test_device_read_cache(RuntimeContext *runtime)
     probe_missing(runtime, ++queries);
     CHECK(!device->rmdir_r(&reentrancy, "save:/dir"));
     probe_missing(runtime, ++queries);
+    check_partial_open(runtime, device, &reentrancy, writer, O_CREAT);
+    check_partial_open(runtime, device, &reentrancy, writer, O_TRUNC);
     file_system_restore_time_device();
     file_system_release_times();
     free(reader);
     free(writer);
     free(data);
+    check_shared_cache_limit();
     CHECK(devoptab_list[1] == &native_sd && devoptab_list[2] == &native_romfs);
     devoptab_list[1] = devoptab_list[2] = NULL;
     CHECK(!rmdir("sdmc:") && !rmdir("romfs:") && !rmdir("save:") && !fchdir(cwd) && !close(cwd) && !rmdir(directory));

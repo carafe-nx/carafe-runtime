@@ -24,7 +24,7 @@ enum ExitEvent { PUBLISH_CODE, STOP_INPUT, RELEASE_TLS, DRAIN_SETTINGS, FLUSH_RE
                  UNLOCK_EXIT, PUBLISH_EXIT, FLUSH_LOG, CLOSE_APPLET, OPEN_SM, OPEN_APPLET_OE, OPEN_PROXY,
                  GET_SELF_CONTROLLER, REQUEST_EXIT, CLOSE_SELF_CONTROLLER, CLOSE_PROXY, CLOSE_APPLET_OE,
                  CLOSE_SM, SLEEP_HOME, EXIT_PROCESS, RESTART, SLEEP_RESTART };
-enum ExitOutcome { HOME_MENU, IPC_FAILURE, GUEST_RESTART };
+enum ExitOutcome { HOME_MENU, IPC_FAILURE, RESTART_TIMEOUT, RESTART_TIMEOUT_IPC_FAILURE };
 enum Session { APPLET_OE = 1, APPLICATION_PROXY, SELF_CONTROLLER };
 static enum ExitEvent events[32];
 static size_t count;
@@ -200,16 +200,16 @@ static void check_exit_events(enum ExitOutcome outcome)
         FLUSH_REGISTRY, COMMIT_SAVE, UNLOCK_EXIT, PUBLISH_EXIT, FLUSH_LOG};
     size_t offset = sizeof(shutdown) / sizeof(*shutdown);
     assert(count >= offset && !memcmp(events, shutdown, sizeof(shutdown)));
-    if (outcome == GUEST_RESTART) {
-        assert(count == offset + 2 && events[offset] == RESTART && events[offset + 1] == SLEEP_RESTART);
-        return;
+    if (outcome == RESTART_TIMEOUT || outcome == RESTART_TIMEOUT_IPC_FAILURE) {
+        assert(count >= offset + 2 && events[offset] == RESTART && events[offset + 1] == SLEEP_RESTART);
+        offset += 2;
     }
     const enum ExitEvent exit_request[] = {CLOSE_APPLET, OPEN_SM, OPEN_APPLET_OE, OPEN_PROXY,
         GET_SELF_CONTROLLER, REQUEST_EXIT, CLOSE_SELF_CONTROLLER, CLOSE_PROXY, CLOSE_APPLET_OE, CLOSE_SM};
     size_t request_count = sizeof(exit_request) / sizeof(*exit_request);
     assert(count >= offset + request_count && !memcmp(events + offset, exit_request, sizeof(exit_request)));
     offset += request_count;
-    if (outcome == IPC_FAILURE)
+    if (fail_exit_request)
         assert(count == offset + 1 && events[offset] == EXIT_PROCESS);
     else
         assert(count == offset + 2 && events[offset] == SLEEP_HOME && events[offset + 1] == SLEEP_HOME);
@@ -228,7 +228,7 @@ static void check_exit(uint32_t code, bool close_requested, enum ExitOutcome out
     assert(mkdtemp(directory) && chdir(directory) == 0);
     assert(runtime_create(&runtime) == RUNTIME_STATUS_OK);
     user_close = close_requested;
-    fail_exit_request = outcome == IPC_FAILURE;
+    fail_exit_request = outcome == IPC_FAILURE || outcome == RESTART_TIMEOUT_IPC_FAILURE;
     process_handle = close_requested ? 0 : UINT32_C(0x1234);
     snprintf(marker, sizeof(marker), "[EXIT] NtTerminateProcess(self) exit_code=0x%08x", code);
     carafe_runtime_publish_guest_exit(marker, code);
@@ -237,7 +237,7 @@ static void check_exit(uint32_t code, bool close_requested, enum ExitOutcome out
     wine_nx_leave_process("second call");
     check_exit_events(outcome);
     WineDisplayRelaunch recovery = {0};
-    if (outcome == GUEST_RESTART) {
+    if (outcome == RESTART_TIMEOUT || outcome == RESTART_TIMEOUT_IPC_FAILURE) {
         assert(wine_display_take_recovery(report, &recovery) == RUNTIME_STATUS_OK);
         assert(recovery.kind == WINE_DISPLAY_RELAUNCH_GUEST_FAILURE && recovery.code == code &&
                recovery.elapsed_seconds == 12);
@@ -252,8 +252,8 @@ int main(void)
     check_exit(0, false, HOME_MENU);
     check_exit(1, false, HOME_MENU);
     check_exit(0, false, IPC_FAILURE);
-    check_exit(3, false, GUEST_RESTART);
-    check_exit(UINT32_C(0xc0000005), false, GUEST_RESTART);
+    check_exit(3, false, RESTART_TIMEOUT);
+    check_exit(UINT32_C(0xc0000005), false, RESTART_TIMEOUT_IPC_FAILURE);
     check_exit(UINT32_C(0xc0000005), true, HOME_MENU);
     return 0;
 }

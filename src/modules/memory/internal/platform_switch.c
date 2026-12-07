@@ -1,5 +1,4 @@
 #include <errno.h>
-#include <malloc.h>
 #include <stdlib.h>
 #include <string.h>
 #include <switch.h>
@@ -225,7 +224,7 @@ static void *allocate_source(RuntimeMemoryState *state, size_t size, uint64_t ad
     size_t alignment = MEMORY_PAGE_SIZE;
     if (!(address % MEMORY_LARGE_ALIGNMENT) && !(size % MEMORY_LARGE_ALIGNMENT))
         alignment = MEMORY_LARGE_ALIGNMENT;
-    void *source = memalign(alignment, size);
+    void *source = memory_switch_allocate_backing(alignment, size);
     if (!source)
         return NULL;
     memset(source, 0, size);

@@ -801,6 +801,13 @@ static void test_relative_touch(RuntimeContext *context)
     sample.touching = true;
     poll_touch(context, &sample, &input);
     CHECK(!input.placed && !input.buttons && !input.pressed && !input.released);
+    int32_t down_x = sample.touch_x;
+    for (int32_t jitter = 2; jitter <= 12; jitter += 2) {
+        sample.touch_x = down_x + jitter;
+        poll_touch(context, &sample, &input);
+        CHECK(input.x == 670 && input.y == 380 && !input.moved && !input.dx && !input.dy);
+        CHECK(!input.buttons && !input.pressed && !input.released);
+    }
     sample.now_ns += POLL_NS;
     sample.touching = false;
     poll_touch(context, &sample, &input);
@@ -823,7 +830,7 @@ static void test_relative_touch(RuntimeContext *context)
     OK(windowing_pointer_follow(context, 640, 360));
     sample.touching = true;
     poll_touch(context, &sample, &input);
-    CHECK(input.placed && input.x == 230 && input.y == 170 && input.buttons == WINDOWING_POINTER_LEFT);
+    CHECK(input.placed && input.x == sample.touch_x && input.y == sample.touch_y && input.buttons == WINDOWING_POINTER_LEFT);
 }
 
 static void test_floating_keyboard(RuntimeContext *context)

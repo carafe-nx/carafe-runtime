@@ -89,7 +89,8 @@ Result __wrap_svcArbitrateLock(u32 wait_tag, u32 *tag_location, u32 self_tag)
         R_FAILED(svcSetThreadPriority(CUR_THREAD_HANDLE, LOCK_WAIT_PRIORITY)))
         return __real_svcArbitrateLock(wait_tag, tag_location, self_tag);
     Result result = __real_svcArbitrateLock(wait_tag, tag_location, self_tag);
-    if (R_FAILED(svcSetThreadPriority(CUR_THREAD_HANDLE, PROGRAM_PRIORITY))) {
+    if (R_FAILED(svcGetThreadPriority(&priority, CUR_THREAD_HANDLE)) ||
+        (priority == LOCK_WAIT_PRIORITY && R_FAILED(svcSetThreadPriority(CUR_THREAD_HANDLE, PROGRAM_PRIORITY)))) {
         thread->suppressed = true;
         report_lock_wait_error(thread->runtime, RUNTIME_STATUS_IO_ERROR, "wine_bridge: lock wait priority restore failed");
         thread->suppressed = false;

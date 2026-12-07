@@ -9,7 +9,6 @@
 #include <unistd.h>
 
 #ifdef __SWITCH__
-#include <malloc.h>
 #include <switch.h>
 #else
 #include <sys/mman.h>
@@ -82,7 +81,7 @@ static RuntimeStatus initialize_backing(FileSystemSectionBacking *backing, FileS
         return RUNTIME_STATUS_NOT_SUPPORTED;
     if (size > file_size)
         return RUNTIME_STATUS_PERMISSION_DENIED;
-    backing->source = memalign(MEMORY_PAGE_SIZE, backing->size);
+    backing->source = memory_switch_allocate_backing(MEMORY_PAGE_SIZE, backing->size);
     if (!backing->source)
         return RUNTIME_STATUS_OUT_OF_MEMORY;
     size_t count;

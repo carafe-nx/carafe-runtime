@@ -139,10 +139,9 @@ void wine_nx_leave_process(const char *why)
         if (R_SUCCEEDED(appletRestartProgram(NULL, 0))) {
             const int64_t restart_wait_ns = INT64_C(10000000000);
             svcSleepThread(restart_wait_ns);
-            return;
-        }
-        if (logging_publish(runtime, "wine_bridge: could not restart for guest failure") != RUNTIME_STATUS_OK)
+        } else if (logging_publish(runtime, "wine_bridge: could not restart for guest failure") != RUNTIME_STATUS_OK) {
             (void)fputs("wine_bridge: could not restart for guest failure\n", stderr);
+        }
     }
 #endif
     __nx_applet_exit_mode = 1;

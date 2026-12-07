@@ -13,6 +13,7 @@ static s32 priority = 59;
 static s32 expected_wait_priority;
 static unsigned queries, changes, waits;
 static bool reject_boost;
+static bool rebalance_during_wait;
 
 Result __wrap_svcArbitrateLock(u32 wait_tag, u32 *location, u32 self_tag);
 
@@ -95,6 +96,8 @@ Result __real_svcArbitrateLock(u32 wait_tag, u32 *location, u32 self_tag)
 {
     CHECK(priority == expected_wait_priority && wait_tag == 1 && *location == 2 && self_tag == 3);
     ++waits;
+    if (rebalance_during_wait)
+        priority = 63;
     return 9;
 }
 
@@ -114,17 +117,22 @@ int main(void)
     CHECK(priority == 59 && changes == 2 && waits == 1);
     wine_bridge_suppress_lock_wait_tracking(true);
     arbitrate(59);
-    CHECK(changes == 2 && queries == 2);
+    CHECK(changes == 2 && queries == 3);
     wine_bridge_suppress_lock_wait_tracking(false);
     reject_boost = true;
     arbitrate(59);
     CHECK(priority == 59 && changes == 3);
+    reject_boost = false;
+    rebalance_during_wait = true;
+    arbitrate(58);
+    CHECK(priority == 63 && changes == 4);
+    rebalance_during_wait = false;
     wine_bridge_untrack_lock_wait_thread();
     priority = 55;
     wine_bridge_track_lock_wait_thread(runtime, process, true);
     unsigned registered_queries = queries;
     arbitrate(55);
-    CHECK(queries == registered_queries && changes == 3 && waits == 4);
+    CHECK(queries == registered_queries && changes == 4 && waits == 5);
     wine_bridge_untrack_lock_wait_thread();
     return 0;
 }

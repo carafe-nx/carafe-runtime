@@ -75,6 +75,14 @@ typedef struct MemorySectionBackingOps {
 extern const RuntimeModule carafe_module_memory;
 
 #ifdef __SWITCH__
+/* Installs a process-wide callback returning bytes released under memory pressure.
+ * Its code must remain callable during concurrent allocations. NULL clears it. */
+typedef size_t (*MemoryCacheReclaimer)(void);
+void memory_switch_set_cache_reclaimer(MemoryCacheReclaimer reclaim);
+/* Allocates aligned guest backing with one retry after reclaim. Returns NULL on
+ * failure. The caller owns a successful allocation and releases it with free. */
+void *memory_switch_allocate_backing(size_t alignment, size_t size);
+
 /* With virtmemLock held, report the protected guest range and exclusive native TLS
  * scan limit. Both are zero on unsupported profiles. Returns layout query errors. */
 RuntimeStatus memory_switch_compact_guest_window(MemoryView *guest_window, uint64_t *native_end);
