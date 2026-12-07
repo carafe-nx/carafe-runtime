@@ -46,6 +46,7 @@ enum {
     PE_DIRECTORY_TABLE_32 = 96,
     PE_DIRECTORY_TABLE_64 = 112,
     PE_DIRECTORY_SIZE = 8,
+    PE_DIRECTORY_RESOURCE = 2,
     PE_DIRECTORY_RELOCATION = 5,
     PE_DIRECTORY_LOAD_CONFIG = 10,
     PE_DIRECTORY_MANAGED = 14,
@@ -66,6 +67,19 @@ enum {
     PE_CHPE_POINTER_32 = 0x7c,
     PE_CHPE_POINTER_64 = 0xc8
 };
+
+enum {
+    PE_RESOURCE_DIRECTORY_SIZE = 16,
+    PE_RESOURCE_ENTRY_SIZE = 8,
+    PE_RESOURCE_NAMED_COUNT = 12,
+    PE_RESOURCE_ID_COUNT = 14,
+    PE_RESOURCE_VERSION = 16,
+    PE_RESOURCE_VERSION_ID = 1,
+    PE_RESOURCE_ENGLISH_US = 0x0409,
+    PE_RESOURCE_BATCH_ENTRIES = 32
+};
+
+#define PE_RESOURCE_SUBDIRECTORY UINT32_C(0x80000000)
 
 typedef struct ImageHeaders {
     int descriptor;
@@ -132,13 +146,15 @@ static const uint8_t *image_section(const ImageHeaders *headers, size_t index)
     return headers->optional + headers->optional_size + index * PE_SECTION_SIZE;
 }
 
-static bool read_image_directory(const ImageHeaders *headers, ImageDirectory directory,
-                                 uint32_t alignment, void *buffer, size_t size)
+static bool image_directory_offset(const ImageHeaders *headers, ImageDirectory directory,
+                                   uint32_t alignment, size_t size, uint64_t *file_offset)
 {
     if (!directory.address || size > directory.size)
         return false;
-    if (alignment < MEMORY_PAGE_SIZE)
-        return read_image_bytes(headers, directory.address, buffer, size) == RUNTIME_STATUS_OK;
+    if (alignment < MEMORY_PAGE_SIZE) {
+        *file_offset = directory.address;
+        return *file_offset <= headers->file_size && size <= headers->file_size - *file_offset;
+    }
     for (size_t index = 0; index < headers->section_count; ++index) {
         const uint8_t *section = image_section(headers, index);
         uint32_t address = little_u32(section + PE_SECTION_VIRTUAL_ADDRESS);
@@ -147,11 +163,119 @@ static bool read_image_directory(const ImageHeaders *headers, ImageDirectory dir
             continue;
         uint32_t offset = directory.address - address;
         if (offset <= raw_size && size <= raw_size - offset) {
-            uint64_t file_offset = (uint64_t)little_u32(section + PE_SECTION_RAW_OFFSET) + offset;
-            return read_image_bytes(headers, file_offset, buffer, size) == RUNTIME_STATUS_OK;
+            *file_offset = (uint64_t)little_u32(section + PE_SECTION_RAW_OFFSET) + offset;
+            return *file_offset <= headers->file_size && size <= headers->file_size - *file_offset;
         }
     }
     return false;
+}
+
+static bool read_image_directory(const ImageHeaders *headers, ImageDirectory directory,
+                                 uint32_t alignment, void *buffer, size_t size)
+{
+    uint64_t offset;
+    return image_directory_offset(headers, directory, alignment, size, &offset) &&
+           read_image_bytes(headers, offset, buffer, size) == RUNTIME_STATUS_OK;
+}
+
+typedef struct ImageResources {
+    const ImageHeaders *headers;
+    ImageDirectory directory;
+    uint32_t alignment;
+} ImageResources;
+
+static RuntimeStatus read_resource_bytes(const ImageResources *resources, uint32_t offset,
+                                         void *buffer, size_t size)
+{
+    ImageDirectory directory = resources->directory;
+    if (offset > directory.size || offset > UINT32_MAX - directory.address)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    directory.address += offset;
+    directory.size -= offset;
+    uint64_t file_offset;
+    if (!image_directory_offset(resources->headers, directory, resources->alignment, size, &file_offset))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    return read_image_bytes(resources->headers, file_offset, buffer, size);
+}
+
+static RuntimeStatus find_resource_entry(const ImageResources *resources, uint32_t offset, uint32_t id,
+                                         uint32_t *selected)
+{
+    uint8_t header[PE_RESOURCE_DIRECTORY_SIZE];
+    RuntimeStatus status = read_resource_bytes(resources, offset, header, sizeof(header));
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    offset += sizeof(header);
+    uint32_t named_bytes = little_u16(header + PE_RESOURCE_NAMED_COUNT) * PE_RESOURCE_ENTRY_SIZE;
+    if (named_bytes > resources->directory.size - offset)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    offset += named_bytes;
+    uint32_t count = little_u16(header + PE_RESOURCE_ID_COUNT);
+    if (count > (resources->directory.size - offset) / PE_RESOURCE_ENTRY_SIZE)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *selected = 0;
+    uint8_t entries[PE_RESOURCE_BATCH_ENTRIES * PE_RESOURCE_ENTRY_SIZE];
+    while (count) {
+        uint32_t batch = count < PE_RESOURCE_BATCH_ENTRIES ? count : PE_RESOURCE_BATCH_ENTRIES;
+        status = read_resource_bytes(resources, offset, entries, batch * PE_RESOURCE_ENTRY_SIZE);
+        if (status != RUNTIME_STATUS_OK)
+            return status;
+        for (uint32_t index = 0; index < batch; ++index) {
+            const uint8_t *entry = entries + index * PE_RESOURCE_ENTRY_SIZE;
+            uint32_t identifier = little_u32(entry);
+            uint32_t encoded = little_u32(entry + sizeof(uint32_t));
+            uint32_t target = encoded & ~PE_RESOURCE_SUBDIRECTORY;
+            if (!target || target >= resources->directory.size || !!id != !!(encoded & PE_RESOURCE_SUBDIRECTORY))
+                continue;
+            if (identifier == (id ? id : PE_RESOURCE_ENGLISH_US)) {
+                *selected = target;
+                return RUNTIME_STATUS_OK;
+            }
+            if (!id && (!*selected || !identifier))
+                *selected = target;
+        }
+        offset += batch * PE_RESOURCE_ENTRY_SIZE;
+        count -= batch;
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus read_version_resource(const ImageHeaders *headers, const MemoryImageInfo *image,
+                                           uint8_t **version, uint32_t *version_size)
+{
+    ImageResources resources = {headers, image_directory(headers, PE_DIRECTORY_RESOURCE), image->alignment};
+    if (!resources.directory.size || (image->features & (MEMORY_IMAGE_WINE_BUILTIN | MEMORY_IMAGE_WINE_PLACEHOLDER)))
+        return RUNTIME_STATUS_OK;
+    static const uint32_t identifiers[] = {PE_RESOURCE_VERSION, PE_RESOURCE_VERSION_ID, 0};
+    uint32_t offset = 0;
+    for (size_t index = 0; index < sizeof(identifiers) / sizeof(*identifiers); ++index) {
+        RuntimeStatus status = find_resource_entry(&resources, offset, identifiers[index], &offset);
+        if (status == RUNTIME_STATUS_INVALID_ARGUMENT)
+            return RUNTIME_STATUS_OK;
+        if (status != RUNTIME_STATUS_OK || !offset)
+            return status;
+    }
+    uint8_t entry[PE_RESOURCE_DIRECTORY_SIZE];
+    RuntimeStatus status = read_resource_bytes(&resources, offset, entry, sizeof(entry));
+    if (status != RUNTIME_STATUS_OK)
+        return status == RUNTIME_STATUS_INVALID_ARGUMENT ? RUNTIME_STATUS_OK : status;
+    ImageDirectory data = {little_u32(entry), little_u32(entry + sizeof(uint32_t))};
+    uint64_t file_offset;
+    if (!data.size || data.size > UINT32_MAX - 3 ||
+        !image_directory_offset(headers, data, image->alignment, data.size, &file_offset))
+        return RUNTIME_STATUS_OK;
+    uint32_t aligned_size = (data.size + 3u) & ~3u;
+    uint8_t *bytes = calloc(1, aligned_size);
+    if (!bytes)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    status = read_image_bytes(headers, file_offset, bytes, data.size);
+    if (status != RUNTIME_STATUS_OK) {
+        free(bytes);
+        return status;
+    }
+    *version = bytes;
+    *version_size = aligned_size;
+    return RUNTIME_STATUS_OK;
 }
 
 static void read_managed_flags(const ImageHeaders *headers, ImageDirectory directory, MemoryImageInfo *image)
@@ -291,7 +415,8 @@ static RuntimeStatus read_nt_headers(ImageHeaders *headers, uint64_t offset, Mem
     return status == RUNTIME_STATUS_OK ? decode_optional_header(headers, image) : status;
 }
 
-RuntimeStatus memory_image_read(int descriptor, MemoryImageInfo *out_image)
+RuntimeStatus memory_image_read_version(int descriptor, MemoryImageInfo *out_image, uint8_t **version,
+                                        uint32_t *version_size)
 {
     if (descriptor < 0 || !out_image)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
@@ -310,10 +435,21 @@ RuntimeStatus memory_image_read(int descriptor, MemoryImageInfo *out_image)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     MemoryImageInfo image = {0};
     result = read_nt_headers(&headers, nt_offset, &image);
-    free(headers.optional);
     if (result == RUNTIME_STATUS_OK) {
         read_wine_signature(&headers, nt_offset, &image);
-        *out_image = image;
+        if (version) {
+            *version = NULL;
+            *version_size = 0;
+            result = read_version_resource(&headers, &image, version, version_size);
+        }
     }
+    free(headers.optional);
+    if (result == RUNTIME_STATUS_OK)
+        *out_image = image;
     return result;
+}
+
+RuntimeStatus memory_image_read(int descriptor, MemoryImageInfo *out_image)
+{
+    return memory_image_read_version(descriptor, out_image, NULL, NULL);
 }

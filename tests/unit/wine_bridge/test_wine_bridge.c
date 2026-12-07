@@ -2178,6 +2178,22 @@ static void write_mapping_pe(int descriptor, GuestMachine machine)
     write_pe_value(optional + optional_size + 16, 0x200, 4);
     write_pe_value(optional + optional_size + 20, 0x200, 4);
     write_pe_value(optional + optional_size + 36, 0x60000020, 4);
+    if (pe32) {
+        write_pe_value(optional + 92, 3, 4);
+        write_pe_value(optional + 112, 0x1000, 4);
+        write_pe_value(optional + 116, 0x100, 4);
+        uint8_t *resources = file + 0x200;
+        const uint32_t ids[] = {16, 1, 0x0409};
+        for (size_t level = 0; level < 3; ++level) {
+            uint8_t *directory = resources + level * 24;
+            write_pe_value(directory + 14, 1, 2);
+            write_pe_value(directory + 16, ids[level], 4);
+            write_pe_value(directory + 20, (level + 1) * 24 | (level < 2 ? UINT32_C(0x80000000) : 0), 4);
+        }
+        write_pe_value(resources + 72, 0x1080, 4);
+        write_pe_value(resources + 76, 5, 4);
+        memcpy(resources + 128, "abcde", 5);
+    }
     CHECK(write(descriptor, file, sizeof(file)) == (ssize_t)sizeof(file));
 }
 
@@ -2213,12 +2229,14 @@ static void test_wire_file_mapping(RuntimeContext *runtime, const TestGuest *gue
     uint8_t data[512];
     uint16_t filename[128];
     WineBridgeBytes expected_name = path_data(nt_path, filename, 128);
-    size_t expected_data = image ? 96 + expected_name.size : 0;
+    size_t version_size = image && pe32 ? 8 : 0;
+    size_t expected_data = image ? 96 + version_size + expected_name.size : 0;
     expect_raw(connection, PROTOCOL_GET_MAPPING_INFO, info, 3, NULL, 0, reply, 8, data, sizeof(data),
                NT_SUCCESS, expected_data);
     CHECK(reply[0] == (image ? 0x2000u : 4u) && !reply[1]);
     CHECK(reply[2] == (MEMORY_SEC_FILE | (image ? MEMORY_SEC_IMAGE : 0)));
-    CHECK(!reply[3] && reply[4] == (image ? expected_name.size : 0) && !reply[5] && reply[6] == expected_data);
+    CHECK(!reply[3] && reply[4] == (image ? expected_name.size : 0) &&
+          reply[5] == version_size && reply[6] == expected_data);
     descriptor = take_mapping_fd(connection, mapping);
     char magic[4];
     CHECK(pread(descriptor, magic, sizeof(magic), 0) == (ssize_t)sizeof(magic));
@@ -2234,7 +2252,17 @@ static void test_wire_file_mapping(RuntimeContext *runtime, const TestGuest *gue
             0x04010000u | machine, 0, 0x200, 0x1000, 0x400, 0xbeef, 0, 0
         };
         CHECK(!memcmp(data, expected, sizeof(expected)));
-        CHECK(!memcmp(data + sizeof(expected), expected_name.data, expected_name.size));
+        CHECK(!memcmp(data + sizeof(expected) + version_size, expected_name.data, expected_name.size));
+        if (version_size) {
+            CHECK(!memcmp(data + sizeof(expected), "abcde\0\0", version_size));
+            expect_raw(connection, PROTOCOL_GET_MAPPING_INFO, info, 3, NULL, 0, reply, 8, data,
+                       sizeof(expected) + version_size - 1, NT_SUCCESS, sizeof(expected));
+            CHECK(!reply[4] && !reply[5] && reply[6] == expected_data);
+            expect_raw(connection, PROTOCOL_GET_MAPPING_INFO, info, 3, NULL, 0, reply, 8, data,
+                       sizeof(expected) + version_size, NT_SUCCESS, sizeof(expected) + version_size);
+            CHECK(!reply[4] && reply[5] == version_size && reply[6] == expected_data);
+            CHECK(!memcmp(data + sizeof(expected), "abcde\0\0", version_size));
+        }
         uint32_t request[] = {mapping, pe32 ? base : 0x40000000, pe32 ? 0 : 1,
                               0x2000, 0, 0, 0, 0x1030, machine};
         if (pe32 && processes_guest_execution_mode(guest->process) == GUEST_EXECUTION_WOW64_X86) {

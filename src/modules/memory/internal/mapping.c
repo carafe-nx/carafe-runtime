@@ -24,6 +24,7 @@ struct MemoryMappedSection {
     MemoryMappingName name;
     size_t references;
     uint8_t *committed;
+    uint8_t *version;
     void *server_view;
 #ifdef __SWITCH__
     MemorySwitchSection *shared;
@@ -94,6 +95,7 @@ static void release_mapping(MemoryMappedSection *mapping)
     if (mapping->info.descriptor >= 0 && close(mapping->info.descriptor))
         memory_report_cleanup(RUNTIME_STATUS_IO_ERROR);
     free(mapping->committed);
+    free(mapping->version);
     free(mapping);
 }
 
@@ -156,18 +158,21 @@ static bool round_mapping_size(uint64_t size, uint64_t *rounded)
     return true;
 }
 
-static RuntimeStatus initialize_mapping_file(const MemoryMappingCreate *request, MemoryMappingInfo *info)
+static RuntimeStatus initialize_mapping_file(const MemoryMappingCreate *request, MemoryMappedSection *mapping)
 {
+    MemoryMappingInfo *info = &mapping->info;
     struct stat status;
     if (fstat(request->descriptor, &status))
         return descriptor_status(errno);
     if (!S_ISREG(status.st_mode) || status.st_size < 0)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     if (info->flags & MEMORY_SEC_IMAGE) {
-        RuntimeStatus result = memory_image_read(request->descriptor, &info->image);
+        RuntimeStatus result = memory_image_read_version(request->descriptor, &info->image, &mapping->version,
+                                                         &info->version_size);
         if (result != RUNTIME_STATUS_OK)
             return result;
         info->size = info->image.map_size;
+        info->version_data = mapping->version;
     } else {
         info->size = request->size ? request->size : (uint64_t)status.st_size;
         uint64_t rounded;
@@ -203,7 +208,7 @@ static RuntimeStatus initialize_mapping(MemoryMappedSection *mapping, const Memo
         return status;
     mapping->info.descriptor_access = request->descriptor_access;
     if (request->descriptor >= 0) {
-        status = initialize_mapping_file(request, &mapping->info);
+        status = initialize_mapping_file(request, mapping);
         if (status != RUNTIME_STATUS_OK)
             return status;
 #ifdef __SWITCH__
@@ -267,6 +272,7 @@ RuntimeStatus memory_mapping_create(RuntimeContext *runtime, const MemoryMapping
                 *out_mapping = mapping;
             } else if (mapping) {
                 free(mapping->committed);
+                free(mapping->version);
                 free(mapping);
             }
         }

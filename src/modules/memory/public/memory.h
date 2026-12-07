@@ -256,6 +256,8 @@ typedef struct MemoryMappingInfo {
     uint32_t descriptor_access;
     MemoryMappingName file_name;
     MemoryImageInfo image;
+    const uint8_t *version_data;
+    uint32_t version_size;
 } MemoryMappingInfo;
 
 /* Reads PE headers without moving the descriptor cursor. An invalid image
@@ -272,7 +274,8 @@ RuntimeStatus memory_mapping_open(RuntimeContext *runtime, MemoryMappingName nam
 RuntimeStatus memory_mapping_retain(MemoryMappedSection *mapping);
 void memory_mapping_release(MemoryMappedSection *mapping);
 
-/* The descriptor and filename are borrowed while a section reference is held. */
+/* The descriptor, filename and DWORD-aligned PE version resource are borrowed
+ * while a section reference is held. An absent resource has size zero. */
 MemoryMappingInfo memory_mapping_info(const MemoryMappedSection *mapping);
 /* Returns a writable server view of a committed anonymous section. The bytes
  * alias guest shared views and remain valid while the caller owns a reference. */

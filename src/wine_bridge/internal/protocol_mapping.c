@@ -207,12 +207,22 @@ static WineBridgeNtStatus get_mapping_info(WireFrame *frame)
         if (mapping_context(frame, frame->connection->process, &context) == RUNTIME_STATUS_OK)
             (void)memory_mapping_image_address(context, handle.mapping, &info.image.map_address);
         size_t name_bytes = info.file_name.units * sizeof(*info.file_name.text);
-        reply->total = (uint32_t)(sizeof(info.image) + name_bytes);
+        size_t image_bytes = sizeof(info.image) + (size_t)info.version_size;
+        if (image_bytes + name_bytes > UINT32_MAX) {
+            memory_mapping_release(handle.mapping);
+            return WINE_BRIDGE_STATUS_NO_MEMORY;
+        }
+        reply->total = (uint32_t)(image_bytes + name_bytes);
         if (frame->reply->capacity >= sizeof(info.image)) {
             memcpy(frame->reply->data, &info.image, sizeof(info.image));
             frame->reply->size = sizeof(info.image);
+            if (info.version_size && frame->reply->capacity >= image_bytes) {
+                memcpy((uint8_t *)frame->reply->data + sizeof(info.image), info.version_data, info.version_size);
+                frame->reply->size = image_bytes;
+                reply->version_length = info.version_size;
+            }
             if (name_bytes && frame->reply->capacity >= reply->total) {
-                memcpy((uint8_t *)frame->reply->data + sizeof(info.image), info.file_name.text, name_bytes);
+                memcpy((uint8_t *)frame->reply->data + image_bytes, info.file_name.text, name_bytes);
                 frame->reply->size = reply->total;
                 reply->name_length = (uint32_t)name_bytes;
             }

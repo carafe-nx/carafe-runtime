@@ -171,5 +171,7 @@ RuntimeStatus memory_platform_alias_map(MemoryAllocationRegion *region, size_t o
 RuntimeStatus memory_platform_alias_unmap(MemoryAllocationRegion *region);
 
 RuntimeStatus memory_register_server(ServerBus *bus);
+RuntimeStatus memory_image_read_version(int descriptor, MemoryImageInfo *image, uint8_t **version,
+                                        uint32_t *version_size);
 
 #endif
