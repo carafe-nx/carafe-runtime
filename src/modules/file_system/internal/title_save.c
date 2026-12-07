@@ -9,6 +9,7 @@
 #include <switch.h>
 
 static pthread_mutex_t save_mount_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t staging_mutex = PTHREAD_MUTEX_INITIALIZER;
 static bool owns_save_mount;
 
 static Result create_title_save(uint64_t program_id)
@@ -33,7 +34,7 @@ static Result create_title_save(uint64_t program_id)
 static RuntimeStatus mount_save(bool create_if_missing)
 {
     if (fsdevGetDeviceFileSystem("save"))
-        return RUNTIME_STATUS_OK;
+        return file_system_load_times();
     uint64_t program_id;
     if (R_FAILED(svcGetInfo(&program_id, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)))
         return RUNTIME_STATUS_NOT_SUPPORTED;
@@ -46,7 +47,7 @@ static RuntimeStatus mount_save(bool create_if_missing)
             return RUNTIME_STATUS_IO_ERROR;
     }
     owns_save_mount = true;
-    return RUNTIME_STATUS_OK;
+    return file_system_load_times();
 }
 
 RuntimeStatus file_system_mount_title_save(bool create_if_missing)
@@ -59,7 +60,7 @@ RuntimeStatus file_system_mount_title_save(bool create_if_missing)
     return status;
 }
 
-RuntimeStatus file_system_unmount_title_save(void)
+static RuntimeStatus unmount_title_save(void)
 {
     if (pthread_mutex_lock(&save_mount_mutex))
         return RUNTIME_STATUS_INTERNAL_ERROR;
@@ -70,17 +71,32 @@ RuntimeStatus file_system_unmount_title_save(void)
         else
             status = RUNTIME_STATUS_IO_ERROR;
     }
+    if (status == RUNTIME_STATUS_OK)
+        file_system_release_times();
     if (pthread_mutex_unlock(&save_mount_mutex))
         return RUNTIME_STATUS_INTERNAL_ERROR;
     return status;
 }
 
-RuntimeStatus file_system_commit_save_device(void *context)
+RuntimeStatus file_system_unmount_title_save(void)
+{
+    if (pthread_mutex_lock(&staging_mutex))
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    RuntimeStatus status = unmount_title_save();
+    return pthread_mutex_unlock(&staging_mutex) ? RUNTIME_STATUS_INTERNAL_ERROR : status;
+}
+
+static RuntimeStatus commit_mounted_save(void *context)
 {
     (void)context;
+    return R_SUCCEEDED(fsdevCommitDevice("save")) ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
+}
+
+RuntimeStatus file_system_commit_save_device(void *context)
+{
     if (pthread_mutex_lock(&save_mount_mutex))
         return RUNTIME_STATUS_INTERNAL_ERROR;
-    RuntimeStatus status = R_SUCCEEDED(fsdevCommitDevice("save")) ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
+    RuntimeStatus status = file_system_commit_times(commit_mounted_save, context);
     if (pthread_mutex_unlock(&save_mount_mutex))
         return RUNTIME_STATUS_INTERNAL_ERROR;
     return status;
@@ -155,8 +171,8 @@ static RuntimeStatus write_title_save_snapshot(const TitleSaveSnapshot *snapshot
         if (!write_snapshot(candidate, snapshot->data, snapshot->size) || !publish_snapshot(candidate, path, previous)) {
             (void)remove(candidate);
             status = RUNTIME_STATUS_IO_ERROR;
-        } else if (commit && R_FAILED(fsdevCommitDevice("save")))
-            status = RUNTIME_STATUS_IO_ERROR;
+        } else if (commit)
+            status = file_system_commit_times(commit_mounted_save, NULL);
     }
     if (pthread_mutex_unlock(&save_mount_mutex))
         return RUNTIME_STATUS_INTERNAL_ERROR;
@@ -168,23 +184,37 @@ static RuntimeStatus replace_title_save_snapshot(void *context)
     return write_title_save_snapshot(context, true);
 }
 
+static RuntimeStatus stage_snapshot(RuntimeContext *runtime, const TitleSaveSnapshot *snapshot)
+{
+    FileSystemState *state = file_system_lock_state(runtime);
+    if (!state)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    state->staging_title_save = true;
+    file_system_unlock_state();
+    RuntimeStatus status = write_title_save_snapshot(snapshot, false);
+    state = file_system_lock_state(runtime);
+    if (!state)
+        return status == RUNTIME_STATUS_OK ? file_system_commit_title_save() : status;
+    state->staging_title_save = false;
+    if (status == RUNTIME_STATUS_OK) {
+        file_system_invalidate_path_stats(state, snapshot->path);
+        file_system_note_save_write(state, snapshot->path, snapshot->size);
+    }
+    file_system_unlock_state();
+    return status;
+}
+
 RuntimeStatus file_system_stage_title_save(RuntimeContext *runtime, const char *path, const void *data, size_t size)
 {
     if (!canonical_save_file(path) || (!data && size))
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     if (strlen(path) >= FILE_SYSTEM_PATH_CAPACITY)
         return RUNTIME_STATUS_LIMIT_REACHED;
-    FileSystemState *state = file_system_lock_state(runtime);
-    if (!state)
-        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (pthread_mutex_lock(&staging_mutex))
+        return RUNTIME_STATUS_INTERNAL_ERROR;
     TitleSaveSnapshot snapshot = {path, data, size};
-    RuntimeStatus status = write_title_save_snapshot(&snapshot, false);
-    if (status == RUNTIME_STATUS_OK) {
-        file_system_invalidate_path_stats(state, path);
-        file_system_note_save_write(state, path, size);
-    }
-    file_system_unlock_state();
-    return status;
+    RuntimeStatus status = stage_snapshot(runtime, &snapshot);
+    return pthread_mutex_unlock(&staging_mutex) ? RUNTIME_STATUS_INTERNAL_ERROR : status;
 }
 
 RuntimeStatus file_system_replace_title_save(const char *path, const void *data, size_t size)

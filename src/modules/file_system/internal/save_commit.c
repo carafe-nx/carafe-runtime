@@ -114,7 +114,7 @@ static FileSystemStatus run_save_action(FileSystemState *first, bool all_states,
                                        FileSystemSaveCommit action, void *context, RuntimeStatus *action_status)
 {
     FileSystemStatus status = FILE_SYSTEM_SUCCESS;
-    bool dirty = force;
+    bool dirty = force || file_system_times_pending();
     for (FileSystemState *state = first; state; state = all_states ? state->next : NULL) {
         dirty |= state->save_dirty;
         FileSystemStatus resumed = resume_writers(state);
@@ -132,7 +132,7 @@ static FileSystemStatus run_save_action(FileSystemState *first, bool all_states,
          state = all_states ? state->next : NULL)
         status = suspend_writers(state);
     if (status == FILE_SYSTEM_SUCCESS) {
-        *action_status = action ? action(context) : RUNTIME_STATUS_OK;
+        *action_status = all_states ? action(context) : file_system_commit_times(action, context);
         if (*action_status != RUNTIME_STATUS_OK)
             status = FILE_SYSTEM_IO_DEVICE_ERROR;
         else
@@ -228,7 +228,18 @@ FileSystemStatus file_system_commit_save_when_due(RuntimeContext *runtime)
     FileSystemState *state = file_system_lock_state(runtime);
     if (!state)
         return FILE_SYSTEM_INVALID_PARAMETER;
+    for (FileSystemState *other = file_system_title_states_locked(); other; other = other->next) {
+        if (other->staging_title_save) {
+            file_system_unlock_state();
+            return FILE_SYSTEM_SUCCESS;
+        }
+    }
     uint64_t now = armGetSystemTick();
+    uint64_t generation = file_system_times_generation();
+    if (generation != state->save_observed_generation && file_system_times_pending()) {
+        state->save_observed_generation = generation;
+        file_system_note_save_write(state, "save:/", 0);
+    }
     const uint64_t max_delay_ns = UINT64_C(10000000000);
     FileSystemStatus status = FILE_SYSTEM_SUCCESS;
     if (state->save_dirty && (state->save_dirty_bytes >= SAVE_JOURNAL_THRESHOLD ||

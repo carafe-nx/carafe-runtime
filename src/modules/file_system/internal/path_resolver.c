@@ -91,13 +91,19 @@ static FileSystemStatus append_component(char *path, size_t capacity, const char
     return FILE_SYSTEM_SUCCESS;
 }
 
-static int path_exists(FileSystemState *state, const char *path)
+static int path_exists(FileSystemState *state, const char *path, bool *missing_casefolded)
 {
+    FileSystemNativeEntryType entry = file_system_cached_type(state, path, missing_casefolded);
+    if (entry == FILE_SYSTEM_NATIVE_ENTRY_UNKNOWN) {
+        uint64_t generation = file_system_times_generation();
 #ifdef __SWITCH__
-    FileSystemNativeEntryType entry = file_system_native_entry_type(path);
+        entry = file_system_native_entry_type(path);
 #else
-    FileSystemNativeEntryType entry = file_system_romfs_entry_type(path);
+        entry = file_system_romfs_entry_type(path);
 #endif
+        if (entry != FILE_SYSTEM_NATIVE_ENTRY_UNKNOWN)
+            file_system_cache_type(state, path, entry, false, generation);
+    }
     if (entry == FILE_SYSTEM_NATIVE_ENTRY_FILE || entry == FILE_SYSTEM_NATIVE_ENTRY_DIRECTORY)
         return 0;
     if (entry == FILE_SYSTEM_NATIVE_ENTRY_MISSING) {
@@ -105,23 +111,34 @@ static int path_exists(FileSystemState *state, const char *path)
         return -1;
     }
     struct stat info;
-    return state ? file_system_cached_stat(state, path, &info) : stat(path, &info);
+    return file_system_cached_stat(state, path, &info);
 }
 
-static FileSystemStatus case_match_component(char *path, size_t capacity, const char *name, bool missing_allowed)
+static FileSystemStatus case_match_component(FileSystemState *state, char *path, size_t capacity,
+                                            const char *name, bool missing_allowed)
 {
     size_t parent_length = strlen(path);
+    if (file_system_cached_type(state, path, NULL) == FILE_SYSTEM_NATIVE_ENTRY_MISSING)
+        return FILE_SYSTEM_PATH_NOT_FOUND;
     FileSystemStatus status = append_component(path, capacity, name);
     if (status != FILE_SYSTEM_SUCCESS)
         return status;
-    if (path_exists(NULL, path) == 0)
+    bool missing_casefolded;
+    if (path_exists(state, path, &missing_casefolded) == 0)
         return FILE_SYSTEM_SUCCESS;
     if (errno != ENOENT)
         return file_system_status_from_errno(errno);
+    if (missing_casefolded)
+        return missing_allowed ? FILE_SYSTEM_SUCCESS : FILE_SYSTEM_PATH_NOT_FOUND;
     path[parent_length] = '\0';
+    uint64_t generation = file_system_times_generation();
     DIR *directory = opendir(path);
-    if (!directory)
-        return errno == ENOENT ? FILE_SYSTEM_PATH_NOT_FOUND : file_system_status_from_errno(errno);
+    if (!directory) {
+        if (errno != ENOENT)
+            return file_system_status_from_errno(errno);
+        file_system_cache_type(state, path, FILE_SYSTEM_NATIVE_ENTRY_MISSING, false, generation);
+        return FILE_SYSTEM_PATH_NOT_FOUND;
+    }
     int scan_error = 0;
     bool found = false;
     char selected[FILE_SYSTEM_PATH_CAPACITY];
@@ -148,9 +165,14 @@ static FileSystemStatus case_match_component(char *path, size_t capacity, const 
         scan_error = errno;
     if (scan_error)
         return file_system_status_from_errno(scan_error);
+    status = append_component(path, capacity, found ? selected : name);
+    if (status != FILE_SYSTEM_SUCCESS)
+        return status;
+    if (!found)
+        file_system_cache_type(state, path, FILE_SYSTEM_NATIVE_ENTRY_MISSING, true, generation);
     if (!found && !missing_allowed)
         return FILE_SYSTEM_PATH_NOT_FOUND;
-    return append_component(path, capacity, found ? selected : name);
+    return FILE_SYSTEM_SUCCESS;
 }
 
 static FileSystemStatus resolve_components(FileSystemState *state, const char *root, char *relative,
@@ -169,7 +191,7 @@ static FileSystemStatus resolve_components(FileSystemState *state, const char *r
         return status;
     if (!*relative)
         return FILE_SYSTEM_SUCCESS;
-    if (path_exists(state, output) == 0)
+    if (path_exists(state, output, NULL) == 0)
         return FILE_SYSTEM_SUCCESS;
     if (errno != ENOENT)
         return file_system_status_from_errno(errno);
@@ -178,7 +200,7 @@ static FileSystemStatus resolve_components(FileSystemState *state, const char *r
         char *next = strchr(relative, '/');
         if (next)
             *next = '\0';
-        status = case_match_component(output, capacity, relative, next == NULL);
+        status = case_match_component(state, output, capacity, relative, next == NULL);
         if (status != FILE_SYSTEM_SUCCESS || !next)
             return status;
         relative = next + 1;
@@ -238,7 +260,7 @@ FileSystemStatus file_system_prepare_save_parent(FileSystemState *state, GuestPr
         char *next = strchr(component, '/');
         if (next)
             *next++ = '\0';
-        status = case_match_component(upper, sizeof(upper), component, true);
+        status = case_match_component(state, upper, sizeof(upper), component, true);
         if (status == FILE_SYSTEM_SUCCESS)
             status = ensure_save_directory(state, upper);
         if (status != FILE_SYSTEM_SUCCESS)
@@ -273,7 +295,7 @@ static FileSystemStatus resolve_layered_drive_c(FileSystemState *state, const ch
                 missing = status;
             continue;
         }
-        if (path_exists(state, output) == 0)
+        if (path_exists(state, output, NULL) == 0)
             return FILE_SYSTEM_SUCCESS;
         if (errno != ENOENT)
             return file_system_status_from_errno(errno);

@@ -3,9 +3,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(save_worker_dir "${PROJECT_SOURCE_DIR}/src/modules/file_system/internal")
     set(native_lookup_dir "${PROJECT_SOURCE_DIR}/src/wine_bridge/internal")
     add_library(test_horizon_entry OBJECT test_horizon_entry.c "${save_worker_dir}/horizon_entry.c"
+                "${save_worker_dir}/title_save.c"
                 "${native_lookup_dir}/native_file_lookup.c")
-    target_include_directories(test_horizon_entry PRIVATE platform "${native_lookup_dir}")
-    target_compile_definitions(test_horizon_entry PRIVATE __SWITCH__ _POSIX_C_SOURCE=200809L)
+    target_include_directories(test_horizon_entry PRIVATE platform ../wine_bridge/platform "${native_lookup_dir}")
+    target_compile_definitions(test_horizon_entry PRIVATE __SWITCH__ _POSIX_C_SOURCE=200809L _FILE_OFFSET_BITS=64)
     target_link_libraries(test_horizon_entry PRIVATE carafe_module_file_system carafe_core)
     target_link_libraries(test_file_system PRIVATE test_horizon_entry)
     set(display_abi_dir "${PROJECT_SOURCE_DIR}/src/wine_bridge/internal/switch_abi")
@@ -14,6 +15,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_include_directories(test_file_system PRIVATE platform "${save_worker_dir}" "${display_abi_dir}")
     target_compile_definitions(test_file_system PRIVATE CARAFE_TEST_SAVE_LIFECYCLE=1 CARAFE_ENABLE_OVERLAY=1)
     target_link_options(test_file_system PRIVATE
+        "LINKER:--wrap=opendir" "LINKER:--wrap=rename" "LINKER:--wrap=file_system_romfs_entry_type"
         "LINKER:--wrap=pthread_join" "LINKER:--wrap=file_system_commit_save_quiesced"
         "LINKER:--wrap=logging_write" "LINKER:--wrap=logging_flush"
         "LINKER:--wrap=logging_suspend" "LINKER:--wrap=logging_resume" "LINKER:--wrap=file_system_set_exit_lock")

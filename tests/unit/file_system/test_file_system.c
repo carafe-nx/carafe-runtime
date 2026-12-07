@@ -426,6 +426,85 @@ static void test_directory_mutation_invalidates_cached_names(Fixture *fixture)
     execute(fixture, NULL, FILE_SYSTEM_OP_QUERY_PATH, target, FILE_SYSTEM_NAME_NOT_FOUND);
 }
 
+#ifdef CARAFE_TEST_SAVE_LIFECYCLE
+static unsigned directory_scans;
+static unsigned entry_probes;
+DIR *__real_opendir(const char *path);
+FileSystemNativeEntryType __real_file_system_romfs_entry_type(const char *path);
+
+FileSystemNativeEntryType __wrap_file_system_romfs_entry_type(const char *path)
+{
+    ++entry_probes;
+    return __real_file_system_romfs_entry_type(path);
+}
+
+DIR *__wrap_opendir(const char *path)
+{
+    ++directory_scans;
+    return __real_opendir(path);
+}
+
+static void test_cached_lookups(Fixture *fixture)
+{
+    FileSystemRequest query = {.arguments.query_path = "C:/cache-missing.dat"};
+    unsigned scans = directory_scans;
+    execute(fixture, NULL, FILE_SYSTEM_OP_QUERY_PATH, query, FILE_SYSTEM_NAME_NOT_FOUND);
+    CHECK(directory_scans == scans + 1);
+    unsigned probes = entry_probes;
+    query.arguments.query_path = "C:/CACHE-MISSING.DAT";
+    execute(fixture, NULL, FILE_SYSTEM_OP_QUERY_PATH, query, FILE_SYSTEM_NAME_NOT_FOUND);
+    CHECK(directory_scans == scans + 1 && entry_probes == probes);
+
+    char host[FILE_SYSTEM_PATH_CAPACITY];
+    join_path(host, fixture->drive_c, "Cache-Missing.dat");
+    ServerHandle file = open_path(fixture, NULL, "C:/Cache-Missing.dat", READ_WRITE | FILE_SYSTEM_DELETE_ACCESS,
+                                  ALL_SHARING, 0, FILE_SYSTEM_CREATE_NEW, FILE_SYSTEM_SUCCESS);
+    query.arguments.query_path = "C:/Cache-Missing.dat";
+    execute(fixture, NULL, FILE_SYSTEM_OP_QUERY_PATH, query, FILE_SYSTEM_SUCCESS);
+    probes = entry_probes;
+    execute(fixture, NULL, FILE_SYSTEM_OP_QUERY_PATH, query, FILE_SYSTEM_SUCCESS);
+    CHECK(entry_probes == probes);
+    FileSystemState *state = file_system_lock_state(fixture->runtime);
+    CHECK(state && file_system_cached_type(state, host, NULL) == FILE_SYSTEM_NATIVE_ENTRY_FILE);
+    file_system_unlock_state();
+    FileSystemRequest destination = {.arguments.query_path = "C:/cached-new.dat"};
+    execute(fixture, NULL, FILE_SYSTEM_OP_QUERY_PATH, destination, FILE_SYSTEM_NAME_NOT_FOUND);
+    FileSystemRequest rename = {.handle = file, .arguments.rename = {destination.arguments.query_path, false}};
+    execute(fixture, NULL, FILE_SYSTEM_OP_RENAME, rename, FILE_SYSTEM_SUCCESS);
+    execute(fixture, NULL, FILE_SYSTEM_OP_QUERY_PATH, destination, FILE_SYSTEM_SUCCESS);
+    execute(fixture, NULL, FILE_SYSTEM_OP_QUERY_PATH, query, FILE_SYSTEM_NAME_NOT_FOUND);
+    FileSystemRequest remove = {.handle = file, .arguments.delete_pending = true};
+    execute(fixture, NULL, FILE_SYSTEM_OP_SET_DELETE, remove, FILE_SYSTEM_SUCCESS);
+    close_file(fixture, NULL, file);
+    execute(fixture, NULL, FILE_SYSTEM_OP_QUERY_PATH, destination, FILE_SYSTEM_NAME_NOT_FOUND);
+}
+#endif
+
+static void test_medium_read_cache(Fixture *fixture)
+{
+    ServerHandle file = open_path(fixture, NULL, "C:/medium.dat", READ_WRITE | FILE_SYSTEM_DELETE_ACCESS,
+                                  ALL_SHARING, FILE_SYSTEM_OPEN_DELETE_ON_CLOSE, FILE_SYSTEM_CREATE_NEW,
+                                  FILE_SYSTEM_SUCCESS);
+    FileSystemRequest truncate = {.handle = file, .arguments.truncate_size = FILE_SYSTEM_READ_BLOCK + 1};
+    execute(fixture, NULL, FILE_SYSTEM_OP_TRUNCATE, truncate, FILE_SYSTEM_SUCCESS);
+    unsigned char *data = malloc(FILE_SYSTEM_READ_BLOCK);
+    CHECK(data);
+    FileSystemRequest read = {.handle = file, .arguments.read = {data, FILE_SYSTEM_READ_BLOCK, 1, 0}};
+    FileSystemState *state = file_system_lock_state(fixture->runtime);
+    CHECK(state);
+    size_t before = state->read_victim;
+    file_system_unlock_state();
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        CHECK(execute(fixture, NULL, FILE_SYSTEM_OP_READ, read, FILE_SYSTEM_SUCCESS).io.information ==
+              FILE_SYSTEM_READ_BLOCK);
+        state = file_system_lock_state(fixture->runtime);
+        CHECK(state && state->read_victim == (before + 2) % FILE_SYSTEM_READ_SLOTS);
+        file_system_unlock_state();
+    }
+    free(data);
+    close_file(fixture, NULL, file);
+}
+
 typedef struct TestDevice {
     const char *expected_suffix;
     unsigned opened;
@@ -853,6 +932,7 @@ static void test_native_volume_paths(void)
 
 #ifdef CARAFE_TEST_SAVE_LIFECYCLE
 void test_horizon_reparse_probe(void);
+void test_save_file_times(RuntimeContext *runtime);
 void test_save_lifecycle(RuntimeContext *runtime);
 void test_restart_save_commit(RuntimeContext *runtime);
 #endif
@@ -869,10 +949,13 @@ int main(void)
     test_identity(&fixture);
     test_namespace_handle_without_data_access(&fixture);
     test_cache_and_mutation(&fixture);
+    test_medium_read_cache(&fixture);
     test_quiesced_save_commit(&fixture);
     test_native_volume_paths();
 #ifdef CARAFE_TEST_SAVE_LIFECYCLE
     test_horizon_reparse_probe();
+    test_cached_lookups(&fixture);
+    test_save_file_times(fixture.runtime);
     test_save_lifecycle(fixture.runtime);
     test_restart_save_commit(fixture.runtime);
 #endif

@@ -5,36 +5,91 @@
 
 #include "file_system_internal.h"
 
-static size_t stat_slot(const char *path)
+static FileSystemStatEntry *stat_slot(FileSystemState *state, const char *path)
 {
-    uint32_t hash = UINT32_C(2166136261);
-    for (const unsigned char *character = (const unsigned char *)path; *character; ++character)
-        hash = (hash ^ *character) * UINT32_C(16777619);
-    return hash % FILE_SYSTEM_STAT_SLOTS;
+    uint32_t hash = file_system_utf8_case_hash(path, UINT32_C(2166136261));
+    return &state->stats[hash % FILE_SYSTEM_STAT_SLOTS];
+}
+
+static bool current_generation(const char *path, uint64_t generation)
+{
+    return strncmp(path, "save:/", sizeof("save:/") - 1) || generation == file_system_times_generation();
+}
+
+static bool matches_stat(const FileSystemStatEntry *entry, const char *path)
+{
+    if (!entry->path || !current_generation(path, entry->generation))
+        return false;
+    if (!strcmp(entry->path, path))
+        return true;
+    if (!entry->missing_casefolded)
+        return false;
+    const char *leaf = strrchr(path, '/');
+    size_t parent_length = leaf ? (size_t)(leaf + 1 - path) : 0;
+    return !strncmp(entry->path, path, parent_length) &&
+        file_system_utf8_equal(entry->path + parent_length, path + parent_length);
+}
+
+FileSystemNativeEntryType file_system_cached_type(FileSystemState *state, const char *path, bool *missing_casefolded)
+{
+    FileSystemStatEntry *entry = stat_slot(state, path);
+    bool hit = matches_stat(entry, path);
+    if (missing_casefolded)
+        *missing_casefolded = hit && entry->missing_casefolded;
+    return hit ? entry->type : FILE_SYSTEM_NATIVE_ENTRY_UNKNOWN;
+}
+
+static FileSystemStatEntry *store_type(FileSystemState *state, const char *path, FileSystemNativeEntryType type,
+                                       uint64_t generation)
+{
+    FileSystemStatEntry *entry = stat_slot(state, path);
+    if (!entry->path || strcmp(entry->path, path)) {
+        char *copy = strdup(path);
+        if (!copy)
+            return NULL;
+        free(entry->path);
+        entry->path = copy;
+    }
+    entry->type = type;
+    entry->generation = generation;
+    entry->has_stat = false;
+    entry->missing_casefolded = false;
+    return entry;
+}
+
+void file_system_cache_type(FileSystemState *state, const char *path, FileSystemNativeEntryType type,
+                            bool missing_casefolded, uint64_t generation)
+{
+    FileSystemStatEntry *entry = store_type(state, path, type, generation);
+    if (entry)
+        entry->missing_casefolded = missing_casefolded;
 }
 
 int file_system_cached_stat(FileSystemState *state, const char *path, struct stat *out_info)
 {
-    FileSystemStatEntry *entry = &state->stats[stat_slot(path)];
-    if (entry->path && !strcmp(entry->path, path)) {
-        if (entry->error) {
-            errno = entry->error;
+    FileSystemStatEntry *entry = stat_slot(state, path);
+    if (matches_stat(entry, path)) {
+        if (entry->type == FILE_SYSTEM_NATIVE_ENTRY_MISSING) {
+            errno = ENOENT;
             return -1;
         }
-        *out_info = entry->value;
-        return 0;
+        if (entry->has_stat) {
+            *out_info = entry->value;
+            return 0;
+        }
     }
 
+    uint64_t generation = file_system_times_generation();
     int result = stat(path, out_info);
     int error = result ? errno : 0;
-    if ((!result && !file_system_section_stat_is_live(state, path, out_info)) || error == ENOENT) {
-        char *copy = strdup(path);
-        if (copy) {
-            free(entry->path);
-            entry->path = copy;
-            entry->error = error;
-            if (!error)
-                entry->value = *out_info;
+    if (error == ENOENT)
+        file_system_cache_type(state, path, FILE_SYSTEM_NATIVE_ENTRY_MISSING, false, generation);
+    else if (!result && !file_system_section_stat_is_live(state, path, out_info)) {
+        entry = store_type(state, path, S_ISDIR(out_info->st_mode) ? FILE_SYSTEM_NATIVE_ENTRY_DIRECTORY :
+                                                                    FILE_SYSTEM_NATIVE_ENTRY_FILE, generation);
+        if (entry) {
+            entry->value = *out_info;
+            entry->has_stat = true;
         }
     }
     errno = error;
@@ -58,7 +113,7 @@ void file_system_invalidate_file_stats(FileSystemState *state, const char *path,
     for (size_t index = 0; index < FILE_SYSTEM_STAT_SLOTS; ++index) {
         FileSystemStatEntry *entry = &state->stats[index];
         if (entry->path && (file_system_utf8_equal(entry->path, path) ||
-            (!entry->error && file_system_identity_equal(identity, file_system_identity(&entry->value)))))
+            (entry->has_stat && file_system_identity_equal(identity, file_system_identity(&entry->value)))))
             clear_stat(entry);
     }
 }
@@ -170,7 +225,7 @@ static FileSystemReadBlock *find_read_block(FileSystemState *state, const FileSy
 {
     for (size_t index = 0; index < FILE_SYSTEM_READ_SLOTS; ++index) {
         FileSystemReadBlock *block = &state->reads[index];
-        if (block->file == file && block->offset == offset)
+        if (block->file == file && block->offset == offset && current_generation(file->path, block->generation))
             return block;
     }
     return NULL;
@@ -186,6 +241,7 @@ static FileSystemStatus fill_read_block(FileSystemState *state, const FileSystem
     if (!block->data)
         return FILE_SYSTEM_NO_MEMORY;
     block->file = NULL;
+    block->generation = file_system_times_generation();
     FileSystemStatus status = file_system_native_read(file->descriptor, offset, block->data,
                                                       FILE_SYSTEM_READ_BLOCK, &block->size);
     if (status != FILE_SYSTEM_SUCCESS)
@@ -241,7 +297,7 @@ FileSystemStatus file_system_cache_write(FileSystemState *state, const FileSyste
     *out_count = 0;
     if (!size)
         return FILE_SYSTEM_SUCCESS;
-    bool buffered = size < FILE_SYSTEM_DIRECT_IO && !file_system_has_section(state, file) &&
+    bool buffered = size < FILE_SYSTEM_DIRECT_WRITE && !file_system_has_section(state, file) &&
         !(file->options & FILE_SYSTEM_OPEN_WRITE_THROUGH);
     if (state->write_size && (!buffered || state->write_file != file ||
         offset != state->write_offset + state->write_size || size > FILE_SYSTEM_WRITE_CAPACITY - state->write_size)) {

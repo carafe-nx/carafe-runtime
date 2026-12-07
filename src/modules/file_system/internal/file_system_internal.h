@@ -20,10 +20,11 @@
 
 enum {
     FILE_SYSTEM_DRIVE_C_READ_LAYER_COUNT = 2,
-    FILE_SYSTEM_STAT_SLOTS = 64,
-    FILE_SYSTEM_READ_SLOTS = 8,
+    FILE_SYSTEM_STAT_SLOTS = 2048,
+    FILE_SYSTEM_READ_SLOTS = 32,
     FILE_SYSTEM_READ_BLOCK = 128 * 1024,
-    FILE_SYSTEM_DIRECT_IO = 64 * 1024,
+    FILE_SYSTEM_DIRECT_IO = 2 * FILE_SYSTEM_READ_BLOCK,
+    FILE_SYSTEM_DIRECT_WRITE = 64 * 1024,
     FILE_SYSTEM_WRITE_CAPACITY = 1024 * 1024
 };
 
@@ -75,6 +76,7 @@ typedef struct FileSystemOpenFile {
 typedef struct FileSystemReadBlock {
     const FileSystemOpenFile *file;
     uint64_t offset;
+    uint64_t generation;
     size_t size;
     unsigned char *data;
 } FileSystemReadBlock;
@@ -82,7 +84,10 @@ typedef struct FileSystemReadBlock {
 typedef struct FileSystemStatEntry {
     char *path;
     struct stat value;
-    int error;
+    FileSystemNativeEntryType type;
+    bool has_stat;
+    bool missing_casefolded;
+    uint64_t generation;
 } FileSystemStatEntry;
 
 typedef struct FileSystemSectionBacking FileSystemSectionBacking;
@@ -110,6 +115,8 @@ typedef struct FileSystemState {
     uint64_t save_dirty_since;
     uint64_t save_last_change;
     uint64_t save_dirty_bytes;
+    uint64_t save_observed_generation;
+    bool staging_title_save;
 #ifdef __SWITCH__
     FileSystemSaveWorker save_worker;
 #endif
@@ -177,6 +184,9 @@ FileSystemStatus file_system_dispatch(FileSystemState *state, GuestProcess *proc
                                       const FileSystemRequest *request, FileSystemReply *reply);
 
 int file_system_cached_stat(FileSystemState *state, const char *path, struct stat *out_info);
+FileSystemNativeEntryType file_system_cached_type(FileSystemState *state, const char *path, bool *missing_casefolded);
+void file_system_cache_type(FileSystemState *state, const char *path, FileSystemNativeEntryType type,
+                            bool missing_casefolded, uint64_t generation);
 void file_system_invalidate_stats(FileSystemState *state);
 void file_system_invalidate_path_stats(FileSystemState *state, const char *path);
 void file_system_invalidate_file_stats(FileSystemState *state, const char *path, FileSystemIdentity identity);
@@ -184,6 +194,20 @@ void file_system_invalidate_reads(FileSystemState *state, const FileSystemOpenFi
 void file_system_note_mutation(FileSystemState *state, const char *path);
 void file_system_note_save_write(FileSystemState *state, const char *path, uint64_t bytes);
 typedef RuntimeStatus (*FileSystemSaveCommit)(void *context);
+RuntimeStatus file_system_load_times(void);
+void file_system_release_times(void);
+RuntimeStatus file_system_commit_times(FileSystemSaveCommit commit, void *context);
+bool file_system_times_pending(void);
+uint64_t file_system_times_generation(void);
+bool file_system_sidecar_io(void);
+int file_system_set_time(const char *key, const time_t *value, bool touch_parent);
+int file_system_remove_time(const char *key);
+int file_system_move_times(const char *from, const char *to);
+void file_system_apply_time(const char *key, struct stat *info);
+#ifdef __SWITCH__
+RuntimeStatus file_system_install_time_device(void);
+void file_system_restore_time_device(void);
+#endif
 FileSystemStatus file_system_commit_save_locked(FileSystemState *state, FileSystemSaveCommit commit, void *context);
 FileSystemStatus file_system_commit_mutations(FileSystemState *state);
 #ifdef __SWITCH__
