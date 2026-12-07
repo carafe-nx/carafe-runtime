@@ -1,7 +1,11 @@
 #include "overlay_menu_view.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+int overlay_ui_format_lines(OverlayCanvas *canvas, const char *text, const OverlayTextStyle *style, int width,
+                            char *lines);
 
 static const char* item_name(OverlayConsoleMenu *menu, const Item* item) {
     switch (item->kind) {
@@ -122,10 +126,22 @@ static void draw_setting_card(OverlayConsoleMenu *menu, OverlayCanvas *canvas, c
     }
     const char* mode = setting->now ? s->now : (menu->failure != CarafeKindNone) ? s->after_restart_error : s->after_restart;
     uint32_t color = setting->now ? OVERLAY_UI_LIVE : OVERLAY_UI_RESTART;
-    int mode_h = overlay_ui_wrapped_height(canvas, mode, &body, width - 28) + 16;
-    overlay_ui_round(canvas, x - 4, bottom - 26 - mode_h, width + 8, mode_h, 12, color, 30);
     OverlayTextStyle mode_style = { 14, OVERLAY_FONT_REGULAR, 20, color, false };
-    overlay_ui_wrap(canvas, mode, &mode_style, x + 10, bottom - 26 - mode_h + 8, width - 28);
+    char local_lines[2 * TEXT_SIZE + 1];
+    size_t capacity = 2 * strlen(mode) + 1;
+    char *lines = capacity <= sizeof(local_lines) ? local_lines : malloc(capacity);
+    if (!lines)
+        return;
+    int text_height = overlay_ui_format_lines(canvas, mode, &mode_style, width - 28, lines);
+    int panel_top = bottom - 26 - text_height - 16;
+    overlay_ui_round(canvas, x - 4, panel_top, width + 8, text_height + 16, 12, color, 30);
+    const char *line = lines;
+    for (int offset = 0; offset < text_height; offset += mode_style.line_height) {
+        overlay_ui_line(canvas, line, &mode_style, x + 10, panel_top + 8 + offset, width - 28);
+        line += strlen(line) + 1;
+    }
+    if (lines != local_lines)
+        free(lines);
 }
 
 static void draw_card(OverlayConsoleMenu *menu, OverlayCanvas *canvas, const Item* item, int top) {

@@ -3,6 +3,7 @@
 #endif
 
 #include "overlay_loading.h"
+#include "overlay_surface.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -93,6 +94,60 @@ static void check_base_layout(OverlaySurface *surface)
         for (size_t padding = 0; padding < PREVIEW_PADDING; ++padding)
             assert(surface->pixels[(size_t)y * surface->stride + PREVIEW_WIDTH * PIXEL_BYTES + padding] == 0x7d);
     }
+}
+
+RuntimeStatus overlay_paint_loading_layers(OverlaySurface *surface, OverlaySurface *base,
+                                           const OverlayLoadingPicture *picture, OverlayRect *status,
+                                           bool rebuild_base, bool redraw_status);
+
+#ifdef CARAFE_TEST_MEASURE_WRAP
+static size_t title_measurements;
+static size_t text_measurements;
+
+OverlayTextSize __real_overlay_loading_measure_text(OverlayFont *font, const char *text, int size, bool shared);
+OverlayTextSize __wrap_overlay_loading_measure_text(OverlayFont *font, const char *text, int size, bool shared)
+{
+    ++text_measurements;
+    if (strcmp(text, "Game") == 0)
+        ++title_measurements;
+    return __real_overlay_loading_measure_text(font, text, size, shared);
+}
+#endif
+
+static void check_incremental_picture(OverlaySurface *reference)
+{
+    OverlaySurface cached = allocate_surface();
+    OverlaySurface base = allocate_surface();
+    OverlayRect status = {0};
+    uint8_t cover_pixel[] = {50, 80, 120, 255};
+    OverlaySurface cover = {cover_pixel, 1, 1, sizeof(cover_pixel), sizeof(cover_pixel)};
+    OverlayLoadingPicture picture = {
+        .title = "Game", .cover = &cover, .menu_available = true, .language = "en",
+        .step = OVERLAY_LOADING_GAME, .idle_ms = 61000, .status_override = "Long status message"
+    };
+    for (unsigned frame = 0; frame < 4; ++frame) {
+        if (frame == 1) {
+            picture.idle_ms = 0;
+            picture.step = OVERLAY_LOADING_FIRST_PICTURE;
+            picture.status_override = "Short";
+        }
+        if (frame == 3)
+            picture.menu_available = false;
+#ifdef CARAFE_TEST_MEASURE_WRAP
+        title_measurements = 0;
+        text_measurements = 0;
+#endif
+        bool rebuild = frame == 0 || frame == 3;
+        assert(overlay_paint_loading_layers(&cached, &base, &picture, &status, rebuild, frame == 1) == RUNTIME_STATUS_OK);
+#ifdef CARAFE_TEST_MEASURE_WRAP
+        assert(title_measurements == (size_t)rebuild);
+        assert((text_measurements == 0) == (frame == 2));
+#endif
+        assert(overlay_paint_loading(reference, &picture) == RUNTIME_STATUS_OK);
+        assert(memcmp(cached.pixels, reference->pixels, cached.capacity) == 0);
+    }
+    free(base.pixels);
+    free(cached.pixels);
 }
 
 static void check_locales(OverlaySurface *surface)
@@ -200,6 +255,7 @@ void test_loading_picture(void)
 {
     OverlaySurface surface = allocate_surface();
     check_base_layout(&surface);
+    check_incremental_picture(&surface);
     check_locales(&surface);
     check_movie(&surface);
 #ifdef CARAFE_TEST_OVERLAY_PNG

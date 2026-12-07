@@ -542,7 +542,7 @@ static unsigned elapsed_seconds(uint64_t ms)
     return seconds > UINT_MAX ? UINT_MAX : (unsigned)seconds;
 }
 
-static void draw_details(OverlaySurface *surface, const OverlayLoadingPicture *picture, const LoadingStrings *strings,
+static int draw_details(OverlaySurface *surface, const OverlayLoadingPicture *picture, const LoadingStrings *strings,
                          int x, int y, int max_width)
 {
     enum { DETAILS_CAPACITY = 96, STALL_CAPACITY = 128, BYTES_PER_MEBIBYTE = 1024 * 1024 };
@@ -560,12 +560,15 @@ static void draw_details(OverlaySurface *surface, const OverlayLoadingPicture *p
         snprintf(stall, sizeof(stall), strings->stall, idle);
         y += draw_text(surface, picture->font, stall, font, x, y, max_width, COLOR_WARN) +
              proportion(width, STALL_GAP_PER_MILLE, 1000);
-        draw_text(surface, picture->font, strings->hint, font, x, y, max_width, COLOR_WARN);
+        y += draw_text(surface, picture->font, strings->hint, font, x, y, max_width, COLOR_WARN);
     }
+    return y;
 }
 
-static void draw_game(OverlaySurface *surface, const OverlayLoadingPicture *picture, const LoadingStrings *strings)
+static OverlayRect draw_base(OverlaySurface *surface, const OverlayLoadingPicture *picture, const LoadingStrings *strings)
 {
+    overlay_fill_rectangle(surface, (OverlayRect){0, 0, surface->width, surface->height}, loading_color(COLOR_BACKGROUND));
+    draw_splash(surface, picture->splash);
     int width = surface->width;
     int left = scaled(LAYOUT_MARGIN, width);
     int top = scaled(LAYOUT_LOGO_TOP + LAYOUT_LOGO_HEIGHT + LAYOUT_MARGIN, width);
@@ -581,25 +584,55 @@ static void draw_game(OverlaySurface *surface, const OverlayLoadingPicture *pict
     const char *title = picture->title && *picture->title ? picture->title : strings->title;
     y += draw_text(surface, picture->font, title, proportion(width, TITLE_FONT_PER_MILLE, 1000),
                    text_x, y, max_width, COLOR_TITLE) + proportion(width, TITLE_GAP_PER_MILLE, 1000);
-    y = draw_steps(surface, picture, strings, text_x, y, max_width);
-    draw_details(surface, picture, strings, text_x, y, max_width);
     draw_hints(surface, picture, strings);
+    return (OverlayRect){text_x, y, max_width, 0};
 }
 
-RuntimeStatus overlay_paint_loading(OverlaySurface *surface, const OverlayLoadingPicture *picture)
+static void restore_region(OverlaySurface *target, const OverlaySurface *base, OverlayRect region)
+{
+    if (region.x >= target->width || region.y >= target->height)
+        return;
+    size_t bytes = (size_t)(target->width - region.x) * RGBA_BYTES;
+    int rows = target->height - region.y;
+    if (rows > region.height)
+        rows = region.height;
+    for (int row = 0; row < rows; ++row) {
+        size_t offset = (size_t)(region.y + row) * base->stride + (size_t)region.x * RGBA_BYTES;
+        memcpy(target->pixels + offset, base->pixels + offset, bytes);
+    }
+}
+
+RuntimeStatus overlay_paint_loading_layers(OverlaySurface *surface, OverlaySurface *base,
+                                           const OverlayLoadingPicture *picture, OverlayRect *status,
+                                           bool rebuild_base, bool redraw_status)
 {
     if (!overlay_surface_valid(surface) || (unsigned)picture->step > OVERLAY_LOADING_COMPLETE ||
         (picture->cover && !overlay_surface_valid(picture->cover)))
         return RUNTIME_STATUS_INVALID_ARGUMENT;
-    size_t locale = locale_index(picture->language);
-    overlay_font_select_language(picture->font, locales[locale].tag);
-    overlay_fill_rectangle(surface, (OverlayRect){0, 0, surface->width, surface->height},
-                           loading_color(COLOR_BACKGROUND));
-    draw_splash(surface, picture->splash);
-    draw_game(surface, picture, locales[locale].strings);
+    if (rebuild_base || redraw_status) {
+        size_t locale = locale_index(picture->language);
+        overlay_font_select_language(picture->font, locales[locale].tag);
+        const LoadingStrings *strings = locales[locale].strings;
+        if (rebuild_base) {
+            *status = draw_base(base ? base : surface, picture, strings);
+            if (base)
+                memcpy(surface->pixels, base->pixels, base->capacity);
+        } else {
+            restore_region(surface, base, *status);
+        }
+        int y = draw_steps(surface, picture, strings, status->x, status->y, status->width);
+        int bottom = draw_details(surface, picture, strings, status->x, y, status->width);
+        status->height = bottom - status->y;
+    }
     uint64_t movie_ms = picture->elapsed_ms - picture->elapsed_ms % OVERLAY_LOADING_MOVIE_STEP_MS;
     draw_movie(surface, picture->movie, movie_ms);
     return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus overlay_paint_loading(OverlaySurface *surface, const OverlayLoadingPicture *picture)
+{
+    OverlayRect status;
+    return overlay_paint_loading_layers(surface, NULL, picture, &status, true, true);
 }
 
 RuntimeStatus overlay_render_loading_step(OverlaySurface *surface, OverlayLoadingStep step,

@@ -394,17 +394,12 @@ static void test_shutdown_flush(void)
     assert_guards(picture_buffer);
     assert(overlay_loading_step(runtime) == OVERLAY_LOADING_GAME);
 
-    assert(!overlay_loading_vulkan_frame_presented(runtime));
-    assert(overlay_loading_step(runtime) == OVERLAY_LOADING_FIRST_PICTURE);
+    assert(overlay_advance_loading(runtime, OVERLAY_LOADING_FIRST_PICTURE));
     game_generation = picture_generation;
     assert(overlay_copy_loading_picture(runtime, &loading_picture, false, &picture_generation) == RUNTIME_STATUS_OK);
     assert(picture_generation > game_generation);
     assert_guards(picture_buffer);
-    enum { LOADING_HANDOFF_FRAMES = 30 };
-    for (unsigned frame = 2; frame < LOADING_HANDOFF_FRAMES; ++frame) {
-        assert(!overlay_loading_vulkan_frame_presented(runtime));
-        assert(overlay_loading_step(runtime) == OVERLAY_LOADING_FIRST_PICTURE);
-    }
+
     assert(overlay_copy_loading_picture(runtime, &loading_picture, false, &picture_generation) == RUNTIME_STATUS_OK);
     assert(!overlay_finish_loading(NULL));
     assert(overlay_loading_vulkan_frame_presented(runtime));
@@ -639,6 +634,7 @@ static void test_runtime_settings_menu(void)
 #endif
 
 void test_console_ui(void);
+void test_overlay_rendering(void);
 int render_console_previews(int argc, char **argv);
 
 int main(int argc, char **argv)
@@ -657,6 +653,7 @@ int main(int argc, char **argv)
     test_loading_screen();
     test_error_screen();
     test_console_ui();
+    test_overlay_rendering();
     test_menu_screen();
     test_cover_blit_and_loading_steps();
     test_loading_picture();

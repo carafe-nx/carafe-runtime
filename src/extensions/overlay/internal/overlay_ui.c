@@ -6,9 +6,13 @@
 
 enum { LINE_LIMIT = 512, GRADIENT_STEPS = 256 };
 
-static pthread_once_t background_once = PTHREAD_ONCE_INIT;
-static uint16_t background_indices[OVERLAY_UI_HEIGHT][OVERLAY_UI_WIDTH];
-static uint32_t background_palette[2 * GRADIENT_STEPS];
+_Static_assert(sizeof(OverlayColor) == 4, "Expected packed RGBA pixels");
+
+static pthread_mutex_t background_lock = PTHREAD_MUTEX_INITIALIZER;
+static OverlayColor background[OVERLAY_UI_HEIGHT][OVERLAY_UI_WIDTH];
+static unsigned background_alpha;
+
+int overlay_font_line_height(OverlayFont *font, int size, OverlayFontWeight weight);
 
 OverlayCanvas overlay_ui_canvas(OverlaySurface *surface, OverlayFont *font)
 {
@@ -73,37 +77,56 @@ static float gradient_reach(float center_x, float center_y, int height)
     return sqrtf(center_x * center_x + bottom * bottom);
 }
 
-static void cache_background(void)
+static void cache_background(unsigned alpha)
 {
     const float center_x = OVERLAY_UI_WIDTH * 0.78f;
     const float center_y = OVERLAY_UI_HEIGHT * 0.46f;
     const float reach = gradient_reach(center_x, center_y, OVERLAY_UI_HEIGHT);
+    OverlayColor palette[2 * GRADIENT_STEPS];
     for (unsigned index = 0; index < GRADIENT_STEPS; ++index) {
-        background_palette[index] = mix(OVERLAY_UI_CENTER, OVERLAY_UI_MIDDLE, index);
-        background_palette[GRADIENT_STEPS + index] = mix(OVERLAY_UI_MIDDLE, OVERLAY_UI_EDGE, index);
+        palette[index] = overlay_ui_color(mix(OVERLAY_UI_CENTER, OVERLAY_UI_MIDDLE, index), alpha);
+        palette[GRADIENT_STEPS + index] = overlay_ui_color(mix(OVERLAY_UI_MIDDLE, OVERLAY_UI_EDGE, index), alpha);
     }
     for (int y = 0; y < OVERLAY_UI_HEIGHT; ++y)
         for (int x = 0; x < OVERLAY_UI_WIDTH; ++x)
-            background_indices[y][x] = (uint16_t)gradient_index(x - center_x, y - center_y, reach);
+            background[y][x] = palette[gradient_index(x - center_x, y - center_y, reach)];
 }
 
 static void draw_cached_background(OverlaySurface *surface, unsigned alpha)
 {
+    static const uint8_t clear_row[sizeof(background[0])];
+    if (!background_alpha)
+        cache_background(alpha);
+    else if (background_alpha != alpha)
+        for (int y = 0; y < OVERLAY_UI_HEIGHT; ++y)
+            for (int x = 0; x < OVERLAY_UI_WIDTH; ++x)
+                background[y][x].alpha = (uint8_t)alpha;
+    background_alpha = alpha;
+    if (alpha == UINT8_MAX && surface->stride == sizeof(background[0])) {
+        memcpy(surface->pixels, background, sizeof(background));
+        return;
+    }
     for (int y = 0; y < OVERLAY_UI_HEIGHT; ++y) {
-        uint8_t *pixel = surface->pixels + (size_t)y * surface->stride;
-        for (int x = 0; x < OVERLAY_UI_WIDTH; ++x, pixel += 4) {
-            uint32_t color = background_palette[background_indices[y][x]];
-            overlay_blend_pixel(pixel, overlay_ui_color(color, alpha));
+        uint8_t *row = surface->pixels + (size_t)y * surface->stride;
+        if (alpha == UINT8_MAX || memcmp(row, clear_row, sizeof(clear_row)) == 0) {
+            memcpy(row, background[y], sizeof(clear_row));
+            continue;
         }
+        for (int x = 0; x < OVERLAY_UI_WIDTH; ++x)
+            overlay_blend_pixel(row + (size_t)x * sizeof(OverlayColor), background[y][x]);
     }
 }
 
 void overlay_ui_background(OverlayCanvas *canvas, unsigned alpha)
 {
     OverlaySurface *surface = canvas->surface;
+    alpha = (uint8_t)alpha;
+    if (!alpha)
+        return;
     if (surface->width == OVERLAY_UI_WIDTH && surface->height == OVERLAY_UI_HEIGHT &&
-        pthread_once(&background_once, cache_background) == 0) {
+        pthread_mutex_lock(&background_lock) == 0) {
         draw_cached_background(surface, alpha);
+        pthread_mutex_unlock(&background_lock);
         return;
     }
     const float center_x = surface->width * 0.78f;
@@ -128,38 +151,123 @@ static float round_coverage(float px, float py, int x, int y, int w, int h, int 
     return coverage <= 0.0f ? 0.0f : coverage >= 1.0f ? 1.0f : coverage;
 }
 
-void overlay_ui_round(OverlayCanvas *canvas, int x, int y, int w, int h, int radius, uint32_t color, unsigned int alpha) {
-    scale_shape(canvas, &x, &y, &w, &h, &radius);
-    int y0 = y < 0 ? 0 : y;
-    int y1 = y + h > canvas->surface->height ? canvas->surface->height : y + h;
-    int x0 = x < 0 ? 0 : x;
-    int x1 = x + w > canvas->surface->width ? canvas->surface->width : x + w;
-    for (int py = y0; py < y1; py++) {
-        for (int px = x0; px < x1; px++) {
-            float coverage = radius > 0 ? round_coverage(px + 0.5f, py + 0.5f, x, y, w, h, radius) : 1.0f;
-            blend_pixel(canvas, px, py, color, (unsigned int)(coverage * alpha));
+typedef struct RoundedBox {
+    int x, y, width, height, radius;
+} RoundedBox;
+
+static RoundedBox scaled_box(OverlayCanvas *canvas, int x, int y, int width, int height, int radius)
+{
+    scale_shape(canvas, &x, &y, &width, &height, &radius);
+    return (RoundedBox){x, y, width, height, radius};
+}
+
+static int maximum(int a, int b)
+{
+    return a > b ? a : b;
+}
+
+static int minimum(int a, int b)
+{
+    return a < b ? a : b;
+}
+
+static float box_coverage(RoundedBox box, int x, int y)
+{
+    if (x < box.x || x >= box.x + box.width || y < box.y || y >= box.y + box.height)
+        return 0;
+    if (box.radius <= 0 || (x >= box.x + box.radius && x < box.x + box.width - box.radius) ||
+        (y >= box.y + box.radius && y < box.y + box.height - box.radius))
+        return 1;
+    return round_coverage(x + 0.5f, y + 0.5f, box.x, box.y, box.width, box.height, box.radius);
+}
+
+static int corner_inset(RoundedBox box, int y)
+{
+    return y < box.y + box.radius || y >= box.y + box.height - box.radius ? box.radius : 0;
+}
+
+static void fill_span(uint8_t *row, int left, int right, OverlayColor color)
+{
+    if (left >= right)
+        return;
+    uint8_t *pixel = row + (size_t)left * sizeof(color);
+    if (color.alpha == UINT8_MAX) {
+        for (int x = left; x < right; ++x, pixel += sizeof(color))
+            memcpy(pixel, &color, sizeof(color));
+    } else {
+        for (int x = left; x < right; ++x, pixel += sizeof(color))
+            overlay_blend_pixel(pixel, color);
+    }
+}
+
+static void draw_edges(uint8_t *row, int y, int left, int right, RoundedBox box,
+                       const RoundedBox *hole, OverlayColor color)
+{
+    for (int x = left; x < right; ++x) {
+        float coverage = box_coverage(box, x, y);
+        if (hole)
+            coverage -= box_coverage(*hole, x, y);
+        if (coverage > 0) {
+            OverlayColor edge = color;
+            edge.alpha = (uint8_t)(coverage * color.alpha);
+            overlay_blend_pixel(row + (size_t)x * sizeof(color), edge);
         }
     }
 }
 
-void overlay_ui_stroke(OverlayCanvas *canvas, int x, int y, int w, int h, int radius, int thickness, uint32_t color,
-    unsigned int alpha) {
-    scale_shape(canvas, &x, &y, &w, &h, &radius);
+static void draw_span(uint8_t *row, int y, int left, int right, RoundedBox box,
+                      const RoundedBox *hole, OverlayColor color)
+{
+    if (hole && y >= hole->y && y < hole->y + hole->height) {
+        draw_edges(row, y, left, right, box, hole, color);
+        return;
+    }
+    int inset = corner_inset(box, y);
+    int middle_left = minimum(right, maximum(left, box.x + inset));
+    int middle_right = maximum(middle_left, minimum(right, box.x + box.width - inset));
+    draw_edges(row, y, left, middle_left, box, NULL, color);
+    fill_span(row, middle_left, middle_right, color);
+    draw_edges(row, y, middle_right, right, box, NULL, color);
+}
+
+static void draw_box(OverlayCanvas *canvas, RoundedBox box, const RoundedBox *skip,
+                     const RoundedBox *hole, OverlayColor color)
+{
+    OverlaySurface *surface = canvas->surface;
+    int left = maximum(0, box.x);
+    int right = minimum(surface->width, box.x + box.width);
+    int bottom = minimum(surface->height, box.y + box.height);
+    for (int y = maximum(0, box.y); y < bottom; ++y) {
+        uint8_t *row = surface->pixels + (size_t)y * surface->stride;
+        if (skip && y >= skip->y && y < skip->y + skip->height) {
+            int inset = corner_inset(*skip, y);
+            int start = maximum(left, skip->x + inset);
+            int end = minimum(right, skip->x + skip->width - inset);
+            if (start < end) {
+                draw_span(row, y, left, start, box, hole, color);
+                draw_span(row, y, end, right, box, hole, color);
+                continue;
+            }
+        }
+        draw_span(row, y, left, right, box, hole, color);
+    }
+}
+
+void overlay_ui_round(OverlayCanvas *canvas, int x, int y, int w, int h, int radius, uint32_t color, unsigned alpha)
+{
+    draw_box(canvas, scaled_box(canvas, x, y, w, h, radius), NULL, NULL, overlay_ui_color(color, alpha));
+}
+
+void overlay_ui_stroke(OverlayCanvas *canvas, int x, int y, int w, int h, int radius, int thickness,
+                       uint32_t color, unsigned alpha)
+{
+    RoundedBox box = scaled_box(canvas, x, y, w, h, radius);
     thickness = scaled(canvas, thickness);
     if (thickness < 1)
         return;
-    int inner = radius > thickness ? radius - thickness : 0;
-    for (int py = y; py < y + h; py++) {
-        for (int px = x; px < x + w; px++) {
-            float outer = round_coverage(px + 0.5f, py + 0.5f, x, y, w, h, radius);
-            float hole = round_coverage(px + 0.5f, py + 0.5f, x + thickness, y + thickness, w - 2 * thickness,
-                h - 2 * thickness, inner);
-            float coverage = outer - hole;
-            if (coverage > 0.0f) {
-                blend_pixel(canvas, px, py, color, (unsigned int)(coverage * alpha));
-            }
-        }
-    }
+    RoundedBox hole = {box.x + thickness, box.y + thickness, box.width - 2 * thickness,
+                       box.height - 2 * thickness, maximum(0, box.radius - thickness)};
+    draw_box(canvas, box, &hole, &hole, overlay_ui_color(color, alpha));
 }
 
 void overlay_ui_circle(OverlayCanvas *canvas, int cx, int cy, int radius, uint32_t color, unsigned int alpha) {
@@ -171,9 +279,12 @@ void overlay_ui_ring(OverlayCanvas *canvas, int cx, int cy, int radius, int thic
 }
 
 void overlay_ui_focus(OverlayCanvas *canvas, int x, int y, int w, int h, int radius) {
-    overlay_ui_round(canvas, x - 7, y - 7, w + 14, h + 14, radius + 7, OVERLAY_UI_FOCUS, 255);
-    overlay_ui_round(canvas, x - 4, y - 4, w + 8, h + 8, radius + 4, OVERLAY_UI_GAP, 255);
-    overlay_ui_round(canvas, x, y, w, h, radius, OVERLAY_UI_INK, 255);
+    RoundedBox focus = scaled_box(canvas, x - 7, y - 7, w + 14, h + 14, radius + 7);
+    RoundedBox gap = scaled_box(canvas, x - 4, y - 4, w + 8, h + 8, radius + 4);
+    RoundedBox face = scaled_box(canvas, x, y, w, h, radius);
+    draw_box(canvas, focus, &gap, NULL, overlay_ui_color(OVERLAY_UI_FOCUS, 255));
+    draw_box(canvas, gap, &face, NULL, overlay_ui_color(OVERLAY_UI_GAP, 255));
+    draw_box(canvas, face, NULL, NULL, overlay_ui_color(OVERLAY_UI_INK, 255));
 }
 
 int overlay_ui_text_width(const OverlayCanvas *canvas, const char *text, int size, OverlayFontWeight weight)
@@ -193,7 +304,7 @@ void overlay_ui_text(OverlayCanvas *canvas, const char *text, int size, OverlayF
 
 static int line_top(const OverlayCanvas *canvas, int top, const OverlayTextStyle *style)
 {
-    int height = overlay_font_measure_weight(canvas->font, "", font_size(canvas, style->size), style->weight).height;
+    int height = overlay_font_line_height(canvas->font, font_size(canvas, style->size), style->weight);
     height = (int)lroundf(height / canvas->scale);
     return top + (style->line_height - height) / 2;
 }
@@ -228,9 +339,11 @@ static size_t wrap_token_length(const char *text)
     return length;
 }
 
-int overlay_ui_wrap(OverlayCanvas *canvas, const char *text, const OverlayTextStyle *style, int x, int top, int width)
+static int wrap_text(OverlayCanvas *canvas, const char *text, const OverlayTextStyle *style,
+                     int x, int top, int width, char *lines)
 {
     char line[LINE_LIMIT];
+    char *output = lines ? lines : line;
     char token[LINE_LIMIT];
     size_t used = 0;
     int64_t line_width = 0;
@@ -246,29 +359,40 @@ int overlay_ui_wrap(OverlayCanvas *canvas, const char *text, const OverlayTextSt
         int token_width = space ? space_width :
             overlay_font_measure_weight(canvas->font, token, size, style->weight).width;
         if (used && (used + length >= LINE_LIMIT || line_width + token_width > available)) {
-            if (canvas->surface) {
-                line[used] = '\0';
-                overlay_ui_line(canvas, line, style, x, top, width);
-            }
+            output[used] = '\0';
+            if (lines)
+                output += used + 1;
+            else if (canvas->surface)
+                overlay_ui_line(canvas, output, style, x, top, width);
             top += style->line_height;
             used = 0;
             line_width = 0;
         }
         if (!used && space)
             continue;
-        if (canvas->surface)
-            memcpy(line + used, token, length);
+        if (lines || canvas->surface)
+            memcpy(output + used, token, length);
         used += length;
         line_width += token_width;
     }
     if (used) {
-        if (canvas->surface) {
-            line[used] = '\0';
-            overlay_ui_line(canvas, line, style, x, top, width);
-        }
+        output[used] = '\0';
+        if (!lines && canvas->surface)
+            overlay_ui_line(canvas, output, style, x, top, width);
         top += style->line_height;
     }
     return top;
+}
+
+int overlay_ui_wrap(OverlayCanvas *canvas, const char *text, const OverlayTextStyle *style, int x, int top, int width)
+{
+    return wrap_text(canvas, text, style, x, top, width, NULL);
+}
+
+int overlay_ui_format_lines(OverlayCanvas *canvas, const char *text, const OverlayTextStyle *style, int width,
+                            char *lines)
+{
+    return wrap_text(canvas, text, style, 0, 0, width, lines);
 }
 
 int overlay_ui_wrapped_height(const OverlayCanvas *canvas, const char *text, const OverlayTextStyle *style, int width)

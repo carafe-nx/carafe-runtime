@@ -33,7 +33,6 @@ enum {
     MENU_TEXT_CAPACITY = 16,
     NANOSECONDS_PER_MILLISECOND = 1000000,
     BYTES_PER_MEBIBYTE = 1024 * 1024,
-    VULKAN_FRAMES_SHOWN = 30,
     LOADING_PIXEL_BYTES = 4
 };
 
@@ -65,7 +64,6 @@ typedef struct OverlayLoadingProgress {
     uint64_t started_at;
     uint64_t last_progress_at;
     uint64_t bytes_read;
-    unsigned vulkan_frames;
     bool override_menu;
     bool menu_available;
     OverlayLoadingRevision visible;
@@ -75,7 +73,14 @@ static _Atomic(RuntimeContext *) loading_runtime;
 static atomic_uint loading_step = ATOMIC_VAR_INIT(OVERLAY_LOADING_COMPLETE);
 static OverlayLoadingAssets assets;
 static OverlayLoadingProgress progress;
+RuntimeStatus overlay_paint_loading_layers(OverlaySurface *surface, OverlaySurface *base,
+                                           const OverlayLoadingPicture *picture, OverlayRect *status,
+                                           bool rebuild_base, bool redraw_status);
+
 static OverlaySurface cached_picture;
+static OverlaySurface cached_base;
+static OverlayRect cached_status;
+static OverlayLoadingRevision cached_revision;
 static uint64_t cached_generation;
 static uint64_t generation;
 
@@ -166,6 +171,7 @@ static void load_assets(void)
 
 static void unload_assets(void)
 {
+    cached_base = (OverlaySurface){0};
     free(cached_picture.pixels);
     cached_picture = (OverlaySurface){0};
     cached_generation = 0;
@@ -268,14 +274,7 @@ static RuntimeStatus lock_active_loading(RuntimeContext *runtime)
 
 bool overlay_loading_vulkan_frame_presented(RuntimeContext *runtime)
 {
-    if (lock_active_loading(runtime) != RUNTIME_STATUS_OK)
-        return false;
-    (void)advance_loading_locked(runtime, OVERLAY_LOADING_FIRST_PICTURE);
-    bool complete = ++progress.vulkan_frames == VULKAN_FRAMES_SHOWN;
-    if (complete)
-        (void)advance_loading_locked(runtime, OVERLAY_LOADING_COMPLETE);
-    unlock_loading();
-    return complete;
+    return overlay_finish_loading(runtime);
 }
 
 RuntimeStatus overlay_loading_set_bytes_read(RuntimeContext *runtime, uint64_t bytes_read)
@@ -325,6 +324,12 @@ static OverlayLoadingPicture current_picture(RuntimeContext *runtime)
     };
 }
 
+static bool status_changed(const OverlayLoadingRevision *previous, const OverlayLoadingRevision *next)
+{
+    return previous->elapsed_seconds != next->elapsed_seconds || previous->stall_seconds != next->stall_seconds ||
+           previous->read_mebibytes != next->read_mebibytes || previous->step != next->step;
+}
+
 static uint64_t picture_generation(const OverlayLoadingPicture *picture)
 {
     uint64_t stall_seconds = picture->idle_ms / OVERLAY_LOADING_SECOND_MS;
@@ -338,9 +343,8 @@ static uint64_t picture_generation(const OverlayLoadingPicture *picture)
         .menu_available = picture->menu_available
     };
     OverlayLoadingRevision previous = progress.visible;
-    if (revision.elapsed_seconds != previous.elapsed_seconds || revision.stall_seconds != previous.stall_seconds ||
-        revision.read_mebibytes != previous.read_mebibytes || revision.movie_frame != previous.movie_frame ||
-        revision.step != previous.step || revision.menu_available != previous.menu_available) {
+    if (status_changed(&previous, &revision) || revision.movie_frame != previous.movie_frame ||
+        revision.menu_available != previous.menu_available) {
         progress.visible = revision;
         ++generation;
     }
@@ -357,29 +361,18 @@ uint64_t overlay_loading_generation(RuntimeContext *runtime)
     return result;
 }
 
-RuntimeStatus overlay_render_runtime_loading(RuntimeContext *runtime, OverlaySurface *surface)
-{
-    if (!overlay_surface_valid(surface))
-        return RUNTIME_STATUS_INVALID_ARGUMENT;
-    RuntimeStatus status = lock_active_loading(runtime);
-    if (status != RUNTIME_STATUS_OK)
-        return status;
-    load_assets();
-    OverlayLoadingPicture picture = current_picture(runtime);
-    status = overlay_paint_loading(surface, &picture);
-    unlock_loading();
-    return status;
-}
-
 static RuntimeStatus update_cached_picture(RuntimeContext *runtime, const OverlaySurface *destination)
 {
     if (cached_picture.width != destination->width || cached_picture.height != destination->height) {
         size_t stride = (size_t)destination->width * LOADING_PIXEL_BYTES;
         size_t size = stride * (size_t)destination->height;
-        uint8_t *pixels = realloc(cached_picture.pixels, size);
+        if (size > SIZE_MAX / 2)
+            return RUNTIME_STATUS_OUT_OF_MEMORY;
+        uint8_t *pixels = realloc(cached_picture.pixels, size * 2);
         if (!pixels)
             return RUNTIME_STATUS_OUT_OF_MEMORY;
         cached_picture = (OverlaySurface){pixels, destination->width, destination->height, stride, size};
+        cached_base = (OverlaySurface){pixels + size, destination->width, destination->height, stride, size};
         cached_generation = 0;
     }
     load_assets();
@@ -387,9 +380,14 @@ static RuntimeStatus update_cached_picture(RuntimeContext *runtime, const Overla
     uint64_t revision = picture_generation(&picture);
     if (cached_generation == revision)
         return RUNTIME_STATUS_OK;
-    RuntimeStatus status = overlay_paint_loading(&cached_picture, &picture);
-    if (status == RUNTIME_STATUS_OK)
+    OverlayLoadingRevision next = progress.visible;
+    bool rebuild = !cached_generation || cached_revision.menu_available != next.menu_available;
+    RuntimeStatus status = overlay_paint_loading_layers(&cached_picture, &cached_base, &picture, &cached_status,
+                                                       rebuild, status_changed(&cached_revision, &next));
+    if (status == RUNTIME_STATUS_OK) {
+        cached_revision = next;
         cached_generation = revision;
+    }
     return status;
 }
 
@@ -426,4 +424,10 @@ RuntimeStatus overlay_copy_loading_picture(RuntimeContext *runtime, OverlaySurfa
     }
     unlock_loading();
     return status;
+}
+
+RuntimeStatus overlay_render_runtime_loading(RuntimeContext *runtime, OverlaySurface *surface)
+{
+    uint64_t revision;
+    return overlay_copy_loading_picture(runtime, surface, true, &revision);
 }

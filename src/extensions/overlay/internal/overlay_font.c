@@ -8,6 +8,7 @@ enum { MINIMUM_FONT_HEIGHT = 1, MAXIMUM_FONT_HEIGHT = 256 };
 #ifdef CARAFE_OVERLAY_HAS_FREETYPE
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_SIZES_H
 
 #ifdef CARAFE_OVERLAY_HAS_HARFBUZZ
 #include <hb-ft.h>
@@ -24,12 +25,16 @@ enum {
     UTF8_PAYLOAD_MASK = 0x3f,
     UTF8_CONTINUATION = 0x80,
     UTF8_REPLACEMENT = 0xfffd,
+    SIZED_FONT_CAPACITY = 32,
     GLYPH_CACHE_SETS = 128,
     GLYPH_CACHE_WAYS = 8,
     GLYPH_CACHE_SET_BYTES = 8192
 };
 
 typedef struct RasterGlyph {
+    FT_Glyph_Metrics metrics;
+    FT_Pos left_delta;
+    FT_Pos right_delta;
     FT_Bitmap bitmap;
     int left;
     int top;
@@ -48,15 +53,15 @@ typedef struct GlyphCacheSet {
     size_t bytes;
 } GlyphCacheSet;
 
-#ifdef CARAFE_OVERLAY_HAS_HARFBUZZ
-enum { LOADING_SHAPER_CAPACITY = 8 };
-
-typedef struct LoadingShaper {
+typedef struct SizedFont {
     FT_Face face;
-    hb_font_t *font;
-    int size;
-} LoadingShaper;
+    FT_Size instance;
+    int height;
+    uint64_t last_used;
+#ifdef CARAFE_OVERLAY_HAS_HARFBUZZ
+    hb_font_t *shaper;
 #endif
+} SizedFont;
 
 struct OverlayFont {
     FT_Library library;
@@ -66,9 +71,10 @@ struct OverlayFont {
     size_t mask_capacity;
     GlyphCacheSet *glyph_cache;
     uint64_t glyph_clock;
+    SizedFont sizes[SIZED_FONT_CAPACITY];
+    uint64_t size_clock;
 #ifdef CARAFE_OVERLAY_HAS_HARFBUZZ
     hb_buffer_t *loading_buffer;
-    LoadingShaper shapers[LOADING_SHAPER_CAPACITY];
 #endif
 #ifdef __SWITCH__
     FT_Face fallback[PlSharedFontType_Total];
@@ -227,15 +233,25 @@ RuntimeStatus overlay_font_load(const char *path, OverlayFont **out_font)
     return RUNTIME_STATUS_OK;
 }
 
+static void release_size(SizedFont *entry)
+{
+#ifdef CARAFE_OVERLAY_HAS_HARFBUZZ
+    hb_font_destroy(entry->shaper);
+#endif
+    if (entry->instance)
+        FT_Done_Size(entry->instance);
+    *entry = (SizedFont){0};
+}
+
 void overlay_font_destroy(OverlayFont *font)
 {
     if (!font)
         return;
 #ifdef CARAFE_OVERLAY_HAS_HARFBUZZ
     hb_buffer_destroy(font->loading_buffer);
-    for (size_t index = 0; index < LOADING_SHAPER_CAPACITY; ++index)
-        hb_font_destroy(font->shapers[index].font);
 #endif
+    for (size_t index = 0; index < SIZED_FONT_CAPACITY; ++index)
+        release_size(&font->sizes[index]);
     for (size_t weight = OVERLAY_FONT_BOLD; weight < OVERLAY_FONT_WEIGHT_COUNT; ++weight)
         if (font->weights[weight])
             FT_Done_Face(font->weights[weight]);
@@ -307,6 +323,34 @@ static void paint_bitmap(OverlaySurface *surface, OverlayRect rectangle, const F
     }
 }
 
+static SizedFont *select_size(OverlayFont *font, FT_Face face, int height)
+{
+    if (!face)
+        return NULL;
+    SizedFont *oldest = &font->sizes[0];
+    for (size_t index = 0; index < SIZED_FONT_CAPACITY; ++index) {
+        SizedFont *entry = &font->sizes[index];
+        if (entry->face == face && entry->height == height) {
+            if (face->size != entry->instance && FT_Activate_Size(entry->instance))
+                return NULL;
+            entry->last_used = ++font->size_clock;
+            return entry;
+        }
+        if (entry->last_used < oldest->last_used)
+            oldest = entry;
+    }
+    release_size(oldest);
+    FT_Size instance;
+    if (FT_New_Size(face, &instance))
+        return NULL;
+    if (FT_Activate_Size(instance) || FT_Set_Char_Size(face, 0, height * FONT_METRIC_UNIT, 0, 0)) {
+        FT_Done_Size(instance);
+        return NULL;
+    }
+    *oldest = (SizedFont){.face = face, .instance = instance, .height = height, .last_used = ++font->size_clock};
+    return oldest;
+}
+
 static RuntimeStatus draw_face(OverlayFont *font, OverlaySurface *surface, OverlayRect rectangle,
                                const char *text, int32_t pixel_height, OverlayColor color)
 {
@@ -315,7 +359,7 @@ static RuntimeStatus draw_face(OverlayFont *font, OverlaySurface *surface, Overl
     if (!primary)
         primary = shared_face(font, PlSharedFontType_Standard);
 #endif
-    if (!primary || FT_Set_Pixel_Sizes(primary, 0, (FT_UInt)pixel_height))
+    if (!select_size(font, primary, pixel_height))
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     int64_t line_height = primary->size->metrics.height / FONT_METRIC_UNIT;
     if (line_height < 1)
@@ -332,8 +376,7 @@ static RuntimeStatus draw_face(OverlayFont *font, OverlaySurface *surface, Overl
             continue;
         }
         FT_Face face = glyph_face(font, primary, codepoint);
-        if (face != primary && face->size->metrics.y_ppem != pixel_height &&
-            FT_Set_Pixel_Sizes(face, 0, (FT_UInt)pixel_height))
+        if (face != primary && !select_size(font, face, pixel_height))
             return RUNTIME_STATUS_INVALID_ARGUMENT;
         FT_UInt glyph = FT_Get_Char_Index(face, codepoint);
         if (!glyph)
@@ -402,11 +445,6 @@ static int face_height(FT_Face face)
                        metrics.height);
 }
 
-static bool set_face_size(FT_Face face, int size)
-{
-    return face->size->metrics.y_ppem == size || FT_Set_Char_Size(face, 0, size * FONT_METRIC_UNIT, 0, 0) == 0;
-}
-
 static FT_Face loading_primary(OverlayFont *font)
 {
 #ifdef __SWITCH__
@@ -448,34 +486,14 @@ static LoadingTextRun next_text_run(OverlayFont *font, FT_Face primary, const ch
 }
 
 #ifdef CARAFE_OVERLAY_HAS_HARFBUZZ
-static hb_font_t *loading_shaper(OverlayFont *font, FT_Face face)
+static void shape_loading_run(OverlayFont *font, SizedFont *size, const LoadingTextRun *run,
+                              LoadingGlyphIterator *iterator)
 {
-    int size = face->size->metrics.y_ppem;
-    for (size_t index = 0; index < LOADING_SHAPER_CAPACITY; ++index) {
-        LoadingShaper *shaper = &font->shapers[index];
-        if (!shaper->face) {
-            shaper->font = hb_ft_font_create(face, NULL);
-            if (shaper->font == hb_font_get_empty())
-                return NULL;
-            shaper->face = face;
-            shaper->size = size;
-            hb_ft_font_set_load_flags(shaper->font, FT_LOAD_DEFAULT);
-        }
-        if (shaper->face == face) {
-            if (shaper->size != size) {
-                hb_ft_font_changed(shaper->font);
-                shaper->size = size;
-            }
-            return shaper->font;
-        }
+    if (!size->shaper) {
+        size->shaper = hb_ft_font_create(size->face, NULL);
+        hb_ft_font_set_load_flags(size->shaper, FT_LOAD_DEFAULT);
     }
-    return NULL;
-}
-
-static void shape_loading_run(OverlayFont *font, const LoadingTextRun *run, LoadingGlyphIterator *iterator)
-{
-    hb_font_t *shaper = loading_shaper(font, run->face);
-    if (!shaper)
+    if (size->shaper == hb_font_get_empty())
         return;
     if (!font->loading_buffer)
         font->loading_buffer = hb_buffer_create();
@@ -485,7 +503,7 @@ static void shape_loading_run(OverlayFont *font, const LoadingTextRun *run, Load
     hb_buffer_set_script(buffer, HB_SCRIPT_UNKNOWN);
     int length = (int)(run->end - run->start);
     hb_buffer_add_utf8(buffer, run->start, length, 0, length);
-    hb_shape(shaper, buffer, NULL, 0);
+    hb_shape(size->shaper, buffer, NULL, 0);
     if (!hb_buffer_allocation_successful(buffer))
         return;
     iterator->glyphs = hb_buffer_get_glyph_infos(buffer, &iterator->glyph_count);
@@ -502,79 +520,6 @@ static bool has_loading_glyph(const LoadingGlyphIterator *iterator)
         return iterator->glyph_index < iterator->glyph_count;
 #endif
     return iterator->at < iterator->end;
-}
-
-static FT_GlyphSlot next_loading_glyph(LoadingGlyphIterator *iterator, int *x, int *y, FT_UInt *glyph)
-{
-    FT_Face face = iterator->face;
-#ifdef CARAFE_OVERLAY_HAS_HARFBUZZ
-    if (iterator->glyphs) {
-        unsigned index = iterator->glyph_index++;
-        const hb_glyph_position_t *position = &iterator->positions[index];
-        *x = floor_metric(iterator->pen + position->x_offset);
-        *y = floor_metric(iterator->baseline - position->y_offset);
-        iterator->pen += position->x_advance;
-        iterator->baseline += position->y_advance;
-        *glyph = iterator->glyphs[index].codepoint;
-        return FT_Load_Glyph(face, *glyph, FT_LOAD_DEFAULT) ? NULL : face->glyph;
-    }
-#endif
-    FT_UInt index = FT_Get_Char_Index(face, next_codepoint(&iterator->at));
-    *glyph = index;
-    if (FT_Load_Glyph(face, index, FT_LOAD_DEFAULT))
-        return NULL;
-    FT_GlyphSlot slot = face->glyph;
-    if (FT_HAS_KERNING(face) && index && iterator->previous) {
-        FT_Vector kerning;
-        if (FT_Get_Kerning(face, iterator->previous, index, FT_KERNING_UNFITTED, &kerning) == 0)
-            iterator->pen += kerning.x;
-    }
-    if (iterator->started) {
-        FT_Pos delta = iterator->previous_delta - slot->lsb_delta;
-        if (delta > FONT_METRIC_UNIT / 2)
-            iterator->pen -= FONT_METRIC_UNIT;
-        if (delta <= -FONT_METRIC_UNIT / 2)
-            iterator->pen += FONT_METRIC_UNIT;
-    }
-    iterator->previous = index;
-    iterator->previous_delta = slot->rsb_delta;
-    iterator->started = true;
-    *x = floor_metric(iterator->pen + FONT_METRIC_UNIT / 2);
-    *y = 0;
-    iterator->pen = (FT_Pos)*x * FONT_METRIC_UNIT + slot->metrics.horiAdvance;
-    return slot;
-}
-
-static void measure_run(LoadingTextRun *run, LoadingGlyphIterator iterator)
-{
-    run->ascent = face_ascent(run->face);
-    int right = 0;
-    int bottom = face_height(run->face);
-    while (has_loading_glyph(&iterator)) {
-        int x;
-        int y;
-        FT_UInt glyph;
-        FT_GlyphSlot slot = next_loading_glyph(&iterator, &x, &y, &glyph);
-        if (!slot)
-            continue;
-        FT_Glyph_Metrics metrics = slot->metrics;
-        int glyph_right = x + ceil_metric(metrics.horiBearingX + metrics.width);
-        x += floor_metric(metrics.horiBearingX);
-        y += run->ascent - floor_metric(metrics.horiBearingY);
-        int glyph_bottom = y + ceil_metric(metrics.height);
-        if (x < run->left)
-            run->left = x;
-        if (y < run->top)
-            run->top = y;
-        if (glyph_right > right)
-            right = glyph_right;
-        if (glyph_bottom > bottom)
-            bottom = glyph_bottom;
-    }
-    int end = floor_metric(iterator.pen);
-    if (end > right)
-        right = end;
-    run->size = (OverlayTextSize){right - run->left, bottom - run->top};
 }
 
 static GlyphCacheSet *glyph_cache_set(OverlayFont *font, FT_Face face, FT_UShort size, FT_UInt index)
@@ -636,9 +581,8 @@ static void cache_glyph(GlyphCacheSet *set, CachedGlyph key)
     set->bytes += bytes;
 }
 
-static bool raster_glyph(OverlayFont *font, FT_GlyphSlot slot, FT_UInt index, RasterGlyph *out)
+static bool raster_glyph(OverlayFont *font, FT_Face face, FT_UInt index, RasterGlyph *out)
 {
-    FT_Face face = slot->face;
     FT_UShort size = face->size->metrics.y_ppem;
     GlyphCacheSet *set = glyph_cache_set(font, face, size, index);
     uint64_t now = ++font->glyph_clock;
@@ -652,12 +596,85 @@ static bool raster_glyph(OverlayFont *font, FT_GlyphSlot slot, FT_UInt index, Ra
             }
         }
     }
+    if (FT_Load_Glyph(face, index, FT_LOAD_DEFAULT))
+        return false;
+    FT_GlyphSlot slot = face->glyph;
+    FT_Glyph_Metrics metrics = slot->metrics;
     if (FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL))
         return false;
-    *out = (RasterGlyph){slot->bitmap, slot->bitmap_left, slot->bitmap_top};
+    *out = (RasterGlyph){metrics, slot->lsb_delta, slot->rsb_delta, slot->bitmap, slot->bitmap_left, slot->bitmap_top};
     if (set)
         cache_glyph(set, (CachedGlyph){*out, face, index, size, now});
     return true;
+}
+
+static bool next_loading_glyph(OverlayFont *font, LoadingGlyphIterator *iterator, int *x, int *y, RasterGlyph *glyph)
+{
+    FT_Face face = iterator->face;
+#ifdef CARAFE_OVERLAY_HAS_HARFBUZZ
+    if (iterator->glyphs) {
+        unsigned index = iterator->glyph_index++;
+        const hb_glyph_position_t *position = &iterator->positions[index];
+        *x = floor_metric(iterator->pen + position->x_offset);
+        *y = floor_metric(iterator->baseline - position->y_offset);
+        iterator->pen += position->x_advance;
+        iterator->baseline += position->y_advance;
+        return raster_glyph(font, face, iterator->glyphs[index].codepoint, glyph);
+    }
+#endif
+    FT_UInt index = FT_Get_Char_Index(face, next_codepoint(&iterator->at));
+    if (!raster_glyph(font, face, index, glyph))
+        return false;
+    if (FT_HAS_KERNING(face) && index && iterator->previous) {
+        FT_Vector kerning;
+        if (FT_Get_Kerning(face, iterator->previous, index, FT_KERNING_UNFITTED, &kerning) == 0)
+            iterator->pen += kerning.x;
+    }
+    if (iterator->started) {
+        FT_Pos delta = iterator->previous_delta - glyph->left_delta;
+        if (delta > FONT_METRIC_UNIT / 2)
+            iterator->pen -= FONT_METRIC_UNIT;
+        if (delta <= -FONT_METRIC_UNIT / 2)
+            iterator->pen += FONT_METRIC_UNIT;
+    }
+    iterator->previous = index;
+    iterator->previous_delta = glyph->right_delta;
+    iterator->started = true;
+    *x = floor_metric(iterator->pen + FONT_METRIC_UNIT / 2);
+    *y = 0;
+    iterator->pen = (FT_Pos)*x * FONT_METRIC_UNIT + glyph->metrics.horiAdvance;
+    return true;
+}
+
+static void measure_run(OverlayFont *font, LoadingTextRun *run, LoadingGlyphIterator iterator)
+{
+    run->ascent = face_ascent(run->face);
+    int right = 0;
+    int bottom = face_height(run->face);
+    while (has_loading_glyph(&iterator)) {
+        int x;
+        int y;
+        RasterGlyph glyph;
+        if (!next_loading_glyph(font, &iterator, &x, &y, &glyph))
+            continue;
+        FT_Glyph_Metrics metrics = glyph.metrics;
+        int glyph_right = x + ceil_metric(metrics.horiBearingX + metrics.width);
+        x += floor_metric(metrics.horiBearingX);
+        y += run->ascent - floor_metric(metrics.horiBearingY);
+        int glyph_bottom = y + ceil_metric(metrics.height);
+        if (x < run->left)
+            run->left = x;
+        if (y < run->top)
+            run->top = y;
+        if (glyph_right > right)
+            right = glyph_right;
+        if (glyph_bottom > bottom)
+            bottom = glyph_bottom;
+    }
+    int end = floor_metric(iterator.pen);
+    if (end > right)
+        right = end;
+    run->size = (OverlayTextSize){right - run->left, bottom - run->top};
 }
 
 static void store_glyph(uint8_t *mask, OverlayRect region, const FT_Bitmap *bitmap, int x, int y)
@@ -696,12 +713,8 @@ static void paint_run(OverlayFont *font, OverlaySurface *surface, OverlayRect re
     while (has_loading_glyph(&iterator)) {
         int x;
         int y;
-        FT_UInt glyph;
-        FT_GlyphSlot slot = next_loading_glyph(&iterator, &x, &y, &glyph);
-        if (!slot)
-            continue;
         RasterGlyph raster;
-        if (raster_glyph(font, slot, glyph, &raster))
+        if (next_loading_glyph(font, &iterator, &x, &y, &raster))
             store_glyph(font->loading_mask, region, &raster.bitmap, left - run->left + x + raster.left,
                         top - run->top + y + run->ascent - raster.top);
     }
@@ -739,7 +752,7 @@ static OverlayRect run_region(const OverlaySurface *surface, const LoadingTextRu
 static OverlayTextSize layout_text(OverlayFont *font, FT_Face primary, OverlaySurface *surface, int x, int y,
                                    const char *text, int size, bool use_shared_runs, OverlayColor color)
 {
-    if (!primary || !set_face_size(primary, size))
+    if (!select_size(font, primary, size))
         return (OverlayTextSize){0};
     bool split_faces = loading_uses_runs(text, use_shared_runs);
     int ascent = face_ascent(primary);
@@ -747,13 +760,14 @@ static OverlayTextSize layout_text(OverlayFont *font, FT_Face primary, OverlaySu
     for (const char *at = text; *at;) {
         LoadingTextRun run = next_text_run(font, primary, at, split_faces);
         at = run.end;
-        if (!set_face_size(run.face, size))
+        SizedFont *entry = select_size(font, run.face, size);
+        if (!entry)
             continue;
         LoadingGlyphIterator iterator = {.face = run.face, .at = run.start, .end = run.end};
 #ifdef CARAFE_OVERLAY_HAS_HARFBUZZ
-        shape_loading_run(font, &run, &iterator);
+        shape_loading_run(font, entry, &run, &iterator);
 #endif
-        measure_run(&run, iterator);
+        measure_run(font, &run, iterator);
         if (!split_faces)
             measured.height = run.size.height;
         if (surface) {
@@ -837,6 +851,21 @@ int overlay_loading_draw_text(OverlayFont *font, OverlaySurface *surface, int x,
     overlay_draw_text(surface, (OverlayRect){x, y, measured.width, measured.height}, text, scale, color);
     (void)font;
     return measured.height;
+}
+
+int overlay_font_line_height(OverlayFont *font, int size, OverlayFontWeight weight)
+{
+#ifdef CARAFE_OVERLAY_HAS_FREETYPE
+    if (font) {
+        FT_Face face = weighted_face(font, weight);
+        return select_size(font, face, size) ? face_height(face) : 0;
+    }
+#else
+    (void)font;
+    (void)weight;
+#endif
+    int unit = OVERLAY_GLYPH_HEIGHT + OVERLAY_GLYPH_SPACING;
+    return (size < unit ? 1 : size / unit) * unit;
 }
 
 OverlayTextSize overlay_font_measure_weight(OverlayFont *font, const char *text, int size, OverlayFontWeight weight)
