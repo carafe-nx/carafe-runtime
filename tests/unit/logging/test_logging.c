@@ -3,12 +3,25 @@
 #endif
 
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "logging.h"
 #include "runtime.h"
+
+extern int wine_nx_runtime_verbose;
+void horizon_trace(const char *format, ...);
+void carafe_runtime_trace(const char *message);
+void carafe_runtime_tracef(const char *format, ...);
+
+static RuntimeContext *trace_runtime;
+
+RuntimeContext *wine_bridge_active_runtime(void)
+{
+    return trace_runtime;
+}
 
 enum {
     TEST_BUDGET = 1024 * 1024,
@@ -359,6 +372,35 @@ static void test_suspend_and_resume(void)
     check_file(mirror_path, "before restart\n[STDOUT] partial\nafter failed restart\n");
 }
 
+static void test_trace_verbosity(void)
+{
+    static const char quiet_log[] =
+        "[BOOT] guest 7\n"
+        "[CARAFE] loading screen drawn at 0 s, 1280x720\n"
+        "[CARAFE] loading screen hidden after 34 s: the game drew its picture\n"
+        "[EXIT] NtTerminateProcess(self) exit_code=0x00000000\n";
+    trace_runtime = start_runtime(0);
+    assert(!wine_nx_runtime_verbose);
+    errno = EAGAIN;
+    horizon_trace("[VA] reservation %d", 7);
+    carafe_runtime_tracef("[BOOT] guest %d", 7);
+    horizon_trace("[CARAFE] loading screen drawn at %u s, %ux%u", 0u, 1280u, 720u);
+    carafe_runtime_trace("[CARAFE] loading screen hidden after 34 s: the game drew its picture");
+    carafe_runtime_trace("[EXIT] NtTerminateProcess(self) exit_code=0x00000000");
+    assert(errno == EAGAIN);
+    assert(logging_flush(trace_runtime) == RUNTIME_STATUS_OK);
+    check_file(runtime_path, quiet_log);
+
+    wine_nx_runtime_verbose = 1;
+    horizon_trace("[VA] reservation %d", 8);
+    assert(runtime_destroy(trace_runtime) == RUNTIME_STATUS_OK);
+    trace_runtime = NULL;
+    wine_nx_runtime_verbose = 0;
+    check_file_range(runtime_path, 0, SEEK_SET, quiet_log);
+    check_file_range(runtime_path, (long)strlen(quiet_log), SEEK_SET, "[VA] reservation 8\n");
+    assert(file_size(runtime_path) == (long)(strlen(quiet_log) + sizeof("[VA] reservation 8\n") - 1));
+}
+
 int main(void)
 {
     test_budget_and_terminal_records();
@@ -371,6 +413,7 @@ int main(void)
     test_diagnostic_providers();
     test_published_record_and_continued_logging();
     test_suspend_and_resume();
+    test_trace_verbosity();
     assert(remove(runtime_path) == 0);
     assert(remove(mirror_path) == 0);
     assert(remove(second_mirror_path) == 0);

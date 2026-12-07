@@ -15,8 +15,6 @@ static size_t stat_slot(const char *path)
 
 int file_system_cached_stat(FileSystemState *state, const char *path, struct stat *out_info)
 {
-    if (state->sections)
-        return stat(path, out_info);
     FileSystemStatEntry *entry = &state->stats[stat_slot(path)];
     if (entry->path && !strcmp(entry->path, path)) {
         if (entry->error) {
@@ -29,7 +27,7 @@ int file_system_cached_stat(FileSystemState *state, const char *path, struct sta
 
     int result = stat(path, out_info);
     int error = result ? errno : 0;
-    if (!result || error == ENOENT) {
+    if ((!result && !file_system_section_stat_is_live(state, path, out_info)) || error == ENOENT) {
         char *copy = strdup(path);
         if (copy) {
             free(entry->path);
@@ -43,11 +41,41 @@ int file_system_cached_stat(FileSystemState *state, const char *path, struct sta
     return result;
 }
 
+static void clear_stat(FileSystemStatEntry *entry)
+{
+    free(entry->path);
+    entry->path = NULL;
+}
+
 void file_system_invalidate_stats(FileSystemState *state)
 {
+    for (size_t index = 0; index < FILE_SYSTEM_STAT_SLOTS; ++index)
+        clear_stat(&state->stats[index]);
+}
+
+void file_system_invalidate_file_stats(FileSystemState *state, const char *path, FileSystemIdentity identity)
+{
     for (size_t index = 0; index < FILE_SYSTEM_STAT_SLOTS; ++index) {
-        free(state->stats[index].path);
-        state->stats[index].path = NULL;
+        FileSystemStatEntry *entry = &state->stats[index];
+        if (entry->path && (file_system_utf8_equal(entry->path, path) ||
+            (!entry->error && file_system_identity_equal(identity, file_system_identity(&entry->value)))))
+            clear_stat(entry);
+    }
+}
+
+void file_system_invalidate_path_stats(FileSystemState *state, const char *path)
+{
+    const char *last_separator = strrchr(path, '/');
+    for (size_t index = 0; index < FILE_SYSTEM_STAT_SLOTS; ++index) {
+        FileSystemStatEntry *entry = &state->stats[index];
+        if (!entry->path)
+            continue;
+        const char *suffix;
+        bool descendant = file_system_utf8_prefix(entry->path, path, &suffix) && (!*suffix || *suffix == '/');
+        bool parent = last_separator && file_system_utf8_prefix(path, entry->path, &suffix) &&
+            (suffix == last_separator || suffix == last_separator + 1);
+        if (descendant || parent)
+            clear_stat(entry);
     }
 }
 
@@ -125,6 +153,7 @@ FileSystemStatus file_system_drain_writes(FileSystemState *state)
 {
     if (!state->write_size)
         return FILE_SYSTEM_SUCCESS;
+    file_system_invalidate_file_stats(state, state->write_file->path, state->write_file->identity);
     size_t written;
     FileSystemStatus status = native_write(state->write_file->descriptor, state->write_offset,
                                            state->write_data, state->write_size, &written);
@@ -221,11 +250,12 @@ FileSystemStatus file_system_cache_write(FileSystemState *state, const FileSyste
             return status;
     }
     file_system_invalidate_reads(state, file);
-    file_system_note_write(state, file->path, size);
+    file_system_note_save_write(state, file->path, size);
     if (buffered && !state->write_data)
         state->write_data = malloc(FILE_SYSTEM_WRITE_CAPACITY);
     if (!buffered || !state->write_data) {
         FileSystemStatus status = native_write(file->descriptor, offset, buffer, size, out_count);
+        file_system_invalidate_file_stats(state, file->path, file->identity);
         if (status == FILE_SYSTEM_SUCCESS && (file->options & FILE_SYSTEM_OPEN_WRITE_THROUGH) &&
             fsync(file->descriptor))
             return file_system_status_from_errno(errno);

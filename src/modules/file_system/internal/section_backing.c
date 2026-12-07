@@ -24,6 +24,7 @@ struct FileSystemSectionBacking {
     FileSystemIdentity identity;
     char *path;
     size_t size;
+    bool writable;
 #ifdef __SWITCH__
     unsigned char *source;
     bool aliased;
@@ -41,6 +42,19 @@ bool file_system_has_section(const FileSystemState *state, const FileSystemOpenF
         } else if (file_system_utf8_equal(section->path, file->path)) {
             return true;
         }
+    }
+    return false;
+}
+
+bool file_system_section_stat_is_live(const FileSystemState *state, const char *path, const struct stat *info)
+{
+    if (!state->writable_section_count || !strncmp(path, "romfs:/", sizeof("romfs:/") - 1))
+        return false;
+    FileSystemIdentity identity = file_system_identity(info);
+    for (const FileSystemSectionBacking *section = state->sections; section; section = section->next) {
+        if (section->writable && (file_system_identity_equal(section->identity, identity) ||
+            file_system_utf8_equal(section->path, path)))
+            return true;
     }
     return false;
 }
@@ -211,13 +225,15 @@ static RuntimeStatus make_backing(FileSystemState *state, FileSystemOpenFile *fi
         return status;
     }
     backing->identity = file->identity;
+    backing->writable = (protection & MEMORY_PROTECTION_WRITE) != 0;
+    state->writable_section_count += backing->writable;
     backing->next = state->sections;
     state->sections = backing;
     file_system_invalidate_reads(state, file);
+    if (backing->writable || size > file_size)
+        file_system_invalidate_file_stats(state, file->path, file->identity);
     if (size > file_size)
-        file_system_note_mutation(state, file->path);
-    else
-        file_system_invalidate_stats(state);
+        file_system_note_save_write(state, file->path, 0);
     *out_backing = backing;
     return RUNTIME_STATUS_OK;
 }
@@ -253,8 +269,10 @@ static void release_backing(void *context, void *data)
         FileSystemSectionBacking **slot = &state->sections;
         while (*slot && *slot != backing)
             slot = &(*slot)->next;
-        if (*slot)
+        if (*slot) {
             *slot = backing->next;
+            state->writable_section_count -= backing->writable;
+        }
         file_system_unlock_state();
     }
     destroy_backing(context, backing);

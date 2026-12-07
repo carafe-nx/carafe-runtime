@@ -29,6 +29,7 @@
 #include "protocol_objects_internal.h"
 #include "settings_chord.h"
 #include "../../../src/modules/file_system/internal/file_system_internal.h"
+#include "../../../src/modules/file_system/internal/romfs_index.h"
 
 #if CARAFE_ENABLE_CONFIG
 #include "config.h"
@@ -3683,10 +3684,11 @@ static void test_native_file_lookup(RuntimeContext *runtime)
     join_layer_path(logical_font, save_root, "bundled.ttf");
     join_layer_path(romfs_dir, romfs_root, "Directory");
     join_layer_path(logical_dir, save_root, "Directory");
-    join_layer_path(bundled_entry, romfs_dir, "asset");
+    join_layer_path(bundled_entry, romfs_dir, "Éasset");
     CHECK(!mkdir(romfs_dir, 0700) && !mkdir(logical_dir, 0700));
     write_layer_file(font, "font");
     write_layer_file(bundled_entry, "asset data");
+    CHECK(file_system_index_romfs_root(romfs_root) == RUNTIME_STATUS_OK);
 
     FileSystemState *state = file_system_lock_state(runtime);
     CHECK(state && !state->drive_c_read_layers[0] && !state->drive_c_read_layers[1]);
@@ -3699,6 +3701,21 @@ static void test_native_file_lookup(RuntimeContext *runtime)
     char physical[FILE_SYSTEM_PATH_CAPACITY];
     CHECK(!wine_native_file_lookup(runtime, logical_font, false, false, NULL, physical));
     CHECK(!strcmp(physical, font));
+    char alternate[FILE_SYSTEM_PATH_CAPACITY];
+    join_layer_path(alternate, save_root, "DIRECTORY/éASSET");
+    struct stat indexed_info;
+    CHECK(!wine_native_file_lookup(runtime, alternate, false, true, &indexed_info, physical));
+    CHECK(!strcmp(physical, bundled_entry) && S_ISREG(indexed_info.st_mode));
+    CHECK(!unlink(bundled_entry));
+    CHECK(!wine_native_file_lookup(runtime, alternate, false, false, NULL, physical));
+    CHECK(!strcmp(physical, bundled_entry));
+    write_layer_file(bundled_entry, "asset data");
+    char new_entry[FILE_SYSTEM_PATH_CAPACITY], logical_new_entry[FILE_SYSTEM_PATH_CAPACITY];
+    join_layer_path(new_entry, romfs_dir, "not-in-index");
+    join_layer_path(logical_new_entry, logical_dir, "not-in-index");
+    write_layer_file(new_entry, "not indexed");
+    CHECK(wine_native_file_lookup(runtime, logical_new_entry, false, false, &indexed_info, physical) < 0);
+    CHECK(errno == ENOENT && !unlink(new_entry));
     CHECK(!fopen(logical_font, "rb") && errno == ENOENT);
     FILE *opened = wine_native_open_read_file(runtime, logical_font);
     CHECK(opened && fgetc(opened) == 'f' && !fclose(opened));
@@ -3722,7 +3739,7 @@ static void test_native_file_lookup(RuntimeContext *runtime)
     CHECK(directory && layer == 3);
     bool found_asset = false;
     for (struct dirent *entry; (entry = readdir(directory));) {
-        if (strcmp(entry->d_name, "asset"))
+        if (strcmp(entry->d_name, "Éasset"))
             continue;
         char path[FILE_SYSTEM_PATH_CAPACITY];
         join_layer_path(path, logical_dir, entry->d_name);
@@ -3739,6 +3756,7 @@ static void test_native_file_lookup(RuntimeContext *runtime)
     layer = 0;
     CHECK(!wine_native_open_directory(runtime, logical_dir, &layer) && errno == ENOTDIR);
 
+    file_system_release_romfs_index();
     state = file_system_lock_state(runtime);
     CHECK(state);
     state->drive_c = previous_root;

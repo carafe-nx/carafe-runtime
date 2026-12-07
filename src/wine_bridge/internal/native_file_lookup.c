@@ -3,8 +3,35 @@
 
 #include "native_file_lookup.h"
 
-static int query_file(const char *path, bool no_follow, struct stat *info)
+static int romfs_lookup(char *path, FileSystemNativeEntryType *type)
 {
+    switch (file_system_resolve_romfs_path(path, FILE_SYSTEM_PATH_CAPACITY, type)) {
+    case FILE_SYSTEM_SUCCESS:
+        return 0;
+    case FILE_SYSTEM_NOT_SUPPORTED:
+        return ENOSYS;
+    case FILE_SYSTEM_NAME_NOT_FOUND:
+    case FILE_SYSTEM_PATH_NOT_FOUND:
+        return ENOENT;
+    case FILE_SYSTEM_NOT_A_DIRECTORY:
+        return ENOTDIR;
+    case FILE_SYSTEM_NAME_TOO_LONG:
+        return ENAMETOOLONG;
+    default:
+        return EIO;
+    }
+}
+
+static int query_file(char *path, bool no_follow, struct stat *info)
+{
+    FileSystemNativeEntryType type;
+    int error = romfs_lookup(path, &type);
+    if (!error)
+        return info ? stat(path, info) : 0;
+    if (error != ENOSYS) {
+        errno = error;
+        return -1;
+    }
 #ifdef __SWITCH__
     if (!info) {
         switch (file_system_native_entry_type(path)) {
@@ -74,7 +101,17 @@ DIR *wine_native_open_directory(RuntimeContext *runtime, const char *path, unsig
             errno = error;
             return NULL;
         }
-        DIR *directory = opendir(resolved);
+        FileSystemNativeEntryType type;
+        error = romfs_lookup(resolved, &type);
+        if (error == ENOENT)
+            continue;
+        if (!error && type != FILE_SYSTEM_NATIVE_ENTRY_DIRECTORY)
+            error = ENOTDIR;
+        DIR *directory = NULL;
+        if (!error || error == ENOSYS)
+            directory = opendir(resolved);
+        else
+            errno = error;
         if (directory) {
             *next_layer = layer + 1;
             return directory;
