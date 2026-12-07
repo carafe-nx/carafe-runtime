@@ -1,5 +1,32 @@
 #include "user_session_internal.h"
 
+RuntimeStatus windowing_set_window_function(RuntimeContext *context, GuestProcess *process, uint32_t handle,
+                                            uint32_t atom)
+{
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingWindow *window = lookup_user_window(guest, handle);
+    WindowingClass *window_class = atom ? windowing_user_find_class_locked(guest, atom, NULL, 0, 0) : NULL;
+    if (!window || !window->locator.id || !window_class) {
+        status = RUNTIME_STATUS_NOT_FOUND;
+    } else {
+        SharedObject *object = windowing_user_session_object_locked(guest->state->session, window->locator);
+        SharedWindow *shared = (SharedWindow *)object->data;
+        if (shared->function_id && shared->function_id != window_class->function_id) {
+            status = RUNTIME_STATUS_INVALID_ARGUMENT;
+        } else {
+            windowing_user_begin_update_locked(object);
+            shared->function_id = window_class->function_id;
+            shared->private_size = windowing_user_class_private_size_locked(window_class);
+            windowing_user_end_update_locked(object);
+        }
+    }
+    windowing_unlock_state(guest->state);
+    return status;
+}
+
 enum {
     USER_STYLE_LAYOUT_RTL = 0x00400000,
     USER_GWL_STYLE = -16,

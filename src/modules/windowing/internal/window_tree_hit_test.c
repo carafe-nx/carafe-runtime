@@ -71,9 +71,59 @@ static const WindowingWindow *child_at_point(const WindowingWindow *parent, Wind
     return sibling_at_point(parent->children, point);
 }
 
+static int32_t map_monitor_coordinate(int32_t value, int32_t from_start, int32_t from_end,
+                                      int32_t to_start, int32_t to_end)
+{
+    uint64_t from_size = (int64_t)from_end - from_start;
+    int64_t to_size = (int64_t)to_end - to_start;
+    int64_t offset = (int64_t)value - from_start;
+    uint64_t distance = offset < 0 ? -offset : offset;
+    uint64_t product = distance * (uint64_t)to_size;
+    uint64_t whole = product / from_size;
+    if (whole > UINT32_MAX)
+        return offset < 0 ? INT32_MIN : INT32_MAX;
+
+    int64_t direction = offset < 0 ? -1 : 1;
+    int64_t centered = direction * (int64_t)whole * 2 - to_size;
+    int64_t divisor = (int64_t)from_size * 2;
+    int64_t remainder = direction * (int64_t)(product % from_size) * 4 + (int64_t)from_size;
+    centered += remainder / divisor;
+    remainder %= divisor;
+    if (centered < 0 && remainder > 0)
+        ++centered;
+    else if (centered > 0 && remainder < 0)
+        --centered;
+
+    int64_t mapped = (centered + (int64_t)to_start * 2 + to_size) / 2;
+    return mapped > INT32_MAX ? INT32_MAX : mapped < INT32_MIN ? INT32_MIN : (int32_t)mapped;
+}
+
+static WindowingScreenPoint map_raw_monitor_point(const WindowingStation *station, WindowingScreenPoint point)
+{
+    const WindowingMonitor *monitor = NULL;
+    for (size_t index = 0; index < station->monitor_bytes / sizeof(*monitor); ++index) {
+        const WindowingMonitor *candidate = &station->monitors[index];
+        if (windowing_tree_empty_rectangle(candidate->raw) || windowing_tree_empty_rectangle(candidate->virtual_bounds))
+            continue;
+        if (!monitor)
+            monitor = candidate;
+        if (rectangle_contains_point(candidate->raw, point)) {
+            monitor = candidate;
+            break;
+        }
+    }
+    if (!monitor)
+        return point;
+    WindowingRectangle raw = monitor->raw, virtual = monitor->virtual_bounds;
+    return (WindowingScreenPoint){
+        map_monitor_coordinate((int32_t)point.x, raw.left, raw.right, virtual.left, virtual.right),
+        map_monitor_coordinate((int32_t)point.y, raw.top, raw.bottom, virtual.top, virtual.bottom)
+    };
+}
+
 WindowingWindow *windowing_pointer_target(WindowingDesktop *desktop, int32_t x, int32_t y)
 {
-    WindowingScreenPoint point = {x, y};
+    WindowingScreenPoint point = map_raw_monitor_point(desktop->station, (WindowingScreenPoint){x, y});
     for (WindowingWindow *root = desktop->roots; root; root = root->sibling) {
         if (!root->visible)
             continue;

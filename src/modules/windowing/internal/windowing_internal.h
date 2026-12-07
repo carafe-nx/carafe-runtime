@@ -132,9 +132,7 @@ struct WindowingGuest {
     WindowingHookEntry *hooks;
     uint32_t hook_chains[WINDOWING_HOOK_KIND_COUNT];
     WindowingClass *classes;
-    WindowingHandle raw_gamepad_target;
-    uint32_t raw_gamepad_device;
-    bool raw_gamepad_sink;
+    WindowingRawInputRegistration raw_input[WINDOWING_RAW_TYPE_COUNT];
 };
 
 struct WindowingStation {
@@ -161,6 +159,10 @@ struct WindowingDesktop {
     WindowingWindow *roots;
     WindowingWindow *foreground;
     WindowingInputState input;
+    uint8_t keys[WINDOWING_KEY_COUNT];
+    uint64_t key_serial;
+    int32_t pointed_x, pointed_y;
+    bool has_pointed_position;
     WindowingRectangle cursor_clip;
     uint32_t cursor_changed;
     WindowingDesktopLocator locator;
@@ -180,6 +182,8 @@ struct WindowingThread {
     uint32_t cursor_handle;
     int32_t cursor_count;
     WindowingDesktopLocator queue_locator, input_locator;
+    uint8_t desktop_keys[WINDOWING_KEY_COUNT];
+    WindowingDesktop *key_state_desktop;
     WindowingCaret caret;
     WindowingWindow *active, *focus, *capture;
     bool capture_menu, capture_move_size;
@@ -248,6 +252,7 @@ void windowing_thread_destroy(WindowingThread *);
 void windowing_update_shared_queue(WindowingThread *);
 void windowing_update_shared_hooks(WindowingThread *);
 void windowing_update_shared_input(WindowingThread *);
+void windowing_set_desktop_key(WindowingDesktop *, uint8_t key, bool down);
 void windowing_release_session_object(WindowingState *, WindowingDesktopLocator *);
 void windowing_destroy_session(WindowingState *);
 void windowing_drop_class(WindowingGuest *);

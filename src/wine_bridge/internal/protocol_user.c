@@ -83,6 +83,9 @@ WineBridgeNtStatus wine_wire_user(WireFrame *frame)
     case WIRE_SEND_HARDWARE_MESSAGE: return wire_user_send_hardware_message(frame);
     case WIRE_GET_RAWINPUT_BUFFER: return wire_user_get_rawinput_buffer(frame);
     case WIRE_UPDATE_RAWINPUT_DEVICES: return wire_user_update_rawinput_devices(frame);
+    case WIRE_SET_KEY_STATE:
+        return wire_status(windowing_set_key_state(frame->connection->runtime, frame->connection->process,
+            frame->connection->thread_id, frame->input.set_key_state.async != 0, frame->data.data, frame->data.size));
     case WIRE_GET_CLASS_WINDOWS: return wire_user_window_search(frame, true);
     case WIRE_SET_CLIPBOARD_DATA: return wire_user_clipboard_request(frame);
     default: break;
@@ -106,11 +109,21 @@ WineBridgeNtStatus wine_wire_user(WireFrame *frame)
             &frame->output.get_desktop_window.message_window));
     case WIRE_GET_WINDOW_INFO: return wire_user_window_value(frame, false);
     case WIRE_SET_WINDOW_INFO: return wire_user_window_value(frame, true);
+    case WIRE_SET_WINDOW_FNID:
+        return wire_status(windowing_set_window_function(frame->connection->runtime, frame->connection->process,
+            frame->input.set_window_fnid.handle, frame->input.set_window_fnid.atom));
     case WIRE_INIT_WINDOW_INFO: return wire_user_initialize_window(frame);
     case WIRE_GET_CLASS_INFO: return wire_user_class_value(frame, false);
     case WIRE_SET_CLASS_INFO: return wire_user_class_value(frame, true);
     case WIRE_SET_USER_OBJECT_INFO: return wire_user_object_info(frame);
     case WIRE_GET_THREAD_INPUT: return wire_user_shared_thread_object(frame, true);
+    case WIRE_GET_KEY_STATE:
+        return wire_status(windowing_get_key_state(frame->connection->runtime, frame->connection->process,
+            frame->connection->thread_id, (uint8_t)frame->input.get_key_state.key, frame->input.get_key_state.async != 0,
+            &frame->output.get_key_state.state));
+    case WIRE_REGISTER_HOTKEY:
+    case WIRE_UNREGISTER_HOTKEY:
+        return WINE_BRIDGE_STATUS_NOT_SUPPORTED;
     case WIRE_GET_MSG_QUEUE: return wire_user_shared_thread_object(frame, false);
     case WIRE_GET_UPDATE_REGION: return wire_user_update_region(frame);
     case WIRE_GET_VISIBLE_REGION: return wire_user_get_visible_region(frame);

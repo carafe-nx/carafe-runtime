@@ -787,6 +787,28 @@ static void test_pointer_clamps_to_scaled_display(RuntimeContext *context)
     CHECK(input.x == 1279 && !input.y);
 }
 
+static void test_touch_hits_scaled_monitor(RuntimeContext *context)
+{
+    GuestProcess guest = {502};
+    bind_guest(context, &guest);
+    const WindowingMonitor monitor = {.raw = {160, 0, 1120, 720}, .virtual_bounds = {0, 0, 1024, 768},
+                                       .dpi = {96, 1}, .raw_dpi = {96, 1}};
+    uint64_t revision;
+    OK(windowing_set_station_monitors(context, &guest, &monitor, sizeof(monitor), false, &revision));
+    WindowingHandle target = create_window(context, &guest, FIRST_THREAD, 0, (WindowingRectangle){960, 600, 1024, 768});
+    enum { RAW_X = 1090, RAW_Y = 650 };
+    const WindowingHardwareInput press = {.origin = WINDOWING_INPUT_HARDWARE, .x = RAW_X, .y = RAW_Y,
+        .flags = WINDOWING_MOUSE_MOVE | WINDOWING_MOUSE_ABSOLUTE | WINDOWING_MOUSE_LEFT_DOWN};
+    WindowingCursorPosition position;
+    OK(windowing_send_hardware_input(context, &guest, FIRST_THREAD, &press, &position));
+    CHECK(position.x == RAW_X && position.y == RAW_Y);
+    WindowingMessage move = take_message(context, &guest, FIRST_THREAD);
+    CHECK(move.window == target && move.code == WINDOWING_WM_MOUSEMOVE && move.x == RAW_X && move.y == RAW_Y);
+    WindowingMessage down = take_message(context, &guest, FIRST_THREAD);
+    CHECK(down.window == target && down.code == WINDOWING_WM_LEFT_DOWN);
+    OK(runtime_notify_process_exited(context, &guest));
+}
+
 int main(void)
 {
     RuntimeContext *context = start_runtime();
@@ -801,6 +823,7 @@ int main(void)
     test_hid_reports(context);
     test_display_input(context);
     test_pointer_clamps_to_scaled_display(context);
+    test_touch_hits_scaled_monitor(context);
     OK(runtime_destroy(context));
     context = start_runtime();
     test_floating_keyboard(context);

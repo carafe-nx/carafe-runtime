@@ -1,6 +1,11 @@
-#include "windowing_internal.h"
+#include "user_session_internal.h"
 
 enum {
+    WINDOWING_VK_LEFT_BUTTON = 0x01,
+    WINDOWING_VK_RIGHT_BUTTON = 0x02,
+    WINDOWING_VK_MIDDLE_BUTTON = 0x04,
+    WINDOWING_VK_EXTRA_BUTTON1 = 0x05,
+    WINDOWING_VK_EXTRA_BUTTON2 = 0x06,
     WINDOWING_VK_SHIFT = 0x10,
     WINDOWING_VK_CONTROL = 0x11,
     WINDOWING_VK_MENU = 0x12,
@@ -378,39 +383,84 @@ static void encode_hid_report(WindowingHidProfile profile, const WindowingGamepa
     }
 }
 
-RuntimeStatus windowing_register_raw_gamepad(RuntimeContext *runtime, GuestProcess *process, uint32_t device,
-                                              uint32_t target, bool input_sink)
+RuntimeStatus windowing_register_raw_input(RuntimeContext *runtime, GuestProcess *process,
+                                           const WindowingRawInputRegistration registrations[WINDOWING_RAW_TYPE_COUNT])
 {
+    if (!registrations)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
     WindowingGuest *guest;
     RuntimeStatus status = windowing_lock_guest(runtime, process, &guest);
     if (status != RUNTIME_STATUS_OK)
         return status;
-    WindowingWindow *window = target ? lookup_user_window(guest, target) : NULL;
-    if ((target && (!window || window->object.guest != guest)) || (input_sink && !window)) {
-        status = RUNTIME_STATUS_INVALID_ARGUMENT;
-    } else {
-        guest->raw_gamepad_target = window ? window->object.handle : 0;
-        guest->raw_gamepad_device = device;
-        guest->raw_gamepad_sink = input_sink;
+    WindowingRawInputRegistration replacement[WINDOWING_RAW_TYPE_COUNT] = {0};
+    for (size_t type = 0; type < WINDOWING_RAW_TYPE_COUNT; ++type) {
+        const WindowingRawInputRegistration *registration = &registrations[type];
+        if (!registration->device)
+            continue;
+        WindowingWindow *window = registration->target ? lookup_user_window(guest, registration->target) : NULL;
+        if (!window && (registration->target || registration->input_sink)) {
+            status = RUNTIME_STATUS_INVALID_ARGUMENT;
+            break;
+        }
+        replacement[type] = *registration;
+        if (window)
+            replacement[type].target = window->user_handle;
     }
+    if (status == RUNTIME_STATUS_OK)
+        memcpy(guest->raw_input, replacement, sizeof(replacement));
     windowing_unlock_state(guest->state);
     return status;
 }
 
+static RuntimeStatus queue_raw_report(WindowingWindow *target, WindowingMessage message,
+                                      const WindowingRawInputRegistration *registration, bool focused)
+{
+    enum { RAW_FOREGROUND = 0, RAW_INPUT_SINK = 1 };
+    message.window = target->object.handle;
+    message.parameter = focused ? RAW_FOREGROUND : RAW_INPUT_SINK;
+    message.raw_device = registration->device;
+    return windowing_queue_raw_input(target, &message);
+}
+
+static RuntimeStatus queue_raw_desktop_input(WindowingDesktop *desktop, WindowingWindow *legacy_target,
+                                             WindowingMessage message)
+{
+    WindowingWindow *foreground = desktop->foreground;
+    for (WindowingGuest *guest = desktop->object.state->guests; guest; guest = guest->next) {
+        const WindowingRawInputRegistration *registration = &guest->raw_input[message.raw_type];
+        bool focused = foreground && foreground->object.guest == guest;
+        if (!registration->device || (!focused && !registration->input_sink))
+            continue;
+        WindowingWindow *target = registration->target ? lookup_user_window(guest, registration->target) :
+            legacy_target && legacy_target->object.guest == guest ? legacy_target : foreground;
+        if (target && target->thread->desktop == desktop) {
+            RuntimeStatus status = queue_raw_report(target, message, registration, focused);
+            if (status != RUNTIME_STATUS_OK)
+                return status;
+        }
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+static bool uses_legacy_input(const WindowingDesktop *desktop, WindowingRawInputType type)
+{
+    WindowingWindow *foreground = desktop->foreground;
+    return !foreground || !foreground->object.guest->raw_input[type].no_legacy;
+}
+
 static RuntimeStatus queue_raw_gamepad_input(WindowingState *state, const WindowingGamepad *gamepad)
 {
-    enum { RAW_GAMEPAD_FOREGROUND = 0, RAW_GAMEPAD_INPUT_SINK = 1 };
     WindowingMessage message = {.time_ms = state->clock_ms, .code = WINDOWING_WM_INPUT,
         .category = WINDOWING_QUEUE_RAW_INPUT, .input_origin = WINDOWING_INPUT_HARDWARE,
-        .raw_size = HID_REPORT_LEGACY_SIZE};
+        .raw_type = WINDOWING_RAW_HID, .raw_size = HID_REPORT_LEGACY_SIZE};
     RuntimeStatus result = RUNTIME_STATUS_OK;
     bool encoded = false;
     for (WindowingGuest *guest = state->guests; guest; guest = guest->next) {
-        if (!guest->raw_gamepad_device)
+        const WindowingRawInputRegistration *registration = &guest->raw_input[WINDOWING_RAW_HID];
+        if (!registration->device)
             continue;
-        WindowingWindow *target = guest->raw_gamepad_target ?
-            windowing_lookup_handle(guest, guest->raw_gamepad_target, WINDOWING_OBJECT_WINDOW) : NULL;
-        if (!guest->raw_gamepad_target) {
+        WindowingWindow *target = registration->target ? lookup_user_window(guest, registration->target) : NULL;
+        if (!registration->target) {
             for (WindowingThread *thread = guest->threads; thread; thread = thread->next) {
                 WindowingWindow *foreground = thread->desktop->foreground;
                 if (foreground && foreground->object.guest == guest) {
@@ -423,16 +473,13 @@ static RuntimeStatus queue_raw_gamepad_input(WindowingState *state, const Window
             continue;
         WindowingWindow *foreground = target->thread->desktop->foreground;
         bool focused = foreground && foreground->object.guest == guest;
-        if (!focused && !guest->raw_gamepad_sink)
+        if (!focused && !registration->input_sink)
             continue;
         if (!encoded) {
             encode_hid_report(WINDOWING_HID_LEGACY_GAMEPAD, gamepad, message.raw_report, message.raw_size);
             encoded = true;
         }
-        message.window = target->object.handle;
-        message.parameter = focused ? RAW_GAMEPAD_FOREGROUND : RAW_GAMEPAD_INPUT_SINK;
-        message.raw_device = guest->raw_gamepad_device;
-        RuntimeStatus status = windowing_queue_raw_input(target, &message);
+        RuntimeStatus status = queue_raw_report(target, message, registration, focused);
         if (result == RUNTIME_STATUS_OK && status != RUNTIME_STATUS_OK)
             result = status;
     }
@@ -548,13 +595,6 @@ static bool key_down(const WindowingInputState *state, uint8_t key)
     return (state->keys_down[key / WINDOWING_KEY_WORD_BITS] >> (key % WINDOWING_KEY_WORD_BITS)) & 1;
 }
 
-static void set_key(WindowingInputState *state, uint8_t key, bool down)
-{
-    uint64_t *word = &state->keys_down[key / WINDOWING_KEY_WORD_BITS];
-    uint64_t mask = UINT64_C(1) << (key % WINDOWING_KEY_WORD_BITS);
-    *word = down ? *word | mask : *word & ~mask;
-}
-
 static uint8_t modifier_key(uint8_t key)
 {
     switch (key) {
@@ -572,19 +612,59 @@ static uint8_t modifier_key(uint8_t key)
     }
 }
 
-static void update_key(WindowingInputState *state, const WindowingKeyInput *key, uint8_t message_key)
+static void update_key(WindowingDesktop *desktop, const WindowingKeyInput *key, uint8_t message_key)
 {
-    set_key(state, key->virtual_key, key->down);
+    windowing_set_desktop_key(desktop, key->virtual_key, key->down);
     if (message_key != key->virtual_key) {
         uint8_t left = (uint8_t)(WINDOWING_VK_LEFT_SHIFT + (message_key - WINDOWING_VK_SHIFT) * 2);
-        set_key(state, message_key, key_down(state, left) || key_down(state, (uint8_t)(left + 1)));
+        windowing_set_desktop_key(desktop, message_key,
+                                  key_down(&desktop->input, left) || key_down(&desktop->input, (uint8_t)(left + 1)));
     }
 }
 
-static RuntimeStatus enqueue_key(WindowingWindow *window, const WindowingKeyInput *key,
+typedef struct RawMouseReport {
+    uint16_t flags, padding, button_flags, button_data;
+    uint32_t raw_buttons;
+    int32_t delta_x, delta_y;
+    uint32_t information;
+} RawMouseReport;
+
+typedef struct RawKeyboardReport {
+    uint16_t scan_code, flags, reserved, virtual_key;
+    uint32_t message, information;
+} RawKeyboardReport;
+
+_Static_assert(sizeof(RawMouseReport) == WINDOWING_RAW_REPORT_CAPACITY && sizeof(RawKeyboardReport) == 16,
+               "Raw Input report layouts");
+
+static WindowingMessage raw_message(WindowingDesktop *desktop, const WindowingHardwareInput *hardware,
+                                    WindowingRawInputType type, int32_t x, int32_t y)
+{
+    return (WindowingMessage){.time_ms = hardware->time ? hardware->time : desktop->object.state->clock_ms,
+        .code = WINDOWING_WM_INPUT, .category = WINDOWING_QUEUE_RAW_INPUT, .x = x, .y = y,
+        .input_info = hardware->info, .input_origin = hardware->origin, .raw_type = (uint8_t)type};
+}
+
+static RuntimeStatus queue_raw_keyboard(WindowingDesktop *desktop, WindowingWindow *window,
+                                         const WindowingHardwareInput *hardware, uint32_t code)
+{
+    enum { RAW_KEY_BREAK = 1, RAW_KEY_EXTENDED = 2 };
+    const WindowingKeyInput *key = &hardware->key;
+    RawKeyboardReport report = {.scan_code = key->scan_code, .virtual_key = modifier_key(key->virtual_key),
+        .flags = (key->down ? 0 : RAW_KEY_BREAK) | (key->extended ? RAW_KEY_EXTENDED : 0),
+        .message = code, .information = (uint32_t)hardware->info};
+    WindowingMessage raw = raw_message(desktop, hardware, WINDOWING_RAW_KEYBOARD,
+                                        desktop->input.mouse_x, desktop->input.mouse_y);
+    raw.raw_size = sizeof(report);
+    memcpy(raw.raw_report, &report, sizeof(report));
+    return queue_raw_desktop_input(desktop, window, raw);
+}
+
+static RuntimeStatus enqueue_key(WindowingThread *caller, WindowingWindow *window, const WindowingKeyInput *key,
                                  const WindowingHardwareInput *hardware)
 {
-    WindowingInputState *state = &window->thread->desktop->input;
+    WindowingDesktop *desktop = caller->desktop;
+    WindowingInputState *state = &desktop->input;
     uint8_t message_key = modifier_key(key->virtual_key);
     bool alt = key_down(state, WINDOWING_VK_MENU);
     bool system_key = (alt || message_key == WINDOWING_VK_MENU || message_key == WINDOWING_VK_F10) &&
@@ -606,8 +686,8 @@ static RuntimeStatus enqueue_key(WindowingWindow *window, const WindowingKeyInpu
         { WINDOWING_WM_KEYUP, WINDOWING_WM_KEYDOWN },
         { WINDOWING_WM_SYSKEYUP, WINDOWING_WM_SYSKEYDOWN }
     };
-    WindowingMessage message = { .window = window->object.handle, .parameter = message_key, .detail = detail,
-        .time_ms = window->object.guest->state->clock_ms, .code = codes[system_key][key->down],
+    WindowingMessage message = { .window = window ? window->object.handle : 0, .parameter = message_key, .detail = detail,
+        .time_ms = desktop->object.state->clock_ms, .code = codes[system_key][key->down],
         .category = WINDOWING_QUEUE_KEY, .x = state->mouse_x, .y = state->mouse_y };
     if (hardware) {
         message.input_info = hardware->info;
@@ -624,10 +704,14 @@ static RuntimeStatus enqueue_key(WindowingWindow *window, const WindowingKeyInpu
         if (hardware->time)
             message.time_ms = hardware->time;
     }
-    RuntimeStatus status = windowing_queue_input(window, &message, 1);
+    RuntimeStatus status = hardware && !hardware->unicode_packet ?
+        queue_raw_keyboard(desktop, window, hardware, message.code) : RUNTIME_STATUS_OK;
+    if (status == RUNTIME_STATUS_OK && window &&
+        (!hardware || hardware->unicode_packet || uses_legacy_input(desktop, WINDOWING_RAW_KEYBOARD)))
+        status = windowing_queue_input(window, &message, 1);
     if (status == RUNTIME_STATUS_OK && !(hardware && hardware->unicode_packet)) {
-        update_key(state, key, message_key);
-        windowing_update_shared_input(window->thread);
+        update_key(desktop, key, message_key);
+        windowing_update_shared_input(window ? window->thread : caller);
     }
     return status;
 }
@@ -642,7 +726,7 @@ RuntimeStatus windowing_submit_key(RuntimeContext *context, GuestProcess *proces
     RuntimeStatus status = windowing_lock_guest(context, process, &guest);
     if (status == RUNTIME_STATUS_OK) {
         WindowingWindow *window = windowing_lookup_handle(guest, handle, WINDOWING_OBJECT_WINDOW);
-        status = window ? enqueue_key(window, key, NULL) : RUNTIME_STATUS_NOT_FOUND;
+        status = window ? enqueue_key(window->thread, window, key, NULL) : RUNTIME_STATUS_NOT_FOUND;
         windowing_unlock_state(guest->state);
     }
     return status;
@@ -675,10 +759,11 @@ static RuntimeStatus enqueue_mouse(WindowingWindow *window, const WindowingMouse
     }
     static const struct {
         uint32_t button, down, up;
+        uint8_t virtual_key;
     } button_events[] = {
-        { WINDOWING_MOUSE_LEFT, WINDOWING_WM_LEFT_DOWN, WINDOWING_WM_LEFT_UP },
-        { WINDOWING_MOUSE_RIGHT, WINDOWING_WM_RIGHT_DOWN, WINDOWING_WM_RIGHT_UP },
-        { WINDOWING_MOUSE_MIDDLE, WINDOWING_WM_MIDDLE_DOWN, WINDOWING_WM_MIDDLE_UP }
+        { WINDOWING_MOUSE_LEFT, WINDOWING_WM_LEFT_DOWN, WINDOWING_WM_LEFT_UP, WINDOWING_VK_LEFT_BUTTON },
+        { WINDOWING_MOUSE_RIGHT, WINDOWING_WM_RIGHT_DOWN, WINDOWING_WM_RIGHT_UP, WINDOWING_VK_RIGHT_BUTTON },
+        { WINDOWING_MOUSE_MIDDLE, WINDOWING_WM_MIDDLE_DOWN, WINDOWING_WM_MIDDLE_UP, WINDOWING_VK_MIDDLE_BUTTON }
     };
     for (size_t index = 0; index < sizeof(button_events) / sizeof(button_events[0]); ++index) {
         uint32_t button = button_events[index].button;
@@ -697,6 +782,12 @@ static RuntimeStatus enqueue_mouse(WindowingWindow *window, const WindowingMouse
     }
     RuntimeStatus status = windowing_queue_input(window, events, count);
     if (status == RUNTIME_STATUS_OK) {
+        for (size_t index = 0; index < sizeof(button_events) / sizeof(*button_events); ++index) {
+            uint32_t button = button_events[index].button;
+            if ((input->mouse_buttons ^ mouse->buttons) & button)
+                windowing_set_desktop_key(window->thread->desktop, button_events[index].virtual_key,
+                                          (mouse->buttons & button) != 0);
+        }
         input->mouse_x = mouse->x;
         input->mouse_y = mouse->y;
         input->mouse_buttons = mouse->buttons;
@@ -754,38 +845,51 @@ static WindowingMessage hardware_mouse_event(WindowingWindow *window, const Wind
 static RuntimeStatus send_mouse_packet(WindowingThread *caller, WindowingWindow *explicit_window,
                                        const WindowingHardwareInput *hardware)
 {
-    enum { MOUSE_X1 = 1, MOUSE_X2 = 2, WM_XBUTTON_DOWN = 0x020b, WM_XBUTTON_UP = 0x020c };
+    enum { MOUSE_X1 = 1, MOUSE_X2 = 2, WM_XBUTTON_DOWN = 0x020b, WM_XBUTTON_UP = 0x020c,
+           RAW_MOUSE_WHEEL = 0x0400, RAW_MOUSE_HORIZONTAL_WHEEL = 0x0800 };
     static const struct {
         uint32_t flag, button, message;
         uint8_t virtual_key;
         bool down;
     } transitions[] = {
-        {WINDOWING_MOUSE_LEFT_DOWN, WINDOWING_MOUSE_LEFT, WINDOWING_WM_LEFT_DOWN, 0x01, true},
-        {WINDOWING_MOUSE_LEFT_UP, WINDOWING_MOUSE_LEFT, WINDOWING_WM_LEFT_UP, 0x01, false},
-        {WINDOWING_MOUSE_RIGHT_DOWN, WINDOWING_MOUSE_RIGHT, WINDOWING_WM_RIGHT_DOWN, 0x02, true},
-        {WINDOWING_MOUSE_RIGHT_UP, WINDOWING_MOUSE_RIGHT, WINDOWING_WM_RIGHT_UP, 0x02, false},
-        {WINDOWING_MOUSE_MIDDLE_DOWN, WINDOWING_MOUSE_MIDDLE, WINDOWING_WM_MIDDLE_DOWN, 0x04, true},
-        {WINDOWING_MOUSE_MIDDLE_UP, WINDOWING_MOUSE_MIDDLE, WINDOWING_WM_MIDDLE_UP, 0x04, false},
-        {WINDOWING_MOUSE_EXTRA_DOWN, WINDOWING_MOUSE_EXTRA1, WM_XBUTTON_DOWN, 0x05, true},
-        {WINDOWING_MOUSE_EXTRA_UP, WINDOWING_MOUSE_EXTRA1, WM_XBUTTON_UP, 0x05, false},
-        {WINDOWING_MOUSE_EXTRA_DOWN, WINDOWING_MOUSE_EXTRA2, WM_XBUTTON_DOWN, 0x06, true},
-        {WINDOWING_MOUSE_EXTRA_UP, WINDOWING_MOUSE_EXTRA2, WM_XBUTTON_UP, 0x06, false}
+        {WINDOWING_MOUSE_LEFT_DOWN, WINDOWING_MOUSE_LEFT, WINDOWING_WM_LEFT_DOWN, WINDOWING_VK_LEFT_BUTTON, true},
+        {WINDOWING_MOUSE_LEFT_UP, WINDOWING_MOUSE_LEFT, WINDOWING_WM_LEFT_UP, WINDOWING_VK_LEFT_BUTTON, false},
+        {WINDOWING_MOUSE_RIGHT_DOWN, WINDOWING_MOUSE_RIGHT, WINDOWING_WM_RIGHT_DOWN, WINDOWING_VK_RIGHT_BUTTON, true},
+        {WINDOWING_MOUSE_RIGHT_UP, WINDOWING_MOUSE_RIGHT, WINDOWING_WM_RIGHT_UP, WINDOWING_VK_RIGHT_BUTTON, false},
+        {WINDOWING_MOUSE_MIDDLE_DOWN, WINDOWING_MOUSE_MIDDLE, WINDOWING_WM_MIDDLE_DOWN, WINDOWING_VK_MIDDLE_BUTTON, true},
+        {WINDOWING_MOUSE_MIDDLE_UP, WINDOWING_MOUSE_MIDDLE, WINDOWING_WM_MIDDLE_UP, WINDOWING_VK_MIDDLE_BUTTON, false},
+        {WINDOWING_MOUSE_EXTRA_DOWN, WINDOWING_MOUSE_EXTRA1, WM_XBUTTON_DOWN, WINDOWING_VK_EXTRA_BUTTON1, true},
+        {WINDOWING_MOUSE_EXTRA_UP, WINDOWING_MOUSE_EXTRA1, WM_XBUTTON_UP, WINDOWING_VK_EXTRA_BUTTON1, false},
+        {WINDOWING_MOUSE_EXTRA_DOWN, WINDOWING_MOUSE_EXTRA2, WM_XBUTTON_DOWN, WINDOWING_VK_EXTRA_BUTTON2, true},
+        {WINDOWING_MOUSE_EXTRA_UP, WINDOWING_MOUSE_EXTRA2, WM_XBUTTON_UP, WINDOWING_VK_EXTRA_BUTTON2, false}
     };
     WindowingDesktop *desktop = caller->desktop;
     WindowingInputState next = desktop->input;
     WindowingMouseInput mouse = {.x = next.mouse_x, .y = next.mouse_y};
     uint32_t flags = hardware->flags;
     bool move = (flags & WINDOWING_MOUSE_MOVE) != 0;
+    bool absolute = (flags & WINDOWING_MOUSE_ABSOLUTE) != 0;
+    bool legacy = uses_legacy_input(desktop, WINDOWING_RAW_MOUSE);
+    RawMouseReport report = {.information = (uint32_t)hardware->info};
     if (move) {
-        bool absolute = (flags & WINDOWING_MOUSE_ABSOLUTE) != 0;
-        WindowingRectangle clip = desktop->cursor_clip;
-        mouse.x = clip_coordinate((absolute ? 0 : (int64_t)mouse.x) + hardware->x, clip.left, clip.right);
-        mouse.y = clip_coordinate((absolute ? 0 : (int64_t)mouse.y) + hardware->y, clip.top, clip.bottom);
+        if (!absolute) {
+            report.delta_x = hardware->x;
+            report.delta_y = hardware->y;
+        } else if (desktop->has_pointed_position && !(flags & WINDOWING_MOUSE_LEFT_DOWN)) {
+            report.delta_x = windowing_user_clamp_coordinate((int64_t)hardware->x - desktop->pointed_x);
+            report.delta_y = windowing_user_clamp_coordinate((int64_t)hardware->y - desktop->pointed_y);
+        }
+        if (legacy) {
+            WindowingRectangle clip = desktop->cursor_clip;
+            mouse.x = clip_coordinate((absolute ? 0 : (int64_t)mouse.x) + hardware->x, clip.left, clip.right);
+            mouse.y = clip_coordinate((absolute ? 0 : (int64_t)mouse.y) + hardware->y, clip.top, clip.bottom);
+        }
     }
     WindowingWindow *window = hardware_target(caller, explicit_window, false, mouse.x, mouse.y);
     WindowingMessage events[sizeof(transitions) / sizeof(*transitions) + 3];
     size_t count = 0;
-    if (window && move)
+    uint32_t key_transitions = 0;
+    if (legacy && window && move)
         events[count++] = hardware_mouse_event(window, hardware, mouse, WINDOWING_WM_MOUSEMOVE,
             WINDOWING_QUEUE_MOUSE_MOVE, mouse_key_flags(&next, next.mouse_buttons), 0);
     for (size_t index = 0; index < sizeof(transitions) / sizeof(*transitions); ++index) {
@@ -795,23 +899,43 @@ static RuntimeStatus send_mouse_packet(WindowingThread *caller, WindowingWindow 
             continue;
         bool down = transitions[index].down;
         next.mouse_buttons = down ? next.mouse_buttons | button : next.mouse_buttons & ~button;
-        set_key(&next, transitions[index].virtual_key, down);
-        if (window)
+        key_transitions |= UINT32_C(1) << index;
+        if (legacy && window)
             events[count++] = hardware_mouse_event(window, hardware, mouse, transitions[index].message,
                 WINDOWING_QUEUE_MOUSE_BUTTON, mouse_key_flags(&next, next.mouse_buttons), extra);
     }
-    if (window && (flags & WINDOWING_MOUSE_WHEEL))
+    if (flags & WINDOWING_MOUSE_WHEEL)
+        report.button_flags |= RAW_MOUSE_WHEEL;
+    if (flags & WINDOWING_MOUSE_HORIZONTAL_WHEEL)
+        report.button_flags |= RAW_MOUSE_HORIZONTAL_WHEEL;
+    if (report.button_flags)
+        report.button_data = (uint16_t)hardware->mouse_data;
+    report.button_flags |= (uint16_t)key_transitions;
+    if (legacy && window && (flags & WINDOWING_MOUSE_WHEEL))
         events[count++] = hardware_mouse_event(window, hardware, mouse, WINDOWING_WM_MOUSEWHEEL,
             WINDOWING_QUEUE_MOUSE_BUTTON, mouse_key_flags(&next, next.mouse_buttons), (int16_t)hardware->mouse_data);
-    if (window && (flags & WINDOWING_MOUSE_HORIZONTAL_WHEEL))
+    if (legacy && window && (flags & WINDOWING_MOUSE_HORIZONTAL_WHEEL))
         events[count++] = hardware_mouse_event(window, hardware, mouse, WINDOWING_WM_MOUSEHWHEEL,
             WINDOWING_QUEUE_MOUSE_BUTTON, mouse_key_flags(&next, next.mouse_buttons), (int16_t)hardware->mouse_data);
-    RuntimeStatus status = window ? windowing_queue_input(window, events, count) : RUNTIME_STATUS_OK;
+    WindowingMessage raw = raw_message(desktop, hardware, WINDOWING_RAW_MOUSE, mouse.x, mouse.y);
+    raw.raw_size = sizeof(report);
+    memcpy(raw.raw_report, &report, sizeof(report));
+    RuntimeStatus status = move || report.button_flags ? queue_raw_desktop_input(desktop, window, raw) : RUNTIME_STATUS_OK;
+    if (status == RUNTIME_STATUS_OK && window && count)
+        status = windowing_queue_input(window, events, count);
     if (status == RUNTIME_STATUS_OK) {
         next.mouse_x = mouse.x;
         next.mouse_y = mouse.y;
         desktop->input = next;
-        if (move)
+        if (absolute) {
+            desktop->pointed_x = hardware->x;
+            desktop->pointed_y = hardware->y;
+            desktop->has_pointed_position = true;
+        }
+        for (size_t index = 0; index < sizeof(transitions) / sizeof(*transitions); ++index)
+            if (key_transitions & (UINT32_C(1) << index))
+                windowing_set_desktop_key(desktop, transitions[index].virtual_key, transitions[index].down);
+        if (move && legacy)
             desktop->cursor_changed = hardware->time ? hardware->time : (uint32_t)caller->guest->state->clock_ms;
         windowing_update_shared_input(window ? window->thread : caller);
     }
@@ -840,12 +964,7 @@ RuntimeStatus windowing_send_hardware_input(RuntimeContext *context, GuestProces
         position->previous_y = input->mouse_y;
         if (hardware->keyboard) {
             WindowingWindow *target = hardware_target(caller, explicit_window, true, input->mouse_x, input->mouse_y);
-            if (target) {
-                status = enqueue_key(target, &hardware->key, hardware);
-            } else if (!hardware->unicode_packet) {
-                update_key(input, &hardware->key, modifier_key(hardware->key.virtual_key));
-                windowing_update_shared_input(caller);
-            }
+            status = enqueue_key(caller, target, &hardware->key, hardware);
         } else {
             status = send_mouse_packet(caller, explicit_window, hardware);
         }

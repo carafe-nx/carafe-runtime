@@ -1,7 +1,11 @@
 #include "user_session_internal.h"
 
 enum {
-    USER_STYLE_CHILD = 0x40000000
+    USER_STYLE_CHILD = 0x40000000,
+    KEY_DOWN = 0x80,
+    KEY_PRESSED_SINCE = 0x40,
+    KEY_TOGGLED = 0x01,
+    KEYS_PER_WORD = 64
 };
 
 #define USER_STYLE_POPUP UINT32_C(0x80000000)
@@ -11,7 +15,7 @@ typedef struct SharedDesktop {
     int32_t cursor_x, cursor_y;
     uint32_t cursor_changed;
     WindowingRectangle cursor_clip;
-    uint8_t keys[256];
+    uint8_t keys[WINDOWING_KEY_COUNT];
     uint64_t monitor_serial, key_serial;
 } SharedDesktop;
 
@@ -26,7 +30,7 @@ typedef struct SharedInput {
     WindowingRectangle caret_bounds;
     uint32_t cursor;
     int32_t cursor_count;
-    uint8_t keys[256];
+    uint8_t keys[WINDOWING_KEY_COUNT];
     int32_t key_lock;
     uint64_t key_serial;
 } SharedInput;
@@ -34,11 +38,28 @@ typedef struct SharedInput {
 _Static_assert(sizeof(SharedDesktop) == 304 && sizeof(SharedInput) == 320 && sizeof(SharedQueue) == 96,
                "shared desktop, input and queue");
 
-static void write_key_state(uint8_t *keys, const WindowingInputState *input)
+static void set_desktop_key_byte(WindowingDesktop *desktop, uint8_t key, uint8_t state)
 {
-    enum { KEYS_PER_WORD = 64, KEY_DOWN = 0x80 };
-    for (size_t key = 0; key < sizeof(input->keys_down) * 8; ++key)
-        keys[key] = (input->keys_down[key / KEYS_PER_WORD] >> (key % KEYS_PER_WORD)) & 1 ? KEY_DOWN : 0;
+    desktop->keys[key] = state;
+    uint64_t *word = &desktop->input.keys_down[key / KEYS_PER_WORD];
+    uint64_t mask = UINT64_C(1) << (key % KEYS_PER_WORD);
+    *word = (state & KEY_DOWN) ? *word | mask : *word & ~mask;
+}
+
+void windowing_set_desktop_key(WindowingDesktop *desktop, uint8_t key, bool down)
+{
+    uint8_t previous = desktop->keys[key], state = previous;
+    if (down) {
+        if (!(state & KEY_DOWN))
+            state ^= KEY_TOGGLED;
+        state |= KEY_DOWN | KEY_PRESSED_SINCE;
+    } else {
+        state &= (uint8_t)~KEY_DOWN;
+    }
+    if (state != previous) {
+        set_desktop_key_byte(desktop, key, state);
+        ++desktop->key_serial;
+    }
 }
 
 static void copy_input_windows(SharedInput *shared, const WindowingThread *thread)
@@ -56,31 +77,56 @@ static void copy_input_windows(SharedInput *shared, const WindowingThread *threa
     shared->cursor_count = thread->cursor_count;
 }
 
-void windowing_update_shared_input(WindowingThread *thread)
+static void publish_desktop_input(WindowingDesktop *desktop)
 {
-    WindowingDesktop *desktop = thread->desktop;
-    WindowingSession *session = thread->guest->state->session;
     if (desktop->owns_locator) {
-        SharedObject *object = windowing_user_session_object_locked(session, desktop->locator);
+        SharedObject *object = windowing_user_session_object_locked(desktop->object.state->session, desktop->locator);
         SharedDesktop *shared = (SharedDesktop *)object->data;
         windowing_user_begin_update_locked(object);
         shared->cursor_x = desktop->input.mouse_x;
         shared->cursor_y = desktop->input.mouse_y;
         shared->cursor_changed = desktop->cursor_changed;
         shared->cursor_clip = desktop->cursor_clip;
-        write_key_state(shared->keys, &desktop->input);
-        ++shared->key_serial;
+        if (shared->key_serial != desktop->key_serial) {
+            memcpy(shared->keys, desktop->keys, sizeof(shared->keys));
+            shared->key_serial = desktop->key_serial;
+        }
         windowing_user_end_update_locked(object);
     }
+}
+
+static void sync_input_keys(WindowingThread *thread, SharedInput *shared)
+{
+    WindowingDesktop *desktop = thread->desktop;
+    if (thread->key_state_desktop != desktop) {
+        memcpy(shared->keys, desktop->keys, sizeof(shared->keys));
+        memcpy(thread->desktop_keys, desktop->keys, sizeof(thread->desktop_keys));
+        thread->key_state_desktop = desktop;
+    } else if (shared->key_serial != desktop->key_serial) {
+        for (size_t key = 0; key < sizeof(shared->keys); ++key) {
+            if (thread->desktop_keys[key] != desktop->keys[key])
+                shared->keys[key] = thread->desktop_keys[key] = desktop->keys[key];
+        }
+    }
+    shared->key_serial = desktop->key_serial;
+}
+
+static void publish_thread_input(WindowingThread *thread)
+{
     if (thread->input_locator.id) {
-        SharedObject *object = windowing_user_session_object_locked(session, thread->input_locator);
+        SharedObject *object = windowing_user_session_object_locked(thread->guest->state->session, thread->input_locator);
         SharedInput *shared = (SharedInput *)object->data;
         windowing_user_begin_update_locked(object);
-        write_key_state(shared->keys, &desktop->input);
+        sync_input_keys(thread, shared);
         copy_input_windows(shared, thread);
-        ++shared->key_serial;
         windowing_user_end_update_locked(object);
     }
+}
+
+void windowing_update_shared_input(WindowingThread *thread)
+{
+    publish_desktop_input(thread->desktop);
+    publish_thread_input(thread);
 }
 
 RuntimeStatus windowing_ensure_desktop_locator(RuntimeContext *context, GuestProcess *process, WindowingHandle handle,
@@ -103,7 +149,8 @@ RuntimeStatus windowing_ensure_desktop_locator(RuntimeContext *context, GuestPro
             shared->cursor_x = desktop->input.mouse_x;
             shared->cursor_y = desktop->input.mouse_y;
             shared->cursor_changed = desktop->cursor_changed;
-            write_key_state(shared->keys, &desktop->input);
+            memcpy(shared->keys, desktop->keys, sizeof(shared->keys));
+            shared->key_serial = desktop->key_serial;
             shared->monitor_serial = desktop->station->monitor_revision;
             windowing_user_end_update_locked(object);
             desktop->owns_locator = true;
@@ -199,8 +246,24 @@ RuntimeStatus windowing_set_station_monitors(RuntimeContext *context, GuestProce
     return status;
 }
 
-static RuntimeStatus thread_locator(RuntimeContext *context, GuestProcess *process, uint32_t thread_id,
-                                    bool input, WindowingDesktopLocator *out_locator)
+static RuntimeStatus ensure_input_locator(WindowingThread *thread)
+{
+    if (thread->input_locator.id)
+        return RUNTIME_STATUS_OK;
+    SharedObject *object;
+    RuntimeStatus status = windowing_user_allocate_object_locked(thread->guest->state, sizeof(SharedInput),
+                                                                &thread->input_locator, &object);
+    if (status == RUNTIME_STATUS_OK) {
+        SharedInput *shared = (SharedInput *)object->data;
+        sync_input_keys(thread, shared);
+        copy_input_windows(shared, thread);
+        windowing_user_end_update_locked(object);
+    }
+    return status;
+}
+
+RuntimeStatus windowing_queue_locator(RuntimeContext *context, GuestProcess *process, uint32_t thread_id,
+                                      WindowingDesktopLocator *out_locator)
 {
     WindowingGuest *guest;
     RuntimeStatus status = windowing_lock_guest(context, process, &guest);
@@ -208,39 +271,110 @@ static RuntimeStatus thread_locator(RuntimeContext *context, GuestProcess *proce
         return status;
     WindowingThread *thread;
     status = windowing_thread_get(guest, thread_id, &thread);
-    if (status == RUNTIME_STATUS_OK) {
-        WindowingDesktopLocator *locator = input ? &thread->input_locator : &thread->queue_locator;
-        if (!locator->id) {
-            SharedObject *object;
-            status = windowing_user_allocate_object_locked(guest->state, input ? sizeof(SharedInput) : sizeof(SharedQueue),
-                                                          locator, &object);
-            if (status == RUNTIME_STATUS_OK) {
-                windowing_user_end_update_locked(object);
-                if (input) {
-                    windowing_update_shared_input(thread);
-                } else {
-                    windowing_update_shared_queue(thread);
-                    windowing_update_shared_hooks(thread);
-                }
-            }
+    if (status == RUNTIME_STATUS_OK && !thread->queue_locator.id) {
+        SharedObject *object;
+        status = windowing_user_allocate_object_locked(guest->state, sizeof(SharedQueue), &thread->queue_locator,
+                                                       &object);
+        if (status == RUNTIME_STATUS_OK) {
+            windowing_user_end_update_locked(object);
+            windowing_update_shared_queue(thread);
+            windowing_update_shared_hooks(thread);
         }
+    }
+    if (status == RUNTIME_STATUS_OK)
+        *out_locator = thread->queue_locator;
+    windowing_unlock_state(guest->state);
+    return status;
+}
+
+RuntimeStatus windowing_input_locator(RuntimeContext *context, GuestProcess *process, uint32_t caller_id,
+                                      uint32_t thread_id,
+                                      WindowingDesktopLocator *out_locator)
+{
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingThread *thread = NULL;
+    *out_locator = (WindowingDesktopLocator){0};
+    if (!thread_id) {
+        WindowingThread *caller = windowing_thread_find(guest, caller_id);
+        WindowingWindow *foreground = (caller ? caller->desktop : guest->desktop)->foreground;
+        if (foreground)
+            thread = foreground->thread;
+    } else if (thread_id == caller_id) {
+        status = windowing_thread_get(guest, thread_id, &thread);
+    } else {
+        for (WindowingGuest *owner = guest->state->guests; owner && !thread; owner = owner->next)
+            thread = windowing_thread_find(owner, thread_id);
+    }
+    if (status == RUNTIME_STATUS_OK && thread) {
+        status = ensure_input_locator(thread);
         if (status == RUNTIME_STATUS_OK)
-            *out_locator = *locator;
+            *out_locator = thread->input_locator;
     }
     windowing_unlock_state(guest->state);
     return status;
 }
 
-RuntimeStatus windowing_queue_locator(RuntimeContext *context, GuestProcess *process, uint32_t thread_id,
-                                      WindowingDesktopLocator *out_locator)
+RuntimeStatus windowing_get_key_state(RuntimeContext *context, GuestProcess *process, uint32_t thread_id,
+                                      uint8_t key, bool async, uint8_t *state)
 {
-    return thread_locator(context, process, thread_id, false, out_locator);
+    if (!state)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingThread *thread;
+    status = windowing_thread_get(guest, thread_id, &thread);
+    if (status == RUNTIME_STATUS_OK && async) {
+        WindowingDesktop *desktop = thread->desktop;
+        *state = desktop->keys[key];
+        if (*state & KEY_PRESSED_SINCE) {
+            desktop->keys[key] &= (uint8_t)~KEY_PRESSED_SINCE;
+            ++desktop->key_serial;
+            windowing_update_shared_input(thread);
+        }
+    } else if (status == RUNTIME_STATUS_OK && (status = ensure_input_locator(thread)) == RUNTIME_STATUS_OK) {
+        publish_thread_input(thread);
+        SharedObject *object = windowing_user_session_object_locked(guest->state->session, thread->input_locator);
+        *state = ((SharedInput *)object->data)->keys[key];
+    }
+    windowing_unlock_state(guest->state);
+    return status;
 }
 
-RuntimeStatus windowing_input_locator(RuntimeContext *context, GuestProcess *process, uint32_t thread_id,
-                                      WindowingDesktopLocator *out_locator)
+RuntimeStatus windowing_set_key_state(RuntimeContext *context, GuestProcess *process, uint32_t thread_id, bool async,
+                                      const void *keys, size_t size)
 {
-    return thread_locator(context, process, thread_id, true, out_locator);
+    if (size && !keys)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingThread *thread;
+    status = windowing_thread_get(guest, thread_id, &thread);
+    if (status == RUNTIME_STATUS_OK && size && (status = ensure_input_locator(thread)) == RUNTIME_STATUS_OK) {
+        WindowingDesktop *desktop = thread->desktop;
+        if (size > sizeof(desktop->keys))
+            size = sizeof(desktop->keys);
+        if (async) {
+            for (size_t key = 0; key < size; ++key)
+                set_desktop_key_byte(desktop, (uint8_t)key, ((const uint8_t *)keys)[key]);
+            ++desktop->key_serial;
+            publish_desktop_input(desktop);
+        }
+        SharedObject *object = windowing_user_session_object_locked(guest->state->session, thread->input_locator);
+        SharedInput *shared = (SharedInput *)object->data;
+        windowing_user_begin_update_locked(object);
+        sync_input_keys(thread, shared);
+        memcpy(shared->keys, keys, size);
+        windowing_user_end_update_locked(object);
+    }
+    windowing_unlock_state(guest->state);
+    return status;
 }
 
 RuntimeStatus windowing_user_object_info(RuntimeContext *context, GuestProcess *process, WindowingHandle handle,

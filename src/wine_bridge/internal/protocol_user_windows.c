@@ -371,10 +371,11 @@ WineBridgeNtStatus wire_user_shared_thread_object(WireFrame *frame, bool input)
     uint32_t thread_id = input ? frame->input.get_thread_input.thread_id : connection->thread_id;
     WindowingDesktopLocator locator = {0};
     RuntimeStatus status = RUNTIME_STATUS_OK;
-    if (thread_id) {
-        status = input ? windowing_input_locator(connection->runtime, connection->process, thread_id, &locator) :
-                         windowing_queue_locator(connection->runtime, connection->process, thread_id, &locator);
-    }
+    if (input)
+        status = windowing_input_locator(connection->runtime, connection->process, connection->thread_id,
+                                         thread_id, &locator);
+    else if (thread_id)
+        status = windowing_queue_locator(connection->runtime, connection->process, thread_id, &locator);
     if (status == RUNTIME_STATUS_OK) {
         WireObjLocator *output = input ? &frame->output.get_thread_input.locator :
                                         &frame->output.get_msg_queue.locator;

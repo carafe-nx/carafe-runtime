@@ -117,6 +117,7 @@ enum {
     WIRE_GET_WINDOW_INFO = 146,
     WIRE_INIT_WINDOW_INFO = 147,
     WIRE_SET_WINDOW_INFO = 148,
+    WIRE_SET_WINDOW_FNID = 149,
     WIRE_SET_PARENT = 150,
     WIRE_GET_WINDOW_PARENTS = 151,
     WIRE_GET_WINDOW_LIST = 152,
@@ -148,7 +149,11 @@ enum {
     WIRE_GET_THREAD_DESKTOP = 183,
     WIRE_SET_THREAD_DESKTOP = 184,
     WIRE_SET_USER_OBJECT_INFO = 185,
+    WIRE_REGISTER_HOTKEY = 186,
+    WIRE_UNREGISTER_HOTKEY = 187,
     WIRE_GET_THREAD_INPUT = 189,
+    WIRE_GET_KEY_STATE = 191,
+    WIRE_SET_KEY_STATE = 192,
     WIRE_SET_FOREGROUND_WINDOW = 193,
     WIRE_SET_FOCUS_WINDOW = 194,
     WIRE_SET_ACTIVE_WINDOW = 195,
@@ -2128,6 +2133,60 @@ typedef struct WireGetThreadInputReply {
 } WireGetThreadInputReply;
 _Static_assert(sizeof(WireGetThreadInputReply) == 24, "get_thread_input reply wire size");
 
+typedef struct WireSetWindowFnidRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle, atom, padding;
+} WireSetWindowFnidRequest;
+
+typedef struct WireGetKeyStateRequest {
+    WineBridgeRequestHeader header;
+    int32_t async, key;
+    uint32_t padding;
+} WireGetKeyStateRequest;
+
+typedef struct WireGetKeyStateReply {
+    WineBridgeReplyHeader header;
+    uint8_t state, padding[7];
+} WireGetKeyStateReply;
+
+typedef struct WireSetKeyStateRequest {
+    WineBridgeRequestHeader header;
+    int32_t async;
+} WireSetKeyStateRequest;
+
+typedef struct WireRegisterHotkeyRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+    int32_t id;
+    uint32_t flags, virtual_key, padding;
+} WireRegisterHotkeyRequest;
+
+typedef struct WireRegisterHotkeyReply {
+    WineBridgeReplyHeader header;
+    int32_t replaced;
+    uint32_t flags, virtual_key, padding;
+} WireRegisterHotkeyReply;
+
+typedef struct WireUnregisterHotkeyRequest {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+    int32_t id;
+    uint32_t padding;
+} WireUnregisterHotkeyRequest;
+
+typedef struct WireUnregisterHotkeyReply {
+    WineBridgeReplyHeader header;
+    uint32_t flags, virtual_key;
+} WireUnregisterHotkeyReply;
+
+_Static_assert(sizeof(WireSetWindowFnidRequest) == 24, "set_window_fnid request wire size");
+_Static_assert(sizeof(WireGetKeyStateRequest) == 24 && sizeof(WireGetKeyStateReply) == 16, "get_key_state wire sizes");
+_Static_assert(sizeof(WireSetKeyStateRequest) == 16, "set_key_state request wire size");
+_Static_assert(sizeof(WireRegisterHotkeyRequest) == 32 && sizeof(WireRegisterHotkeyReply) == 24,
+               "register_hotkey wire sizes");
+_Static_assert(sizeof(WireUnregisterHotkeyRequest) == 24 && sizeof(WireUnregisterHotkeyReply) == 16,
+               "unregister_hotkey wire sizes");
+
 typedef struct WireCreateClassRequest {
     WineBridgeRequestHeader header;
     uint32_t atom;
@@ -2445,8 +2504,11 @@ typedef union WireFixedRequest {
     WireGetWindowInfoRequest get_window_info;
     WireInitWindowInfoRequest init_window_info;
     WireSetWindowInfoRequest set_window_info;
+    WireSetWindowFnidRequest set_window_fnid;
     WireSetUserObjectInfoRequest set_user_object_info;
     WireGetThreadInputRequest get_thread_input;
+    WireGetKeyStateRequest get_key_state;
+    WireSetKeyStateRequest set_key_state;
     WireCreateClassRequest create_class;
     WireDestroyClassRequest destroy_class;
     WireSetClassInfoRequest set_class_info;
@@ -2590,6 +2652,7 @@ typedef union WireFixedReply {
     WireSetWindowInfoReply set_window_info;
     WireSetUserObjectInfoReply set_user_object_info;
     WireGetThreadInputReply get_thread_input;
+    WireGetKeyStateReply get_key_state;
     WireCreateClassReply create_class;
     WireDestroyClassReply destroy_class;
     WireSetClassInfoReply set_class_info;

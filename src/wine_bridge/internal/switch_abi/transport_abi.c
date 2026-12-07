@@ -68,6 +68,11 @@ CHECK_USER_LAYOUT(get_desktop_window, WireGetDesktopWindowRequest, WireGetDeskto
 CHECK_USER_LAYOUT(set_user_object_info, WireSetUserObjectInfoRequest, WireSetUserObjectInfoReply,
                   WIRE_SET_USER_OBJECT_INFO);
 CHECK_USER_LAYOUT(get_thread_input, WireGetThreadInputRequest, WireGetThreadInputReply, WIRE_GET_THREAD_INPUT);
+CHECK_USER_LAYOUT(get_key_state, WireGetKeyStateRequest, WireGetKeyStateReply, WIRE_GET_KEY_STATE);
+CHECK_USER_LAYOUT(set_key_state, WireSetKeyStateRequest, WineBridgeReplyHeader, WIRE_SET_KEY_STATE);
+CHECK_USER_LAYOUT(set_window_fnid, WireSetWindowFnidRequest, WineBridgeReplyHeader, WIRE_SET_WINDOW_FNID);
+CHECK_USER_LAYOUT(register_hotkey, WireRegisterHotkeyRequest, WireRegisterHotkeyReply, WIRE_REGISTER_HOTKEY);
+CHECK_USER_LAYOUT(unregister_hotkey, WireUnregisterHotkeyRequest, WireUnregisterHotkeyReply, WIRE_UNREGISTER_HOTKEY);
 CHECK_USER_LAYOUT(get_msg_queue, WireGetMsgQueueRequest, WireGetMsgQueueReply, WIRE_GET_MSG_QUEUE);
 CHECK_USER_LAYOUT(set_hook, WireSetHookRequest, WireSetHookReply, WIRE_SET_HOOK);
 CHECK_USER_LAYOUT(remove_hook, WireRemoveHookRequest, WineBridgeReplyHeader, WIRE_REMOVE_HOOK);

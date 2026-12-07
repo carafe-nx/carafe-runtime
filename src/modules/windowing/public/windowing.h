@@ -183,7 +183,22 @@ bool windowing_is_session_name(const uint16_t *name, size_t units, bool case_ins
 RuntimeStatus windowing_ensure_desktop_locator(RuntimeContext *, GuestProcess *, WindowingHandle,
                                                WindowingDesktopLocator *);
 RuntimeStatus windowing_queue_locator(RuntimeContext *, GuestProcess *, uint32_t, WindowingDesktopLocator *);
-RuntimeStatus windowing_input_locator(RuntimeContext *, GuestProcess *, uint32_t, WindowingDesktopLocator *);
+/* Resolve a thread's shared input, or the caller's desktop foreground input when thread_id is zero. */
+RuntimeStatus windowing_input_locator(RuntimeContext *, GuestProcess *, uint32_t caller_id, uint32_t thread_id,
+                                      WindowingDesktopLocator *);
+
+enum { WINDOWING_KEY_COUNT = 256 };
+
+/* Read a queue key state, or read the desktop state and clear its pressed-since bit. */
+RuntimeStatus windowing_get_key_state(RuntimeContext *, GuestProcess *, uint32_t thread_id, uint8_t key,
+                                      bool async, uint8_t *state);
+
+/* Replace the leading bytes of a queue's keyboard state and optionally the desktop's state. */
+RuntimeStatus windowing_set_key_state(RuntimeContext *, GuestProcess *, uint32_t thread_id, bool async,
+                                      const void *keys, size_t size);
+
+/* Set the function ID and private extra-data size from the registered class atom. */
+RuntimeStatus windowing_set_window_function(RuntimeContext *, GuestProcess *, uint32_t window, uint32_t atom);
 RuntimeStatus windowing_user_object_info(RuntimeContext *, GuestProcess *, WindowingHandle, bool desktop,
                                          bool set, uint32_t flags, WindowingUserObjectInfo *);
 RuntimeStatus windowing_register_class(RuntimeContext *, GuestProcess *, const WindowingClassRegistration *,
@@ -394,6 +409,20 @@ enum WindowingMessageCode {
 
 enum { WINDOWING_HID_MAX_INPUT_SIZE = 17 };
 
+typedef enum WindowingRawInputType {
+    WINDOWING_RAW_MOUSE,
+    WINDOWING_RAW_KEYBOARD,
+    WINDOWING_RAW_HID,
+    WINDOWING_RAW_TYPE_COUNT
+} WindowingRawInputType;
+
+enum { WINDOWING_RAW_REPORT_CAPACITY = 24 };
+
+typedef struct WindowingRawInputRegistration {
+    uint32_t device, target;
+    bool input_sink, no_legacy;
+} WindowingRawInputRegistration;
+
 typedef struct WindowingMessage {
     WindowingHandle window;
     uint64_t parameter, detail;
@@ -404,12 +433,12 @@ typedef struct WindowingMessage {
     uint64_t input_info;
     uint32_t input_id, input_flags, input_origin;
     uint32_t raw_device;
-    uint8_t raw_size, raw_report[WINDOWING_HID_MAX_INPUT_SIZE];
+    uint8_t raw_type, raw_size, raw_report[WINDOWING_RAW_REPORT_CAPACITY];
 } WindowingMessage;
 
-/* Subscribes the process to its virtual gamepad. A zero device clears the subscription. */
-RuntimeStatus windowing_register_raw_gamepad(RuntimeContext *, GuestProcess *, uint32_t device,
-                                              uint32_t target, bool input_sink);
+/* Replace the process's subscriptions. A zero device leaves that type unsubscribed. */
+RuntimeStatus windowing_register_raw_input(RuntimeContext *, GuestProcess *,
+                                           const WindowingRawInputRegistration registrations[WINDOWING_RAW_TYPE_COUNT]);
 
 typedef struct WindowingMessageFilter {
     uint32_t thread_id;

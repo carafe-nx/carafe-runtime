@@ -2999,6 +2999,121 @@ static void test_wire_window_hooks(const TestGuest *guest, const unsigned char *
     CHECK(!first[0] && !first[4]);
 }
 
+static void check_key_serials(const uint8_t *session, uint64_t desktop_offset, uint64_t input_offset)
+{
+    enum { PAYLOAD_OFFSET = 16, DESKTOP_KEY_SERIAL = 296, INPUT_KEY_SERIAL = 312 };
+    uint64_t desktop_serial, input_serial;
+    memcpy(&desktop_serial, session + desktop_offset + PAYLOAD_OFFSET + DESKTOP_KEY_SERIAL, sizeof(desktop_serial));
+    memcpy(&input_serial, session + input_offset + PAYLOAD_OFFSET + INPUT_KEY_SERIAL, sizeof(input_serial));
+    CHECK(desktop_serial && desktop_serial == input_serial);
+}
+
+static void test_wire_window_fnid(WineBridgeConnection *connection, const uint8_t *shared_window, uint32_t window)
+{
+    enum { CONTROL_ATOM = 42, CONTROL_FNID = 0x8002, FUNCTION_OFFSET = 20, PRIVATE_SIZE_OFFSET = 40 };
+    const uint32_t create_control[] = {CONTROL_ATOM, CONTROL_FNID, 0, 0, 0, 0, 0};
+    const WindowingClassInfo control = {.window_extra = sizeof(uint32_t)};
+    const WineBridgeBytes control_data = {&control, sizeof(control)};
+    uint32_t class_reply[6];
+    expect_raw(connection, WIRE_CREATE_CLASS, create_control, 7, &control_data, 1, class_reply, 6,
+               NULL, 0, NT_SUCCESS, 0);
+    uint32_t request[] = {window, CONTROL_ATOM, 0};
+    expect_raw(connection, WIRE_SET_WINDOW_FNID, request, 3, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    uint32_t function_id, private_size;
+    memcpy(&function_id, shared_window + FUNCTION_OFFSET, sizeof(function_id));
+    memcpy(&private_size, shared_window + PRIVATE_SIZE_OFFSET, sizeof(private_size));
+    CHECK(function_id == CONTROL_FNID && private_size == sizeof(uint32_t));
+    request[1] = 41;
+    expect_raw(connection, WIRE_SET_WINDOW_FNID, request, 3, NULL, 0, NULL, 0, NULL, 0, NT_INVALID_PARAMETER, 0);
+    request[1] = 0;
+    expect_raw(connection, WIRE_SET_WINDOW_FNID, request, 3, NULL, 0, NULL, 0, NULL, 0, NT_INVALID_HANDLE, 0);
+}
+
+static void test_wire_key_state(WineBridgeConnection *connection)
+{
+    enum { VK_LBUTTON = 1, KEY_DOWN = 0x80, KEY_PRESSED_SINCE = 0x40 };
+    const uint32_t sync_key[] = {0, VK_LBUTTON, 0}, async_key[] = {1, VK_LBUTTON, 0};
+    uint32_t key_reply[2];
+    RAW(connection, WIRE_GET_KEY_STATE, sync_key, key_reply);
+    CHECK(key_reply[0] & KEY_DOWN);
+    RAW(connection, WIRE_GET_KEY_STATE, async_key, key_reply);
+    CHECK((key_reply[0] & (KEY_DOWN | KEY_PRESSED_SINCE)) == (KEY_DOWN | KEY_PRESSED_SINCE));
+    RAW(connection, WIRE_GET_KEY_STATE, async_key, key_reply);
+    CHECK((key_reply[0] & (KEY_DOWN | KEY_PRESSED_SINCE)) == KEY_DOWN);
+
+    uint8_t keys[] = {0, 0};
+    const WineBridgeBytes data = {keys, sizeof(keys)};
+    expect_raw(connection, WIRE_SET_KEY_STATE, sync_key, 1, &data, 1, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    RAW(connection, WIRE_GET_KEY_STATE, sync_key, key_reply);
+    CHECK(!key_reply[0]);
+    RAW(connection, WIRE_GET_KEY_STATE, async_key, key_reply);
+    CHECK(key_reply[0] & KEY_DOWN);
+    keys[VK_LBUTTON] = KEY_PRESSED_SINCE;
+    expect_raw(connection, WIRE_SET_KEY_STATE, async_key, 1, &data, 1, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    RAW(connection, WIRE_GET_KEY_STATE, async_key, key_reply);
+    CHECK(key_reply[0] == KEY_PRESSED_SINCE);
+    RAW(connection, WIRE_GET_KEY_STATE, async_key, key_reply);
+    CHECK(!key_reply[0]);
+}
+
+static void test_wire_raw_mouse_keyboard(WineBridgeConnection *connection, uint32_t window)
+{
+    enum { MOUSE_USAGE = 0x00010002, KEYBOARD_USAGE = 0x00010006, NO_LEGACY = 0x30,
+           MOUSE_REPORT_SIZE = 24, KEYBOARD_REPORT_SIZE = 16, RAW_HEADER_SIZE = 24 };
+    const WireRawInputRegistration registrations[] = {
+        {.usage = MOUSE_USAGE, .flags = NO_LEGACY, .target = window},
+        {.usage = KEYBOARD_USAGE, .flags = NO_LEGACY, .target = window}
+    };
+    const uint32_t registration[] = {0};
+    const WineBridgeBytes data = {registrations, sizeof(registrations)};
+    expect_raw(connection, WIRE_UPDATE_RAWINPUT_DEVICES, registration, 1, &data, 1, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+
+    const uint32_t down[] = {0, 0, 81, 93, 0, 0x8003, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t position[6];
+    RAW(connection, WIRE_SEND_HARDWARE_MESSAGE, down, position);
+    CHECK(position[1] == position[3] && position[2] == position[4]);
+    const uint32_t get_raw[] = {1, window, WINDOWING_WM_INPUT, WINDOWING_WM_INPUT, 0, 0, 0, 0, 0};
+    uint32_t message[12];
+    struct {
+        WireHardwareMessageData hardware;
+        uint32_t report[MOUSE_REPORT_SIZE / sizeof(uint32_t)];
+    } mouse;
+    expect_raw(connection, WIRE_GET_MESSAGE, get_raw, 9, NULL, 0, message, 12, &mouse,
+               sizeof(mouse), NT_SUCCESS, sizeof(mouse));
+    CHECK(message[0] == window && message[1] == WINDOWING_WM_INPUT && message[6] == 7);
+    CHECK(mouse.hardware.raw_input[0] == 0 && mouse.hardware.raw_input[1] == 1 &&
+          mouse.hardware.raw_input[3] == MOUSE_USAGE);
+    CHECK(mouse.report[1] == 1 && !mouse.report[3] && !mouse.report[4]);
+    expect_raw(connection, WIRE_ACCEPT_HARDWARE_MESSAGE, &mouse.hardware.id, 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+
+    const uint32_t drag[] = {0, 0, 88, 88, 0, 0x8001, 0, 0, 0, 0, 0, 0, 0};
+    RAW(connection, WIRE_SEND_HARDWARE_MESSAGE, drag, position);
+    const uint32_t get_buffer[] = {RAW_HEADER_SIZE, 1, 0};
+    uint32_t buffer_reply[4], buffered[(RAW_HEADER_SIZE + MOUSE_REPORT_SIZE) / sizeof(uint32_t)];
+    expect_raw(connection, WIRE_GET_RAWINPUT_BUFFER, get_buffer, 3, NULL, 0, buffer_reply, 4,
+               buffered, sizeof(buffered), NT_SUCCESS, sizeof(buffered));
+    CHECK(buffer_reply[2] == 1 && buffered[0] == 0 && buffered[1] == sizeof(buffered));
+    CHECK(buffered[9] == 7 && (int32_t)buffered[10] == -5);
+
+    const uint32_t key[] = {0, 1, 0x001e0041, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    RAW(connection, WIRE_SEND_HARDWARE_MESSAGE, key, position);
+    struct {
+        WireHardwareMessageData hardware;
+        uint32_t report[KEYBOARD_REPORT_SIZE / sizeof(uint32_t)];
+    } keyboard;
+    expect_raw(connection, WIRE_GET_MESSAGE, get_raw, 9, NULL, 0, message, 12, &keyboard,
+               sizeof(keyboard), NT_SUCCESS, sizeof(keyboard));
+    CHECK(message[0] == window && message[1] == WINDOWING_WM_INPUT);
+    CHECK(keyboard.hardware.raw_input[0] == 1 && keyboard.hardware.raw_input[1] == 2 &&
+          keyboard.hardware.raw_input[3] == KEYBOARD_USAGE);
+    CHECK(keyboard.report[0] == 0x1e && keyboard.report[1] == 0x00410000 && keyboard.report[2] == WINDOWING_WM_KEYDOWN);
+    expect_raw(connection, WIRE_ACCEPT_HARDWARE_MESSAGE, &keyboard.hardware.id, 1,
+               NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    const uint32_t get_legacy[] = {1, window, WINDOWING_WM_KEYDOWN, WINDOWING_WM_MOUSEHWHEEL, 0, 0, 0, 0, 0};
+    expect_raw(connection, WIRE_GET_MESSAGE, get_legacy, 9, NULL, 0, message, 12, NULL, 0, WIRE_STATUS_PENDING, 0);
+    expect_raw(connection, WIRE_UPDATE_RAWINPUT_DEVICES, registration, 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+}
+
 static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
 {
     TestGuest guest = create_guest(runtime, parent->object.id, GUEST_MACHINE_ARM64, NULL, NULL);
@@ -3086,6 +3201,13 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     memcpy(&procedure, session_bytes + window_offset + SHARED_PAYLOAD_OFFSET + SHARED_PROCEDURE_OFFSET,
            sizeof(procedure));
     CHECK(procedure == class_info.procedure);
+    test_wire_window_fnid(connection, session_bytes + window_offset + SHARED_PAYLOAD_OFFSET, window[0]);
+    const uint32_t register_hotkey[] = {window[0], 1, 0, 'A', 0}, unregister_hotkey[] = {window[0], 1, 0};
+    uint32_t hotkey_reply[4];
+    expect_raw(connection, WIRE_REGISTER_HOTKEY, register_hotkey, 5, NULL, 0, hotkey_reply, 4,
+               NULL, 0, NT_NOT_SUPPORTED, 0);
+    expect_raw(connection, WIRE_UNREGISTER_HOTKEY, unregister_hotkey, 3, NULL, 0, hotkey_reply, 2,
+               NULL, 0, NT_NOT_SUPPORTED, 0);
     WindowingHandle child_scope;
     CHECK(windowing_user_lookup(runtime, parent->process, window[0], &child_scope) == RUNTIME_STATUS_NOT_FOUND);
     create_window[0] = window[0];
@@ -3147,6 +3269,10 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
 
     const uint32_t foreground[] = {window[0], 0, 0};
     uint32_t foreground_result[4];
+    const uint32_t foreground_tid[] = {0};
+    uint32_t foreground_input[4], thread_input[4];
+    RAW(connection, WIRE_GET_THREAD_INPUT, foreground_tid, foreground_input);
+    CHECK(!foreground_input[0] && !foreground_input[2]);
     RAW(connection, PROTOCOL_SET_FOREGROUND_WINDOW, foreground, foreground_result);
     CHECK(!foreground_result[0] && !foreground_result[2]);
     uint32_t previous_input[2];
@@ -3157,6 +3283,14 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     CHECK(!previous_input[0]);
     RAW(connection, PROTOCOL_SET_FOREGROUND_WINDOW, foreground, foreground_result);
     CHECK(foreground_result[0] == window[0] && !foreground_result[1]);
+    RAW(connection, WIRE_GET_THREAD_INPUT, foreground_tid, foreground_input);
+    RAW(connection, WIRE_GET_THREAD_INPUT, thread, thread_input);
+    CHECK(foreground_input[0] && !memcmp(foreground_input, thread_input, sizeof(thread_input)));
+    uint64_t foreground_locator[2];
+    memcpy(foreground_locator, foreground_input, sizeof(foreground_locator));
+    uint32_t active;
+    memcpy(&active, session_bytes + foreground_locator[1] + SHARED_PAYLOAD_OFFSET + sizeof(uint32_t), sizeof(active));
+    CHECK(active == window[0]);
 
     const uint32_t capture_target[] = {child[0], 0, 0}, release_capture[] = {0, 0, 0};
     uint32_t capture[2];
@@ -3213,6 +3347,10 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     CHECK(message_reply[1] == 0x0201 && message_reply[2] == 1 && hardware_data[4] != next_hardware[4]);
     expect_raw(connection, 124, &hardware_data[4], 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
     expect_raw(connection, 124, &next_hardware[4], 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    check_key_serials(session_bytes, locator[1], foreground_locator[1]);
+    test_wire_key_state(connection);
+    check_key_serials(session_bytes, locator[1], foreground_locator[1]);
+    test_wire_raw_mouse_keyboard(connection, window[0]);
     const uint32_t query_dc[] = {child[0], 0, 0};
     uint32_t dc_reply[12];
     WindowingRectangle clip, expected_clip = {44, 56, 112, 100};
