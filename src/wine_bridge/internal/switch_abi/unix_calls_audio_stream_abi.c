@@ -101,24 +101,22 @@ static HRESULT audio_open_stream(AudioCreateArguments *request)
         .format = format, .source_capacity_frames = (uint32_t)frames,
         .event_driven = (request->flags & AUDIO_EVENT_CALLBACK) != 0
     };
-    MemoryAllocationRequest allocation = {
-        .placement = {.flags = MEMORY_PLACEMENT_WOW64, .address_limit = MEMORY_WIDE_BASE},
-        .size = sizeof(WineAudioBuffer) + frames * request->format->nBlockAlign,
-        .protection = MEMORY_PROTECTION_READ | MEMORY_PROTECTION_WRITE
-    };
     AudioStreamHandle stream;
     RuntimeStatus status = audio_stream_open(runtime, owner, &config, &stream);
     if (status != RUNTIME_STATUS_OK)
         return audio_client_status(status);
-    MemoryView view;
-    status = wine_bridge_mmap(runtime, owner, &allocation, &view);
-    if (status != RUNTIME_STATUS_OK) {
+    const ULONG_PTR guest_address_mask = ~(ULONG_PTR)(MEMORY_WIDE_BASE - 1);
+    void *address = NULL;
+    SIZE_T size = sizeof(WineAudioBuffer) + frames * request->format->nBlockAlign;
+    NTSTATUS allocation_status = NtAllocateVirtualMemory(NtCurrentProcess(), &address, guest_address_mask,
+                                                         &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (allocation_status != STATUS_SUCCESS) {
         RuntimeStatus close_status = audio_stream_close(runtime, stream);
-        return audio_client_status(close_status == RUNTIME_STATUS_OK ? status : close_status);
+        return close_status == RUNTIME_STATUS_OK ? E_OUTOFMEMORY : audio_client_status(close_status);
     }
-    WineAudioBuffer *buffer = GUEST_POINTER(view.address);
-    *buffer = (WineAudioBuffer){.view = view, .owner = owner, .stream = stream, .flags = request->flags};
-    *request->stream = view.address;
+    WineAudioBuffer *buffer = address;
+    *buffer = (WineAudioBuffer){.owner = owner, .stream = stream, .flags = request->flags};
+    *request->stream = (uintptr_t)buffer;
     *request->channels = format.channels;
     return S_OK;
 }
@@ -172,8 +170,10 @@ NTSTATUS audio_release(void *arguments)
     if (runtime && buffer) {
         RuntimeStatus close_status = buffer->stream ? audio_stream_close(runtime, buffer->stream) : RUNTIME_STATUS_OK;
         buffer->stream = AUDIO_STREAM_INVALID;
-        RuntimeStatus unmap_status = wine_bridge_munmap(runtime, buffer->owner, buffer->view);
-        request->result = audio_client_status(unmap_status == RUNTIME_STATUS_OK ? close_status : unmap_status);
+        void *address = buffer;
+        SIZE_T size = 0;
+        NTSTATUS release_status = NtFreeVirtualMemory(NtCurrentProcess(), &address, &size, MEM_RELEASE);
+        request->result = release_status == STATUS_SUCCESS ? audio_client_status(close_status) : HRESULT_FROM_NT(release_status);
     }
     return STATUS_SUCCESS;
 }

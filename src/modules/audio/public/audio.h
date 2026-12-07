@@ -100,6 +100,12 @@ RuntimeStatus audio_validate_format(const AudioFormat *format);
 RuntimeStatus audio_stream_open(RuntimeContext *runtime, GuestProcess *owner,
                                 const AudioStreamConfig *config, AudioStreamHandle *out_stream);
 
+/* Applies the product of master, stream and session volumes to subsequently written frames.
+ * Both arrays contain one value per source channel and are borrowed only during the call.
+ */
+RuntimeStatus audio_stream_set_volumes(RuntimeContext *runtime, AudioStreamHandle handle, float master_volume,
+                                       const float *stream_volumes, const float *session_volumes);
+
 /* Registers one event for an event-driven stream and takes ownership on success.
  * The cadence callback and release must not reenter audio. Close and stop serialize with notification.
  */

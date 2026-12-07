@@ -38,7 +38,6 @@ enum {
 typedef uint64_t WineAudioStream;
 
 typedef struct WineAudioBuffer {
-    MemoryView view;
     GuestProcess *owner;
     AudioStreamHandle stream;
     uint32_t flags;

@@ -74,7 +74,7 @@ static void initialize_channel_weights(AudioResampler *resampler)
     };
     uint32_t channel_mask = resolve_channel_mask(&resampler->source);
     if (channel_mask == SPEAKER_FRONT_CENTER) {
-        resampler->channel_weights[0] = (AudioFloatFrame){1, 1};
+        resampler->nominal_channel_weights[0] = (AudioFloatFrame){1, 1};
         return;
     }
     float left_total = 0;
@@ -83,15 +83,27 @@ static void initialize_channel_weights(AudioResampler *resampler)
     for (uint32_t speaker = 0; speaker < SPEAKER_COUNT; ++speaker) {
         if (channel_mask & (1u << speaker)) {
             AudioFloatFrame weight = surround_weights[speaker];
-            resampler->channel_weights[channel++] = weight;
+            resampler->nominal_channel_weights[channel++] = weight;
             left_total += weight.left;
             right_total += weight.right;
         }
     }
     float scale = fmaxf(1, fmaxf(left_total, right_total));
     for (channel = 0; channel < resampler->source.channels; ++channel) {
-        resampler->channel_weights[channel].left /= scale;
-        resampler->channel_weights[channel].right /= scale;
+        resampler->nominal_channel_weights[channel].left /= scale;
+        resampler->nominal_channel_weights[channel].right /= scale;
+    }
+}
+
+void audio_resampler_set_volumes(AudioResampler *resampler, float master_volume,
+                                 const float *stream_volumes, const float *session_volumes)
+{
+    for (uint32_t channel = 0; channel < resampler->source.channels; ++channel) {
+        float volume = master_volume * stream_volumes[channel] * session_volumes[channel];
+        if (!(volume >= 0.0f && volume <= 1.0f))
+            volume = 0.0f;
+        const AudioFloatFrame nominal = resampler->nominal_channel_weights[channel];
+        resampler->channel_weights[channel] = (AudioFloatFrame){nominal.left * volume, nominal.right * volume};
     }
 }
 
@@ -119,6 +131,8 @@ RuntimeStatus audio_resampler_initialize(AudioResampler *resampler, const AudioS
     resampler->source = config->format;
     resampler->source_stride = config->format.channels * audio_sample_size(config->format.sample_format);
     initialize_channel_weights(resampler);
+    memcpy(resampler->channel_weights, resampler->nominal_channel_weights,
+           sizeof(resampler->channel_weights));
     if (config->resampling_quality != AUDIO_RESAMPLING_SINC || resampler->source.sample_rate == AUDIO_OUTPUT_RATE) {
         return RUNTIME_STATUS_OK;
     }

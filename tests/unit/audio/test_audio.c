@@ -211,6 +211,33 @@ static void test_lifecycle_and_retry(void)
     CHECK_OK(runtime_destroy(fixture.runtime));
 }
 
+static void test_channel_volume(void)
+{
+    AudioFixture fixture = {0};
+    initialize_audio_fixture(&fixture);
+    const AudioStreamConfig config = {
+        .format = {.sample_rate = AUDIO_OUTPUT_RATE, .channels = 2, .sample_format = AUDIO_SAMPLE_S16},
+        .source_capacity_frames = 8
+    };
+    AudioStreamHandle stream;
+    CHECK_OK(audio_stream_open(fixture.runtime, NULL, &config, &stream));
+    const int16_t samples[] = {12000, -12000};
+    const float stream_volumes[] = {1.0f, 0.5f};
+    const float session_volumes[] = {0.5f, 0.25f};
+    CHECK_OK(audio_stream_write(fixture.runtime, stream, samples, 1));
+    CHECK_OK(audio_stream_set_volumes(fixture.runtime, stream, 0.5f, stream_volumes, session_volumes));
+    CHECK_OK(audio_stream_write(fixture.runtime, stream, samples, 1));
+    CHECK_OK(audio_stream_set_volumes(fixture.runtime, stream, 0.0f, stream_volumes, session_volumes));
+    CHECK_OK(audio_stream_write(fixture.runtime, stream, samples, 1));
+    CHECK_OK(audio_stream_start(fixture.runtime, stream));
+    drain_audio(&fixture);
+    CHECK(fixture.output.written == 3);
+    CHECK(fixture.output.capture[0].left == 12000 && fixture.output.capture[0].right == -12000);
+    CHECK(fixture.output.capture[1].left == 3000 && fixture.output.capture[1].right == -750);
+    CHECK(!fixture.output.capture[2].left && !fixture.output.capture[2].right);
+    CHECK_OK(runtime_destroy(fixture.runtime));
+}
+
 typedef struct RenderEvent {
     atomic_uint signals;
     atomic_uint releases;
@@ -917,6 +944,7 @@ static void test_endpoint_properties(void)
 int main(void)
 {
     test_lifecycle_and_retry();
+    test_channel_volume();
     test_event_driven_render();
     test_resampling(44100, AUDIO_RESAMPLING_LINEAR);
     test_resampling(48000, AUDIO_RESAMPLING_LINEAR);

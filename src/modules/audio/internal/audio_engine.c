@@ -511,6 +511,21 @@ RuntimeStatus audio_stream_open(RuntimeContext *runtime, GuestProcess *owner,
     return status;
 }
 
+RuntimeStatus audio_stream_set_volumes(RuntimeContext *runtime, AudioStreamHandle handle, float master_volume,
+                                       const float *stream_volumes, const float *session_volumes)
+{
+    if (!stream_volumes || !session_volumes)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    AudioEngine *engine;
+    AudioStream *stream;
+    RuntimeStatus status = lock_stream(runtime, handle, &engine, &stream);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    audio_resampler_set_volumes(&stream->resampler, master_volume, stream_volumes, session_volumes);
+    unlock_audio();
+    return RUNTIME_STATUS_OK;
+}
+
 static RuntimeStatus start_output(AudioEngine *engine)
 {
     if (engine->device) {

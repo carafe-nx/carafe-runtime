@@ -86,6 +86,18 @@ typedef struct AudioPositionArguments32 {
     uint32_t position, counter;
 } AudioPositionArguments32;
 
+typedef struct AudioVolumeArguments {
+    WineAudioStream stream;
+    float master_volume;
+    const float *stream_volumes, *session_volumes;
+} AudioVolumeArguments;
+
+typedef struct AudioVolumeArguments32 {
+    WineAudioStream stream;
+    float master_volume;
+    uint32_t stream_volumes, session_volumes;
+} AudioVolumeArguments32;
+
 typedef struct AudioEventArguments {
     WineAudioStream stream;
     HANDLE event;
@@ -129,6 +141,9 @@ _Static_assert(offsetof(AudioQueryArguments, value) == 16 && offsetof(AudioQuery
                "Pinned Wine audio query and event offsets");
 _Static_assert(offsetof(AudioPropertyArguments, value) == 40 && offsetof(AudioPropertyArguments32, value) == 20,
                "Pinned Wine audio property argument offsets");
+_Static_assert(offsetof(AudioVolumeArguments, stream_volumes) == 16 && sizeof(AudioVolumeArguments) == 32 &&
+               offsetof(AudioVolumeArguments32, stream_volumes) == 12 && sizeof(AudioVolumeArguments32) == 24,
+               "Pinned Wine audio volume argument layouts");
 _Static_assert(sizeof(WineAudioPropertyKey) == sizeof(PROPERTYKEY) &&
                offsetof(WineAudioPropertyKey, property_id) == offsetof(PROPERTYKEY, pid) &&
                sizeof(WineAudioPropertyValue) == sizeof(PROPVARIANT) &&
@@ -442,6 +457,41 @@ static NTSTATUS audio_get_position32(void *arguments)
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS set_stream_volumes(WineAudioStream stream, float master_volume, const float *stream_volumes,
+                                  const float *session_volumes)
+{
+    RuntimeContext *runtime = wine_bridge_active_runtime();
+    const WineAudioBuffer *buffer = audio_buffer(stream);
+    if (!runtime || !buffer)
+        return STATUS_INVALID_HANDLE;
+    const RuntimeStatus status = audio_stream_set_volumes(runtime, buffer->stream, master_volume,
+                                                          stream_volumes, session_volumes);
+    switch (status) {
+    case RUNTIME_STATUS_OK: return STATUS_SUCCESS;
+    case RUNTIME_STATUS_INVALID_ARGUMENT: return STATUS_INVALID_PARAMETER;
+    case RUNTIME_STATUS_NOT_FOUND: return STATUS_INVALID_HANDLE;
+    default: return STATUS_UNSUCCESSFUL;
+    }
+}
+
+static NTSTATUS audio_set_volumes(void *arguments)
+{
+    const AudioVolumeArguments *request = arguments;
+    if (!request)
+        return STATUS_INVALID_PARAMETER;
+    return set_stream_volumes(request->stream, request->master_volume, request->stream_volumes,
+                              request->session_volumes);
+}
+
+static NTSTATUS audio_set_volumes32(void *arguments)
+{
+    const AudioVolumeArguments32 *request = arguments;
+    if (!request)
+        return STATUS_INVALID_PARAMETER;
+    return set_stream_volumes(request->stream, request->master_volume, GUEST_POINTER(request->stream_volumes),
+                              GUEST_POINTER(request->session_volumes));
+}
+
 static NTSTATUS audio_set_event(void *arguments)
 {
     AudioEventArguments *request = arguments;
@@ -551,7 +601,7 @@ const unixlib_entry_t wine_nx_audio_unix_funcs[] = {
     audio_get_render_buffer, audio_release_render_buffer, audio_get_capture_buffer, audio_release_capture_buffer,
     audio_is_format_supported, wine_bridge_unix_not_implemented, audio_get_mix_format, audio_get_device_period,
     audio_get_buffer_size, audio_get_latency, audio_get_padding, audio_get_packet_size, audio_get_frequency,
-    audio_get_position, wine_bridge_unix_not_implemented, audio_set_event, wine_bridge_unix_not_implemented,
+    audio_get_position, audio_set_volumes, audio_set_event, wine_bridge_unix_not_implemented,
     audio_test_connect, audio_is_started, audio_get_property,
     midi_get_driver, midi_init, wine_bridge_unix_success, midi_out_message, midi_in_message, midi_wait, aux_message
 };
@@ -562,7 +612,7 @@ const unixlib_entry_t wine_nx_audio_wow64_unix_funcs[] = {
     audio_get_render_buffer32, audio_release_render_buffer, audio_get_capture_buffer32, audio_release_capture_buffer,
     audio_is_format_supported32, wine_bridge_unix_not_implemented, audio_get_mix_format32, audio_get_device_period32,
     audio_get_buffer_size32, audio_get_latency32, audio_get_padding32, audio_get_packet_size32, audio_get_frequency32,
-    audio_get_position32, wine_bridge_unix_not_implemented, audio_set_event32, wine_bridge_unix_not_implemented,
+    audio_get_position32, audio_set_volumes32, audio_set_event32, wine_bridge_unix_not_implemented,
     audio_test_connect32, audio_is_started, audio_get_property32,
     midi_get_driver, midi_init32, wine_bridge_unix_success, midi_message32, midi_message32, midi_wait32, aux_message32
 };
