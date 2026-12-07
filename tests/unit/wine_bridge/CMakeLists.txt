@@ -3,6 +3,19 @@ carafe_link_modules(test_wine_bridge)
 target_link_libraries(test_wine_bridge PRIVATE carafe_wine_bridge)
 target_include_directories(test_wine_bridge PRIVATE "${PROJECT_SOURCE_DIR}/src/wine_bridge/internal")
 target_compile_definitions(test_wine_bridge PRIVATE _POSIX_C_SOURCE=200809L)
+set(CARAFE_TEST_WINE_INCLUDE_DIRS "" CACHE STRING "Pinned Wine include directories for host ABI tests")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND CARAFE_TEST_WINE_INCLUDE_DIRS)
+    set(audio_abi_dir "${PROJECT_SOURCE_DIR}/src/wine_bridge/internal/switch_abi")
+    target_sources(test_wine_bridge PRIVATE test_audio_abi.c
+        "${audio_abi_dir}/unix_calls_audio_abi.c"
+        "${audio_abi_dir}/unix_calls_audio_stream_abi.c"
+        "${audio_abi_dir}/unix_calls_midi_abi.c")
+    set_source_files_properties("${audio_abi_dir}/unix_calls_audio_abi.c" PROPERTIES COMPILE_DEFINITIONS
+        "wine_nx_audio_unix_funcs=test_audio_unix_funcs;wine_nx_audio_wow64_unix_funcs=test_audio_wow64_unix_funcs;wine_nx_audio_unix_count=test_audio_unix_count;wine_nx_audio_wow64_unix_count=test_audio_wow64_unix_count")
+    target_include_directories(test_wine_bridge PRIVATE "${audio_abi_dir}")
+    target_include_directories(test_wine_bridge SYSTEM PRIVATE ${CARAFE_TEST_WINE_INCLUDE_DIRS})
+    target_compile_definitions(test_wine_bridge PRIVATE CARAFE_TEST_AUDIO_ABI)
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CARAFE_ENABLE_CONFIG AND CARAFE_ENABLE_OVERLAY)
     set(settings_abi "${PROJECT_SOURCE_DIR}/src/wine_bridge/internal/switch_abi/display_settings_abi.c")
     set(config_storage "${PROJECT_SOURCE_DIR}/src/extensions/config/internal/config_storage.c")

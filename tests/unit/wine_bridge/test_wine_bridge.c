@@ -2896,6 +2896,39 @@ static void test_wire_completion_wait(RuntimeContext *runtime, const TestGuest *
     raw_close(connection, closing_wait[1]);
 }
 
+static void test_wire_window_timers(RuntimeContext *runtime, WineBridgeConnection *connection, uint32_t window)
+{
+    enum { SET_WIN_TIMER = 126, KILL_WIN_TIMER = 127, GET_MESSAGE = 122, REMOVE = 1, QUEUE_SHIFT = 16,
+           TIMER_RATE_MS = 15, FIRST_DEADLINE_MS = TIMER_RATE_MS, SECOND_DEADLINE_MS = 2 * TIMER_RATE_MS };
+    const uint32_t get[] = {REMOVE | (WINDOWING_QUEUE_TIMER << QUEUE_SHIFT), 0, 0,
+                           WINDOWING_WM_TIMER, WINDOWING_WM_TIMER, 0, 0, 0, 0};
+    uint32_t message[12];
+    const uint32_t set_window[] = {window, WINDOWING_WM_TIMER, TIMER_RATE_MS, 0x76543210, 0x12345678,
+                                   0x89abcdef, 0xfedcba98};
+    uint32_t timer_id[2];
+    RAW(connection, SET_WIN_TIMER, set_window, timer_id);
+    CHECK(!memcmp(timer_id, set_window + 3, sizeof(timer_id)));
+    expect_raw(connection, GET_MESSAGE, get, 9, NULL, 0, message, 12, NULL, 0, ASYNC_STATUS_PENDING, 0);
+    OK(windowing_advance_timers(runtime, FIRST_DEADLINE_MS));
+    RAW(connection, GET_MESSAGE, get, message);
+    CHECK(message[0] == window && message[1] == WINDOWING_WM_TIMER);
+    CHECK(!memcmp(message + 2, set_window + 3, 4 * sizeof(uint32_t)));
+
+    const uint32_t kill_window[] = {window, timer_id[0], timer_id[1], WINDOWING_WM_TIMER, 0};
+    expect_raw(connection, KILL_WIN_TIMER, kill_window, 5, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    expect_raw(connection, KILL_WIN_TIMER, kill_window, 5, NULL, 0, NULL, 0, NULL, 0, NT_INVALID_PARAMETER, 0);
+
+    const uint32_t set_thread[] = {0, WINDOWING_WM_TIMER, TIMER_RATE_MS, 0, 0, 0, 0};
+    RAW(connection, SET_WIN_TIMER, set_thread, timer_id);
+    CHECK(timer_id[0] != 0 && timer_id[1] == 0);
+    OK(windowing_advance_timers(runtime, SECOND_DEADLINE_MS));
+    RAW(connection, GET_MESSAGE, get, message);
+    CHECK(!message[0] && message[1] == WINDOWING_WM_TIMER && !memcmp(message + 2, timer_id, sizeof(timer_id)));
+    expect_raw(connection, GET_MESSAGE, get, 9, NULL, 0, message, 12, NULL, 0, ASYNC_STATUS_PENDING, 0);
+    const uint32_t kill_thread[] = {0, timer_id[0], timer_id[1], WINDOWING_WM_TIMER, 0};
+    expect_raw(connection, KILL_WIN_TIMER, kill_thread, 5, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+}
+
 static void test_wire_send_message(RuntimeContext *runtime, const TestGuest *parent, const TestGuest *receiver,
                                    uint32_t desktop, uint32_t window)
 {
@@ -3170,6 +3203,7 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     uint32_t window[6];
     RAW(connection, PROTOCOL_CREATE_WINDOW, create_window, window);
     CHECK(window[4] == 88);
+    test_wire_window_timers(runtime, connection, window[0]);
     test_wire_send_message(runtime, parent, &guest, desktop[0], window[0]);
     const uint32_t key_down[] = {window[0], 1, 0x0001001b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     uint32_t hardware_reply[6];
@@ -3882,6 +3916,9 @@ void test_display_recovery(void);
 #ifdef CARAFE_TEST_SETTINGS_SAVE
 void test_settings_save(RuntimeContext *runtime);
 #endif
+#ifdef CARAFE_TEST_AUDIO_ABI
+void test_audio_abi(RuntimeContext *runtime);
+#endif
 
 int main(void)
 {
@@ -3947,6 +3984,9 @@ int main(void)
     test_wire_registry(runtime, &root);
     test_wire_user(runtime, &root);
     CHECK(!wine_bridge_current_connection() && wine_bridge_current_process() == root.process);
+#ifdef CARAFE_TEST_AUDIO_ABI
+    test_audio_abi(runtime);
+#endif
     test_frontend(runtime);
     test_repeat_guest_exit(runtime, &root, &fixture);
     MemoryNativeHeapStats stats;

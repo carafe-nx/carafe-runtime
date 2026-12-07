@@ -38,11 +38,14 @@ enum {
 typedef uint64_t WineAudioStream;
 
 typedef struct WineAudioBuffer {
+    struct WineAudioBuffer *next;
+    RuntimeContext *runtime;
     GuestProcess *owner;
     AudioStreamHandle stream;
+    BYTE *scratch;
+    uint32_t source_rate;
     uint32_t flags;
     uint32_t reserved_frames;
-    BYTE samples[];
 } WineAudioBuffer;
 
 typedef struct AudioStreamArguments {
@@ -59,9 +62,11 @@ NTSTATUS audio_create(void *arguments);
 __attribute__((visibility("hidden")))
 NTSTATUS audio_create32(void *arguments);
 __attribute__((visibility("hidden")))
-WineAudioBuffer *audio_buffer(WineAudioStream stream);
+WineAudioBuffer *audio_lock_buffer(WineAudioStream stream);
 __attribute__((visibility("hidden")))
-RuntimeStatus audio_refresh_state(RuntimeContext *runtime, const WineAudioBuffer *buffer, AudioStreamState *state);
+void audio_unlock_buffers(void);
+__attribute__((visibility("hidden")))
+RuntimeStatus audio_refresh_state(const WineAudioBuffer *buffer, AudioStreamState *state);
 __attribute__((visibility("hidden")))
 NTSTATUS audio_release(void *arguments);
 __attribute__((visibility("hidden")))

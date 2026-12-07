@@ -52,6 +52,33 @@ static WineBridgeNtStatus query_hook(WireFrame *frame, bool begin)
     return WINE_BRIDGE_STATUS_SUCCESS;
 }
 
+static WineBridgeNtStatus window_timer(WireFrame *frame, bool set)
+{
+    const WireSetWinTimerRequest *create = &frame->input.set_win_timer;
+    const WireKillWinTimerRequest *cancel = &frame->input.kill_win_timer;
+    uint32_t message = set ? create->msg : cancel->msg;
+    if (message != WINDOWING_WM_TIMER)
+        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
+    if (frame->data.size)
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+
+    WindowingTimer timer = {.identifier = set ? create->id : cancel->id};
+    RuntimeStatus status = wire_user_optional_window(frame, set ? create->win : cancel->win, &timer.window);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    if (!timer.window)
+        timer.thread_id = frame->connection->thread_id;
+    if (set) {
+        timer.period_ms = create->rate;
+        timer.callback = create->lparam;
+        return wire_call(frame, false, WINDOWING_SET_TIMER, &timer, sizeof(timer), &frame->output.set_win_timer.id,
+                         sizeof(frame->output.set_win_timer.id), NULL);
+    }
+
+    WineBridgeNtStatus answer = wire_call(frame, false, WINDOWING_KILL_TIMER, &timer, sizeof(timer), NULL, 0, NULL);
+    return answer == WINE_BRIDGE_STATUS_INVALID_HANDLE ? WINE_BRIDGE_STATUS_INVALID_PARAMETER : answer;
+}
+
 WineBridgeNtStatus wine_wire_user(WireFrame *frame)
 {
     uint32_t opcode = frame->header->opcode;
@@ -175,6 +202,8 @@ WineBridgeNtStatus wine_wire_user(WireFrame *frame)
     case WIRE_GET_QUEUE_STATUS: return wire_user_queue_status(frame, false);
     case WIRE_GET_MESSAGE: return wire_user_get_message(frame);
     case WIRE_GET_MESSAGE_REPLY: return wire_user_get_message_result(frame);
+    case WIRE_SET_WIN_TIMER: return window_timer(frame, true);
+    case WIRE_KILL_WIN_TIMER: return window_timer(frame, false);
     case WIRE_ACCEPT_HARDWARE_MESSAGE:
         return wire_status(windowing_accept_input(frame->connection->runtime, frame->connection->process,
             frame->connection->thread_id, frame->input.accept_hardware_message.id));

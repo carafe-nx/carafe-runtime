@@ -34,6 +34,8 @@ CHECK_THREAD_WIRE_LAYOUT(accept_hardware_message, WireAcceptHardwareMessageReque
 CHECK_THREAD_WIRE_LAYOUT(reply_message, WireReplyMessageRequest, WineBridgeReplyHeader, WIRE_REPLY_MESSAGE);
 CHECK_THREAD_WIRE_LAYOUT(get_message_reply, WireGetMessageResultRequest, WireGetMessageResultReply,
                          WIRE_GET_MESSAGE_REPLY);
+CHECK_THREAD_WIRE_LAYOUT(set_win_timer, WireSetWinTimerRequest, WireSetWinTimerReply, WIRE_SET_WIN_TIMER);
+CHECK_THREAD_WIRE_LAYOUT(kill_win_timer, WireKillWinTimerRequest, WineBridgeReplyHeader, WIRE_KILL_WIN_TIMER);
 CHECK_THREAD_WIRE_LAYOUT(set_parent, WireSetParentRequest, WireSetParentReply, WIRE_SET_PARENT);
 CHECK_THREAD_WIRE_LAYOUT(get_window_parents, WireGetWindowParentsRequest, WireUserHandleListReply, WIRE_GET_WINDOW_PARENTS);
 CHECK_THREAD_WIRE_LAYOUT(get_class_windows, WireGetClassWindowsRequest, WireUserHandleListReply, WIRE_GET_CLASS_WINDOWS);
@@ -192,6 +194,8 @@ static const WireLayout wire_layouts[] = {
     [WIRE_GET_MESSAGE] = {sizeof(WireGetMessageRequest), sizeof(WireGetMessageReply), wine_wire_user},
     [WIRE_REPLY_MESSAGE] = {sizeof(WireReplyMessageRequest), sizeof(WineBridgeReplyHeader), wine_wire_user},
     [WIRE_GET_MESSAGE_REPLY] = {sizeof(WireGetMessageResultRequest), sizeof(WireGetMessageResultReply), wine_wire_user},
+    [WIRE_SET_WIN_TIMER] = {sizeof(WireSetWinTimerRequest), sizeof(WireSetWinTimerReply), wine_wire_user},
+    [WIRE_KILL_WIN_TIMER] = {sizeof(WireKillWinTimerRequest), sizeof(WineBridgeReplyHeader), wine_wire_user},
     [WIRE_POST_QUIT_MESSAGE] = {sizeof(WirePostQuitMessageRequest), sizeof(WirePostQuitMessageReply), wine_wire_user},
     [WIRE_CREATE_WINDOW] = {sizeof(WireCreateWindowRequest), sizeof(WireCreateWindowReply), wine_wire_user},
     [WIRE_DESTROY_WINDOW] = {sizeof(WireDestroyWindowRequest), sizeof(WireDestroyWindowReply), wine_wire_user},

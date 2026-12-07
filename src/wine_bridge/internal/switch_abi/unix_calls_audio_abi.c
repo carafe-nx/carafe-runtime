@@ -362,12 +362,13 @@ static HRESULT audio_query_value(WineAudioStream stream, void *value, AudioQuery
 {
     if (!value)
         return E_INVALIDARG;
-    RuntimeContext *runtime = wine_bridge_active_runtime();
-    const WineAudioBuffer *buffer = audio_buffer(stream);
-    if (!runtime || !buffer)
+    const WineAudioBuffer *buffer = audio_lock_buffer(stream);
+    if (!buffer)
         return AUDIO_DEVICE_INVALIDATED;
+    uint32_t source_rate = buffer->source_rate;
     AudioStreamState state;
-    RuntimeStatus status = audio_refresh_state(runtime, buffer, &state);
+    RuntimeStatus status = audio_refresh_state(buffer, &state);
+    audio_unlock_buffers();
     if (status != RUNTIME_STATUS_OK)
         return audio_client_status(status);
     switch (query) {
@@ -384,7 +385,7 @@ static HRESULT audio_query_value(WineAudioStream stream, void *value, AudioQuery
         *(uint32_t *)value = 0;
         break;
     case AUDIO_QUERY_FREQUENCY:
-        *(uint64_t *)value = AUDIO_OUTPUT_RATE * sizeof(AudioOutputFrame);
+        *(uint64_t *)value = source_rate;
         break;
     }
     return S_OK;
@@ -418,14 +419,16 @@ AUDIO_QUERY_ENTRY(audio_get_frequency, AUDIO_QUERY_FREQUENCY)
 
 static HRESULT audio_position(WineAudioStream stream, BOOL device, uint64_t *position, uint64_t *counter)
 {
+    if (device)
+        return E_NOTIMPL;
     if (!position)
         return E_INVALIDARG;
-    RuntimeContext *runtime = wine_bridge_active_runtime();
-    const WineAudioBuffer *buffer = audio_buffer(stream);
-    if (!runtime || !buffer)
+    const WineAudioBuffer *buffer = audio_lock_buffer(stream);
+    if (!buffer)
         return AUDIO_DEVICE_INVALIDATED;
     AudioStreamState state;
-    RuntimeStatus status = audio_refresh_state(runtime, buffer, &state);
+    RuntimeStatus status = audio_refresh_state(buffer, &state);
+    audio_unlock_buffers();
     if (status != RUNTIME_STATUS_OK)
         return audio_client_status(status);
     if (counter) {
@@ -434,7 +437,7 @@ static HRESULT audio_position(WineAudioStream stream, BOOL device, uint64_t *pos
             return E_FAIL;
         *counter = now.QuadPart;
     }
-    *position = wine_audio_clock_position(&state, device != FALSE);
+    *position = wine_audio_clock_position(&state, false);
     return S_OK;
 }
 
@@ -460,12 +463,12 @@ static NTSTATUS audio_get_position32(void *arguments)
 static NTSTATUS set_stream_volumes(WineAudioStream stream, float master_volume, const float *stream_volumes,
                                   const float *session_volumes)
 {
-    RuntimeContext *runtime = wine_bridge_active_runtime();
-    const WineAudioBuffer *buffer = audio_buffer(stream);
-    if (!runtime || !buffer)
+    const WineAudioBuffer *buffer = audio_lock_buffer(stream);
+    if (!buffer)
         return STATUS_INVALID_HANDLE;
-    const RuntimeStatus status = audio_stream_set_volumes(runtime, buffer->stream, master_volume,
+    const RuntimeStatus status = audio_stream_set_volumes(buffer->runtime, buffer->stream, master_volume,
                                                           stream_volumes, session_volumes);
+    audio_unlock_buffers();
     switch (status) {
     case RUNTIME_STATUS_OK: return STATUS_SUCCESS;
     case RUNTIME_STATUS_INVALID_ARGUMENT: return STATUS_INVALID_PARAMETER;
@@ -539,13 +542,13 @@ static NTSTATUS audio_is_started(void *arguments)
     AudioStreamArguments *request = arguments;
     if (!request)
         return STATUS_INVALID_PARAMETER;
-    RuntimeContext *runtime = wine_bridge_active_runtime();
-    const WineAudioBuffer *buffer = audio_buffer(request->stream);
+    const WineAudioBuffer *buffer = audio_lock_buffer(request->stream);
     request->result = AUDIO_DEVICE_INVALIDATED;
-    if (runtime && buffer) {
+    if (buffer) {
         AudioStreamState state;
-        RuntimeStatus status = audio_stream_get_state(runtime, buffer->stream, &state);
+        RuntimeStatus status = audio_stream_get_state(buffer->runtime, buffer->stream, &state);
         request->result = status == RUNTIME_STATUS_OK && !state.running ? S_FALSE : audio_client_status(status);
+        audio_unlock_buffers();
     }
     return STATUS_SUCCESS;
 }

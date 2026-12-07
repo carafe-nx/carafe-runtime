@@ -188,16 +188,16 @@ static void test_lifecycle_and_retry(void)
     CHECK_OK(audio_stream_stop(fixture.runtime, stream));
     CHECK_OK(audio_stream_stop(fixture.runtime, stream));
     CHECK(stream_state(&fixture, stream).source_pending_frames == 3);
-    CHECK(stream_state(&fixture, stream).output_submitted_frames == 0);
-    CHECK(fixture.output.closes == 2);
+    CHECK(stream_state(&fixture, stream).output_submitted_frames == 3);
+    CHECK(fixture.output.closes == 1);
 
     CHECK_OK(audio_stream_start(fixture.runtime, stream));
     drain_audio(&fixture);
     CHECK(stream_state(&fixture, stream).source_played_frames == 3);
-    CHECK(fixture.output.written == 6);
-    for (uint32_t frame = 0; frame < 6; ++frame) {
-        CHECK(fixture.output.capture[frame].left == samples[frame % 3]);
-        CHECK(fixture.output.capture[frame].right == samples[frame % 3]);
+    CHECK(fixture.output.opens == 2 && fixture.output.starts == 2 && fixture.output.written == 3);
+    for (uint32_t frame = 0; frame < 3; ++frame) {
+        CHECK(fixture.output.capture[frame].left == samples[frame]);
+        CHECK(fixture.output.capture[frame].right == samples[frame]);
     }
 
     CHECK_OK(audio_stream_stop(fixture.runtime, stream));
@@ -208,7 +208,13 @@ static void test_lifecycle_and_retry(void)
     CHECK_OK(audio_stream_close(fixture.runtime, stream));
     CHECK(audio_stream_start(fixture.runtime, stream) == RUNTIME_STATUS_NOT_FOUND);
     CHECK(audio_stream_close(fixture.runtime, stream) == RUNTIME_STATUS_NOT_FOUND);
+    CHECK(fixture.output.closes == 1);
+    CHECK(audio_set_backend(fixture.runtime, NULL, NULL) == RUNTIME_STATUS_BUSY);
+    stream = open_mono_stream(&fixture, NULL, AUDIO_OUTPUT_RATE, 8, AUDIO_RESAMPLING_LINEAR);
+    CHECK_OK(audio_stream_start(fixture.runtime, stream));
+    CHECK(fixture.output.opens == 2 && fixture.output.starts == 2);
     CHECK_OK(runtime_destroy(fixture.runtime));
+    CHECK(fixture.output.closes == 2);
 }
 
 static void test_channel_volume(void)
@@ -665,8 +671,9 @@ static void test_shared_output_and_process_exit(void)
     CHECK(fixture.output.capture[3].left == -1300 && fixture.output.written == 4);
     CHECK_OK(runtime_notify_process_exited(fixture.runtime, &second));
     CHECK(audio_stream_get_state(fixture.runtime, second_stream, &unused) == RUNTIME_STATUS_NOT_FOUND);
-    CHECK(fixture.output.closes == 1);
+    CHECK(fixture.output.closes == 0);
     CHECK_OK(runtime_destroy(fixture.runtime));
+    CHECK(fixture.output.closes == 1);
 }
 
 
@@ -879,8 +886,8 @@ static void test_device_clock(void)
 {
     AudioFixture fixture = {0};
     initialize_audio_fixture(&fixture);
-    AudioStreamHandle first = open_mono_stream(&fixture, NULL, AUDIO_OUTPUT_RATE, 8, AUDIO_RESAMPLING_LINEAR);
-    AudioStreamHandle second = open_mono_stream(&fixture, NULL, AUDIO_OUTPUT_RATE, 8, AUDIO_RESAMPLING_LINEAR);
+    AudioStreamHandle first = open_mono_stream(&fixture, NULL, 24000, 8, AUDIO_RESAMPLING_LINEAR);
+    AudioStreamHandle second = open_mono_stream(&fixture, NULL, 32000, 8, AUDIO_RESAMPLING_LINEAR);
     CHECK_OK(audio_stream_write(fixture.runtime, first, NULL, 3));
     CHECK_OK(audio_stream_write(fixture.runtime, second, NULL, 5));
     CHECK_OK(audio_stream_start(fixture.runtime, first));
@@ -892,8 +899,9 @@ static void test_device_clock(void)
     AudioStreamState second_state = stream_state(&fixture, second);
     CHECK(wine_audio_clock_position(&first_state, true) == fixture.output.written);
     CHECK(wine_audio_clock_position(&second_state, true) == fixture.output.written);
-    CHECK(wine_audio_clock_position(&first_state, false) == 3 * sizeof(AudioOutputFrame));
-    CHECK(wine_audio_clock_position(&second_state, false) == 5 * sizeof(AudioOutputFrame));
+    CHECK(first_state.output_played_frames > 3 && second_state.output_played_frames > 5);
+    CHECK(wine_audio_clock_position(&first_state, false) == 3);
+    CHECK(wine_audio_clock_position(&second_state, false) == 5);
     CHECK_OK(audio_stream_stop(fixture.runtime, first));
     CHECK_OK(audio_stream_reset(fixture.runtime, first));
     AudioStreamState reset = stream_state(&fixture, first);

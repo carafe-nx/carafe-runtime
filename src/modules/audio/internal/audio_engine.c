@@ -355,16 +355,14 @@ static void close_output(AudioEngine *engine)
     }
 }
 
-static RuntimeStatus stop_idle_output(AudioEngine *engine)
+static RuntimeStatus settle_idle_output(AudioEngine *engine)
 {
     if (!engine->running_count && engine->worker_started)
         wake_audio_worker(engine);
     if (!engine->device || engine->running_count) {
         return RUNTIME_STATUS_OK;
     }
-    RuntimeStatus status = reclaim_output(engine);
-    close_output(engine);
-    return status;
+    return reclaim_output(engine);
 }
 
 void audio_engine_process_exited(RuntimeContext *runtime, GuestProcess *process)
@@ -381,7 +379,7 @@ void audio_engine_process_exited(RuntimeContext *runtime, GuestProcess *process)
             link = &(*link)->next;
         }
     }
-    stop_idle_output(engine);
+    settle_idle_output(engine);
     unlock_audio();
 }
 
@@ -431,7 +429,7 @@ RuntimeStatus audio_set_backend(RuntimeContext *runtime, const AudioBackendOps *
     if (status != RUNTIME_STATUS_OK) {
         return status;
     }
-    if (engine->stream_count) {
+    if (engine->stream_count || engine->device) {
         unlock_audio();
         return RUNTIME_STATUS_BUSY;
     }
@@ -615,7 +613,7 @@ RuntimeStatus audio_stream_stop(RuntimeContext *runtime, AudioStreamHandle handl
     if (stream->running) {
         stream->running = false;
         --engine->running_count;
-        status = stop_idle_output(engine);
+        status = settle_idle_output(engine);
     }
     unlock_audio();
     return status;
@@ -663,7 +661,7 @@ RuntimeStatus audio_stream_close(RuntimeContext *runtime, AudioStreamHandle hand
         return RUNTIME_STATUS_NOT_FOUND;
     }
     unlink_stream(engine, link);
-    status = stop_idle_output(engine);
+    status = settle_idle_output(engine);
     unlock_audio();
     return status;
 }

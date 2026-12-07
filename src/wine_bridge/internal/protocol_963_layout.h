@@ -103,6 +103,8 @@ enum {
     WIRE_REPLY_MESSAGE = 123,
     WIRE_ACCEPT_HARDWARE_MESSAGE = 124,
     WIRE_GET_MESSAGE_REPLY = 125,
+    WIRE_SET_WIN_TIMER = 126,
+    WIRE_KILL_WIN_TIMER = 127,
     WIRE_REGISTER_ASYNC = 132,
     WIRE_CANCEL_ASYNC = 133,
     WIRE_GET_ASYNC_RESULT = 134,
@@ -1457,6 +1459,29 @@ typedef struct WireGetMessageResultReply {
 } WireGetMessageResultReply;
 _Static_assert(sizeof(WireGetMessageResultReply) == 16, "get_message_reply_reply wire size");
 
+typedef struct WireSetWinTimerRequest {
+    WineBridgeRequestHeader header;
+    uint32_t win, msg, rate;
+    uint64_t id, lparam;
+} WireSetWinTimerRequest;
+_Static_assert(sizeof(WireSetWinTimerRequest) == 40 && offsetof(WireSetWinTimerRequest, id) == 24,
+               "set_win_timer_request wire layout");
+
+typedef struct WireSetWinTimerReply {
+    WineBridgeReplyHeader header;
+    uint64_t id;
+} WireSetWinTimerReply;
+_Static_assert(sizeof(WireSetWinTimerReply) == 16, "set_win_timer_reply wire size");
+
+typedef struct WireKillWinTimerRequest {
+    WineBridgeRequestHeader header;
+    uint32_t win;
+    uint64_t id;
+    uint32_t msg, padding;
+} WireKillWinTimerRequest;
+_Static_assert(sizeof(WireKillWinTimerRequest) == 32 && offsetof(WireKillWinTimerRequest, msg) == 24,
+               "kill_win_timer_request wire layout");
+
 typedef struct WireRegisterAsyncRequest {
     WineBridgeRequestHeader header;
     int32_t type;
@@ -2587,6 +2612,8 @@ typedef union WireFixedRequest {
     WireGetMessageRequest get_message;
     WireReplyMessageRequest reply_message;
     WireGetMessageResultRequest get_message_result;
+    WireSetWinTimerRequest set_win_timer;
+    WireKillWinTimerRequest kill_win_timer;
     WirePostQuitMessageRequest post_quit_message;
     WireCreateWindowRequest create_window;
     WireDestroyWindowRequest destroy_window;
@@ -2729,6 +2756,7 @@ typedef union WireFixedReply {
     WireSendMessageReply send_message;
     WireGetMessageReply get_message;
     WireGetMessageResultReply get_message_result;
+    WireSetWinTimerReply set_win_timer;
     WirePostQuitMessageReply post_quit_message;
     WireCreateWindowReply create_window;
     WireDestroyWindowReply destroy_window;

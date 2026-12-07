@@ -74,5 +74,5 @@ void wine_audio_endpoint_property_to_32(const WineAudioPropertyValue *value, uin
 
 uint64_t wine_audio_clock_position(const AudioStreamState *state, bool device)
 {
-    return device ? state->device_played_frames : state->output_played_frames * sizeof(AudioOutputFrame);
+    return device ? state->device_played_frames : state->source_played_frames;
 }
