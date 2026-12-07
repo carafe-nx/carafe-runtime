@@ -498,14 +498,32 @@ typedef struct WindowingHook {
     uint32_t target_thread_id;
     int32_t type;
     uint64_t callback;
+    bool unicode;
 } WindowingHook;
 
-/* Hooks belong to their installing thread and desktop. A zero target means
- * desktop-wide. The bridge enumerates newest first and invokes guest callbacks. */
-RuntimeStatus windowing_install_hook(RuntimeContext *, GuestProcess *, const WindowingHook *, WindowingHandle *);
-RuntimeStatus windowing_remove_hook(RuntimeContext *, GuestProcess *, WindowingHandle);
-RuntimeStatus windowing_next_hook(RuntimeContext *, GuestProcess *, uint32_t thread_id, int32_t type,
-                                  WindowingHandle after, WindowingHandle *out_handle, WindowingHook *out_hook);
+typedef struct WindowingHookQuery {
+    uint32_t thread_id, handle;
+    int32_t type;
+    bool begin, next;
+} WindowingHookQuery;
+
+typedef struct WindowingHookResult {
+    WindowingHook hook;
+    uint32_t handle;
+    size_t module_size;
+} WindowingHookResult;
+
+/* Registers a desktop hook and copies its optional module name. */
+RuntimeStatus windowing_install_hook(RuntimeContext *, GuestProcess *, const WindowingHook *,
+                                     const void *module, size_t module_size, uint32_t *out_handle);
+/* Removes a hook by USER handle or by the calling thread, type and callback. */
+RuntimeStatus windowing_remove_hook(RuntimeContext *, GuestProcess *, uint32_t thread_id, uint32_t handle,
+                                    int32_t type, uint64_t callback);
+/* Copies one hook and its module name. A successful empty result has handle zero. */
+RuntimeStatus windowing_query_hook(RuntimeContext *, GuestProcess *, const WindowingHookQuery *,
+                                   WindowingHookResult *, void *module, size_t capacity);
+/* Releases a chain opened by a successful nonempty begin query. */
+RuntimeStatus windowing_finish_hook_chain(RuntimeContext *, GuestProcess *, uint32_t thread_id, int32_t type);
 
 typedef enum WindowingSurfaceKind {
     WINDOWING_SURFACE_GDI = 1,

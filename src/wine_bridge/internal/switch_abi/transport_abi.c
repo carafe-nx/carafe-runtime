@@ -69,6 +69,11 @@ CHECK_USER_LAYOUT(set_user_object_info, WireSetUserObjectInfoRequest, WireSetUse
                   WIRE_SET_USER_OBJECT_INFO);
 CHECK_USER_LAYOUT(get_thread_input, WireGetThreadInputRequest, WireGetThreadInputReply, WIRE_GET_THREAD_INPUT);
 CHECK_USER_LAYOUT(get_msg_queue, WireGetMsgQueueRequest, WireGetMsgQueueReply, WIRE_GET_MSG_QUEUE);
+CHECK_USER_LAYOUT(set_hook, WireSetHookRequest, WireSetHookReply, WIRE_SET_HOOK);
+CHECK_USER_LAYOUT(remove_hook, WireRemoveHookRequest, WineBridgeReplyHeader, WIRE_REMOVE_HOOK);
+CHECK_USER_LAYOUT(start_hook_chain, WireStartHookChainRequest, WireStartHookChainReply, WIRE_START_HOOK_CHAIN);
+CHECK_USER_LAYOUT(finish_hook_chain, WireFinishHookChainRequest, WineBridgeReplyHeader, WIRE_FINISH_HOOK_CHAIN);
+CHECK_USER_LAYOUT(get_hook_info, WireGetHookInfoRequest, WireGetHookInfoReply, WIRE_GET_HOOK_INFO);
 CHECK_USER_LAYOUT(list_processes, WireListProcessesRequest, WireListProcessesReply, WIRE_LIST_PROCESSES);
 
 _Static_assert(sizeof(struct process_info) == sizeof(WireProcessInfo) &&

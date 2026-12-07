@@ -211,10 +211,10 @@ void windowing_destroy_guest(WindowingGuest *guest)
         windowing_destroy_window_tree(guest->windows);
     }
     windowing_drop_class(guest);
-    windowing_drop_user_handles(guest);
     while (guest->threads) {
         windowing_thread_destroy(guest->threads);
     }
+    windowing_drop_user_handles(guest);
     while (guest->stations) {
         WindowingStation *station = guest->stations;
         guest->stations = station->next;
@@ -359,8 +359,9 @@ RuntimeStatus windowing_select_desktop(RuntimeContext *context, GuestProcess *pr
         if (thread->desktop != desktop && (thread->window_count || thread->hook_count ||
                                           guest->station->clipboard_opener == thread)) {
             status = RUNTIME_STATUS_BUSY;
-        } else {
+        } else if (thread->desktop != desktop) {
             thread->desktop = desktop;
+            windowing_update_shared_hooks(thread);
         }
     }
     windowing_unlock_state(guest->state);

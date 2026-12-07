@@ -66,6 +66,21 @@ static void release_handle(UserEntry *entry, uint64_t identity)
     atomic_store_explicit(&entry->identity, identity & ~UINT64_C(0xffff), memory_order_release);
 }
 
+RuntimeStatus windowing_publish_user_hook_locked(WindowingGuest *guest, uint32_t thread_id, uint32_t *out_handle)
+{
+    RuntimeStatus status = windowing_user_ensure_session_locked(guest->state);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    return publish_handle(guest->state->session, guest->process_id, thread_id, USER_HOOK_TYPE,
+                          (WindowingDesktopLocator){0}, out_handle);
+}
+
+void windowing_release_user_hook_locked(WindowingGuest *guest, uint32_t handle)
+{
+    UserEntry *entries = (UserEntry *)guest->state->session->data;
+    release_handle(entries + handle_index(handle), handle & ~UINT32_C(0xffff));
+}
+
 void windowing_drop_user_handles(WindowingGuest *guest)
 {
     if (!guest->state->session)
@@ -82,7 +97,7 @@ void windowing_drop_user_handles(WindowingGuest *guest)
 RuntimeStatus windowing_allocate_user_handle(RuntimeContext *context, GuestProcess *process, uint32_t thread_id,
                                              uint16_t type, uint32_t *out_handle)
 {
-    if (!type || type == USER_WINDOW_TYPE || !out_handle)
+    if (!type || type == USER_WINDOW_TYPE || type == USER_HOOK_TYPE || !out_handle)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     WindowingGuest *guest;
     RuntimeStatus status = windowing_lock_guest(context, process, &guest);
@@ -99,7 +114,7 @@ RuntimeStatus windowing_allocate_user_handle(RuntimeContext *context, GuestProce
 RuntimeStatus windowing_free_user_handle(RuntimeContext *context, GuestProcess *process, uint32_t handle, uint16_t type)
 {
     uint32_t index = handle_index(handle);
-    if (!type || type == USER_WINDOW_TYPE || index >= USER_HANDLE_COUNT || (handle & 1))
+    if (!type || type == USER_WINDOW_TYPE || type == USER_HOOK_TYPE || index >= USER_HANDLE_COUNT || (handle & 1))
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     WindowingGuest *guest;
     RuntimeStatus status = windowing_lock_guest(context, process, &guest);

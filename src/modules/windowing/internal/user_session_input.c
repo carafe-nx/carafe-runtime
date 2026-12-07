@@ -1,7 +1,6 @@
 #include "user_session_internal.h"
 
 enum {
-    USER_HOOK_COUNT = 17,
     USER_STYLE_CHILD = 0x40000000
 };
 
@@ -19,7 +18,7 @@ typedef struct SharedDesktop {
 typedef struct SharedQueue {
     int64_t access_time;
     uint32_t wake_mask, wake_bits, changed_mask, changed_bits, internal_bits;
-    int32_t hooks[USER_HOOK_COUNT];
+    int32_t hooks[WINDOWING_HOOK_KIND_COUNT];
 } SharedQueue;
 
 typedef struct SharedInput {
@@ -133,6 +132,23 @@ void windowing_update_shared_queue(WindowingThread *thread)
     windowing_user_end_update_locked(object);
 }
 
+void windowing_update_shared_hooks(WindowingThread *thread)
+{
+    if (!thread->queue_locator.id)
+        return;
+    int32_t counts[WINDOWING_HOOK_KIND_COUNT] = {0};
+    for (const WindowingHookEntry *entry = thread->guest->hooks; entry; entry = entry->next) {
+        if (entry->hook.callback && entry->desktop == thread->desktop && (!entry->target || entry->target == thread))
+            ++counts[entry->hook.type + 1];
+    }
+    SharedObject *object = windowing_user_session_object_locked(thread->guest->state->session, thread->queue_locator);
+    SharedQueue *queue = (SharedQueue *)object->data;
+    if (memcmp(queue->hooks, counts, sizeof(counts))) {
+        windowing_user_begin_update_locked(object);
+        memcpy(queue->hooks, counts, sizeof(counts));
+        windowing_user_end_update_locked(object);
+    }
+}
 static RuntimeStatus update_station_monitors(WindowingStation *station, const void *monitors, size_t size,
                                             bool invalidate)
 {
@@ -200,10 +216,12 @@ static RuntimeStatus thread_locator(RuntimeContext *context, GuestProcess *proce
                                                           locator, &object);
             if (status == RUNTIME_STATUS_OK) {
                 windowing_user_end_update_locked(object);
-                if (input)
+                if (input) {
                     windowing_update_shared_input(thread);
-                else
+                } else {
                     windowing_update_shared_queue(thread);
+                    windowing_update_shared_hooks(thread);
+                }
             }
         }
         if (status == RUNTIME_STATUS_OK)

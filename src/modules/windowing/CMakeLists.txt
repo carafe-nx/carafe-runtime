@@ -18,6 +18,7 @@ carafe_add_module(NAME carafe_module_windowing SOURCES
     internal/display_input.c
     internal/floating_keyboard.c
     internal/clipboard_hooks.c
+    internal/window_hooks.c
     internal/server_handlers.c
     DEPENDENCIES carafe_module_synchronization carafe_module_processes carafe_module_memory
 )

@@ -2948,6 +2948,57 @@ static void test_wire_send_message(RuntimeContext *runtime, const TestGuest *par
     OK(processes_guest_thread_exit(runtime, sender_thread.id, 0));
 }
 
+static int32_t wire_queue_hook_count(const unsigned char *session_bytes, uint64_t queue_offset, int32_t id)
+{
+    enum { SHARED_OBJECT_PAYLOAD = 16, QUEUE_HOOK_COUNTS = 28, FIRST_HOOK_ID = -1 };
+    int32_t count;
+    memcpy(&count, session_bytes + queue_offset + SHARED_OBJECT_PAYLOAD + QUEUE_HOOK_COUNTS +
+           (size_t)(id - FIRST_HOOK_ID) * sizeof(count), sizeof(count));
+    return count;
+}
+
+static void test_wire_window_hooks(const TestGuest *guest, const unsigned char *session_bytes, size_t session_size)
+{
+    enum { GET_MSG_QUEUE = 114, SET_HOOK = 199, REMOVE_HOOK, START_HOOK_CHAIN, FINISH_HOOK_CHAIN, GET_HOOK_INFO };
+    enum { CBT = 5, SHARED_QUEUE_BYTES = 112 };
+    WineBridgeConnection *connection = guest->connection;
+    const uint16_t module[] = {'u', 'i', '.', 'd', 'l', 'l'};
+    WineBridgeBytes module_name = {module, sizeof(module)};
+    const uint32_t local[] = {CBT, guest->object.id, guest->thread.id, 0, 0, 0x1234, 0, 0, 1};
+    const uint32_t global[] = {CBT, guest->object.id, 0, 0, 0, 0x5678, 0, 0, 0};
+    uint32_t local_hook[2], global_hook[2], first[6], next[8];
+    expect_raw(connection, SET_HOOK, local, 9, &module_name, 1, local_hook, 2, NULL, 0, NT_SUCCESS, 0);
+    uint32_t queue_reply[4];
+    const uint32_t queue_request[] = {0};
+    RAW(connection, GET_MSG_QUEUE, queue_request, queue_reply);
+    WindowingDesktopLocator locator;
+    memcpy(&locator, queue_reply, sizeof(locator));
+    CHECK(locator.id && locator.offset <= session_size && session_size - locator.offset >= SHARED_QUEUE_BYTES);
+    CHECK(wire_queue_hook_count(session_bytes, locator.offset, CBT) == 1);
+    RAW(connection, SET_HOOK, global, global_hook);
+    CHECK(local_hook[0] && global_hook[0] && local_hook[0] != global_hook[0]);
+    CHECK(wire_queue_hook_count(session_bytes, locator.offset, CBT) == 2);
+    const uint32_t start[] = {CBT, 0, 0, 0, 0};
+    uint16_t module_reply[sizeof(module) / sizeof(*module)];
+    expect_raw(connection, START_HOOK_CHAIN, start, 5, NULL, 0, first, 6, module_reply, sizeof(module_reply),
+               NT_SUCCESS, sizeof(module_reply));
+    CHECK(first[0] == local_hook[0] && !first[1] && !first[2] && first[3] == 1 && first[4] == 0x1234);
+    CHECK(!memcmp(module, module_reply, sizeof(module)));
+    const uint32_t remove[] = {local_hook[0], 0, 0, CBT, 0};
+    expect_raw(connection, REMOVE_HOOK, remove, 5, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    CHECK(wire_queue_hook_count(session_bytes, locator.offset, CBT) == 1);
+    const uint32_t successor[] = {local_hook[0], 1, 0, 0, 0, 0, 0};
+    RAW(connection, GET_HOOK_INFO, successor, next);
+    CHECK(next[0] == global_hook[0] && next[1] == CBT && next[4] == 0x5678 && !next[6]);
+    expect_raw(connection, FINISH_HOOK_CHAIN, start, 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    expect_raw(connection, GET_HOOK_INFO, successor, 7, NULL, 0, next, 8, NULL, 0, NT_INVALID_HANDLE, 0);
+    const uint32_t remove_global[] = {global_hook[0], 0, 0, CBT, 0};
+    expect_raw(connection, REMOVE_HOOK, remove_global, 5, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    CHECK(wire_queue_hook_count(session_bytes, locator.offset, CBT) == 0);
+    RAW(connection, START_HOOK_CHAIN, start, first);
+    CHECK(!first[0] && !first[4]);
+}
+
 static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
 {
     TestGuest guest = create_guest(runtime, parent->object.id, GUEST_MACHINE_ARM64, NULL, NULL);
@@ -3020,6 +3071,7 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     MemoryMappingInfo section = memory_mapping_info(session);
     const unsigned char *session_bytes = mmap(NULL, section.size, PROT_READ, MAP_SHARED, section.descriptor, 0);
     CHECK(session_bytes != MAP_FAILED);
+    test_wire_window_hooks(&guest, session_bytes, section.size);
     enum {
         FIRST_USER_HANDLE = 0x20, USER_ENTRY_SIZE = 32, USER_ENTRY_ID_OFFSET = 16,
         USER_ENTRY_IDENTITY_OFFSET = 24, SHARED_PAYLOAD_OFFSET = 16, SHARED_PROCEDURE_OFFSET = 72

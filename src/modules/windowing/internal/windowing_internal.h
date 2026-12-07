@@ -36,9 +36,10 @@ typedef struct WindowingAtom WindowingAtom;
 typedef enum WindowingObjectType {
     WINDOWING_OBJECT_STATION = 1,
     WINDOWING_OBJECT_DESKTOP,
-    WINDOWING_OBJECT_WINDOW,
-    WINDOWING_OBJECT_HOOK
+    WINDOWING_OBJECT_WINDOW
 } WindowingObjectType;
+
+enum { WINDOWING_HOOK_KIND_COUNT = 17 };
 
 typedef struct WindowingObject {
     WindowingGuest *guest;
@@ -129,6 +130,7 @@ struct WindowingGuest {
     WindowingThread *threads;
     WindowingWindow *windows;
     WindowingHookEntry *hooks;
+    uint32_t hook_chains[WINDOWING_HOOK_KIND_COUNT];
     WindowingClass *classes;
     WindowingHandle raw_gamepad_target;
     uint32_t raw_gamepad_device;
@@ -172,6 +174,7 @@ struct WindowingThread {
     WindowingGuest *guest;
     WindowingDesktop *desktop;
     uint32_t thread_id, pending_count, window_count, hook_count;
+    uint32_t hook_chains[WINDOWING_HOOK_KIND_COUNT];
     uint32_t pending_raw_input;
     uint32_t wake_mask, changed_mask, wake_bits, changed_bits;
     uint32_t cursor_handle;
@@ -221,10 +224,13 @@ struct WindowingWindow {
 };
 
 struct WindowingHookEntry {
-    WindowingObject object;
     WindowingHookEntry *next;
     WindowingThread *installer, *target;
+    WindowingDesktop *desktop;
     WindowingHook hook;
+    uint32_t handle;
+    size_t module_size;
+    unsigned char module[];
 };
 
 RuntimeStatus windowing_lock_state(RuntimeContext *, WindowingState **);
@@ -240,6 +246,7 @@ RuntimeStatus windowing_thread_get(WindowingGuest *, uint32_t, WindowingThread *
 WindowingThread *windowing_thread_find(WindowingGuest *, uint32_t);
 void windowing_thread_destroy(WindowingThread *);
 void windowing_update_shared_queue(WindowingThread *);
+void windowing_update_shared_hooks(WindowingThread *);
 void windowing_update_shared_input(WindowingThread *);
 void windowing_release_session_object(WindowingState *, WindowingDesktopLocator *);
 void windowing_destroy_session(WindowingState *);

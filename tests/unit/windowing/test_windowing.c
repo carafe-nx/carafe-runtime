@@ -457,18 +457,22 @@ static void test_clipboard_and_hooks(RuntimeContext *context)
     OK(windowing_close_clipboard(context, &other, FIRST_THREAD));
 
     WindowingHook hook = { .thread_id = FIRST_THREAD, .type = TEST_HOOK, .callback = 501 };
-    WindowingHandle first, second, current;
-    OK(windowing_install_hook(context, &owner, &hook, &first));
+    WindowingHandle current;
+    uint32_t first, second;
+    OK(windowing_install_hook(context, &owner, &hook, NULL, 0, &first));
     hook.thread_id = SECOND_THREAD;
     hook.target_thread_id = FIRST_THREAD;
     hook.callback = 502;
-    OK(windowing_install_hook(context, &owner, &hook, &second));
-    OK(windowing_next_hook(context, &owner, FIRST_THREAD, TEST_HOOK, 0, &current, &hook));
-    CHECK(current == second && hook.callback == 502);
-    OK(windowing_next_hook(context, &owner, FIRST_THREAD, TEST_HOOK, second, &current, &hook));
-    CHECK(current == first && hook.callback == 501);
-    CHECK(windowing_next_hook(context, &other, FIRST_THREAD, TEST_HOOK, 0, &current, &hook) ==
-          RUNTIME_STATUS_NOT_FOUND);
+    OK(windowing_install_hook(context, &owner, &hook, NULL, 0, &second));
+    const WindowingHookQuery begin = {.thread_id = FIRST_THREAD, .type = TEST_HOOK, .begin = true};
+    WindowingHookResult selected;
+    OK(windowing_query_hook(context, &owner, &begin, &selected, NULL, 0));
+    CHECK(selected.handle == second && selected.hook.callback == 502);
+    const WindowingHookQuery next = {.thread_id = FIRST_THREAD, .handle = second, .next = true};
+    OK(windowing_query_hook(context, &owner, &next, &selected, NULL, 0));
+    CHECK(selected.handle == first && selected.hook.callback == 501);
+    OK(windowing_query_hook(context, &other, &begin, &selected, NULL, 0));
+    CHECK(!selected.handle);
 
     OK(windowing_destroy_window(context, &owner, owner_window));
     OK(windowing_clipboard_owner(context, &owner, &current));
@@ -484,8 +488,8 @@ static void test_clipboard_and_hooks(RuntimeContext *context)
     OK(windowing_open_clipboard(context, &relaunched, FIRST_THREAD, 0));
     CHECK(windowing_get_clipboard(context, &relaunched, FIRST_THREAD, TEXT_FORMAT, copy, sizeof(copy), &size) ==
           RUNTIME_STATUS_NOT_FOUND);
-    CHECK(windowing_next_hook(context, &relaunched, FIRST_THREAD, TEST_HOOK, 0, &current, &hook) ==
-          RUNTIME_STATUS_NOT_FOUND);
+    OK(windowing_query_hook(context, &relaunched, &begin, &selected, NULL, 0));
+    CHECK(!selected.handle);
     OK(runtime_notify_process_exited(context, &relaunched));
     OK(runtime_notify_process_exited(context, &other));
 }

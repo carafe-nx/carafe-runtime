@@ -10,8 +10,12 @@ enum {
     USER_LAST_HANDLE = 0xffef,
     USER_HANDLE_COUNT = (USER_LAST_HANDLE - USER_FIRST_HANDLE + 1) / 2,
     USER_TOP_WINDOW = 1,
-    USER_MESSAGE_WINDOW = 2
+    USER_MESSAGE_WINDOW = 2,
+    USER_HOOK_TYPE = 0x0f
 };
+
+RuntimeStatus windowing_publish_user_hook_locked(WindowingGuest *, uint32_t thread_id, uint32_t *out_handle);
+void windowing_release_user_hook_locked(WindowingGuest *, uint32_t handle);
 
 typedef struct UserEntry {
     uint64_t offset;

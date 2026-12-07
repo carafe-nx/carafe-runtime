@@ -155,6 +155,11 @@ enum {
     WIRE_SET_CAPTURE_WINDOW = 196,
     WIRE_SET_CARET_WINDOW = 197,
     WIRE_SET_CARET_INFO = 198,
+    WIRE_SET_HOOK = 199,
+    WIRE_REMOVE_HOOK = 200,
+    WIRE_START_HOOK_CHAIN = 201,
+    WIRE_FINISH_HOOK_CHAIN = 202,
+    WIRE_GET_HOOK_INFO = 203,
     WIRE_CREATE_CLASS = 204,
     WIRE_DESTROY_CLASS = 205,
     WIRE_SET_CLASS_INFO = 206,
@@ -2342,7 +2347,77 @@ typedef struct WireSetWindowRegionReply {
 } WireSetWindowRegionReply;
 _Static_assert(sizeof(WireSetWindowRegionReply) == 8, "set_window_region reply wire size");
 
+typedef struct WireSetHookRequest {
+    WineBridgeRequestHeader header;
+    int32_t id;
+    uint32_t pid, tid;
+    int32_t event_min, event_max;
+    uint64_t callback;
+    int32_t flags, unicode;
+} WireSetHookRequest;
+
+typedef struct WireSetHookReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle, padding;
+} WireSetHookReply;
+
+typedef struct WireRemoveHookRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint64_t callback;
+    int32_t id;
+    uint32_t padding;
+} WireRemoveHookRequest;
+
+typedef struct WireStartHookChainRequest {
+    WineBridgeRequestHeader header;
+    int32_t id, event;
+    uint32_t window;
+    int32_t object_id, child_id;
+} WireStartHookChainRequest;
+
+typedef struct WireStartHookChainReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle, pid, tid;
+    int32_t unicode;
+    uint64_t callback;
+} WireStartHookChainReply;
+
+typedef struct WireFinishHookChainRequest {
+    WineBridgeRequestHeader header;
+    int32_t id;
+} WireFinishHookChainRequest;
+
+typedef struct WireGetHookInfoRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    int32_t get_next, event;
+    uint32_t window;
+    int32_t object_id, child_id;
+    uint32_t padding;
+} WireGetHookInfoRequest;
+
+typedef struct WireGetHookInfoReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    int32_t id;
+    uint32_t pid, tid;
+    uint64_t callback;
+    int32_t unicode;
+    uint32_t padding;
+} WireGetHookInfoReply;
+
+_Static_assert(sizeof(WireSetHookRequest) == 48 && sizeof(WireSetHookReply) == 16 &&
+               sizeof(WireRemoveHookRequest) == 32 && sizeof(WireStartHookChainRequest) == 32 &&
+               sizeof(WireStartHookChainReply) == 32 && sizeof(WireFinishHookChainRequest) == 16 &&
+               sizeof(WireGetHookInfoRequest) == 40 && sizeof(WireGetHookInfoReply) == 40, "hook wire layouts");
+
 typedef union WireFixedRequest {
+    WireSetHookRequest set_hook;
+    WireRemoveHookRequest remove_hook;
+    WireStartHookChainRequest start_hook_chain;
+    WireFinishHookChainRequest finish_hook_chain;
+    WireGetHookInfoRequest get_hook_info;
     WireSetParentRequest set_parent;
     WireGetWindowParentsRequest get_window_parents;
     WireGetClassWindowsRequest get_class_windows;
@@ -2490,6 +2565,9 @@ typedef union WireFixedReply {
     WireGetWindowsOffsetReply get_windows_offset;
     WireGetWindowRectanglesReply get_window_rectangles;
     WireGetClipboardInfoReply get_clipboard_info;
+    WireSetHookReply set_hook;
+    WireStartHookChainReply start_hook_chain;
+    WireGetHookInfoReply get_hook_info;
     WireGetDirectoryEntriesReply get_directory_entries;
     WireSendHardwareMessageReply send_hardware_message;
     WireSetCursorReply set_cursor;
