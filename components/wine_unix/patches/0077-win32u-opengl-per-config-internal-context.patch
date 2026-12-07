@@ -1,0 +1,351 @@
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -390,11 +390,25 @@
+     return drawable->funcs->swap( drawable );
+ }
+ 
+-static struct opengl_context *internal_context_create(void)
++static struct opengl_context *internal_context_create_for_format( int format )
+ {
+     static const int attribs[] = { WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB, 0 };
+     BOOL shared = TRUE, doublebuffer;
+     struct opengl_context *context;
++
++    doublebuffer = !!(pixel_formats[format - 1].pfd.dwFlags & PFD_DOUBLEBUFFER);
++    if (!(context = driver_funcs->p_context_create( format, global_context, attribs, &shared ))) return NULL;
++    context->format = format;
++    context->draw_buffers[0] = doublebuffer ? GL_BACK : GL_FRONT;
++    context->read_buffer = doublebuffer ? GL_BACK : GL_FRONT;
++
++    TRACE( "Created internal context %p for format %d\n", context, format );
++    return context;
++}
++
++static struct opengl_context *internal_context_create(void)
++{
++    struct opengl_context *context;
+     int format;
+ 
+     for (format = 1; format <= formats_count; format++)
+@@ -404,14 +418,7 @@
+         if (desc->pfd.iPixelType != PFD_TYPE_RGBA) continue;
+         if (desc->pfd.cColorBits < 24) continue;
+ 
+-        doublebuffer = !!(pixel_formats[format - 1].pfd.dwFlags & PFD_DOUBLEBUFFER);
+-        if (!(context = driver_funcs->p_context_create( format, global_context, attribs, &shared ))) continue;
+-        context->format = format;
+-        context->draw_buffers[0] = doublebuffer ? GL_BACK : GL_FRONT;
+-        context->read_buffer = doublebuffer ? GL_BACK : GL_FRONT;
+-
+-        TRACE( "Created internal %s context %p\n", global_context ? "thread" : "global", context );
+-        return context;
++        if ((context = internal_context_create_for_format( format ))) return context;
+     }
+ 
+     ERR( "Failed to create internal %s context\n", global_context ? "thread" : "global" );
+@@ -451,13 +458,19 @@
+ 
+ static BOOL make_internal_context_current( struct opengl_context *context, struct opengl_drawable *drawable )
+ {
++    if (!driver_funcs->p_context_activate( context, drawable, drawable )) return FALSE;
++    if (!context->initialized) opengl_context_init( context );
++    return TRUE;
++}
++
++static BOOL make_thread_context_current( struct opengl_context *context, struct opengl_drawable *drawable )
++{
+     struct opengl_drawable *old_draw, *old_read;
+ 
+     if (!context) context = get_null_context();
+     if (!drawable) drawable = get_null_surface( context );
+ 
+-    if (!driver_funcs->p_context_activate( context, drawable, drawable )) return FALSE;
+-    if (!context->initialized) opengl_context_init( context );
++    if (!make_internal_context_current( context, drawable )) return FALSE;
+     NtCurrentTeb()->glReserved2 = context;
+     get_opengl_thread_data()->client_current = FALSE;
+ 
+@@ -568,7 +581,6 @@
+     funcs->p_glUniformBlockBinding( program, ramp_index, 0 );
+ 
+     funcs->p_glUseProgram( program );
+-    funcs->p_glBindBufferBase( GL_UNIFORM_BUFFER, 0, gamma_ramp );
+ 
+     tex = funcs->p_glGetUniformLocation( program, "tex" );
+     funcs->p_glUniform1i( tex, 0 );
+@@ -598,10 +610,72 @@
+     return;
+ }
+ 
++#ifdef __SWITCH__
++struct framebuffer_context
++{
++    struct list entry;
++    struct opengl_context *context;
++    unsigned int surfaces;
++    pthread_mutex_t lock;
++    EGLContext previous_context;
++    EGLSurface previous_draw, previous_read;
++};
++
++static struct list framebuffer_contexts = LIST_INIT( framebuffer_contexts );
++static pthread_mutex_t framebuffer_contexts_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static struct framebuffer_context *acquire_framebuffer_context( int format )
++{
++    struct framebuffer_context *entry;
++
++    pthread_mutex_lock( &framebuffer_contexts_lock );
++    LIST_FOR_EACH_ENTRY( entry, &framebuffer_contexts, struct framebuffer_context, entry )
++    {
++        if (entry->context->format != format) continue;
++        entry->surfaces++;
++        goto done;
++    }
++
++    if (!(entry = malloc( sizeof(*entry) ))) goto done;
++    if (pthread_mutex_init( &entry->lock, NULL )) goto failed;
++    if (!(entry->context = internal_context_create_for_format( format )))
++    {
++        pthread_mutex_destroy( &entry->lock );
++        goto failed;
++    }
++    entry->surfaces = 1;
++    list_add_tail( &framebuffer_contexts, &entry->entry );
++    goto done;
++
++failed:
++    free( entry );
++    entry = NULL;
++done:
++    pthread_mutex_unlock( &framebuffer_contexts_lock );
++    return entry;
++}
++
++static void release_framebuffer_context( struct framebuffer_context *entry )
++{
++    pthread_mutex_lock( &framebuffer_contexts_lock );
++    if (!--entry->surfaces)
++    {
++        list_remove( &entry->entry );
++        driver_funcs->p_context_destroy( entry->context );
++        pthread_mutex_destroy( &entry->lock );
++        free( entry );
++    }
++    pthread_mutex_unlock( &framebuffer_contexts_lock );
++}
++#endif
++
+ struct framebuffer_surface
+ {
+     struct opengl_drawable  base;
+     struct opengl_drawable *target;         /* driver drawable to present to */
++#ifdef __SWITCH__
++    struct framebuffer_context *internal;
++#endif
+ };
+ 
+ static const struct opengl_drawable_funcs framebuffer_surface_funcs;
+@@ -633,7 +707,7 @@
+     thread_data->client_current = TRUE;
+ 
+     /* clear the internal context drawables when activating client */
+-    context_exchange_drawables( internal, &old_draw, &old_read );
++    if (internal) context_exchange_drawables( internal, &old_draw, &old_read );
+     if (old_draw) opengl_drawable_release( old_draw );
+     if (old_read) opengl_drawable_release( old_read );
+ }
+@@ -854,6 +928,50 @@
+     TRACE( "drawable %p destroyed framebuffer %u\n", drawable, fbo );
+ }
+ 
++static BOOL begin_framebuffer_context( struct framebuffer_surface *surface, struct opengl_drawable *target )
++{
++#ifdef __SWITCH__
++    struct framebuffer_context *entry = surface->internal;
++
++    pthread_mutex_lock( &entry->lock );
++    entry->previous_context = display_funcs.p_eglGetCurrentContext();
++    entry->previous_draw = display_funcs.p_eglGetCurrentSurface( EGL_DRAW );
++    entry->previous_read = display_funcs.p_eglGetCurrentSurface( EGL_READ );
++    if (make_internal_context_current( entry->context, target )) return TRUE;
++    WARN( "Failed to activate framebuffer context for format %d, EGL error %#x\n",
++          entry->context->format, display_funcs.p_eglGetError() );
++    pthread_mutex_unlock( &entry->lock );
++    return FALSE;
++#else
++    return make_thread_context_current( NULL, target );
++#endif
++}
++
++static BOOL end_framebuffer_context( struct framebuffer_surface *surface )
++{
++#ifdef __SWITCH__
++    struct framebuffer_context *entry = surface->internal;
++    BOOL restored = display_funcs.p_eglMakeCurrent( display_egl.display, entry->previous_draw,
++                                                    entry->previous_read, entry->previous_context );
++
++    if (!restored)
++    {
++        struct opengl_thread_data *data = get_user_thread_info()->opengl_data;
++
++        ERR( "Failed to restore EGL context, error %#x\n", display_funcs.p_eglGetError() );
++        if (!display_funcs.p_eglMakeCurrent( display_egl.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT ))
++            ERR( "Failed to unbind framebuffer context, EGL error %#x\n", display_funcs.p_eglGetError() );
++        NtCurrentTeb()->glReserved2 = NULL;
++        if (data) data->client_current = FALSE;
++    }
++    pthread_mutex_unlock( &entry->lock );
++    return restored;
++#else
++    make_client_context_current();
++    return TRUE;
++#endif
++}
++
+ static void framebuffer_surface_destroy( struct opengl_drawable *drawable )
+ {
+     struct framebuffer_surface *surface = framebuffer_from_opengl_drawable( drawable );
+@@ -862,14 +980,16 @@
+ 
+     TRACE( "%s\n", debugstr_opengl_drawable( drawable ) );
+ 
+-    make_internal_context_current( NULL, NULL );
+-
+-    if (drawable->draw_fbo != drawable->read_fbo)
+-        destroy_framebuffer( drawable, &draw_desc, drawable->draw_fbo );
+-    destroy_framebuffer( drawable, &read_desc, drawable->read_fbo );
+-
+-    make_client_context_current();
+-
++    if ((drawable->read_fbo || drawable->draw_fbo) && begin_framebuffer_context( surface, NULL ))
++    {
++        if (drawable->draw_fbo && drawable->draw_fbo != drawable->read_fbo)
++            destroy_framebuffer( drawable, &draw_desc, drawable->draw_fbo );
++        if (drawable->read_fbo) destroy_framebuffer( drawable, &read_desc, drawable->read_fbo );
++        end_framebuffer_context( surface );
++    }
++#ifdef __SWITCH__
++    if (surface->internal) release_framebuffer_context( surface->internal );
++#endif
+     if (surface->target) opengl_drawable_release( surface->target );
+ }
+ 
+@@ -954,6 +1074,7 @@
+         funcs->p_glGetFramebufferAttachmentParameteriv( GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &front );
+         funcs->p_glBindTexture( GL_TEXTURE_2D, front );
+ 
++        funcs->p_glBindBufferBase( GL_UNIFORM_BUFFER, 0, gamma_ramp );
+         pthread_mutex_lock( &gamma_lock );
+         if (get_float_gamma_ramp( ramp_data, &gamma_serial ))
+         {
+@@ -979,10 +1100,11 @@
+ static void framebuffer_surface_flush( struct opengl_drawable *drawable, UINT flags )
+ {
+     struct framebuffer_surface *surface = framebuffer_from_opengl_drawable( drawable );
++    BOOL needs_context = flags & (GL_FLUSH_UPDATED | GL_FLUSH_PRESENT);
+ 
+     TRACE( "%s, flags %#x\n", debugstr_opengl_drawable( drawable ), flags );
+ 
+-    if (flags & (GL_FLUSH_UPDATED | GL_FLUSH_PRESENT)) make_internal_context_current( NULL, surface->target );
++    if (needs_context && !begin_framebuffer_context( surface, surface->target )) return;
+ 
+     if (flags & GL_FLUSH_UPDATED)
+     {
+@@ -1013,7 +1135,7 @@
+         }
+     }
+ 
+-    make_client_context_current();
++    if (needs_context) end_framebuffer_context( surface );
+ }
+ 
+ static BOOL framebuffer_surface_swap( struct opengl_drawable *drawable )
+@@ -1023,7 +1145,8 @@
+ 
+     TRACE( "%s\n", debugstr_opengl_drawable( drawable ) );
+ 
+-    if (drawable->doublebuffer || surface->target) make_internal_context_current( NULL, surface->target );
++    if (!drawable->doublebuffer && !surface->target) return TRUE;
++    if (!begin_framebuffer_context( surface, surface->target )) return FALSE;
+ 
+     if (drawable->doublebuffer)
+     {
+@@ -1067,9 +1190,7 @@
+         opengl_drawable_swap( surface->target );
+     }
+ 
+-    make_client_context_current();
+-
+-    return TRUE;
++    return end_framebuffer_context( surface );
+ }
+ 
+ static const struct opengl_drawable_funcs framebuffer_surface_funcs =
+@@ -1106,7 +1227,14 @@
+         if (surface->base.doublebuffer) opengl_drawable_map_buffer( &surface->base, GL_BACK_RIGHT, GL_COLOR_ATTACHMENT3 );
+     }
+ 
+-    make_internal_context_current( NULL, NULL );
++#ifdef __SWITCH__
++    if (!(surface->internal = acquire_framebuffer_context( target ? target->format : format )))
++    {
++        ERR( "Failed to acquire framebuffer context for format %d\n", target ? target->format : format );
++        goto failed;
++    }
++#endif
++    if (!begin_framebuffer_context( surface, NULL )) goto failed;
+ 
+     read_desc.samples = read_desc.sample_buffers = 0;
+     surface->base.read_fbo = create_framebuffer( &surface->base, &read_desc, surface->base.virtual_size );
+@@ -1116,9 +1244,12 @@
+     else surface->base.draw_fbo = create_framebuffer( &surface->base, &draw_desc, surface->base.virtual_size );
+     if (!surface->base.draw_fbo) ERR( "Failed to create draw framebuffer object\n" );
+ 
+-    make_client_context_current();
+-
++    if (!end_framebuffer_context( surface ) || !surface->base.read_fbo || !surface->base.draw_fbo) goto failed;
+     return &surface->base;
++
++failed:
++    opengl_drawable_release( &surface->base );
++    return NULL;
+ }
+ 
+ #ifdef SONAME_LIBEGL
+@@ -2339,7 +2470,7 @@
+             int width = info->bmiHeader.biWidth, height = info->bmiHeader.biSizeImage / 4 / width;
+             struct opengl_drawable *drawable = dc->opengl_drawable;
+ 
+-            make_internal_context_current( NULL, drawable );
++            make_thread_context_current( NULL, drawable );
+ 
+             if (write) funcs->p_glDrawPixels( width, height, GL_BGRA, GL_UNSIGNED_BYTE, bits.ptr );
+             else funcs->p_glReadPixels( 0, 0, width, height, GL_BGRA, GL_UNSIGNED_BYTE, bits.ptr );
+@@ -2600,7 +2731,7 @@
+     {
+         struct opengl_drawable *draw = NULL, *read = NULL;
+ 
+-        if (!make_internal_context_current( NULL, NULL )) return FALSE;
++        if (!make_thread_context_current( NULL, NULL )) return FALSE;
+         if (!(context = prev_context)) return TRUE;
+         NtCurrentTeb()->glContext = NULL;
+ 
+@@ -2846,7 +2977,7 @@
+ 
+     funcs->p_glGetIntegerv( binding_from_target( pbuffer->texture_target ), &prev_texture );
+ 
+-    make_internal_context_current( NULL, pbuffer->drawable );
++    make_thread_context_current( NULL, pbuffer->drawable );
+ 
+     /* Make sure that the prev_texture is set as the current texture state isn't shared
+      * between contexts. After that copy the pbuffer texture data. */
+@@ -3374,7 +3505,7 @@
+     display_funcs.p_context_destroy = win32u_context_destroy;
+ 
+     global_context = internal_context_create();
+-    make_internal_context_current( global_context, NULL );
++    make_thread_context_current( global_context, NULL );
+     driver_funcs->p_init_extensions( &display_funcs, global_context->extensions );
+     make_client_context_current();
+ 

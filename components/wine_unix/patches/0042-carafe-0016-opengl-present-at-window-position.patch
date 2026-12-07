@@ -38,7 +38,7 @@ LGPL-2.1-or-later, as the file it changes.
  
      TRACE( "%s src %s dst %s fbo %u\n", debugstr_opengl_drawable( drawable ), wine_dbgstr_point( (POINT *)&src ),
             wine_dbgstr_point( (POINT *)&dst ), drawable->read_fbo );
-@@ -887,12 +906,35 @@
+@@ -887,12 +906,41 @@
      funcs->p_glBindFramebuffer( GL_READ_FRAMEBUFFER, drawable->read_fbo );
      funcs->p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, 0 );
      funcs->p_glDrawBuffer( GL_BACK );
@@ -54,9 +54,15 @@ LGPL-2.1-or-later, as the file it changes.
 +        origin.y = screen_height - screen_rect.bottom;
 +        if (origin.x || origin.y || dst.cx != screen_width || dst.cy != screen_height)
 +        {
++            GLboolean scissor_enabled = funcs->p_glIsEnabled( GL_SCISSOR_TEST );
++            GLfloat clear_color[4];
++
++            funcs->p_glGetFloatv( GL_COLOR_CLEAR_VALUE, clear_color );
 +            funcs->p_glDisable( GL_SCISSOR_TEST );
 +            funcs->p_glClearColor( 0.0f, 0.0f, 0.0f, 1.0f );
 +            funcs->p_glClear( GL_COLOR_BUFFER_BIT );
++            funcs->p_glClearColor( clear_color[0], clear_color[1], clear_color[2], clear_color[3] );
++            if (scissor_enabled) funcs->p_glEnable( GL_SCISSOR_TEST );
 +        }
 +    }
 +#endif
@@ -76,7 +82,7 @@ LGPL-2.1-or-later, as the file it changes.
      }
      else
      {
-@@ -916,7 +958,7 @@
+@@ -916,7 +964,7 @@
          funcs->p_glWaitSync( gamma_sync, 0, GL_TIMEOUT_IGNORED );
          pthread_mutex_unlock( &gamma_lock );
  
