@@ -933,6 +933,7 @@ static void test_native_volume_paths(void)
 #ifdef CARAFE_TEST_SAVE_LIFECYCLE
 void test_horizon_reparse_probe(void);
 void test_save_file_times(RuntimeContext *runtime);
+void test_device_read_cache(RuntimeContext *runtime);
 void test_save_lifecycle(RuntimeContext *runtime);
 void test_restart_save_commit(RuntimeContext *runtime);
 #endif
@@ -956,6 +957,7 @@ int main(void)
     test_horizon_reparse_probe();
     test_cached_lookups(&fixture);
     test_save_file_times(fixture.runtime);
+    test_device_read_cache(fixture.runtime);
     test_save_lifecycle(fixture.runtime);
     test_restart_save_commit(fixture.runtime);
 #endif

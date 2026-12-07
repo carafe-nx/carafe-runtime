@@ -11,14 +11,20 @@ static FileSystemStatEntry *stat_slot(FileSystemState *state, const char *path)
     return &state->stats[hash % FILE_SYSTEM_STAT_SLOTS];
 }
 
-static bool current_generation(const char *path, uint64_t generation)
+static uint64_t data_generation(const char *path)
 {
-    return strncmp(path, "save:/", sizeof("save:/") - 1) || generation == file_system_times_generation();
+    if (!strncmp(path, "save:/", sizeof("save:/") - 1))
+        return file_system_times_generation();
+#ifdef __SWITCH__
+    if (!strncmp(path, "sdmc:/", sizeof("sdmc:/") - 1))
+        return file_system_sd_data_generation();
+#endif
+    return 0;
 }
 
 static bool matches_stat(const FileSystemStatEntry *entry, const char *path)
 {
-    if (!entry->path || !current_generation(path, entry->generation))
+    if (!entry->path || entry->generation != file_system_tree_generation(path))
         return false;
     if (!strcmp(entry->path, path))
         return true;
@@ -73,13 +79,14 @@ int file_system_cached_stat(FileSystemState *state, const char *path, struct sta
             errno = ENOENT;
             return -1;
         }
-        if (entry->has_stat) {
+        if (entry->has_stat && entry->stat_generation == data_generation(path)) {
             *out_info = entry->value;
             return 0;
         }
     }
 
-    uint64_t generation = file_system_times_generation();
+    uint64_t generation = file_system_tree_generation(path);
+    uint64_t stat_generation = data_generation(path);
     int result = stat(path, out_info);
     int error = result ? errno : 0;
     if (error == ENOENT)
@@ -89,6 +96,7 @@ int file_system_cached_stat(FileSystemState *state, const char *path, struct sta
                                                                     FILE_SYSTEM_NATIVE_ENTRY_FILE, generation);
         if (entry) {
             entry->value = *out_info;
+            entry->stat_generation = stat_generation;
             entry->has_stat = true;
         }
     }
@@ -225,7 +233,7 @@ static FileSystemReadBlock *find_read_block(FileSystemState *state, const FileSy
 {
     for (size_t index = 0; index < FILE_SYSTEM_READ_SLOTS; ++index) {
         FileSystemReadBlock *block = &state->reads[index];
-        if (block->file == file && block->offset == offset && current_generation(file->path, block->generation))
+        if (block->file == file && block->offset == offset && block->generation == data_generation(file->path))
             return block;
     }
     return NULL;
@@ -241,7 +249,7 @@ static FileSystemStatus fill_read_block(FileSystemState *state, const FileSystem
     if (!block->data)
         return FILE_SYSTEM_NO_MEMORY;
     block->file = NULL;
-    block->generation = file_system_times_generation();
+    block->generation = data_generation(file->path);
     FileSystemStatus status = file_system_native_read(file->descriptor, offset, block->data,
                                                       FILE_SYSTEM_READ_BLOCK, &block->size);
     if (status != FILE_SYSTEM_SUCCESS)

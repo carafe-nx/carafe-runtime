@@ -19,7 +19,8 @@ typedef struct SaveTime {
 
 static SaveTime *times[TIME_BUCKETS];
 static pthread_mutex_t times_mutex = PTHREAD_MUTEX_INITIALIZER;
-static atomic_uint_fast64_t generation;
+static atomic_uint_fast64_t save_tree_generation;
+static atomic_uint_fast64_t save_times_generation;
 static atomic_uint_fast64_t committed;
 static time_t wall_start;
 static struct timespec monotonic_start;
@@ -113,7 +114,7 @@ int file_system_set_time(const char *key, const time_t *value, bool touch_parent
     int error = set_time(key, value ? *value : now);
     if (!error && touch_parent)
         error = set_parent(key, now);
-    atomic_fetch_add(&generation, 1);
+    atomic_fetch_add(&save_times_generation, 1);
     unlock_times();
     return error;
 }
@@ -128,7 +129,7 @@ int file_system_remove_time(const char *key)
         free(removed);
     }
     int error = set_parent(key, current_time());
-    atomic_fetch_add(&generation, 1);
+    atomic_fetch_add(&save_times_generation, 1);
     unlock_times();
     return error;
 }
@@ -189,7 +190,7 @@ int file_system_move_times(const char *from, const char *to)
     int error = set_parent(from, now);
     if (!error)
         error = set_parent(to, now);
-    atomic_fetch_add(&generation, 1);
+    atomic_fetch_add(&save_times_generation, 1);
     unlock_times();
     return error;
 }
@@ -280,7 +281,7 @@ void file_system_release_times(void)
     lock_times();
     clear_times();
     loaded = false;
-    atomic_store(&committed, atomic_fetch_add(&generation, 1) + 1);
+    atomic_store(&committed, atomic_fetch_add(&save_times_generation, 1) + 1);
     unlock_times();
 }
 
@@ -305,7 +306,23 @@ static RuntimeStatus write_index(void)
 
 uint64_t file_system_times_generation(void)
 {
-    return atomic_load(&generation);
+    return atomic_load(&save_times_generation);
+}
+
+void file_system_note_save_tree_change(void)
+{
+    atomic_fetch_add(&save_tree_generation, 1);
+}
+
+uint64_t file_system_tree_generation(const char *path)
+{
+    if (!strncmp(path, "save:/", sizeof("save:/") - 1))
+        return atomic_load(&save_tree_generation);
+#ifdef __SWITCH__
+    if (!strncmp(path, "sdmc:/", sizeof("sdmc:/") - 1))
+        return file_system_sd_tree_generation();
+#endif
+    return 0;
 }
 
 bool file_system_times_pending(void)

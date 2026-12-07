@@ -21,6 +21,7 @@
 static FsFileSystem save_device;
 static RuntimeContext *staging_runtime;
 static unsigned staged_publications;
+static unsigned native_queries, native_reads, native_stats, native_fstats;
 
 FsFileSystem *fsdevGetDeviceFileSystem(const char *name)
 {
@@ -94,6 +95,7 @@ int fsdevTranslatePath(const char *path, FsFileSystem **file_system, char *nativ
 Result fsFsGetEntryType(FsFileSystem *file_system, const char *path, FsDirEntryType *type)
 {
     CHECK(file_system == &save_device);
+    ++native_queries;
     if (strchr(path, '?'))
         return MAKERESULT(2, 6004);
     *type = FsDirEntryType_Dir;
@@ -111,8 +113,8 @@ void test_horizon_reparse_probe(void)
 
 static int device_open(struct _reent *reentrancy, void *descriptor, const char *path, int flags, int mode)
 {
-    (void)reentrancy;
     *(int *)descriptor = open(path, flags, mode);
+    reentrancy->_errno = errno;
     return *(int *)descriptor < 0 ? -1 : 0;
 }
 
@@ -120,6 +122,43 @@ static int device_close(struct _reent *reentrancy, void *descriptor)
 {
     (void)reentrancy;
     return close(*(int *)descriptor);
+}
+
+static ssize_t device_read(struct _reent *reentrancy, void *descriptor, char *data, size_t size)
+{
+    (void)reentrancy;
+    ++native_reads;
+    return read(*(int *)descriptor, data, size);
+}
+
+static off_t device_seek(struct _reent *reentrancy, void *descriptor, off_t offset, int origin)
+{
+    (void)reentrancy;
+    return lseek(*(int *)descriptor, offset, origin);
+}
+
+static int device_truncate(struct _reent *reentrancy, void *descriptor, off_t length)
+{
+    (void)reentrancy;
+    return ftruncate(*(int *)descriptor, length);
+}
+
+static int device_mkdir(struct _reent *reentrancy, const char *path, int mode)
+{
+    (void)reentrancy;
+    return mkdir(path, (mode_t)mode);
+}
+
+static int device_rmdir(struct _reent *reentrancy, const char *path)
+{
+    (void)reentrancy;
+    return rmdir(path);
+}
+
+static int device_unlink(struct _reent *reentrancy, const char *path)
+{
+    (void)reentrancy;
+    return unlink(path);
 }
 
 static ssize_t device_write(struct _reent *reentrancy, void *descriptor, const char *data, size_t size)
@@ -130,6 +169,7 @@ static ssize_t device_write(struct _reent *reentrancy, void *descriptor, const c
 
 static int device_stat(struct _reent *reentrancy, const char *path, struct stat *info)
 {
+    ++native_stats;
     int result = stat(path, info);
     reentrancy->_errno = errno;
     info->st_mtime = 0;
@@ -139,6 +179,7 @@ static int device_stat(struct _reent *reentrancy, const char *path, struct stat 
 static int device_fstat(struct _reent *reentrancy, void *descriptor, struct stat *info)
 {
     (void)reentrancy;
+    ++native_fstats;
     int result = fstat(*(int *)descriptor, info);
     info->st_mtime = 0;
     return result;
@@ -175,15 +216,23 @@ static int device_dirclose(struct _reent *reentrancy, DIR_ITER *iterator)
 }
 
 static const devoptab_t native_save = {
+    .structSize = sizeof(int), .dirStateSize = sizeof(DIR *), .deviceData = &save_device,
+    .read_r = device_read, .seek_r = device_seek, .ftruncate_r = device_truncate,
+    .mkdir_r = device_mkdir, .rmdir_r = device_rmdir, .unlink_r = device_unlink,
     .open_r = device_open, .close_r = device_close, .write_r = device_write,
     .fstat_r = device_fstat, .stat_r = device_stat, .rename_r = device_rename,
     .diropen_r = device_diropen, .dirnext_r = device_dirnext, .dirclose_r = device_dirclose
 };
-const devoptab_t *devoptab_list[] = {&native_save};
+static devoptab_t native_sd, native_romfs;
+const devoptab_t *devoptab_list[] = {&native_save, NULL, NULL};
 
 int FindDevice(const char *path)
 {
-    return strcmp(path, "save:/") ? -1 : 0;
+    if (!strcmp(path, "save:/"))
+        return 0;
+    if (!strcmp(path, "sdmc:/"))
+        return 1;
+    return !strcmp(path, "romfs:/") ? 2 : -1;
 }
 
 void test_save_file_times(RuntimeContext *runtime)
@@ -198,30 +247,31 @@ void test_save_file_times(RuntimeContext *runtime)
     CHECK(file_system_load_times() == RUNTIME_STATUS_OK);
     CHECK(file_system_install_time_device() == RUNTIME_STATUS_OK);
     const devoptab_t *device = devoptab_list[0];
-    struct _reent reentrancy = {0};
-    int descriptor;
+    struct _reent reentrancy = {.deviceData = device->deviceData};
+    int *descriptor = malloc(device->structSize);
+    CHECK(descriptor);
     char original[] = "save:/Profile";
     const char renamed[] = "save:/Player";
-    CHECK(!device->open_r(&reentrancy, &descriptor, original, O_RDWR | O_CREAT | O_EXCL, 0600));
+    CHECK(!device->open_r(&reentrancy, descriptor, original, O_RDWR | O_CREAT | O_EXCL, 0600));
     struct stat created, written, restored;
-    CHECK(!device->fstat_r(&reentrancy, &descriptor, &created) && created.st_mtime >= 946684800);
+    CHECK(!device->fstat_r(&reentrancy, descriptor, &created) && created.st_mtime >= 946684800);
     const struct timeval custom[2] = {{.tv_sec = 1000000000}, {.tv_sec = 1234567890}};
     CHECK(!device->utimes_r(&reentrancy, original, custom));
-    CHECK(device->write_r(&reentrancy, &descriptor, "A", 1) == 1);
+    CHECK(device->write_r(&reentrancy, descriptor, "A", 1) == 1);
     FileSystemState *state = file_system_lock_state(runtime);
     CHECK(state);
-    FileSystemOpenFile reader = {.path = original, .descriptor = descriptor};
+    FileSystemOpenFile reader = {.path = original, .descriptor = *descriptor};
     size_t count;
     char byte;
     CHECK(file_system_cache_read(state, &reader, 0, &byte, 1, &count) == FILE_SYSTEM_SUCCESS &&
           count == 1 && byte == 'A');
-    CHECK(lseek(descriptor, 0, SEEK_SET) == 0 && device->write_r(&reentrancy, &descriptor, "B", 1) == 1);
+    CHECK(lseek(*descriptor, 0, SEEK_SET) == 0 && device->write_r(&reentrancy, descriptor, "B", 1) == 1);
     CHECK(file_system_cache_read(state, &reader, 0, &byte, 1, &count) == FILE_SYSTEM_SUCCESS &&
           count == 1 && byte == 'B');
     file_system_invalidate_reads(state, &reader);
     file_system_unlock_state();
-    CHECK(!device->fstat_r(&reentrancy, &descriptor, &written) && written.st_mtime >= created.st_mtime);
-    CHECK(!device->close_r(&reentrancy, &descriptor));
+    CHECK(!device->fstat_r(&reentrancy, descriptor, &written) && written.st_mtime >= created.st_mtime);
+    CHECK(!device->close_r(&reentrancy, descriptor));
     CHECK(file_system_commit_save_quiesced(runtime) == FILE_SYSTEM_SUCCESS);
     file_system_restore_time_device();
     file_system_release_times();
@@ -233,17 +283,19 @@ void test_save_file_times(RuntimeContext *runtime)
     file_system_restore_time_device();
     file_system_release_times();
     CHECK(file_system_load_times() == RUNTIME_STATUS_OK && file_system_install_time_device() == RUNTIME_STATUS_OK);
-    CHECK(!device->open_r(&reentrancy, &descriptor, renamed, O_RDONLY, 0));
-    CHECK(!device->fstat_r(&reentrancy, &descriptor, &restored) && restored.st_mtime == custom[1].tv_sec);
-    CHECK(!device->close_r(&reentrancy, &descriptor));
-    DIR *listing;
-    DIR_ITER iterator = {.dirStruct = &listing};
+    CHECK(!device->open_r(&reentrancy, descriptor, renamed, O_RDONLY, 0));
+    CHECK(!device->fstat_r(&reentrancy, descriptor, &restored) && restored.st_mtime == custom[1].tv_sec);
+    CHECK(!device->close_r(&reentrancy, descriptor));
+    DIR_ITER iterator = {.dirStruct = malloc(device->dirStateSize)};
+    CHECK(iterator.dirStruct);
     CHECK(device->diropen_r(&reentrancy, &iterator, "save:/"));
     char name[FILE_SYSTEM_NAME_CAPACITY];
     do {
         CHECK(!device->dirnext_r(&reentrancy, &iterator, name, &restored));
     } while (strcmp(name, "Player"));
     CHECK(restored.st_mtime == custom[1].tv_sec && !device->dirclose_r(&reentrancy, &iterator));
+    free(iterator.dirStruct);
+    free(descriptor);
     FILE *index = fopen("save:/carafe/file-times", "r");
     char line[64];
     CHECK(index && fgets(line, sizeof(line), index) && !strcmp(line, "1234567890\t/player\n"));
@@ -253,4 +305,134 @@ void test_save_file_times(RuntimeContext *runtime)
     CHECK(devoptab_list[0] == &native_save);
     CHECK(!unlink(renamed) && !unlink("save:/carafe/file-times") && !rmdir("save:/carafe") && !rmdir("save:"));
     CHECK(!fchdir(working_directory) && !close(working_directory) && !rmdir(directory));
+}
+
+static void probe_missing(RuntimeContext *runtime, unsigned expected_queries)
+{
+    char resolved[FILE_SYSTEM_PATH_CAPACITY];
+    const char *path = "save:/switch/wine/drive_c/Games/Absent?";
+    CHECK(wine_native_file_lookup(runtime, path, false, false, NULL, resolved) < 0 && errno == ENOENT);
+    CHECK(native_queries == expected_queries);
+}
+
+static void check_other_devices(const devoptab_t *save, struct _reent *reentrancy, void *writer)
+{
+    const char *paths[] = {"sdmc:/fileA", "romfs:/fileA"};
+    int descriptors[2];
+    struct _reent calls[2];
+    char byte;
+    for (unsigned index = 0; index < 2; ++index) {
+        const devoptab_t *device = devoptab_list[1 + index];
+        int seed = open(paths[index], O_WRONLY | O_CREAT | O_EXCL, 0600);
+        char value = (char)('S' + index);
+        CHECK(seed >= 0 && write(seed, &value, 1) == 1 && !close(seed));
+        calls[index] = (struct _reent){.deviceData = device->deviceData};
+        CHECK(!device->open_r(&calls[index], &descriptors[index], paths[index], O_RDONLY, 0));
+        CHECK(device->read_r(&calls[index], &descriptors[index], &byte, 1) == 1 && byte == value);
+    }
+    CHECK(save->write_r(reentrancy, writer, "X", 1) == 1);
+    unsigned reads = native_reads;
+    for (unsigned index = 0; index < 2; ++index) {
+        const devoptab_t *device = devoptab_list[1 + index];
+        CHECK(!device->seek_r(&calls[index], &descriptors[index], 0, SEEK_SET));
+        CHECK(device->read_r(&calls[index], &descriptors[index], &byte, 1) == 1 && byte == (char)('S' + index));
+        CHECK(!device->close_r(&calls[index], &descriptors[index]) && !unlink(paths[index]));
+    }
+    CHECK(native_reads == reads);
+}
+
+void test_device_read_cache(RuntimeContext *runtime)
+{
+    enum { BLOCK = 1024, READS = 1000, FILE_BYTES = BLOCK * BLOCK };
+    char directory[] = "/tmp/carafe-device-cache-XXXXXX";
+    int cwd = open(".", O_RDONLY);
+    CHECK(cwd >= 0 && mkdtemp(directory) && !chdir(directory));
+    CHECK(!mkdir("save:", 0700) && !mkdir("romfs:", 0700) && !mkdir("sdmc:", 0700));
+    native_sd = native_save;
+    native_sd.deviceData = &native_sd;
+    native_romfs = native_save;
+    native_romfs.deviceData = &native_romfs;
+    native_romfs.write_r = NULL;
+    devoptab_list[1] = &native_sd;
+    devoptab_list[2] = &native_romfs;
+    CHECK(file_system_load_times() == RUNTIME_STATUS_OK && file_system_install_time_device() == RUNTIME_STATUS_OK);
+    const devoptab_t *device = devoptab_list[0];
+    struct _reent reentrancy = {.deviceData = device->deviceData};
+    const char *path = "save:/fileA";
+    int *writer = malloc(device->structSize);
+    int *reader = malloc(device->structSize);
+    char *data = malloc(FILE_BYTES);
+    CHECK(writer && reader && data);
+    for (size_t index = 0; index < FILE_BYTES; ++index)
+        data[index] = (char)(index / BLOCK + index);
+    unsigned queries = native_queries;
+    probe_missing(runtime, ++queries);
+    probe_missing(runtime, queries);
+    CHECK(!device->open_r(&reentrancy, writer, path, O_RDWR | O_CREAT | O_EXCL, 0600));
+    probe_missing(runtime, ++queries);
+    const char *folded = "save:/switch/wine/drive_c/Games/NoFile";
+    FileSystemState *state = file_system_lock_state(runtime);
+    CHECK(state);
+    file_system_cache_type(state, folded, FILE_SYSTEM_NATIVE_ENTRY_MISSING, true, file_system_tree_generation(folded));
+    file_system_unlock_state();
+    CHECK(device->write_r(&reentrancy, writer, data, FILE_BYTES) == FILE_BYTES);
+    probe_missing(runtime, queries);
+    state = file_system_lock_state(runtime);
+    bool missing_casefolded;
+    CHECK(file_system_cached_type(state, "save:/switch/wine/drive_c/Games/nofile", &missing_casefolded) ==
+          FILE_SYSTEM_NATIVE_ENTRY_MISSING && missing_casefolded);
+    file_system_unlock_state();
+    unsigned stats = native_stats;
+    CHECK(!device->open_r(&reentrancy, reader, path, O_RDONLY | O_CREAT, 0600));
+    CHECK(!device->close_r(&reentrancy, reader));
+    probe_missing(runtime, queries);
+    CHECK(!device->open_r(&reentrancy, reader, path, O_RDONLY, 0) && native_stats == stats);
+    unsigned reads = native_reads, fstats = native_fstats;
+    uint64_t bytes = file_system_device_bytes_read();
+    char block[BLOCK];
+    for (unsigned index = 0; index < READS; ++index) {
+        CHECK(device->read_r(&reentrancy, reader, block, BLOCK) == BLOCK);
+        CHECK(!memcmp(block, data + index * BLOCK, BLOCK));
+    }
+    CHECK(native_reads - reads <= 16 && native_fstats == fstats);
+    printf("%u x %u-byte reads: %u native reads, %u fstats\n", READS, BLOCK,
+           native_reads - reads, native_fstats - fstats);
+    CHECK(file_system_device_bytes_read() - bytes == READS * BLOCK);
+    struct stat info;
+    CHECK(!device->stat_r(&reentrancy, path, &info) && info.st_size == FILE_BYTES);
+    CHECK(!device->stat_r(&reentrancy, path, &info) && native_stats == stats + 1);
+    CHECK(!device->fstat_r(&reentrancy, reader, &info) && info.st_size == FILE_BYTES);
+    CHECK(!device->fstat_r(&reentrancy, reader, &info) && native_fstats == fstats + 1);
+    CHECK(!device->seek_r(&reentrancy, writer, 0, SEEK_SET));
+    CHECK(device->write_r(&reentrancy, writer, "Z", 1) == 1);
+    CHECK(!device->seek_r(&reentrancy, reader, 0, SEEK_SET));
+    CHECK(device->read_r(&reentrancy, reader, block, BLOCK) == BLOCK && block[0] == 'Z');
+    CHECK(!device->ftruncate_r(&reentrancy, writer, 1));
+    CHECK(!device->seek_r(&reentrancy, reader, 0, SEEK_SET));
+    CHECK(device->read_r(&reentrancy, reader, block, BLOCK) == 1 && block[0] == 'Z');
+    CHECK(device->read_r(&reentrancy, reader, block, BLOCK) == 0);
+    CHECK(!device->fstat_r(&reentrancy, reader, &info) && info.st_size == 1);
+    check_other_devices(device, &reentrancy, writer);
+    CHECK(!device->utimes_r(&reentrancy, path, NULL));
+    probe_missing(runtime, queries);
+    CHECK(!device->close_r(&reentrancy, reader) && !device->close_r(&reentrancy, writer));
+    CHECK(!device->mkdir_r(&reentrancy, "save:/dir", 0700));
+    probe_missing(runtime, ++queries);
+    state = file_system_lock_state(runtime);
+    CHECK(file_system_cached_type(state, folded, NULL) == FILE_SYSTEM_NATIVE_ENTRY_UNKNOWN);
+    file_system_unlock_state();
+    CHECK(!device->rename_r(&reentrancy, path, "save:/dir/fileB"));
+    probe_missing(runtime, ++queries);
+    CHECK(!device->unlink_r(&reentrancy, "save:/dir/fileB"));
+    probe_missing(runtime, ++queries);
+    CHECK(!device->rmdir_r(&reentrancy, "save:/dir"));
+    probe_missing(runtime, ++queries);
+    file_system_restore_time_device();
+    file_system_release_times();
+    free(reader);
+    free(writer);
+    free(data);
+    CHECK(devoptab_list[1] == &native_sd && devoptab_list[2] == &native_romfs);
+    devoptab_list[1] = devoptab_list[2] = NULL;
+    CHECK(!rmdir("sdmc:") && !rmdir("romfs:") && !rmdir("save:") && !fchdir(cwd) && !close(cwd) && !rmdir(directory));
 }

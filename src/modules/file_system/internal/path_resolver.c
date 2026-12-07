@@ -95,7 +95,7 @@ static int path_exists(FileSystemState *state, const char *path, bool *missing_c
 {
     FileSystemNativeEntryType entry = file_system_cached_type(state, path, missing_casefolded);
     if (entry == FILE_SYSTEM_NATIVE_ENTRY_UNKNOWN) {
-        uint64_t generation = file_system_times_generation();
+        uint64_t generation = file_system_tree_generation(path);
 #ifdef __SWITCH__
         entry = file_system_native_entry_type(path);
 #else
@@ -131,7 +131,7 @@ static FileSystemStatus case_match_component(FileSystemState *state, char *path,
     if (missing_casefolded)
         return missing_allowed ? FILE_SYSTEM_SUCCESS : FILE_SYSTEM_PATH_NOT_FOUND;
     path[parent_length] = '\0';
-    uint64_t generation = file_system_times_generation();
+    uint64_t generation = file_system_tree_generation(path);
     DIR *directory = opendir(path);
     if (!directory) {
         if (errno != ENOENT)

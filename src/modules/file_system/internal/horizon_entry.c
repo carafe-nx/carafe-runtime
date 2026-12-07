@@ -56,17 +56,40 @@ FileSystemNativeEntryType file_system_native_entry_type(const char *path)
     return FILE_SYSTEM_NATIVE_ENTRY_UNKNOWN;
 }
 
+FileSystemNativeEntryType file_system_lookup_entry_type(RuntimeContext *runtime, const char *path)
+{
+    if (!path || (strncmp(path, "save:/", sizeof("save:/") - 1) &&
+                  strncmp(path, "sdmc:/", sizeof("sdmc:/") - 1)))
+        return file_system_native_entry_type(path);
+    FileSystemState *state = file_system_lock_state(runtime);
+    if (!state)
+        return file_system_native_entry_type(path);
+    FileSystemNativeEntryType type = file_system_cached_type(state, path, NULL);
+    if (type == FILE_SYSTEM_NATIVE_ENTRY_UNKNOWN) {
+        uint64_t generation = file_system_tree_generation(path);
+        type = file_system_native_entry_type(path);
+        if (type != FILE_SYSTEM_NATIVE_ENTRY_UNKNOWN)
+            file_system_cache_type(state, path, type, false, generation);
+    }
+    file_system_unlock_state();
+    return type;
+}
+
+enum { SAVE_HANDLE_BUCKETS = 256 };
+
 typedef struct SaveTimeHandle {
     struct SaveTimeHandle *next;
     void *descriptor;
-    char key[];
+    char key[FS_MAX_PATH];
 } SaveTimeHandle;
 
 static devoptab_t timed_device;
 static const devoptab_t *native_device;
 static int save_device_index = -1;
 static pthread_mutex_t handles_mutex = PTHREAD_MUTEX_INITIALIZER;
-static SaveTimeHandle *time_handles;
+static SaveTimeHandle *time_handles[SAVE_HANDLE_BUCKETS];
+static size_t file_handle_offset;
+static size_t directory_handle_offset;
 
 static void lock_handles(void)
 {
@@ -82,28 +105,22 @@ static void unlock_handles(void)
 
 static SaveTimeHandle **find_handle(void *descriptor)
 {
-    SaveTimeHandle **slot = &time_handles;
+    size_t bucket = ((uintptr_t)descriptor / _Alignof(SaveTimeHandle)) % SAVE_HANDLE_BUCKETS;
+    SaveTimeHandle **slot = &time_handles[bucket];
     while (*slot && (*slot)->descriptor != descriptor)
         slot = &(*slot)->next;
     return slot;
 }
 
-static SaveTimeHandle *allocate_handle(void *descriptor, const char *key)
+static void remember_handle(void *descriptor, size_t offset, const char *key)
 {
-    size_t length = strlen(key) + 1;
-    SaveTimeHandle *handle = malloc(sizeof(*handle) + length);
-    if (handle) {
-        handle->descriptor = descriptor;
-        memcpy(handle->key, key, length);
-    }
-    return handle;
-}
-
-static void remember_handle(SaveTimeHandle *handle)
-{
+    SaveTimeHandle *handle = (SaveTimeHandle *)((char *)descriptor + offset);
+    handle->descriptor = descriptor;
+    strcpy(handle->key, key);
     lock_handles();
-    handle->next = time_handles;
-    time_handles = handle;
+    SaveTimeHandle **slot = find_handle(descriptor);
+    handle->next = *slot;
+    *slot = handle;
     unlock_handles();
 }
 
@@ -114,7 +131,6 @@ static void forget_handle(void *descriptor)
     if (*slot) {
         SaveTimeHandle *handle = *slot;
         *slot = handle->next;
-        free(handle);
     }
     unlock_handles();
 }
@@ -137,34 +153,43 @@ static int save_key(struct _reent *reentrancy, const char *path, char key[FS_MAX
     return 0;
 }
 
+static int open_save(struct _reent *reentrancy, void *descriptor, const char *path, int flags, int mode, bool *created)
+{
+    *created = (flags & O_CREAT) != 0;
+    if (!*created || (flags & O_EXCL))
+        return native_device->open_r(reentrancy, descriptor, path, flags, mode);
+    for (;;) {
+        int result = native_device->open_r(reentrancy, descriptor, path, flags & ~O_CREAT, mode);
+        if (result >= 0 || reentrancy->_errno != ENOENT) {
+            *created = false;
+            return result;
+        }
+        result = native_device->open_r(reentrancy, descriptor, path, flags | O_EXCL, mode);
+        if (result >= 0 || reentrancy->_errno != EEXIST)
+            return result;
+    }
+}
+
 static int timed_open(struct _reent *reentrancy, void *descriptor, const char *path, int flags, int mode)
 {
-    if (file_system_sidecar_io())
-        return native_device->open_r(reentrancy, descriptor, path, flags, mode);
+    bool sidecar = file_system_sidecar_io();
     char key[FS_MAX_PATH];
-    if (save_key(reentrancy, path, key))
+    if (!sidecar && save_key(reentrancy, path, key))
         return -1;
-    SaveTimeHandle *handle = allocate_handle(descriptor, key);
-    if (!handle)
-        return time_error(reentrancy, ENOMEM);
-    bool created = (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL);
-    if ((flags & O_CREAT) && !created) {
-        struct stat existing;
-        created = native_device->stat_r(reentrancy, path, &existing) < 0 && reentrancy->_errno == ENOENT;
-    }
-    int result = native_device->open_r(reentrancy, descriptor, path, flags, mode);
-    if (result < 0) {
-        free(handle);
+    bool created;
+    int result = open_save(reentrancy, descriptor, path, flags, mode, &created);
+    if (result < 0)
         return result;
-    }
+    if (created)
+        file_system_note_save_tree_change();
+    if (sidecar)
+        return result;
     if (created || (flags & O_TRUNC)) {
         int error = file_system_set_time(key, NULL, created);
-        if (error) {
-            free(handle);
+        if (error)
             return native_device->close_r(reentrancy, descriptor) < 0 ? -1 : time_error(reentrancy, error);
-        }
     }
-    remember_handle(handle);
+    remember_handle(descriptor, file_handle_offset, key);
     return result;
 }
 
@@ -239,12 +264,12 @@ static int timed_utimes(struct _reent *reentrancy, const char *path, const struc
 
 static int timed_mkdir(struct _reent *reentrancy, const char *path, int mode)
 {
-    if (file_system_sidecar_io())
-        return native_device->mkdir_r(reentrancy, path, mode);
+    bool sidecar = file_system_sidecar_io();
     char key[FS_MAX_PATH];
-    if (save_key(reentrancy, path, key) || native_device->mkdir_r(reentrancy, path, mode))
+    if ((!sidecar && save_key(reentrancy, path, key)) || native_device->mkdir_r(reentrancy, path, mode))
         return -1;
-    return time_error(reentrancy, file_system_set_time(key, NULL, true));
+    file_system_note_save_tree_change();
+    return sidecar ? 0 : time_error(reentrancy, file_system_set_time(key, NULL, true));
 }
 
 static int timed_remove(struct _reent *reentrancy, const char *path, bool directory)
@@ -253,7 +278,10 @@ static int timed_remove(struct _reent *reentrancy, const char *path, bool direct
     if (save_key(reentrancy, path, key))
         return -1;
     int result = directory ? native_device->rmdir_r(reentrancy, path) : native_device->unlink_r(reentrancy, path);
-    return result ? result : time_error(reentrancy, file_system_remove_time(key));
+    if (result)
+        return result;
+    file_system_note_save_tree_change();
+    return file_system_sidecar_io() ? 0 : time_error(reentrancy, file_system_remove_time(key));
 }
 
 static int timed_unlink(struct _reent *reentrancy, const char *path)
@@ -272,7 +300,8 @@ static int timed_rename(struct _reent *reentrancy, const char *from, const char 
     if (save_key(reentrancy, from, old_key) || save_key(reentrancy, to, new_key) ||
         native_device->rename_r(reentrancy, from, to))
         return -1;
-    return time_error(reentrancy, file_system_move_times(old_key, new_key));
+    file_system_note_save_tree_change();
+    return file_system_sidecar_io() ? 0 : time_error(reentrancy, file_system_move_times(old_key, new_key));
 }
 
 static DIR_ITER *timed_diropen(struct _reent *reentrancy, DIR_ITER *iterator, const char *path)
@@ -280,16 +309,9 @@ static DIR_ITER *timed_diropen(struct _reent *reentrancy, DIR_ITER *iterator, co
     char key[FS_MAX_PATH];
     if (save_key(reentrancy, path, key))
         return NULL;
-    SaveTimeHandle *handle = allocate_handle(iterator->dirStruct, key);
-    if (!handle) {
-        reentrancy->_errno = ENOMEM;
-        return NULL;
-    }
     DIR_ITER *result = native_device->diropen_r(reentrancy, iterator, path);
     if (result)
-        remember_handle(handle);
-    else
-        free(handle);
+        remember_handle(iterator->dirStruct, directory_handle_offset, key);
     return result;
 }
 
@@ -324,13 +346,26 @@ static int timed_dirclose(struct _reent *reentrancy, DIR_ITER *iterator)
     return native_device->dirclose_r(reentrancy, iterator);
 }
 
+static size_t aligned_handle_offset(size_t native_size)
+{
+    size_t alignment = _Alignof(SaveTimeHandle);
+    return (native_size + alignment - 1) / alignment * alignment;
+}
+
 RuntimeStatus file_system_install_time_device(void)
 {
     int index = FindDevice("save:/");
     if (index < 0 || !devoptab_list[index])
         return RUNTIME_STATUS_NOT_FOUND;
+    if (save_device_index >= 0)
+        return RUNTIME_STATUS_OK;
+    file_system_install_device_caches();
     native_device = devoptab_list[index];
     timed_device = *native_device;
+    file_handle_offset = aligned_handle_offset(native_device->structSize);
+    directory_handle_offset = aligned_handle_offset(native_device->dirStateSize);
+    timed_device.structSize = file_handle_offset + sizeof(SaveTimeHandle);
+    timed_device.dirStateSize = directory_handle_offset + sizeof(SaveTimeHandle);
     timed_device.open_r = timed_open;
     timed_device.close_r = timed_close;
     timed_device.write_r = timed_write;
@@ -355,12 +390,9 @@ void file_system_restore_time_device(void)
 {
     if (save_device_index >= 0 && devoptab_list[save_device_index] == &timed_device)
         devoptab_list[save_device_index] = native_device;
+    file_system_restore_device_caches();
     save_device_index = -1;
     lock_handles();
-    while (time_handles) {
-        SaveTimeHandle *next = time_handles->next;
-        free(time_handles);
-        time_handles = next;
-    }
+    memset(time_handles, 0, sizeof(time_handles));
     unlock_handles();
 }

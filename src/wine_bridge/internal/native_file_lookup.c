@@ -22,7 +22,7 @@ static int romfs_lookup(char *path, FileSystemNativeEntryType *type)
     }
 }
 
-static int query_file(char *path, bool no_follow, struct stat *info)
+static int query_file(RuntimeContext *runtime, char *path, bool no_follow, struct stat *info)
 {
     FileSystemNativeEntryType type;
     int error = romfs_lookup(path, &type);
@@ -33,11 +33,13 @@ static int query_file(char *path, bool no_follow, struct stat *info)
         return -1;
     }
 #ifdef __SWITCH__
-    if (!info) {
-        switch (file_system_native_entry_type(path)) {
+    {
+        switch (file_system_lookup_entry_type(runtime, path)) {
         case FILE_SYSTEM_NATIVE_ENTRY_DIRECTORY:
         case FILE_SYSTEM_NATIVE_ENTRY_FILE:
-            return 0;
+            if (!info)
+                return 0;
+            break;
         case FILE_SYSTEM_NATIVE_ENTRY_MISSING:
             errno = ENOENT;
             return -1;
@@ -45,6 +47,8 @@ static int query_file(char *path, bool no_follow, struct stat *info)
             break;
         }
     }
+#else
+    (void)runtime;
 #endif
     struct stat scratch;
     if (!info)
@@ -62,7 +66,7 @@ int wine_native_file_lookup(RuntimeContext *runtime, const char *path, bool from
             return -1;
         }
         memcpy(resolved, path, length + 1);
-        if (query_file(resolved, no_follow, info) == 0)
+        if (query_file(runtime, resolved, no_follow, info) == 0)
             return 0;
         if (errno != ENOENT)
             return -1;
@@ -74,7 +78,7 @@ int wine_native_file_lookup(RuntimeContext *runtime, const char *path, bool from
             errno = error;
             return -1;
         }
-        if (query_file(resolved, no_follow, info) == 0)
+        if (query_file(runtime, resolved, no_follow, info) == 0)
             return 0;
         if (errno != ENOENT)
             return -1;

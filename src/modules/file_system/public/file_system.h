@@ -23,6 +23,12 @@ typedef enum FileSystemNativeEntryType {
  * Returns UNKNOWN when the path or error requires a full filesystem lookup.
  */
 FileSystemNativeEntryType file_system_native_entry_type(const char *path);
+/* Queries a native path using the active runtime's entry cache when available. */
+FileSystemNativeEntryType file_system_lookup_entry_type(RuntimeContext *runtime, const char *path);
+/* Returns the total bytes delivered by the mounted file device read hooks. */
+uint64_t file_system_device_bytes_read(void);
+/* Publishes the installed file device cache configuration to the runtime log. */
+void file_system_log_device_caches(RuntimeContext *runtime);
 
 /* Builds the index for the mounted romfs:/ device. */
 RuntimeStatus file_system_index_romfs(void);

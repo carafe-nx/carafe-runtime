@@ -88,6 +88,7 @@ typedef struct FileSystemStatEntry {
     bool has_stat;
     bool missing_casefolded;
     uint64_t generation;
+    uint64_t stat_generation;
 } FileSystemStatEntry;
 
 typedef struct FileSystemSectionBacking FileSystemSectionBacking;
@@ -199,6 +200,8 @@ void file_system_release_times(void);
 RuntimeStatus file_system_commit_times(FileSystemSaveCommit commit, void *context);
 bool file_system_times_pending(void);
 uint64_t file_system_times_generation(void);
+uint64_t file_system_tree_generation(const char *path);
+void file_system_note_save_tree_change(void);
 bool file_system_sidecar_io(void);
 int file_system_set_time(const char *key, const time_t *value, bool touch_parent);
 int file_system_remove_time(const char *key);
@@ -206,6 +209,10 @@ int file_system_move_times(const char *from, const char *to);
 void file_system_apply_time(const char *key, struct stat *info);
 #ifdef __SWITCH__
 RuntimeStatus file_system_install_time_device(void);
+void file_system_install_device_caches(void);
+void file_system_restore_device_caches(void);
+uint64_t file_system_sd_tree_generation(void);
+uint64_t file_system_sd_data_generation(void);
 void file_system_restore_time_device(void);
 #endif
 FileSystemStatus file_system_commit_save_locked(FileSystemState *state, FileSystemSaveCommit commit, void *context);

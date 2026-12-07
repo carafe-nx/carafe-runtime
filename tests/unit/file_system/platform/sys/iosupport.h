@@ -5,9 +5,13 @@
 #include <sys/time.h>
 #include <sys/types.h>
 
-struct _reent { int _errno; };
+struct _reent { int _errno; void *deviceData; };
 typedef struct { void *dirStruct; } DIR_ITER;
 typedef struct {
+    size_t structSize, dirStateSize;
+    void *deviceData;
+    ssize_t (*read_r)(struct _reent *, void *, char *, size_t);
+    off_t (*seek_r)(struct _reent *, void *, off_t, int);
     int (*open_r)(struct _reent *, void *, const char *, int, int);
     int (*close_r)(struct _reent *, void *);
     ssize_t (*write_r)(struct _reent *, void *, const char *, size_t);

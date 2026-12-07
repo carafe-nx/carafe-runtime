@@ -20,15 +20,13 @@
 #include "../protocol_internal.h"
 
 #if CARAFE_ENABLE_OVERLAY
-#include <reent.h>
-#include "overlay.h"
-
-static atomic_uint_fast64_t loading_bytes_read;
+static atomic_uint_fast64_t loading_read_start;
 static _Atomic(RuntimeContext *) loading_read_runtime;
 
 void wine_bridge_loading_reads_begin(RuntimeContext *runtime)
 {
-    atomic_store_explicit(&loading_bytes_read, 0, memory_order_relaxed);
+    file_system_log_device_caches(runtime);
+    atomic_store_explicit(&loading_read_start, file_system_device_bytes_read(), memory_order_relaxed);
     atomic_store_explicit(&loading_read_runtime, runtime, memory_order_release);
 }
 
@@ -36,24 +34,8 @@ uint64_t wine_bridge_loading_bytes_read(RuntimeContext *runtime)
 {
     if (atomic_load_explicit(&loading_read_runtime, memory_order_acquire) != runtime)
         return 0;
-    return atomic_load_explicit(&loading_bytes_read, memory_order_relaxed);
-}
-
-ssize_t __real__read_r(struct _reent *reentrancy, int descriptor, void *buffer, size_t size);
-
-ssize_t __wrap__read_r(struct _reent *reentrancy, int descriptor, void *buffer, size_t size)
-{
-    ssize_t transferred = __real__read_r(reentrancy, descriptor, buffer, size);
-    RuntimeContext *runtime = transferred > 0 ? atomic_load_explicit(&loading_read_runtime, memory_order_acquire) : NULL;
-    if (runtime && wine_bridge_active_runtime() == runtime && overlay_loading_active(runtime)) {
-        int saved_errno = errno;
-        struct stat information;
-        bool file_read = fstat(descriptor, &information) == 0 && S_ISREG(information.st_mode);
-        if (file_read)
-            atomic_fetch_add_explicit(&loading_bytes_read, (uint64_t)transferred, memory_order_relaxed);
-        errno = saved_errno;
-    }
-    return transferred;
+    uint64_t start = atomic_load_explicit(&loading_read_start, memory_order_relaxed);
+    return file_system_device_bytes_read() - start;
 }
 #endif
 
@@ -179,7 +161,7 @@ unsigned int horizon_registry_flush_key(unsigned int handle)
 
 static int stat_resolved_path(const char *path, struct stat *info, bool no_follow)
 {
-    FileSystemNativeEntryType entry = file_system_native_entry_type(path);
+    FileSystemNativeEntryType entry = file_system_lookup_entry_type(wine_bridge_active_runtime(), path);
     if (entry == FILE_SYSTEM_NATIVE_ENTRY_DIRECTORY) {
         *info = (struct stat){.st_mode = S_IFDIR | S_IRWXU | S_IRWXG | S_IRWXO, .st_nlink = 1};
         return 0;
@@ -377,7 +359,7 @@ static int open_resolved(const char *path, int flags, mode_t mode)
             return descriptor;
     }
     int open_error = errno;
-    FileSystemNativeEntryType entry = file_system_native_entry_type(path);
+    FileSystemNativeEntryType entry = file_system_lookup_entry_type(wine_bridge_active_runtime(), path);
     if (entry == FILE_SYSTEM_NATIVE_ENTRY_DIRECTORY)
         return create_directory_descriptor(path);
     if (entry == FILE_SYSTEM_NATIVE_ENTRY_MISSING || entry == FILE_SYSTEM_NATIVE_ENTRY_FILE) {
