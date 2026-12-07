@@ -3720,6 +3720,10 @@ static void test_menu_chord(RuntimeContext *runtime)
     OK(windowing_capture_pad(runtime, NULL, NULL));
 }
 
+#ifdef CARAFE_TEST_SETTINGS_SAVE
+void test_settings_save(RuntimeContext *runtime);
+#endif
+
 int main(void)
 {
     CHECK(!wine_bridge_active_runtime() && !wine_bridge_current_process());
@@ -3809,6 +3813,9 @@ int main(void)
     OK(wine_bridge_disconnect(wow64_root.connection));
     OK(wine_bridge_guest_process_begin_exit(runtime, wow64_root.object.id, 0, TEST_EXIT_CODE));
     OK(processes_guest_thread_exit(runtime, wow64_root.thread.id, TEST_EXIT_CODE));
+#ifdef CARAFE_TEST_SETTINGS_SAVE
+    test_settings_save(runtime);
+#endif
     OK(runtime_destroy(runtime));
     CHECK(sem_destroy(&ready) == 0);
     return EXIT_SUCCESS;

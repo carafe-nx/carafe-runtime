@@ -221,6 +221,7 @@ struct OverlayConsoleMenu {
     bool reset_armed;
     bool restart_available;
     bool changed_live;
+    uint32_t generation;
     unsigned pad_held;
     unsigned pad_repeating;
     uint64_t pad_repeat_at;

@@ -243,6 +243,12 @@ RuntimeStatus config_serialize_delta(const CarafeConfig *config, const CarafeCon
 RuntimeStatus config_save(const char *path, const CarafeConfig *config);
 
 #ifdef __SWITCH__
+/* Loads the packaged and legacy title settings without the live override or trial snapshot. */
+RuntimeStatus config_load_title_base(const char *path, CarafeConfig *out_config);
+
+/* Writes the title override against a borrowed startup base and queues its device commit. */
+RuntimeStatus config_stage_title_override(RuntimeContext *runtime, const CarafeConfig *config, const CarafeConfig *base);
+
 /* Persists or reads the effective settings that preceded a trial. */
 RuntimeStatus config_save_trial_snapshot(const CarafeConfig *config);
 RuntimeStatus config_load_trial_snapshot(CarafeConfig *out_config);

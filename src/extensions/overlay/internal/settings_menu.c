@@ -1,47 +1,10 @@
 #include "config.h"
 #include "overlay_menu_view.h"
 
-#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifdef __SWITCH__
-#include "file_system.h"
-
-RuntimeStatus overlay_settings_load_startup_base(CarafeConfig *config)
-{
-    FILE *package = fopen(CARAFE_CONFIG_PACKAGED_PATH, "rb");
-    RuntimeStatus status;
-    if (package) {
-        char *document = malloc(CARAFE_CONFIG_DOCUMENT_LIMIT + 1);
-        if (!document) {
-            fclose(package);
-            return RUNTIME_STATUS_OUT_OF_MEMORY;
-        }
-        size_t length = fread(document, 1, CARAFE_CONFIG_DOCUMENT_LIMIT + 1, package);
-        bool read_failed = ferror(package) != 0;
-        if (fclose(package) != 0 || read_failed)
-            status = RUNTIME_STATUS_IO_ERROR;
-        else
-            status = config_parse(document, length, config);
-        free(document);
-    } else if (errno == ENOENT) {
-        status = config_load_packaged(NULL, config);
-        if (status == RUNTIME_STATUS_NOT_FOUND)
-            status = config_load(CARAFE_CONFIG_FILENAME, config);
-    } else {
-        status = errno == EACCES || errno == EPERM ? RUNTIME_STATUS_PERMISSION_DENIED : RUNTIME_STATUS_IO_ERROR;
-    }
-    if (status != RUNTIME_STATUS_OK)
-        return status;
-    status = file_system_mount_title_save(false);
-    if (status == RUNTIME_STATUS_OK)
-        return config_import_legacy("save:", config, NULL);
-    return status == RUNTIME_STATUS_NOT_FOUND || status == RUNTIME_STATUS_NOT_SUPPORTED ? RUNTIME_STATUS_OK : status;
-}
-#endif
 
 typedef enum MenuSetting {
     MENU_APPLY,
@@ -76,6 +39,7 @@ struct OverlaySettingsMenu {
     CarafeConfig config;
     size_t count;
     size_t selected;
+    uint32_t generation;
     const CarafeConfigOptionSpec *options[MENU_MAX_ROWS];
     MenuSetting settings[MENU_MAX_ROWS];
     char labels[MENU_MAX_ROWS][MENU_LABEL_CAPACITY];
@@ -367,7 +331,7 @@ RuntimeStatus overlay_settings_menu_create(const CarafeConfig *config, OverlaySe
             overlay_menu_catalog_destroy(catalog);
             return RUNTIME_STATUS_OUT_OF_MEMORY;
         }
-        status = overlay_settings_load_startup_base(base);
+        status = config_load_title_base(NULL, base);
         if (status == RUNTIME_STATUS_OK)
             status = make_console(base, config, catalog, OVERLAY_MENU_FAILURE_NONE, false, out_menu);
         else
@@ -404,7 +368,11 @@ RuntimeStatus overlay_settings_menu_input(OverlaySettingsMenu *menu, OverlayMenu
         return RUNTIME_STATUS_OK;
     }
     if (command == OVERLAY_MENU_UP || command == OVERLAY_MENU_DOWN) {
-        menu->selected = cycle_index((uint32_t)menu->selected, (uint32_t)menu->count, command == OVERLAY_MENU_DOWN);
+        size_t selected = cycle_index((uint32_t)menu->selected, (uint32_t)menu->count, command == OVERLAY_MENU_DOWN);
+        if (selected != menu->selected) {
+            menu->selected = selected;
+            ++menu->generation;
+        }
         return RUNTIME_STATUS_OK;
     }
     if (command > OVERLAY_MENU_CANCEL)
@@ -417,14 +385,24 @@ RuntimeStatus overlay_settings_menu_input(OverlaySettingsMenu *menu, OverlayMenu
     }
     bool forward = command != OVERLAY_MENU_PREVIOUS_VALUE;
     const CarafeConfigOptionSpec *option = menu->options[menu->selected];
+    char previous[MENU_LABEL_CAPACITY];
+    strcpy(previous, menu->items[menu->selected]);
     RuntimeStatus status = RUNTIME_STATUS_OK;
     if (option)
         status = change_option(&menu->config, option, forward);
     else
         change_setting(&menu->config, setting, forward);
-    if (status == RUNTIME_STATUS_OK)
+    if (status == RUNTIME_STATUS_OK) {
         rebuild_menu(menu);
+        if (strcmp(previous, menu->items[menu->selected]) != 0)
+            ++menu->generation;
+    }
     return status;
+}
+
+uint32_t overlay_settings_menu_generation(const OverlaySettingsMenu *menu)
+{
+    return menu->console ? menu->console->generation : menu->generation;
 }
 
 const CarafeConfig *overlay_settings_menu_config(const OverlaySettingsMenu *menu)

@@ -112,6 +112,7 @@ static void merge_changes(OverlayConsoleMenu *menu)
 
 RuntimeStatus overlay_registry_refresh(OverlayConsoleMenu *menu)
 {
+    ++menu->generation;
     menu->reg_count = 0;
     if (menu->reg_hive < 0)
         return RUNTIME_STATUS_OK;
@@ -242,8 +243,9 @@ static void drop_change(OverlayConsoleMenu *menu, int index)
 RuntimeStatus overlay_registry_remove_pending(OverlayConsoleMenu *menu, const CarafeRegEntry *entry)
 {
     int index = pending_index(menu, entry->key_id, entry->name);
-    if (index >= 0)
-        drop_change(menu, index);
+    if (index < 0)
+        return RUNTIME_STATUS_OK;
+    drop_change(menu, index);
     return overlay_registry_refresh(menu);
 }
 

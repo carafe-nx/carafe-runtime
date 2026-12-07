@@ -308,12 +308,12 @@ void overlay_settings_menu_destroy(OverlaySettingsMenu *menu);
 RuntimeStatus overlay_settings_menu_input(OverlaySettingsMenu *menu, OverlayMenuCommand command,
                                             OverlayMenuAction *out_action);
 
+/* Returns the visual revision of a non-null menu, excluding input repeat bookkeeping. */
+uint32_t overlay_settings_menu_generation(const OverlaySettingsMenu *menu);
+
 /* Borrows the staged settings until the menu is changed or destroyed. */
 const CarafeConfig *overlay_settings_menu_config(const OverlaySettingsMenu *menu);
 RuntimeStatus overlay_settings_menu_merge_live(const OverlaySettingsMenu *menu, CarafeConfig *config);
-#ifdef __SWITCH__
-RuntimeStatus overlay_settings_load_startup_base(CarafeConfig *config);
-#endif
 
 /* Blends the current menu and selected row over the game using the borrowed font. */
 RuntimeStatus overlay_settings_menu_render(const OverlaySettingsMenu *menu, OverlayFont *font,

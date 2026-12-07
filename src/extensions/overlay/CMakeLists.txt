@@ -37,9 +37,6 @@ if(TARGET carafe_extension_config)
         internal/overlay_menu_text.c
     )
     target_link_libraries(carafe_extension_overlay PRIVATE carafe_extension_config carafe_module_registry)
-    if(CARAFE_SWITCH)
-        target_link_libraries(carafe_extension_overlay PRIVATE carafe_module_file_system)
-    endif()
     target_compile_definitions(carafe_extension_overlay PUBLIC CARAFE_OVERLAY_HAS_CONFIG_MENU)
 endif()
 

@@ -277,11 +277,54 @@ static RuntimeStatus menu_input(OverlayConsoleMenu *menu, OverlayMenuCommand com
     return RUNTIME_STATUS_OK;
 }
 
-static RuntimeStatus report_input(OverlayConsoleMenu *menu, RuntimeStatus status, OverlayMenuAction *action)
+typedef struct MenuInputView {
+    uint32_t generation;
+    int navigation[25];
+    CarafeChord chord;
+    const char *edit_error;
+    char edit_name[CARAFE_REG_NAME];
+    char edit_text[CARAFE_REG_NAME];
+} MenuInputView;
+
+static MenuInputView input_view(const OverlayConsoleMenu *menu)
+{
+    MenuInputView view = {
+        .generation = menu->generation,
+        .navigation = {menu->tab, menu->focus, menu->scroll, menu->group, menu->page, menu->group_focus,
+            menu->group_scroll, menu->pad_focus, menu->picker, menu->picker_focus, menu->confirm,
+            menu->confirm_focus, menu->trial, menu->reset_armed, menu->reg, menu->reg_focus, menu->reg_scroll,
+            menu->reg_armed, menu->reg_hive, menu->edit, menu->edit_field, menu->edit_key, menu->edit_hex,
+            menu->edit_shift, (int)menu->edit_type},
+    };
+    if (menu->picker)
+        view.chord = menu->picker_chord;
+    if (menu->edit) {
+        view.edit_error = menu->edit_error;
+        strcpy(view.edit_name, menu->edit_name);
+        strcpy(view.edit_text, menu->edit_text);
+    }
+    return view;
+}
+
+static bool input_view_changed(const OverlayConsoleMenu *menu, const MenuInputView *before)
+{
+    const MenuInputView after = input_view(menu);
+    return memcmp(before->navigation, after.navigation, sizeof(after.navigation)) != 0 ||
+        before->chord.count != after.chord.count ||
+        memcmp(before->chord.code, after.chord.code, (size_t)after.chord.count * sizeof(*after.chord.code)) != 0 ||
+        before->edit_error != after.edit_error || strcmp(before->edit_name, after.edit_name) != 0 ||
+        strcmp(before->edit_text, after.edit_text) != 0;
+}
+
+static RuntimeStatus report_input(OverlayConsoleMenu *menu, const MenuInputView *before, RuntimeStatus status,
+                                  OverlayMenuAction *action)
 {
     if (status == RUNTIME_STATUS_OK && *action == OVERLAY_MENU_CONTINUE && menu->changed_live && menu->restart_available)
         *action = OVERLAY_MENU_LIVE_CHANGE;
-    menu->hit_count = 0;
+    if (menu->generation != before->generation || input_view_changed(menu, before)) {
+        menu->generation = before->generation + 1;
+        menu->hit_count = 0;
+    }
     return status;
 }
 
@@ -290,7 +333,9 @@ RuntimeStatus overlay_console_menu_input(OverlayConsoleMenu *menu, OverlayMenuCo
 {
     *action = OVERLAY_MENU_CONTINUE;
     menu->changed_live = false;
-    return report_input(menu, menu_input(menu, command, action), action);
+    const MenuInputView before = input_view(menu);
+    RuntimeStatus status = menu_input(menu, command, action);
+    return report_input(menu, &before, status, action);
 }
 
 static RuntimeStatus touch_button(OverlayConsoleMenu *menu, int button, OverlayMenuAction *action)
@@ -369,7 +414,9 @@ RuntimeStatus overlay_console_menu_touch(OverlayConsoleMenu *menu, int x, int y,
         Hit hit = menu->hits[index];
         if (local_x >= hit.x && local_x < hit.x + hit.w && local_y >= hit.y && local_y < hit.y + hit.h) {
             menu->changed_live = false;
-            return report_input(menu, tap(menu, hit, action), action);
+            const MenuInputView before = input_view(menu);
+            RuntimeStatus status = tap(menu, hit, action);
+            return report_input(menu, &before, status, action);
         }
     }
     return RUNTIME_STATUS_NOT_FOUND;

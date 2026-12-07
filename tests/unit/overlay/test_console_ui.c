@@ -2,9 +2,10 @@
 #undef NDEBUG
 #endif
 
-#include "overlay.h"
+#include "overlay_ui.h"
 
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +39,98 @@ static void clear(OverlaySurface surface)
 {
     memset(surface.pixels, 0, surface.capacity);
 }
+
+static void check_cached_background(OverlaySurface surface)
+{
+    const unsigned alpha = 214;
+    memset(surface.pixels, 0x7f, surface.capacity);
+    OverlaySurface reference = new_surface();
+    memcpy(reference.pixels, surface.pixels, surface.capacity);
+    const float center_x = surface.width * 0.78f;
+    const float center_y = surface.height * 0.46f;
+    const float bottom = surface.height - center_y;
+    const float reach = sqrtf(center_x * center_x + bottom * bottom);
+    for (int y = 0; y < surface.height; ++y) {
+        for (int x = 0; x < surface.width; ++x) {
+            const float dx = x - center_x, dy = y - center_y;
+            const float position = sqrtf(dx * dx + dy * dy) / reach;
+            bool inner = position < 0.45f;
+            unsigned fraction = (unsigned)((inner ? position / 0.45f :
+                                            fminf((position - 0.45f) / 0.55f, 1.0f)) * 255.0f);
+            uint32_t from = inner ? OVERLAY_UI_CENTER : OVERLAY_UI_MIDDLE;
+            uint32_t to = inner ? OVERLAY_UI_MIDDLE : OVERLAY_UI_EDGE;
+            uint32_t color = 0;
+            for (unsigned shift = 0; shift < 24; shift += 8)
+                color |= ((((from >> shift) & 255) * (255 - fraction) +
+                           ((to >> shift) & 255) * fraction) / 255) << shift;
+            overlay_blend_pixel(reference.pixels + (size_t)y * reference.stride + x * 4,
+                                overlay_ui_color(color, alpha));
+        }
+    }
+    OverlayCanvas canvas = overlay_ui_canvas(&surface, NULL);
+    for (unsigned frame = 0; frame < 2; ++frame) {
+        memset(surface.pixels, 0x7f, surface.capacity);
+        overlay_ui_background(&canvas, alpha);
+        assert(memcmp(surface.pixels, reference.pixels, surface.capacity) == 0);
+    }
+    free(reference.pixels);
+    clear(surface);
+}
+
+#ifdef CARAFE_TEST_MEASURE_WRAP
+static size_t measured_bytes;
+OverlayTextSize __real_overlay_font_measure_weight(OverlayFont *font, const char *text, int size, OverlayFontWeight weight);
+OverlayTextSize __wrap_overlay_font_measure_weight(OverlayFont *font, const char *text, int size, OverlayFontWeight weight)
+{
+    measured_bytes += strlen(text);
+    return __real_overlay_font_measure_weight(font, text, size, weight);
+}
+
+static void check_linear_wrap(OverlaySurface surface)
+{
+    const OverlayTextStyle style = {.size = 7, .line_height = 10, .color = OVERLAY_UI_INK};
+    OverlayCanvas canvas = overlay_ui_canvas(&surface, NULL);
+    assert(overlay_ui_wrapped_height(&canvas, "   one two three", &style, 46) == 20);
+    assert(overlay_ui_wrapped_height(&canvas, "    ", &style, 46) == 0);
+    const char text[] = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen";
+    measured_bytes = 0;
+    const int height = overlay_ui_wrapped_height(&canvas, text, &style, 250);
+    assert(height == 20);
+    assert(measured_bytes <= sizeof(text));
+    assert(overlay_ui_wrap(&canvas, text, &style, 0, 0, 250) == height);
+    clear(surface);
+}
+#endif
+
+#ifdef CARAFE_TEST_GLYPH_CACHE
+#include <ft2build.h>
+#include FT_FREETYPE_H
+
+static size_t rasterizations;
+FT_Error __real_FT_Render_Glyph(FT_GlyphSlot slot, FT_Render_Mode mode);
+FT_Error __wrap_FT_Render_Glyph(FT_GlyphSlot slot, FT_Render_Mode mode)
+{
+    ++rasterizations;
+    return __real_FT_Render_Glyph(slot, mode);
+}
+
+static void check_cached_glyphs(OverlaySurface cold, OverlayFont *font)
+{
+    OverlaySurface hot = new_surface();
+    const OverlayColor color = {42, 77, 128, 215};
+    rasterizations = 0;
+    overlay_font_draw_weight(font, &cold, 0, 3, "AV fi é Њ", 25, OVERLAY_FONT_REGULAR, color);
+    assert(rasterizations > 0);
+    size_t cold_rasterizations = rasterizations;
+    overlay_font_draw_weight(font, &hot, 0, 3, "AV fi é Њ", 25, OVERLAY_FONT_REGULAR, color);
+    assert(rasterizations == cold_rasterizations);
+    assert(memcmp(cold.pixels, hot.pixels, cold.capacity) == 0);
+    overlay_font_draw_weight(font, &hot, 0, 3, "AV fi é Њ", 28, OVERLAY_FONT_REGULAR, color);
+    assert(rasterizations > cold_rasterizations);
+    free(hot.pixels);
+    clear(cold);
+}
+#endif
 
 static const OverlayErrorReport error_report = {
     .code = 0xc0000005, .elapsed_seconds = 43, .game_title = "Windows game", .language = "en",
@@ -175,13 +268,19 @@ static void check_menu(OverlaySurface surface, OverlayFont *font)
     assert(color_at(surface, 0, 719) == UINT32_C(0xd6140709));
     assert(color_at(surface, 75, 135) == UINT32_C(0xfffff5f8));
     OverlayMenuAction action;
+    uint32_t generation = overlay_settings_menu_generation(menu);
+    assert(overlay_settings_menu_pad(menu, 0, 1, -1, 0, &action) == RUNTIME_STATUS_OK);
+    assert(action == OVERLAY_MENU_CONTINUE && overlay_settings_menu_generation(menu) == generation);
     assert(overlay_settings_menu_pad(menu, OVERLAY_MENU_PAD_RIGHT, 0, 0, 1, &action) == RUNTIME_STATUS_OK);
     assert(action == OVERLAY_MENU_LIVE_CHANGE);
+    assert(overlay_settings_menu_generation(menu) == ++generation);
     assert(overlay_settings_menu_config(menu)->graphics.frame_rate_limit == 30);
     assert(overlay_settings_menu_pad(menu, OVERLAY_MENU_PAD_RIGHT, 0, 0, 200000000, &action) == RUNTIME_STATUS_OK);
     assert(action == OVERLAY_MENU_CONTINUE && overlay_settings_menu_config(menu)->graphics.frame_rate_limit == 30);
+    assert(overlay_settings_menu_generation(menu) == generation);
     assert(overlay_settings_menu_pad(menu, OVERLAY_MENU_PAD_RIGHT, 0, 0, 400000000, &action) == RUNTIME_STATUS_OK);
     assert(action == OVERLAY_MENU_LIVE_CHANGE && overlay_settings_menu_config(menu)->graphics.frame_rate_limit == 60);
+    assert(overlay_settings_menu_generation(menu) == ++generation);
     assert(command(menu, OVERLAY_MENU_PREVIOUS_VALUE) == OVERLAY_MENU_LIVE_CHANGE);
     assert(overlay_settings_menu_start(menu)->graphics.frame_rate_limit == 0);
     clear(surface);
@@ -286,6 +385,14 @@ void test_console_ui(void)
     if (font_path)
         assert(overlay_font_load(font_path, &font) == RUNTIME_STATUS_OK);
     OverlaySurface surface = new_surface();
+    check_cached_background(surface);
+#ifdef CARAFE_TEST_MEASURE_WRAP
+    check_linear_wrap(surface);
+#endif
+#ifdef CARAFE_TEST_GLYPH_CACHE
+    if (font)
+        check_cached_glyphs(surface, font);
+#endif
     check_error(surface, font);
     check_hud_and_keyboard(surface, font);
 #ifdef CARAFE_OVERLAY_HAS_CONFIG_MENU

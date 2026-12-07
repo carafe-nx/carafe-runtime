@@ -582,6 +582,7 @@ void wine_nx_input_take(struct input_snapshot *out)
 
 unsigned int wine_nx_osk_copy(int screen_width, int screen_height, void *pixels, int stride, int rgba)
 {
+    extern uint32_t wine_bridge_display_settings_copy(const GraphicsFramebuffer *frame, bool rgba);
     if (screen_width <= 0 || screen_height <= 0 || stride <= 0 || !pixels)
         return 0;
     RuntimeContext *runtime = wine_bridge_active_runtime();
@@ -592,24 +593,9 @@ unsigned int wine_nx_osk_copy(int screen_width, int screen_height, void *pixels,
     if (status == RUNTIME_STATUS_NOT_FOUND && settings_generation &&
         (size_t)stride / sizeof(uint32_t) >= (size_t)screen_width &&
         !(stride % (int)sizeof(uint32_t))) {
-        memset(pixels, 0, (size_t)stride * (size_t)screen_height);
         const GraphicsFramebuffer frame = {pixels, (uint32_t)screen_width, (uint32_t)screen_height,
                                            (uint32_t)stride / sizeof(uint32_t)};
-        if (!wine_bridge_display_settings_draw(&frame))
-            return 0;
-        if (!rgba) {
-            enum { BLUE_RED_SHIFT = 16, BLUE_MASK = 0xff, RED_MASK = 0xff0000 };
-            const uint32_t other_channels = UINT32_C(0xff00ff00);
-            for (int row = 0; row < screen_height; ++row) {
-                uint32_t *line = frame.pixels + (size_t)row * frame.stride_pixels;
-                for (int column = 0; column < screen_width; ++column) {
-                    uint32_t color = line[column];
-                    line[column] = (color & other_channels) | ((color & BLUE_MASK) << BLUE_RED_SHIFT) |
-                                   ((color & RED_MASK) >> BLUE_RED_SHIFT);
-                }
-            }
-        }
-        return settings_generation;
+        return wine_bridge_display_settings_copy(&frame, rgba != 0);
     }
     report_display_error(runtime, status, "wine_bridge: on-screen keyboard copy failed");
     return generation;
