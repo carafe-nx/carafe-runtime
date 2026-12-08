@@ -25,6 +25,19 @@ static unsigned staged_publications;
 static unsigned native_queries, native_reads, native_stats, native_fstats;
 static bool fail_after_open, allocate_during_read, fail_next_allocation;
 static unsigned backing_allocations;
+char *fake_heap_start;
+char *fake_heap_end;
+static uint64_t mock_system_tick = 1;
+
+uint64_t armGetSystemTick(void)
+{
+    return mock_system_tick;
+}
+
+uint64_t armTicksToNs(uint64_t ticks)
+{
+    return ticks;
+}
 
 void *__real_memalign(size_t alignment, size_t size);
 void *__wrap_memalign(size_t alignment, size_t size)
@@ -421,6 +434,62 @@ static void check_shared_cache_limit(void)
     CHECK(!unlink(path));
 }
 
+static void check_dynamic_cache_and_reclaim(void)
+{
+    enum {
+        CHUNKS_PER_FILE = 8,
+        GROW_FILES = 48,
+        GROW_BYTES = GROW_FILES * CHUNKS_PER_FILE * FILE_SYSTEM_READ_BLOCK,
+        MIN_CACHE_BYTES = 32 * 1024 * 1024
+    };
+    const char *path = "sdmc:/cache-dynamic";
+    int seed = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(seed >= 0 && !ftruncate(seed, FILE_SYSTEM_READ_BLOCK * CHUNKS_PER_FILE) && !close(seed));
+    fake_heap_start = (char *)(uintptr_t)0x10000000;
+    fake_heap_end = fake_heap_start + (size_t)800 * 1024 * 1024;
+    mock_system_tick += UINT64_C(5000000000);
+    file_system_install_device_caches();
+    const devoptab_t *device = devoptab_list[1];
+    struct _reent reentrancy = {.deviceData = device->deviceData};
+    int descriptors[GROW_FILES];
+    for (size_t index = 0; index < GROW_FILES; ++index) {
+        CHECK(!device->open_r(&reentrancy, &descriptors[index], path, O_RDONLY, 0));
+        for (off_t block = 0; block < CHUNKS_PER_FILE; ++block) {
+            off_t offset = block * FILE_SYSTEM_READ_BLOCK;
+            char byte;
+            CHECK(device->seek_r(&reentrancy, &descriptors[index], offset, SEEK_SET) == offset);
+            CHECK(device->read_r(&reentrancy, &descriptors[index], &byte, 1) == 1 && !byte);
+        }
+    }
+    fake_heap_end = fake_heap_start;
+    mock_system_tick += UINT64_C(5000000000);
+    char byte;
+    CHECK(device->seek_r(&reentrancy, &descriptors[0], 0, SEEK_SET) == 0);
+    CHECK(device->read_r(&reentrancy, &descriptors[0], &byte, 1) == 1 && !byte);
+    CHECK(file_system_reclaim_cache() == MIN_CACHE_BYTES);
+
+    fake_heap_end = fake_heap_start + (size_t)800 * 1024 * 1024;
+    CHECK(device->seek_r(&reentrancy, &descriptors[0], 0, SEEK_SET) == 0);
+    CHECK(device->read_r(&reentrancy, &descriptors[0], &byte, 1) == 1 && !byte);
+    CHECK(!file_system_reclaim_cache());
+
+    mock_system_tick += UINT64_C(5000000000);
+    for (size_t index = 0; index < GROW_FILES; ++index) {
+        for (off_t block = 0; block < CHUNKS_PER_FILE; ++block) {
+            off_t offset = block * FILE_SYSTEM_READ_BLOCK;
+            CHECK(device->seek_r(&reentrancy, &descriptors[index], offset, SEEK_SET) == offset);
+            CHECK(device->read_r(&reentrancy, &descriptors[index], &byte, 1) == 1 && !byte);
+        }
+    }
+    CHECK(file_system_reclaim_cache() == GROW_BYTES && !file_system_reclaim_cache());
+    for (size_t index = 0; index < GROW_FILES; ++index)
+        CHECK(!device->close_r(&reentrancy, &descriptors[index]));
+    fake_heap_start = NULL;
+    fake_heap_end = NULL;
+    file_system_restore_device_caches();
+    CHECK(!unlink(path));
+}
+
 void test_device_read_cache(RuntimeContext *runtime)
 {
     enum { BLOCK = 1024, READS = 1000, FILE_BYTES = BLOCK * BLOCK };
@@ -524,6 +593,7 @@ void test_device_read_cache(RuntimeContext *runtime)
     free(writer);
     free(data);
     check_shared_cache_limit();
+    check_dynamic_cache_and_reclaim();
     CHECK(devoptab_list[1] == &native_sd && devoptab_list[2] == &native_romfs);
     devoptab_list[1] = devoptab_list[2] = NULL;
     CHECK(!rmdir("sdmc:") && !rmdir("romfs:") && !rmdir("save:") && !fchdir(cwd) && !close(cwd) && !rmdir(directory));

@@ -18,7 +18,8 @@ enum {
     LOG_RECORD_CAPACITY = 1024,
     LOG_STARTUP_COPY_CHUNK_BYTES = 4096,
     LOG_BUDGET_MARKER_CAPACITY = 128,
-    LOG_CONTENTION_MARKER_CAPACITY = 96
+    LOG_CONTENTION_MARKER_CAPACITY = 96,
+    LOG_ROTATION_HISTORY = 5
 };
 
 typedef enum LoggingPriority {
@@ -31,7 +32,8 @@ typedef enum LoggingPriority {
 
 static char runtime_file_buffer[LOG_RUNTIME_BUFFER_BYTES];
 static const char runtime_basename[] = "carafe-runtime.log";
-static const char previous_basename[] = "carafe-runtime.prev.log";
+static const char runtime_stem[] = "carafe-runtime";
+static const char runtime_extension[] = ".log";
 
 RuntimeStatus logging_merge_status(RuntimeStatus first, RuntimeStatus second)
 {
@@ -204,28 +206,88 @@ static bool same_basename(const char *left, const char *right)
     return *left == *right;
 }
 
-static RuntimeStatus rotate_runtime_log(const char *path, const char *previous_path)
+static bool same_prefix(const char *left, const char *right, size_t length)
+{
+    for (size_t index = 0; index < length; ++index) {
+        if (!left[index] || fold_ascii((unsigned char)left[index]) != fold_ascii((unsigned char)right[index])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool is_rotated_runtime_basename(const char *basename)
+{
+    size_t stem_length = sizeof(runtime_stem) - 1;
+    size_t extension_length = sizeof(runtime_extension) - 1;
+    if (!same_prefix(basename, runtime_stem, stem_length) || basename[stem_length] != '.') {
+        return false;
+    }
+    char slot = basename[stem_length + 1];
+    if (slot < '1' || slot > '0' + LOG_ROTATION_HISTORY) {
+        return false;
+    }
+    return same_basename(basename + stem_length + 2, runtime_extension) &&
+           strlen(basename) == stem_length + 2 + extension_length;
+}
+
+static RuntimeStatus rotate_single_log(const char *from, const char *to)
 {
 #ifdef _WIN32
-    DWORD attributes = GetFileAttributesA(path);
+    DWORD attributes = GetFileAttributesA(from);
     if (attributes == INVALID_FILE_ATTRIBUTES)
         return GetLastError() == ERROR_FILE_NOT_FOUND ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
     if (attributes & FILE_ATTRIBUTE_DIRECTORY)
         return RUNTIME_STATUS_IO_ERROR;
-    return MoveFileExA(path, previous_path, MOVEFILE_REPLACE_EXISTING) ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
+    return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING) ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
 #else
     struct stat info;
-    if (stat(path, &info) != 0)
+    if (stat(from, &info) != 0)
         return errno == ENOENT ? RUNTIME_STATUS_OK : RUNTIME_STATUS_IO_ERROR;
     if (!S_ISREG(info.st_mode))
         return RUNTIME_STATUS_IO_ERROR;
-    if (rename(path, previous_path) == 0)
+    if (rename(from, to) == 0)
         return RUNTIME_STATUS_OK;
-    if (errno != EEXIST || stat(previous_path, &info) != 0 || !S_ISREG(info.st_mode) ||
-        remove(previous_path) != 0 || rename(path, previous_path) != 0)
+    if (errno != EEXIST || stat(to, &info) != 0 || !S_ISREG(info.st_mode) ||
+        remove(to) != 0 || rename(from, to) != 0)
         return RUNTIME_STATUS_IO_ERROR;
     return RUNTIME_STATUS_OK;
 #endif
+}
+
+static RuntimeStatus rotate_runtime_log(const char *path, size_t path_size)
+{
+    size_t length = path_size - 1;
+    size_t extension_length = sizeof(runtime_extension) - 1;
+    if (length <= extension_length ||
+        !same_basename(path + length - extension_length, runtime_extension)) {
+        return RUNTIME_STATUS_OK;
+    }
+    int stem = (int)(length - extension_length);
+    size_t scratch_size = path_size + 16;
+    char *from = malloc(scratch_size);
+    char *to = malloc(scratch_size);
+    if (!from || !to) {
+        free(from);
+        free(to);
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    }
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+    for (int index = LOG_ROTATION_HISTORY - 1; index >= 0 && status == RUNTIME_STATUS_OK; --index) {
+        int from_size = index == 0
+            ? snprintf(from, scratch_size, "%s", path)
+            : snprintf(from, scratch_size, "%.*s.%d%s", stem, path, index, runtime_extension);
+        int to_size = snprintf(to, scratch_size, "%.*s.%d%s", stem, path, index + 1, runtime_extension);
+        if (from_size < 0 || (size_t)from_size >= scratch_size ||
+            to_size < 0 || (size_t)to_size >= scratch_size) {
+            status = RUNTIME_STATUS_INTERNAL_ERROR;
+            break;
+        }
+        status = rotate_single_log(from, to);
+    }
+    free(from);
+    free(to);
+    return status;
 }
 
 RuntimeStatus logging_sinks_open(LoggingSinks *sinks, const char *path, uint64_t budget_bytes)
@@ -236,15 +298,12 @@ RuntimeStatus logging_sinks_open(LoggingSinks *sinks, const char *path, uint64_t
     size_t path_size = strlen(path) + 1;
     const char *basename = path_basename(path);
     bool rotate = same_basename(basename, runtime_basename);
-    size_t directory_size = (size_t)(basename - path);
-    char *saved_path = malloc(rotate ? directory_size + sizeof(previous_basename) : path_size);
+    char *saved_path = malloc(path_size);
     if (!saved_path) {
         return RUNTIME_STATUS_OUT_OF_MEMORY;
     }
     if (rotate) {
-        memcpy(saved_path, path, directory_size);
-        memcpy(saved_path + directory_size, previous_basename, sizeof(previous_basename));
-        RuntimeStatus status = rotate_runtime_log(path, saved_path);
+        RuntimeStatus status = rotate_runtime_log(path, path_size);
         if (status != RUNTIME_STATUS_OK) {
             free(saved_path);
             return status;
@@ -345,7 +404,7 @@ RuntimeStatus logging_sinks_open_mirror(LoggingSinks *sinks, const char *path)
         return RUNTIME_STATUS_NOT_FOUND;
     }
     const char *basename = path_basename(path);
-    if (!*basename || same_basename(basename, runtime_basename) || same_basename(basename, previous_basename) ||
+    if (!*basename || same_basename(basename, runtime_basename) || is_rotated_runtime_basename(basename) ||
         same_basename(basename, path_basename(sinks->runtime_path))) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }

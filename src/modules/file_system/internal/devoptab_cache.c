@@ -1,10 +1,12 @@
 #include <fcntl.h>
 #include <limits.h>
+#include <malloc.h>
 #include <stdio.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/iosupport.h>
+#include <switch/arm/counter.h>
 #include <switch/runtime/devices/fs_dev.h>
 
 #include "file_system_internal.h"
@@ -14,7 +16,11 @@
 enum {
     CHUNKS_PER_FILE = 8,
     MEBIBYTE = 1024 * 1024,
-    MAX_CHUNKS = 32 * MEBIBYTE / FILE_SYSTEM_READ_BLOCK,
+    POOL_MIN_CHUNKS = 32 * MEBIBYTE / FILE_SYSTEM_READ_BLOCK,
+    POOL_MAX_CHUNKS = 192 * MEBIBYTE / FILE_SYSTEM_READ_BLOCK,
+    POOL_FREE_FLOOR_MB = 512,
+    POOL_FREE_SHARE = 3,
+    POOL_RESIZE_STEP_CHUNKS = 16 * MEBIBYTE / FILE_SYSTEM_READ_BLOCK,
     HANDLE_SLOTS = 1024,
     HANDLE_BUCKETS = 256,
     CURSOR_LOCKS = 64,
@@ -22,10 +28,13 @@ enum {
     PATH_BUCKETS = 1024,
 };
 
+static const uint64_t POOL_RESIZE_INTERVAL_NS = UINT64_C(5000000000);
+
 typedef struct ReadChunk {
     char *data;
     uint64_t owner;
     uint64_t generation;
+    uint64_t used_at;
     off_t offset;
     size_t size;
     unsigned borrowers;
@@ -77,12 +86,14 @@ enum { SD_DEVICE, ROM_DEVICE, SAVE_DEVICE, DEVICE_COUNT };
 static const char *const device_paths[DEVICE_COUNT] = {"sdmc:/", "romfs:/", "save:/"};
 static CachedDevice devices[DEVICE_COUNT];
 static pthread_once_t device_locks_once = PTHREAD_ONCE_INIT;
-static ReadChunk pool[MAX_CHUNKS];
-static atomic_bool pool_disabled;
-static size_t next_chunk;
+static ReadChunk pool[POOL_MAX_CHUNKS];
+static size_t pool_used;
+static atomic_size_t pool_max = POOL_MIN_CHUNKS;
+static atomic_uint_fast64_t pool_settled_at;
+static uint64_t pool_clock;
 static pthread_mutex_t pool_mutex = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t loading_bytes_read;
-static const char cache_summary[] = "[SDCACHE] %s read/stat cache: 128 KiB chunks, 8 per file, up to 32 MiB shared";
+static const char cache_summary[] = "[SDCACHE] %s read/stat cache: 128 KiB chunks, 8 per file, 32 to 192 MiB shared";
 
 static void acquire(pthread_mutex_t *mutex)
 {
@@ -141,7 +152,10 @@ static void discard_chunk(ReadChunk *chunk)
 {
     chunk->owner = 0;
     if (!chunk->borrowers) {
-        free(chunk->data);
+        if (chunk->data) {
+            free(chunk->data);
+            --pool_used;
+        }
         *chunk = (ReadChunk){0};
     }
 }
@@ -152,40 +166,130 @@ static void return_chunk(ReadChunk *chunk)
         discard_chunk(chunk);
 }
 
+static void trim_pool(void)
+{
+    size_t limit = atomic_load_explicit(&pool_max, memory_order_relaxed);
+    while (pool_used > limit) {
+        ReadChunk *oldest = NULL;
+        for (size_t index = 0; index < POOL_MAX_CHUNKS; ++index) {
+            ReadChunk *chunk = &pool[index];
+            if (!chunk->data || chunk->borrowers)
+                continue;
+            if (!oldest || chunk->used_at < oldest->used_at)
+                oldest = chunk;
+        }
+        if (!oldest)
+            break;
+        discard_chunk(oldest);
+    }
+}
+
+static size_t available_heap_mebibytes(void)
+{
+    extern char *fake_heap_start, *fake_heap_end;
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+    struct mallinfo2 heap = mallinfo2();
+#else
+    struct mallinfo heap = mallinfo();
+#endif
+    uint64_t heap_size = fake_heap_end > fake_heap_start ? (uint64_t)(uintptr_t)(fake_heap_end - fake_heap_start) : 0;
+    uint64_t arena = (uint64_t)(size_t)heap.arena;
+    uint64_t fordblks = (uint64_t)(size_t)heap.fordblks;
+    uint64_t free_bytes = fordblks + (heap_size > arena ? heap_size - arena : 0);
+    return (size_t)(free_bytes >> 20);
+}
+
+static size_t compute_pool_target(void)
+{
+    uint64_t free_mb = available_heap_mebibytes();
+    acquire(&pool_mutex);
+    size_t used = pool_used;
+    release(&pool_mutex);
+    uint64_t room = free_mb + (((uint64_t)used * FILE_SYSTEM_READ_BLOCK) >> 20);
+    if (room <= POOL_FREE_FLOOR_MB)
+        return POOL_MIN_CHUNKS;
+    uint64_t chunks = (room - POOL_FREE_FLOOR_MB) / POOL_FREE_SHARE * (MEBIBYTE / FILE_SYSTEM_READ_BLOCK);
+    if (chunks < POOL_MIN_CHUNKS)
+        return POOL_MIN_CHUNKS;
+    if (chunks > POOL_MAX_CHUNKS)
+        return POOL_MAX_CHUNKS;
+    return (size_t)chunks;
+}
+
+static void resize_pool(void)
+{
+    uint64_t now = armGetSystemTick();
+    uint64_t settled_at = atomic_load_explicit(&pool_settled_at, memory_order_relaxed);
+    if (settled_at && armTicksToNs(now - settled_at) < POOL_RESIZE_INTERVAL_NS)
+        return;
+    size_t target = compute_pool_target();
+    acquire(&pool_mutex);
+    if (atomic_load_explicit(&pool_settled_at, memory_order_relaxed) != settled_at) {
+        release(&pool_mutex);
+        return;
+    }
+    atomic_store_explicit(&pool_settled_at, now, memory_order_relaxed);
+    size_t current = atomic_load_explicit(&pool_max, memory_order_relaxed);
+    size_t delta = target > current ? target - current : current - target;
+    if (delta >= POOL_RESIZE_STEP_CHUNKS) {
+        atomic_store_explicit(&pool_max, target, memory_order_relaxed);
+        trim_pool();
+    }
+    release(&pool_mutex);
+}
+
 size_t file_system_reclaim_cache(void)
 {
     size_t freed = 0;
     acquire(&pool_mutex);
-    pool_disabled = true;
-    for (size_t index = 0; index < MAX_CHUNKS; ++index) {
+    atomic_store_explicit(&pool_max, 0, memory_order_relaxed);
+    for (size_t index = 0; index < POOL_MAX_CHUNKS; ++index) {
         if (!pool[index].data)
             continue;
         if (!pool[index].borrowers)
             freed += FILE_SYSTEM_READ_BLOCK;
         discard_chunk(&pool[index]);
     }
+    atomic_store_explicit(&pool_settled_at, armGetSystemTick(), memory_order_relaxed);
     release(&pool_mutex);
     return freed;
 }
 
 static ReadChunk *reserve_chunk(ReadChunk *previous, uint64_t owner)
 {
-    if (pool_disabled)
+    size_t limit = atomic_load_explicit(&pool_max, memory_order_relaxed);
+    if (!limit)
         return NULL;
-    ReadChunk *chunk = previous;
-    if (!chunk || chunk->borrowers || chunk->owner != owner) {
-        size_t examined = 0;
-        do {
-            next_chunk %= MAX_CHUNKS;
-            chunk = &pool[next_chunk++];
-            if (++examined == MAX_CHUNKS && chunk->borrowers)
+    trim_pool();
+    if (previous && !previous->borrowers && previous->owner == owner && previous->data)
+        return previous;
+    if (pool_used < limit) {
+        ReadChunk *free_slot = previous && !previous->data && !previous->borrowers ? previous : NULL;
+        for (size_t index = 0; !free_slot && index < POOL_MAX_CHUNKS; ++index) {
+            if (!pool[index].data && !pool[index].borrowers)
+                free_slot = &pool[index];
+        }
+        if (free_slot) {
+            free_slot->data = malloc(FILE_SYSTEM_READ_BLOCK);
+            if (!free_slot->data)
                 return NULL;
-        } while (chunk->borrowers);
+            ++pool_used;
+            free_slot->owner = owner;
+            return free_slot;
+        }
     }
-    if (!chunk->data)
-        chunk->data = malloc(FILE_SYSTEM_READ_BLOCK);
-    chunk->owner = chunk->data ? owner : 0;
-    return chunk->data ? chunk : NULL;
+    ReadChunk *oldest = NULL;
+    for (size_t index = 0; index < POOL_MAX_CHUNKS; ++index) {
+        ReadChunk *chunk = &pool[index];
+        if (!chunk->data || chunk->borrowers)
+            continue;
+        if (!oldest || chunk->used_at < oldest->used_at)
+            oldest = chunk;
+    }
+    if (!oldest)
+        return NULL;
+    oldest->owner = owner;
+    return oldest;
 }
 
 static unsigned path_bucket(const char *path)
@@ -307,6 +411,7 @@ static ReadChunk *borrow_chunk(CachedDevice *device, struct _reent *reentrancy, 
     acquire(&pool_mutex);
     if (chunk && chunk->owner == handle->serial && chunk->offset == aligned && chunk->generation == generation) {
         ++chunk->borrowers;
+        chunk->used_at = ++pool_clock;
         release(&pool_mutex);
         return chunk;
     }
@@ -330,6 +435,7 @@ static ReadChunk *borrow_chunk(CachedDevice *device, struct _reent *reentrancy, 
     chunk->offset = aligned;
     chunk->size = (size_t)count;
     chunk->generation = generation;
+    chunk->used_at = ++pool_clock;
     release(&pool_mutex);
     return chunk;
 }
@@ -376,8 +482,11 @@ static ssize_t cached_read(struct _reent *reentrancy, void *descriptor, char *bu
     acquire(&device->mutex);
     CachedHandle *handle = *handle_slot(device, descriptor);
     off_t start = -1;
-    if (handle && length && length < FILE_SYSTEM_DIRECT_IO && !pool_disabled)
-        start = device->native->seek_r(reentrancy, descriptor, 0, SEEK_CUR);
+    if (handle && length && length < FILE_SYSTEM_DIRECT_IO) {
+        resize_pool();
+        if (atomic_load_explicit(&pool_max, memory_order_relaxed) > 0)
+            start = device->native->seek_r(reentrancy, descriptor, 0, SEEK_CUR);
+    }
     ssize_t count = 0;
     if (start >= 0 && (uint64_t)start <= INT64_MAX - length)
         count = collect_read(device, reentrancy, handle, start, length, slices, &slice_count);
@@ -641,5 +750,9 @@ void file_system_restore_device_caches(void)
     }
     memory_switch_set_cache_reclaimer(NULL);
     file_system_reclaim_cache();
-    pool_disabled = false;
+    acquire(&pool_mutex);
+    atomic_store_explicit(&pool_max, POOL_MIN_CHUNKS, memory_order_relaxed);
+    atomic_store_explicit(&pool_settled_at, 0, memory_order_relaxed);
+    pool_clock = 0;
+    release(&pool_mutex);
 }

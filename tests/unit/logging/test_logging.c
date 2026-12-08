@@ -166,7 +166,8 @@ static void test_mirror_rotation(void)
     RuntimeContext *context = start_runtime(TEST_BUDGET);
     assert(logging_write(context, "startup") == RUNTIME_STATUS_OK);
     assert(logging_open_mirror(context, "CARAFE-RUNTIME.LOG") == RUNTIME_STATUS_INVALID_ARGUMENT);
-    assert(logging_open_mirror(context, "CARAFE-RUNTIME.PREV.LOG") == RUNTIME_STATUS_INVALID_ARGUMENT);
+    assert(logging_open_mirror(context, "CARAFE-RUNTIME.1.LOG") == RUNTIME_STATUS_INVALID_ARGUMENT);
+    assert(logging_open_mirror(context, "CARAFE-RUNTIME.5.LOG") == RUNTIME_STATUS_INVALID_ARGUMENT);
     assert(logging_open_mirror(context, "./LOGGING_TEST_RUNTIME.LOG") == RUNTIME_STATUS_INVALID_ARGUMENT);
     assert(logging_open_mirror(context, mirror_path) == RUNTIME_STATUS_OK);
     check_file(mirror_path, "startup\n");
@@ -183,29 +184,66 @@ static void test_mirror_rotation(void)
 static void test_runtime_log_rotation(void)
 {
     static const char current[] = "./carafe-runtime.log";
-    static const char previous[] = "./carafe-runtime.prev.log";
+    static const char *const rotated[5] = {
+        "./carafe-runtime.1.log",
+        "./carafe-runtime.2.log",
+        "./carafe-runtime.3.log",
+        "./carafe-runtime.4.log",
+        "./carafe-runtime.5.log",
+    };
+
     RuntimeContext *context = start_runtime_with_log(current, 0);
-    assert(logging_write(context, "first launch") == RUNTIME_STATUS_OK);
+    assert(logging_write(context, "launch 1") == RUNTIME_STATUS_OK);
     assert(runtime_destroy(context) == RUNTIME_STATUS_OK);
 
     context = start_runtime_with_log(current, 0);
     check_file(current, "");
-    check_file(previous, "first launch\n");
-    assert(logging_publish(context, "second launch") == RUNTIME_STATUS_OK);
+    check_file(rotated[0], "launch 1\n");
+    assert(logging_publish(context, "launch 2") == RUNTIME_STATUS_OK);
     assert(logging_suspend(context) == RUNTIME_STATUS_OK);
     assert(logging_resume(context) == RUNTIME_STATUS_OK);
     assert(runtime_destroy(context) == RUNTIME_STATUS_OK);
-    check_file(previous, "first launch\n");
+    check_file(rotated[0], "launch 1\n");
+
+    for (unsigned int launch = 3; launch <= 6; ++launch) {
+        char message[32];
+        int size = snprintf(message, sizeof(message), "launch %u", launch);
+        assert(size > 0 && (size_t)size < sizeof(message));
+        context = start_runtime_with_log(current, 0);
+        assert(logging_write(context, message) == RUNTIME_STATUS_OK);
+        assert(runtime_destroy(context) == RUNTIME_STATUS_OK);
+    }
+
+    check_file(current, "launch 6\n");
+    check_file(rotated[0], "launch 5\n");
+    check_file(rotated[1], "launch 4\n");
+    check_file(rotated[2], "launch 3\n");
+    check_file(rotated[3], "launch 2\n");
+    check_file(rotated[4], "launch 1\n");
 
     context = start_runtime_with_log(current, 0);
-    check_file(previous, "second launch\n");
     assert(runtime_destroy(context) == RUNTIME_STATUS_OK);
+    check_file(current, "");
+    check_file(rotated[0], "launch 6\n");
+    check_file(rotated[1], "launch 5\n");
+    check_file(rotated[2], "launch 4\n");
+    check_file(rotated[3], "launch 3\n");
+    check_file(rotated[4], "launch 2\n");
+
     assert(remove(current) == 0);
     context = start_runtime_with_log(current, 0);
     assert(runtime_destroy(context) == RUNTIME_STATUS_OK);
-    check_file(previous, "second launch\n");
+    check_file(current, "");
+    assert(fopen(rotated[0], "rb") == NULL);
+    check_file(rotated[1], "launch 6\n");
+    check_file(rotated[2], "launch 5\n");
+    check_file(rotated[3], "launch 4\n");
+    check_file(rotated[4], "launch 3\n");
+
     assert(remove(current) == 0);
-    assert(remove(previous) == 0);
+    for (unsigned int index = 1; index < 5; ++index) {
+        assert(remove(rotated[index]) == 0);
+    }
 }
 
 static void test_mirror_startup_copy_budget(void)
