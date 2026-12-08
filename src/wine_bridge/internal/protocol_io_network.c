@@ -319,11 +319,11 @@ static WineBridgeNtStatus afd_connect(WireFrame *frame, Networking *networking, 
 }
 
 static WineBridgeNtStatus afd_accept_transport(WireFrame *frame, Networking *networking,
-                                               NetworkSocketKey listener, NetworkSocketKey target, bool wait)
+                                               NetworkSocketKey listener, bool wait, NetworkAcceptedSocket **accepted)
 {
     for (;;) {
         NetworkError error = {0};
-        RuntimeStatus status = network_socket_accept_into(networking, listener, target, &error);
+        RuntimeStatus status = network_socket_take_accepted(networking, listener, accepted, &error);
         WineBridgeNtStatus answer = error.ntstatus ? error.ntstatus : wire_status(status);
         if (!wait || answer != WIRE_STATUS_DEVICE_NOT_READY)
             return answer;
@@ -354,27 +354,41 @@ static WineBridgeNtStatus afd_accept(WireFrame *frame, const WireHandle *listene
     uint32_t cookie;
     if (frame->reply->capacity < sizeof(cookie))
         return WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL;
-    NetworkSocketParameters parameters;
     bool nonblocking;
-    RuntimeStatus status = network_socket_settings(networking, key, &parameters, &nonblocking);
+    RuntimeStatus status = network_socket_settings(networking, key, NULL, &nonblocking);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
-    WineBridgeNtStatus answer = wire_io_open_wire_path(frame, "\\Device\\Afd\\Endpoint", listener->access,
-        FILE_SYSTEM_SHARE_READ | FILE_SYSTEM_SHARE_WRITE, listener->options, FILE_SYSTEM_OPEN_EXISTING, 0, &cookie);
+    NetworkAcceptedSocket *accepted = NULL;
+    WineBridgeNtStatus answer = afd_accept_transport(frame, networking, key, !nonblocking, &accepted);
     if (answer != WINE_BRIDGE_STATUS_SUCCESS)
         return answer;
+    answer = wire_io_open_wire_path(frame, "\\Device\\Afd\\Endpoint", listener->access,
+        FILE_SYSTEM_SHARE_READ | FILE_SYSTEM_SHARE_WRITE, listener->options, FILE_SYSTEM_OPEN_EXISTING, 0, &cookie);
+    if (answer != WINE_BRIDGE_STATUS_SUCCESS) {
+        status = network_socket_discard_accepted(accepted);
+        return status == RUNTIME_STATUS_OK ? answer : wire_status(status);
+    }
     WireHandle handle;
     status = wire_lookup(frame, cookie, WIRE_HANDLE_AFD, &handle);
+    if (status != RUNTIME_STATUS_OK) {
+        RuntimeStatus closed = network_socket_discard_accepted(accepted);
+        return afd_close_new_socket(frame, cookie, wire_status(closed == RUNTIME_STATUS_OK ? status : closed));
+    }
     NetworkSocketKey target;
-    answer = status == RUNTIME_STATUS_OK ? attach_afd_socket(frame, &handle, &parameters) : wire_status(status);
-    if (answer == WINE_BRIDGE_STATUS_SUCCESS)
-        answer = wire_status(network_socket_lookup(networking, wire_pid(frame), handle.native, &target));
-    if (answer == WINE_BRIDGE_STATUS_SUCCESS && nonblocking)
-        answer = wire_status(network_socket_set_nonblocking(networking, target, true));
-    if (answer == WINE_BRIDGE_STATUS_SUCCESS)
-        answer = afd_accept_transport(frame, networking, key, target, !nonblocking);
-    if (answer != WINE_BRIDGE_STATUS_SUCCESS)
+    status = network_socket_install_accepted(accepted, handle.native, &target);
+    if (status != RUNTIME_STATUS_OK)
+        return afd_close_new_socket(frame, cookie, wire_status(status));
+    const FileSystemRequest attach = {.handle = handle.native,
+        .arguments.control.code = WINE_BRIDGE_AFD_ATTACH_ACCEPTED_SOCKET};
+    FileSystemReply attached;
+    answer = file_system_execute(frame->connection->runtime, frame->connection->process,
+                                 FILE_SYSTEM_OP_CONTROL, &attach, &attached);
+    if (answer != WINE_BRIDGE_STATUS_SUCCESS) {
+        status = network_socket_close(networking, target);
+        if (status != RUNTIME_STATUS_OK)
+            answer = wire_status(status);
         return afd_close_new_socket(frame, cookie, answer);
+    }
     memcpy(frame->reply->data, &cookie, sizeof(cookie));
     frame->reply->size = sizeof(cookie);
     return WINE_BRIDGE_STATUS_SUCCESS;

@@ -215,6 +215,12 @@ static FileSystemStatus dispatch_afd(void *context, void *object, FileSystemOper
     Networking *networking = networking_runtime(context);
     NetworkError error = {0};
     RuntimeStatus status;
+    if (operation == FILE_SYSTEM_OP_CONTROL && request->arguments.control.code == WINE_BRIDGE_AFD_ATTACH_ACCEPTED_SOCKET) {
+        if (device->socket.handle)
+            return FILE_SYSTEM_NAME_COLLISION;
+        status = network_socket_lookup(networking, device->process_id, request->handle, &device->socket);
+        return network_status(status, error);
+    }
     if (operation == FILE_SYSTEM_OP_CONTROL && request->arguments.control.code == WINE_BRIDGE_AFD_ATTACH_SOCKET) {
         if (device->socket.handle)
             return FILE_SYSTEM_NAME_COLLISION;

@@ -34,6 +34,39 @@ static uint32_t create_socket(WineBridgeConnection *connection, uint32_t family)
     return socket;
 }
 
+#ifdef CARAFE_TEST_SOCKET_CREATION
+#define STATUS_DEVICE_NOT_READY UINT32_C(0xc00000a3)
+
+static _Thread_local unsigned int socket_creations;
+
+int __real_socket(int domain, int type, int protocol);
+
+int __wrap_socket(int domain, int type, int protocol)
+{
+    ++socket_creations;
+    return __real_socket(domain, type, protocol);
+}
+
+static void test_empty_nonblocking_accept(WineBridgeConnection *connection)
+{
+    enum { AFD_BIND = 0x12003, AFD_LISTEN = 0x1200b, AFD_FIONBIO = 0x120344, AFD_ACCEPT = 0x120324 };
+    const uint8_t binding[sizeof(uint32_t) + NETWORK_IPV4_SOCKADDR_SIZE] = {
+        0, 0, 0, 0, NETWORK_FAMILY_IPV4, 0, 0, 0, 127, 0, 0, 1
+    };
+    const uint32_t backlog[] = {0, 1, 0};
+    const uint32_t enabled = 1;
+    uint32_t accepted = 0;
+    uint32_t listener = create_socket(connection, NETWORK_FAMILY_IPV4);
+    raw_afd_ioctl(connection, listener, AFD_BIND, binding, sizeof(binding), NULL, 0, 0);
+    raw_afd_ioctl(connection, listener, AFD_LISTEN, backlog, sizeof(backlog), NULL, 0, 0);
+    raw_afd_ioctl(connection, listener, AFD_FIONBIO, &enabled, sizeof(enabled), NULL, 0, 0);
+    unsigned int before = socket_creations;
+    ioctl_error(connection, listener, AFD_ACCEPT, NULL, 0, &accepted, sizeof(accepted), STATUS_DEVICE_NOT_READY);
+    CHECK(socket_creations == before);
+    raw_close(connection, listener);
+}
+#endif
+
 static void test_socket_options(WineBridgeConnection *connection)
 {
     const struct { uint32_t set, get, value; } options[] = {
@@ -183,6 +216,9 @@ void test_socket_shutdown(WineBridgeConnection *connection, uint32_t client, uin
 void test_network_parity(WineBridgeConnection *connection)
 {
     test_socket_options(connection);
+#ifdef CARAFE_TEST_SOCKET_CREATION
+    test_empty_nonblocking_accept(connection);
+#endif
 #ifdef CARAFE_TEST_NSI_ROWS
     test_nsi_tables(connection);
 #endif

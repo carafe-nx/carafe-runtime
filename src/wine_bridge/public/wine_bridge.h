@@ -205,11 +205,11 @@ RuntimeStatus wine_bridge_set_fex_callbacks(RuntimeContext *runtime,
 RuntimeStatus wine_bridge_bind_process(RuntimeContext *runtime, GuestProcess *process,
                                        const AsyncDeliveryOps *delivery, void *delivery_context);
 
-/* In-process device controls after the Wine decoder has translated EA and NSI
- * layouts. AFD takes NetworkSocketParameters. NSI takes WineBridgeNsiQuery
- * and writes the module's row type selected by table. */
+/* AFD creates a transport from NetworkSocketParameters or claims the accepted socket
+ * registered for the request handle. NSI takes WineBridgeNsiQuery and writes the selected rows. */
 enum {
     WINE_BRIDGE_AFD_ATTACH_SOCKET = 1,
+    WINE_BRIDGE_AFD_ATTACH_ACCEPTED_SOCKET = 2,
     WINE_BRIDGE_NSI_QUERY = 1
 };
 

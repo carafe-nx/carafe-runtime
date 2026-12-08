@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 typedef struct Networking Networking;
+typedef struct NetworkSocket NetworkAcceptedSocket;
 typedef struct AsyncQueue AsyncQueue;
 typedef struct SynchronizationDirectOps SynchronizationDirectOps;
 typedef uintptr_t NetworkTransport;
@@ -219,6 +220,13 @@ RuntimeStatus network_socket_command(Networking *networking, NetworkSocketKey ke
                                      NetworkError *out_error);
 RuntimeStatus network_socket_accept(Networking *networking, NetworkSocketKey listener, ServerHandle handle,
                                     NetworkSocketKey *out_key, NetworkAddress *out_peer, NetworkError *out_error);
+/* Takes one connection from the listener. Install or discard the returned socket before destroying Networking. */
+RuntimeStatus network_socket_take_accepted(Networking *, NetworkSocketKey listener,
+                                           NetworkAcceptedSocket **out_socket, NetworkError *out_error);
+/* Consumes the accepted socket, including on failure, and registers it under handle in the listener's process. */
+RuntimeStatus network_socket_install_accepted(NetworkAcceptedSocket *, ServerHandle handle, NetworkSocketKey *out_key);
+/* Closes an accepted socket that has not been installed. */
+RuntimeStatus network_socket_discard_accepted(NetworkAcceptedSocket *);
 /* Accepts onto an unbound socket in the same process, preserving its key and endpoint. */
 RuntimeStatus network_socket_accept_into(Networking *, NetworkSocketKey listener, NetworkSocketKey target,
                                          NetworkError *out_error);

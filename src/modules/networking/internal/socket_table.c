@@ -251,45 +251,99 @@ RuntimeStatus network_socket_open(Networking *networking, uint32_t process_id, S
     return publish_socket(networking, socket, out_key);
 }
 
+static RuntimeStatus take_accepted_locked(Networking *networking, NetworkSocketKey listener,
+                                           NetworkSocket **out_socket, NetworkAddress *peer, NetworkError *out_error)
+{
+    network_transport_status(0, out_error);
+    if (!networking->backend.accept)
+        return RUNTIME_STATUS_NOT_SUPPORTED;
+    NetworkSocket *source = network_find_socket(networking, listener);
+    if (!source)
+        return RUNTIME_STATUS_NOT_FOUND;
+    NetworkTransport transport;
+    int error = networking->backend.accept(networking->backend_context, source->transport, &source->parameters,
+                                           &transport, peer);
+    source->previous_events &= ~NETWORK_AFD_ACCEPT;
+    if (error)
+        return network_transport_status(error, out_error);
+    NetworkSocket *socket = calloc(1, sizeof(*socket));
+    if (!socket) {
+        error = networking->backend.close(networking->backend_context, transport);
+        return error ? network_transport_status(error, out_error) : RUNTIME_STATUS_OUT_OF_MEMORY;
+    }
+    socket->owner = networking;
+    socket->key.process_id = listener.process_id;
+    socket->parameters = source->parameters;
+    socket->transport = transport;
+    socket->nonblocking = source->nonblocking;
+    socket->bound = true;
+    socket->connection_events = NETWORK_AFD_CONNECT;
+    *out_socket = socket;
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus network_socket_take_accepted(Networking *networking, NetworkSocketKey listener,
+                                           NetworkAcceptedSocket **out_socket, NetworkError *out_error)
+{
+    if (!networking || !out_socket)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (pthread_mutex_lock(&networking->lock))
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    RuntimeStatus status = take_accepted_locked(networking, listener, out_socket, NULL, out_error);
+    pthread_mutex_unlock(&networking->lock);
+    return status;
+}
+
+RuntimeStatus network_socket_discard_accepted(NetworkAcceptedSocket *socket)
+{
+    if (!socket)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    Networking *networking = socket->owner;
+    int error = networking->backend.close(networking->backend_context, socket->transport);
+    free(socket);
+    return network_transport_status(error, NULL);
+}
+
+RuntimeStatus network_socket_install_accepted(NetworkAcceptedSocket *socket, ServerHandle handle, NetworkSocketKey *out_key)
+{
+    if (!socket)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    Networking *networking = socket->owner;
+    RuntimeStatus status = RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (handle && out_key) {
+        status = RUNTIME_STATUS_INTERNAL_ERROR;
+        if (!pthread_mutex_lock(&networking->lock)) {
+            status = socket_slot_status(networking, socket->key.process_id, handle);
+            if (status == RUNTIME_STATUS_OK)
+                reserve_socket(networking, socket, socket->key.process_id, handle);
+            pthread_mutex_unlock(&networking->lock);
+        }
+    }
+    if (status == RUNTIME_STATUS_OK)
+        return publish_socket(networking, socket, out_key);
+    RuntimeStatus closed = network_socket_discard_accepted(socket);
+    return closed == RUNTIME_STATUS_OK ? status : closed;
+}
+
 RuntimeStatus network_socket_accept(Networking *networking, NetworkSocketKey listener, ServerHandle handle,
                                     NetworkSocketKey *out_key, NetworkAddress *out_peer, NetworkError *out_error)
 {
-    if (!networking || !out_key || !handle) {
+    if (!networking || !out_key || !handle)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
-    }
     network_transport_status(0, out_error);
-    if (!networking->backend.accept) {
-        return RUNTIME_STATUS_NOT_SUPPORTED;
-    }
-    NetworkSocket *socket = calloc(1, sizeof(*socket));
-    if (!socket) {
-        return RUNTIME_STATUS_OUT_OF_MEMORY;
-    }
-    if (pthread_mutex_lock(&networking->lock)) {
-        free(socket);
+    if (pthread_mutex_lock(&networking->lock))
         return RUNTIME_STATUS_INTERNAL_ERROR;
-    }
-    NetworkSocket *listening_socket = network_find_socket(networking, listener);
-    RuntimeStatus status = listening_socket ? socket_slot_status(networking, listener.process_id, handle) :
-                           RUNTIME_STATUS_NOT_FOUND;
+    NetworkSocket *socket = NULL;
     NetworkAddress peer = {0};
+    RuntimeStatus status = socket_slot_status(networking, listener.process_id, handle);
     if (status == RUNTIME_STATUS_OK) {
-        socket->parameters = listening_socket->parameters;
-        int error = networking->backend.accept(networking->backend_context, listening_socket->transport,
-                                                &socket->parameters, &socket->transport, out_peer ? &peer : NULL);
-        listening_socket->previous_events &= ~NETWORK_AFD_ACCEPT;
-        status = network_transport_status(error, out_error);
-        if (status == RUNTIME_STATUS_OK) {
-            socket->bound = true;
-            socket->connection_events = NETWORK_AFD_CONNECT;
+        status = take_accepted_locked(networking, listener, &socket, out_peer ? &peer : NULL, out_error);
+        if (status == RUNTIME_STATUS_OK)
             reserve_socket(networking, socket, listener.process_id, handle);
-        }
     }
     pthread_mutex_unlock(&networking->lock);
-    if (status != RUNTIME_STATUS_OK) {
-        free(socket);
+    if (status != RUNTIME_STATUS_OK)
         return status;
-    }
     status = publish_socket(networking, socket, out_key);
     if (status == RUNTIME_STATUS_OK && out_peer) {
         *out_peer = peer;
