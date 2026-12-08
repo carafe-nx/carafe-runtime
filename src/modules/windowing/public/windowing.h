@@ -472,6 +472,10 @@ RuntimeStatus windowing_post_quit(RuntimeContext *, GuestProcess *, uint32_t thr
  * same-thread sends directly. Target destruction cancels outstanding sends. */
 RuntimeStatus windowing_send_message(RuntimeContext *, GuestProcess *, uint32_t sender_thread_id,
                                      const WindowingMessage *, uint64_t *out_token);
+/* Queues a notification for the specified thread and returns its delivery token.
+ * The notification needs no reply and takes priority over posted messages. */
+RuntimeStatus windowing_send_notification(RuntimeContext *, GuestProcess *, uint32_t receiver_thread_id,
+                                           const WindowingMessage *, uint64_t *out_token);
 RuntimeStatus windowing_reply_message(RuntimeContext *, GuestProcess *, uint32_t receiver_thread_id,
                                       uint64_t token, uint64_t result);
 RuntimeStatus windowing_take_send_result(RuntimeContext *, GuestProcess *, uint32_t sender_thread_id,

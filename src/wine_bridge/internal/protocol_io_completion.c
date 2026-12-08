@@ -2,20 +2,54 @@
 
 #include "protocol_io_internal.h"
 
+static WineBridgeNtStatus named_completion(WireFrame *frame, uint32_t root, uint32_t flags, uint32_t access,
+                                           WineBridgeBytes name, bool create)
+{
+    uint16_t *qualified;
+    size_t units;
+    WineBridgeNtStatus answer = wire_scoped_name(frame, root, flags, name, &qualified, &units);
+    if (answer != WINE_BRIDGE_STATUS_SUCCESS)
+        return answer;
+    char *utf8;
+    RuntimeStatus status = wire_utf8((WineBridgeBytes){qualified, units * sizeof(*qualified)}, &utf8);
+    free(qualified);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    WireHandle port = {.kind = WIRE_HANDLE_PORT, .access = access, .flags = wire_flags_from_attributes(flags)};
+    bool created;
+    status = async_io_named_completion(frame->connection->runtime, frame->connection->process, utf8,
+        (flags & WIRE_OBJ_CASE_INSENSITIVE) != 0, create, (flags & WIRE_OBJ_OPENIF) != 0, &port.native, &created);
+    free(utf8);
+    if (status != RUNTIME_STATUS_OK)
+        return status == RUNTIME_STATUS_NOT_FOUND ? WIRE_STATUS_OBJECT_NAME_NOT_FOUND : wire_status(status);
+    answer = wire_io_publish_io_handle(frame, port, &frame->directory_output.handle);
+    return answer == WINE_BRIDGE_STATUS_SUCCESS && create && !created ? WIRE_STATUS_OBJECT_NAME_EXISTS : answer;
+}
+
+WineBridgeNtStatus wire_io_open_completion(WireFrame *frame)
+{
+    const WireOpenDirectoryRequest *input = &frame->open_directory;
+    return named_completion(frame, input->rootdir, input->attributes, input->access, frame->data, false);
+}
+
 WineBridgeNtStatus wire_io_create_completion(WireFrame *frame)
 {
     WireAttributes attributes;
     RuntimeStatus status = wire_attributes(frame->data, &attributes);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
-    if (attributes.name.size || attributes.remaining.size || attributes.value.rootdir)
-        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
+    if (attributes.remaining.size)
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    if (attributes.name.size || attributes.value.rootdir)
+        return named_completion(frame, attributes.value.rootdir, attributes.value.attributes,
+                                frame->input.create_completion.access, attributes.name, true);
     ServerHandle native;
     WineBridgeNtStatus answer = wire_call(frame, false, ASYNC_OPCODE_CREATE_COMPLETION, NULL, 0,
                                           &native, sizeof(native), NULL);
     if (answer != WINE_BRIDGE_STATUS_SUCCESS)
         return answer;
-    WireHandle port = {.native = native, .kind = WIRE_HANDLE_PORT, .access = frame->input.create_completion.access};
+    WireHandle port = {.native = native, .kind = WIRE_HANDLE_PORT, .access = frame->input.create_completion.access,
+                       .flags = wire_flags_from_attributes(attributes.value.attributes)};
     return wire_io_publish_io_handle(frame, port, &frame->output.create_completion.handle);
 }
 
@@ -128,8 +162,12 @@ WineBridgeNtStatus wire_io_completion_packet(WireFrame *frame, uint32_t cookie)
     switch (frame->header->opcode) {
     case WIRE_ADD_COMPLETION: {
         const WireAddCompletionRequest *input = &frame->input.add_completion;
-        if (input->reserve_handle)
-            return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
+        if (input->reserve_handle) {
+            WireHandle reserve;
+            status = wire_lookup(frame, input->reserve_handle, WIRE_HANDLE_RESERVE, &reserve);
+            if (status != RUNTIME_STATUS_OK)
+                return wire_status(status);
+        }
         IoCompletionPostRequest request = {.port = port.native, .packet = {
             .key = input->ckey, .value = input->cvalue, .result = {input->status, input->information}
         }};

@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 enum { ASYNC_COMPLETION_OBJECT_TYPE = 0x41534350 };
 
@@ -24,6 +25,17 @@ typedef struct AsyncRuntime {
 
 static pthread_mutex_t runtime_lock = PTHREAD_MUTEX_INITIALIZER;
 static AsyncRuntime *async_runtimes;
+
+typedef struct NamedCompletionPort {
+    struct NamedCompletionPort *next;
+    RuntimeContext *runtime;
+    IoCompletionPort *port;
+    size_t handles;
+    char name[];
+} NamedCompletionPort;
+
+static pthread_mutex_t names_lock = PTHREAD_MUTEX_INITIALIZER;
+static NamedCompletionPort *named_ports;
 
 static AsyncRuntime **find_runtime(RuntimeContext *context)
 {
@@ -184,7 +196,21 @@ static void shutdown_async_io(RuntimeContext *context)
 
 static void close_completion_object(ServerObject *object)
 {
-    io_completion_port_close(server_object_data(object));
+    IoCompletionPort *port = server_object_data(object);
+    if (pthread_mutex_lock(&names_lock))
+        abort();
+    NamedCompletionPort **link = &named_ports;
+    while (*link && (*link)->port != port)
+        link = &(*link)->next;
+    bool last = !*link || !--(*link)->handles;
+    if (*link && last) {
+        NamedCompletionPort *name = *link;
+        *link = name->next;
+        free(name);
+    }
+    pthread_mutex_unlock(&names_lock);
+    if (last)
+        io_completion_port_close(port);
 }
 
 static void destroy_completion_object(ServerObject *object)
@@ -192,23 +218,87 @@ static void destroy_completion_object(ServerObject *object)
     io_completion_port_release(server_object_data(object));
 }
 
-static RuntimeStatus create_completion_handle(HandleTable *handles, ServerHandle *out_handle)
+static RuntimeStatus publish_completion_handle(HandleTable *handles, IoCompletionPort *port, ServerHandle *out_handle)
 {
     static const ServerObjectOps operations = {close_completion_object, destroy_completion_object};
-    IoCompletionPort *port;
-    RuntimeStatus status = io_completion_port_create(&port);
-    if (status != RUNTIME_STATUS_OK) {
-        return status;
-    }
-
     ServerObject *object;
-    status = server_object_create(ASYNC_COMPLETION_OBJECT_TYPE, &operations, port, &object);
+    RuntimeStatus status = server_object_create(ASYNC_COMPLETION_OBJECT_TYPE, &operations, port, &object);
     if (status != RUNTIME_STATUS_OK) {
         io_completion_port_release(port);
         return status;
     }
     status = handle_table_allocate(handles, object, out_handle);
     server_object_release(object);
+    return status;
+}
+
+static RuntimeStatus create_completion_handle(HandleTable *handles, ServerHandle *out_handle)
+{
+    IoCompletionPort *port;
+    RuntimeStatus status = io_completion_port_create(&port);
+    return status == RUNTIME_STATUS_OK ? publish_completion_handle(handles, port, out_handle) : status;
+}
+
+static RuntimeStatus named_completion_handle(HandleTable *handles, RuntimeContext *runtime, const char *name,
+    bool ignore_case, bool create, bool open_existing, ServerHandle *out_handle, bool *created)
+{
+    NamedCompletionPort *entry = named_ports;
+    while (entry && (entry->runtime != runtime ||
+           (ignore_case ? strcasecmp(entry->name, name) : strcmp(entry->name, name))))
+        entry = entry->next;
+    if (entry) {
+        if (create && !open_existing)
+            return RUNTIME_STATUS_ALREADY_EXISTS;
+        RuntimeStatus status = io_completion_port_retain(entry->port);
+        if (status == RUNTIME_STATUS_OK)
+            status = publish_completion_handle(handles, entry->port, out_handle);
+        if (status == RUNTIME_STATUS_OK)
+            ++entry->handles;
+        return status;
+    }
+    if (!create)
+        return RUNTIME_STATUS_NOT_FOUND;
+    size_t length = strlen(name) + 1;
+    entry = malloc(sizeof(*entry) + length);
+    if (!entry)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    RuntimeStatus status = io_completion_port_create(&entry->port);
+    if (status == RUNTIME_STATUS_OK)
+        status = publish_completion_handle(handles, entry->port, out_handle);
+    if (status != RUNTIME_STATUS_OK) {
+        free(entry);
+        return status;
+    }
+    *created = true;
+    entry->runtime = runtime;
+    entry->handles = 1;
+    memcpy(entry->name, name, length);
+    entry->next = named_ports;
+    named_ports = entry;
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus async_io_named_completion(RuntimeContext *runtime, GuestProcess *process, const char *name,
+    bool ignore_case, bool create, bool open_existing, ServerHandle *out_handle, bool *created)
+{
+    if (!name || !*name || !out_handle || !created)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *created = false;
+    if (pthread_mutex_lock(&runtime_lock))
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    AsyncRuntime *state = *find_runtime(runtime);
+    AsyncProcessBinding *binding = state ? *find_process(state, process) : NULL;
+    RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
+    if (binding) {
+        if (pthread_mutex_lock(&names_lock)) {
+            status = RUNTIME_STATUS_INTERNAL_ERROR;
+        } else {
+            status = named_completion_handle(binding->ports, runtime, name, ignore_case, create, open_existing,
+                                            out_handle, created);
+            pthread_mutex_unlock(&names_lock);
+        }
+    }
+    pthread_mutex_unlock(&runtime_lock);
     return status;
 }
 
@@ -250,6 +340,24 @@ RuntimeStatus async_lookup_completion_port(RuntimeContext *context, GuestProcess
             *out_port = port;
         }
         server_object_release(object);
+    }
+    return status;
+}
+
+RuntimeStatus async_io_same_completion(RuntimeContext *runtime, GuestProcess *process, ServerHandle first,
+                                        ServerHandle second, bool *same)
+{
+    if (!same)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    IoCompletionPort *left, *right;
+    RuntimeStatus status = async_lookup_completion_port(runtime, process, first, &left);
+    if (status == RUNTIME_STATUS_OK) {
+        status = async_lookup_completion_port(runtime, process, second, &right);
+        if (status == RUNTIME_STATUS_OK) {
+            *same = left == right;
+            io_completion_port_release(right);
+        }
+        io_completion_port_release(left);
     }
     return status;
 }

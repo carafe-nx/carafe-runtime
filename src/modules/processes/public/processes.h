@@ -93,6 +93,7 @@ typedef struct GuestThreadRecord {
     GuestClientId client_id;
     GuestThreadEnvironment environment;
     int64_t start_time;
+    int64_t exit_time;
     uint64_t entry_point;
     uint64_t affinity;
     int32_t priority;
@@ -314,6 +315,13 @@ RuntimeStatus processes_guest_thread_access_context(RuntimeContext *runtime, uin
 /* Borrows the wait token until successful exit. */
 RuntimeStatus processes_guest_thread_synchronization(RuntimeContext *runtime, uint32_t thread_id,
                                                      SynchronizationThread **out_thread);
+/* Queues a copy of the user APC and reports whether the target is the calling thread.
+ * A zero-length call only resolves the target. */
+RuntimeStatus processes_guest_thread_queue_apc(RuntimeContext *, uint32_t caller_id, ServerHandle target,
+                                               uint32_t calling_thread, const void *data, size_t size, bool *self);
+/* Copies up to capacity bytes of the oldest delivered user APC and consumes it. */
+RuntimeStatus processes_guest_thread_take_apc(RuntimeContext *, uint32_t thread_id, void *data,
+                                              size_t capacity, size_t *written);
 /* Reports exit once no guest code can execute, outside any native thread that process cleanup must join.
  * If a wait is still draining, unlinks and interrupts it and returns BUSY.
  * Retry after all wait token calls have returned. */

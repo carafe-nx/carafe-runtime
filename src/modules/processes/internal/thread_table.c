@@ -3,9 +3,16 @@
 
 #include <errno.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 enum { GUEST_CONTEXT_STOP_TIMEOUT_SECONDS = 5 };
+
+struct GuestUserApc {
+    GuestUserApc *next;
+    size_t size;
+    unsigned char data[];
+};
 
 GuestThread *processes_find_thread_locked(const ProcessesDomain *domain, uint32_t thread_id)
 {
@@ -43,6 +50,11 @@ static void destroy_thread(void *state)
     GuestThread *thread = state;
     if (thread->synchronization && synchronization_thread_destroy(thread->synchronization) != RUNTIME_STATUS_OK) {
         abort();
+    }
+    while (thread->first_apc) {
+        GuestUserApc *apc = thread->first_apc;
+        thread->first_apc = apc->next;
+        free(apc);
     }
     free(thread);
 }
@@ -632,7 +644,11 @@ static void unlink_thread_locked(GuestThread *thread)
 
 static RuntimeStatus exit_thread_locked(ProcessesDomain *domain, GuestThread *thread, uint32_t exit_code)
 {
-    RuntimeStatus status = synchronization_thread_destroy(thread->synchronization);
+    int64_t exit_time;
+    RuntimeStatus status = processes_get_start_time(&exit_time);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    status = synchronization_thread_destroy(thread->synchronization);
     if (status == RUNTIME_STATUS_BUSY) {
         RuntimeStatus interruption = synchronization_thread_exit(thread->synchronization);
         return interruption == RUNTIME_STATUS_OK ? RUNTIME_STATUS_BUSY : interruption;
@@ -644,6 +660,7 @@ static RuntimeStatus exit_thread_locked(ProcessesDomain *domain, GuestThread *th
     thread->record.exit_code = (thread->record.termination_requested || thread->self_exit_requested) ?
                                thread->requested_exit_code : exit_code;
     thread->record.exited = true;
+    thread->record.exit_time = exit_time;
     thread->record.suspend_count = 0;
     thread->request_checkpoint = NULL;
     thread->wake_on_termination = NULL;
@@ -661,6 +678,70 @@ static RuntimeStatus exit_thread_locked(ProcessesDomain *domain, GuestThread *th
         processes_finalize_locked(domain, process);
     }
     return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus processes_guest_thread_queue_apc(RuntimeContext *runtime, uint32_t caller_id, ServerHandle target,
+                                               uint32_t calling_thread, const void *data, size_t size, bool *self)
+{
+    enum { MAX_USER_APC_SIZE = 512 };
+    if (!self || size > MAX_USER_APC_SIZE || (size && !data))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    ProcessesDomain *domain;
+    RuntimeStatus status = processes_domain_acquire(runtime, &domain);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    GuestThread *thread;
+    status = processes_resolve_thread_locked(domain, processes_find_caller_locked(domain, caller_id),
+        target, calling_thread, size ? GUEST_THREAD_SET_CONTEXT_ACCESS : 0, &thread);
+    if (status == RUNTIME_STATUS_OK) {
+        *self = thread->record.client_id.thread_id == calling_thread;
+        if (size && !thread->synchronization)
+            status = RUNTIME_STATUS_NOT_FOUND;
+    }
+    if (status == RUNTIME_STATUS_OK && size) {
+        GuestUserApc *apc = malloc(sizeof(*apc) + size);
+        status = apc ? synchronization_queue_apc(thread->synchronization, false, 0) : RUNTIME_STATUS_OUT_OF_MEMORY;
+        if (status == RUNTIME_STATUS_OK) {
+            apc->next = NULL;
+            apc->size = size;
+            memcpy(apc->data, data, size);
+            if (thread->last_apc)
+                thread->last_apc->next = apc;
+            else
+                thread->first_apc = apc;
+            thread->last_apc = apc;
+        } else {
+            free(apc);
+        }
+    }
+    processes_domain_unlock(domain);
+    return status;
+}
+
+RuntimeStatus processes_guest_thread_take_apc(RuntimeContext *runtime, uint32_t thread_id, void *data,
+                                              size_t capacity, size_t *written)
+{
+    if (!written || (capacity && !data))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    ProcessesDomain *domain;
+    RuntimeStatus status = processes_domain_acquire(runtime, &domain);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    GuestThread *thread = processes_find_thread_locked(domain, thread_id);
+    GuestUserApc *apc = thread ? thread->first_apc : NULL;
+    if (apc) {
+        thread->first_apc = apc->next;
+        if (!thread->first_apc)
+            thread->last_apc = NULL;
+        *written = apc->size < capacity ? apc->size : capacity;
+        if (*written)
+            memcpy(data, apc->data, *written);
+        free(apc);
+    } else {
+        status = RUNTIME_STATUS_NOT_FOUND;
+    }
+    processes_domain_unlock(domain);
+    return status;
 }
 
 RuntimeStatus processes_guest_thread_exit(RuntimeContext *runtime, uint32_t thread_id, uint32_t exit_code)

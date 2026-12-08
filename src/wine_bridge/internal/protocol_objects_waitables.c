@@ -106,7 +106,16 @@ RuntimeStatus wire_object_reference_waitable(WireFrame *frame, uint32_t cookie, 
 RuntimeStatus wire_object_reference_waitable_handle(WireFrame *frame, const WireHandle *handle, uint32_t access,
                                                     ServerObject **out_object)
 {
-    if (handle->kind != WIRE_HANDLE_WAITABLE && handle->kind != WIRE_HANDLE_PROCESS && handle->kind != WIRE_HANDLE_THREAD)
+    if (handle->kind == WIRE_HANDLE_PORT) {
+        if (access != WIRE_SYNCHRONIZE)
+            return RUNTIME_STATUS_NOT_SUPPORTED;
+        if (!(handle->access & (WIRE_SYNCHRONIZE | WIRE_GENERIC_ALL)))
+            return RUNTIME_STATUS_PERMISSION_DENIED;
+        return async_io_completion_waitable(frame->connection->runtime, frame->connection->process,
+                                             handle->native, out_object);
+    }
+    if (handle->kind != WIRE_HANDLE_WAITABLE && handle->kind != WIRE_HANDLE_RESERVE &&
+        handle->kind != WIRE_HANDLE_PROCESS && handle->kind != WIRE_HANDLE_THREAD)
         return RUNTIME_STATUS_NOT_SUPPORTED;
     RuntimeStatus status = processes_handle_lookup(frame->connection->runtime, wire_pid(frame), handle->native,
                                                   access, out_object);
@@ -116,6 +125,22 @@ RuntimeStatus wire_object_reference_waitable_handle(WireFrame *frame, const Wire
         return RUNTIME_STATUS_NOT_FOUND;
     }
     return status;
+}
+
+WineBridgeNtStatus wire_object_allocate_reserve(WireFrame *frame)
+{
+    const SynchronizationCreateRequest request = {.initial.event = {.manual_reset = true, .signaled = true}};
+    SynchronizationCreateReply reply;
+    RuntimeContext *runtime = frame->connection->runtime;
+    RuntimeStatus status = synchronization_create(synchronization_get_domain(runtime), SYNCHRONIZATION_EVENT,
+                                                   &request, &reply);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    ServerHandle native;
+    status = processes_handle_allocate(runtime, wire_pid(frame), reply.object, WIRE_SYNCHRONIZE, false, &native);
+    server_object_release(reply.object);
+    return status == RUNTIME_STATUS_OK ? wire_object_publish_process_handle(frame, WIRE_HANDLE_RESERVE, native,
+        0, 0, &frame->directory_output.handle) : wire_status(status);
 }
 
 WineBridgeNtStatus wire_object_run_event(WireFrame *frame, ServerObject *object)

@@ -20,6 +20,14 @@ enum { WIRE_INLINE_DATA_SIZE = 512 };
                    sizeof(struct operation##_reply) == sizeof(reply_type), #operation " protocol layout")
 
 CHECK_THREAD_WIRE_LAYOUT(new_thread, WireNewThreadRequest, WireNewThreadReply, WIRE_NEW_THREAD);
+CHECK_THREAD_WIRE_LAYOUT(lock_file, WireLockFileRequest, WireLockFileReply, WIRE_LOCK_FILE);
+CHECK_THREAD_WIRE_LAYOUT(get_thread_times, WireGetProcessInfoRequest, WireThreadTimesReply, WIRE_GET_THREAD_TIMES);
+CHECK_THREAD_WIRE_LAYOUT(queue_apc, WireQueueApcRequest, WireQueueApcReply, WIRE_QUEUE_APC);
+CHECK_THREAD_WIRE_LAYOUT(open_completion, WireOpenDirectoryRequest, WireDirectoryHandleReply, WIRE_OPEN_COMPLETION);
+CHECK_THREAD_WIRE_LAYOUT(allocate_reserve_object, WireCloseHandleRequest, WireDirectoryHandleReply, WIRE_ALLOCATE_RESERVE_OBJECT);
+CHECK_THREAD_WIRE_LAYOUT(set_object_permanence, WireSetFdDispositionRequest, WineBridgeReplyHeader, WIRE_SET_OBJECT_PERMANENCE);
+CHECK_THREAD_WIRE_LAYOUT(unlock_file, WireFileRangeRequest, WineBridgeReplyHeader, WIRE_UNLOCK_FILE);
+CHECK_THREAD_WIRE_LAYOUT(set_fd_eof_info, WireFileEofRequest, WineBridgeReplyHeader, WIRE_SET_FD_EOF_INFO);
 CHECK_THREAD_WIRE_LAYOUT(init_thread, WireInitThreadRequest, WireInitThreadReply, WIRE_INIT_THREAD);
 CHECK_THREAD_WIRE_LAYOUT(terminate_thread, WireTerminateThreadRequest, WireTerminateThreadReply, WIRE_TERMINATE_THREAD);
 CHECK_THREAD_WIRE_LAYOUT(get_thread_info, WireGetThreadInfoRequest, WireGetThreadInfoReply, WIRE_GET_THREAD_INFO);
@@ -59,6 +67,14 @@ typedef struct WireLayout {
 } WireLayout;
 
 static const WireLayout wire_layouts[] = {
+    [WIRE_OPEN_COMPLETION] = {sizeof(WireOpenDirectoryRequest), sizeof(WireDirectoryHandleReply), wire_io_open_completion},
+    [WIRE_GET_THREAD_TIMES] = {sizeof(WireGetProcessInfoRequest), sizeof(WireThreadTimesReply), wire_object_get_thread_times},
+    [WIRE_QUEUE_APC] = {sizeof(WireQueueApcRequest), sizeof(WireQueueApcReply), wire_object_queue_apc},
+    [WIRE_ALLOCATE_RESERVE_OBJECT] = {sizeof(WireCloseHandleRequest), sizeof(WireDirectoryHandleReply), wire_object_allocate_reserve},
+    [WIRE_SET_OBJECT_PERMANENCE] = {sizeof(WireSetFdDispositionRequest), sizeof(WineBridgeReplyHeader), wire_object_set_permanence},
+    [WIRE_LOCK_FILE] = {sizeof(WireLockFileRequest), sizeof(WireLockFileReply), wire_io_file_range},
+    [WIRE_UNLOCK_FILE] = {sizeof(WireFileRangeRequest), sizeof(WineBridgeReplyHeader), wire_io_file_range},
+    [WIRE_SET_FD_EOF_INFO] = {sizeof(WireFileEofRequest), sizeof(WineBridgeReplyHeader), wire_io_set_file_eof},
     [WIRE_NEW_THREAD] = {sizeof(WireNewThreadRequest), sizeof(WireNewThreadReply), wine_wire_objects},
     [WIRE_INIT_THREAD] = {sizeof(WireInitThreadRequest), sizeof(WireInitThreadReply), wine_wire_objects},
     [WIRE_TERMINATE_PROCESS] = {sizeof(WireTerminateProcessRequest), sizeof(WireTerminateProcessReply), wine_wire_objects},

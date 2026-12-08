@@ -23,6 +23,7 @@ enum {
 };
 
 #define WIRE_STATUS_ALERTED UINT32_C(0x00000101)
+#define WIRE_STATUS_USER_APC UINT32_C(0x000000c0)
 #define WIRE_STATUS_KERNEL_APC UINT32_C(0x00000100)
 #define WIRE_STATUS_THREAD_TERMINATING UINT32_C(0xc000004b)
 
@@ -243,6 +244,11 @@ static WineBridgeNtStatus wait_for_selection(WireFrame *frame, SynchronizationSe
             if (answer != WINE_BRIDGE_STATUS_SUCCESS)
                 return answer;
             continue;
+        }
+        if (result.reason == SYNCHRONIZATION_USER_APC) {
+            status = processes_guest_thread_take_apc(frame->connection->runtime, frame->connection->thread_id,
+                frame->reply->data, frame->reply->capacity, &frame->reply->size);
+            return status == RUNTIME_STATUS_OK ? WIRE_STATUS_USER_APC : wire_status(status);
         }
         if (result.reason != SYNCHRONIZATION_KERNEL_APC || result.apc != WINE_BRIDGE_ASYNC_APC)
             return select_result(result);

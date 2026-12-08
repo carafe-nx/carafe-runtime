@@ -8,8 +8,14 @@
 
 enum {
     WIRE_INIT_THREAD = 6,
+    WIRE_GET_THREAD_TIMES = 15,
     WIRE_SET_THREAD_INFO = 16,
+    WIRE_QUEUE_APC = 19,
     WIRE_SET_HANDLE_INFO = 22,
+    WIRE_ALLOCATE_RESERVE_OBJECT = 24,
+    WIRE_SET_OBJECT_PERMANENCE = 26,
+    WIRE_LOCK_FILE = 53,
+    WIRE_UNLOCK_FILE = 54,
     WIRE_CREATE_MAPPING = 63,
     WIRE_OPEN_MAPPING = 64,
     WIRE_GET_MAPPING_INFO = 65,
@@ -25,8 +31,56 @@ enum {
     WIRE_GET_MAPPING_FILENAME = 75,
     WIRE_CREATE_DIRECTORY = 240,
     WIRE_OPEN_DIRECTORY = 241,
+    WIRE_OPEN_COMPLETION = 265,
+    WIRE_SET_FD_EOF_INFO = 275,
     WIRE_GET_NEXT_THREAD = 295
 };
+
+typedef struct WireFileRangeRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint64_t offset;
+    uint64_t count;
+} WireFileRangeRequest;
+
+typedef struct WireLockFileRequest {
+    WireFileRangeRequest range;
+    int32_t shared;
+    int32_t wait;
+} WireLockFileRequest;
+
+typedef struct WireLockFileReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    int32_t overlapped;
+} WireLockFileReply;
+
+typedef struct WireFileEofRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint64_t eof;
+} WireFileEofRequest;
+
+typedef struct WireThreadTimesReply {
+    WineBridgeReplyHeader header;
+    int64_t creation_time;
+    int64_t exit_time;
+    int32_t unix_pid;
+    int32_t unix_tid;
+} WireThreadTimesReply;
+
+typedef struct WireQueueApcRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint32_t reserve_handle;
+    uint32_t padding;
+} WireQueueApcRequest;
+
+typedef struct WireQueueApcReply {
+    WineBridgeReplyHeader header;
+    uint32_t handle;
+    int32_t self;
+} WireQueueApcReply;
 
 typedef struct WireInitThreadRequest {
     WineBridgeRequestHeader header;
@@ -230,6 +284,7 @@ typedef enum WireHandleKind {
     WIRE_HANDLE_PROCESS,
     WIRE_HANDLE_THREAD,
     WIRE_HANDLE_WAITABLE,
+    WIRE_HANDLE_RESERVE,
     WIRE_HANDLE_FILE,
     WIRE_HANDLE_MAPPING,
     WIRE_HANDLE_AFD,
@@ -265,6 +320,10 @@ typedef struct WireFrame {
     const WineBridgeRequestHeader *header;
     union {
         WireFixedRequest input;
+        WireLockFileRequest lock_file;
+        WireFileRangeRequest unlock_file;
+        WireFileEofRequest file_eof;
+        WireQueueApcRequest queue_apc;
         WireInitThreadRequest init_thread;
         WireSetThreadInfoRequest set_thread_info;
         WireMappingRequest mapping_input;
@@ -275,6 +334,8 @@ typedef struct WireFrame {
     };
     union {
         WireFixedReply output;
+        WireThreadTimesReply thread_times;
+        WireQueueApcReply apc_output;
         WireMappingReply mapping_output;
         WireDirectoryHandleReply directory_output;
         WireSetHandleInfoReply handle_info_output;
@@ -303,6 +364,13 @@ WineBridgeNtStatus wine_wire_io(WireFrame *frame);
 WineBridgeNtStatus wine_wire_user(WireFrame *frame);
 WineBridgeNtStatus wine_wire_mapping(WireFrame *frame);
 WineBridgeNtStatus wine_wire_descriptor(WireFrame *frame);
+WineBridgeNtStatus wire_io_file_range(WireFrame *frame);
+WineBridgeNtStatus wire_io_set_file_eof(WireFrame *frame);
+WineBridgeNtStatus wire_io_open_completion(WireFrame *frame);
+WineBridgeNtStatus wire_object_get_thread_times(WireFrame *frame);
+WineBridgeNtStatus wire_object_queue_apc(WireFrame *frame);
+WineBridgeNtStatus wire_object_allocate_reserve(WireFrame *frame);
+WineBridgeNtStatus wire_object_set_permanence(WireFrame *frame);
 RuntimeStatus wine_bridge_take_client_descriptor(WineBridgeConnection *connection, int source, int *out_descriptor);
 RuntimeStatus wine_bridge_stage_thread(WineBridgeConnection *connection, uint32_t thread_id, int request_fd);
 RuntimeStatus wine_bridge_init_thread_descriptors(WineBridgeConnection *connection, int reply_fd, int wait_fd);
@@ -317,6 +385,8 @@ RuntimeStatus wire_reference_mapping(WireFrame *frame, uint32_t handle, WireHand
 RuntimeStatus wire_stage_mapping_fd(WireFrame *frame, uint32_t handle, int descriptor);
 RuntimeStatus wire_remove(WireFrame *frame, uint32_t handle, WireHandleKind kind, WireHandle *out_handle);
 RuntimeStatus wire_handle_flags(WireFrame *frame, uint32_t cookie, uint32_t flags, uint32_t mask, uint32_t *out_flags);
+WineBridgeNtStatus wire_duplicate_object_slot(WireFrame *, const WireDuplicateHandleRequest *, uint32_t *out_cookie);
+void wire_clear_delete_on_close_locked(WireFrame *, ServerHandle native);
 RuntimeStatus wire_attributes(WineBridgeBytes data, WireAttributes *out_attributes);
 RuntimeStatus wire_utf16(WineBridgeBytes input, uint16_t **out_name, size_t *out_units);
 RuntimeStatus wire_utf8(WineBridgeBytes input, char **out_name);

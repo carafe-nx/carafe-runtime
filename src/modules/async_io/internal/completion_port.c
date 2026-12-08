@@ -34,8 +34,35 @@ struct IoCompletionPort {
     IoCompletionReservation *reservations;
     IoCompletionReservation **reservation_tail;
     size_t depth;
+    ServerObject *waitable;
+    RuntimeStatus (*set_ready)(ServerObject *, bool);
     bool closed;
 };
+
+RuntimeStatus async_port_waitable(IoCompletionPort *port, SynchronizationDomain *domain,
+    RuntimeStatus (*create)(SynchronizationDomain *, bool, ServerObject **),
+    RuntimeStatus (*update)(ServerObject *, bool), ServerObject **out_object)
+{
+    if (pthread_mutex_lock(&port->lock))
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+    if (!port->waitable) {
+        status = create(domain, port->depth != 0, &port->waitable);
+        port->set_ready = update;
+    }
+    if (status == RUNTIME_STATUS_OK)
+        status = server_object_retain(port->waitable);
+    if (status == RUNTIME_STATUS_OK)
+        *out_object = port->waitable;
+    pthread_mutex_unlock(&port->lock);
+    return status;
+}
+
+static void publish_readiness(IoCompletionPort *port, bool ready)
+{
+    if (port->waitable && port->set_ready(port->waitable, ready) != RUNTIME_STATUS_OK)
+        abort();
+}
 
 static int initialize_completion_condition(pthread_cond_t *condition)
 {
@@ -124,6 +151,7 @@ void io_completion_port_release(IoCompletionPort *port)
         return;
     }
     discard_packets(port);
+    server_object_release(port->waitable);
     pthread_cond_destroy(&port->available);
     pthread_mutex_destroy(&port->lock);
     free(port);
@@ -162,6 +190,7 @@ RuntimeStatus io_completion_port_close(IoCompletionPort *port)
 
     port->closed = true;
     discard_packets(port);
+    publish_readiness(port, false);
     IoCompletionReservation *closed = port->reservations;
     port->reservations = NULL;
     port->reservation_tail = &port->reservations;
@@ -201,6 +230,8 @@ static RuntimeStatus enqueue_packet(IoCompletionPort *port, IoCompletionEntry *e
         port->tail = &entry->next;
     }
     ++port->depth;
+    if (port->depth == 1)
+        publish_readiness(port, true);
     return pthread_cond_signal(&port->available) ? RUNTIME_STATUS_INTERNAL_ERROR : RUNTIME_STATUS_OK;
 }
 
@@ -281,6 +312,8 @@ static IoCompletionEntry *pop_packet(IoCompletionPort *port)
         port->tail = &port->head;
     }
     --port->depth;
+    if (!port->depth)
+        publish_readiness(port, false);
     return entry;
 }
 

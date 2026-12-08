@@ -268,6 +268,13 @@ RuntimeStatus async_io_bind_process(RuntimeContext *context, GuestProcess *proce
 /* Returns the shared queue borrowed for the initialized runtime's lifetime. */
 AsyncQueue *async_io_runtime_queue(RuntimeContext *context);
 RuntimeStatus async_io_close_port(RuntimeContext *context, GuestProcess *process, ServerHandle handle);
+/* Creates or opens a named port. The returned handle owns one reference until close. */
+RuntimeStatus async_io_named_completion(RuntimeContext *, GuestProcess *, const char *name, bool ignore_case,
+    bool create, bool open_existing, ServerHandle *out_handle, bool *created);
+/* Returns a retained waitable signaled while the port has queued packets. */
+RuntimeStatus async_io_completion_waitable(RuntimeContext *, GuestProcess *, ServerHandle, ServerObject **);
+/* Compares the port objects held by two handles of the given process. */
+RuntimeStatus async_io_same_completion(RuntimeContext *, GuestProcess *, ServerHandle, ServerHandle, bool *same);
 
 #ifdef __cplusplus
 }

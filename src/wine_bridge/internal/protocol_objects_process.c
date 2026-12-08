@@ -235,6 +235,43 @@ WineBridgeNtStatus wire_object_process_operation(WireFrame *frame, uint32_t opco
 
 enum { WIRE_PROCESS_ALIGNMENT = 8, WIRE_NORMAL_PROCESS_PRIORITY = 8, WIRE_NO_UNIX_TASK = -1 };
 
+WineBridgeNtStatus wire_object_get_thread_times(WireFrame *frame)
+{
+    WireHandle handle;
+    frame->thread_times.unix_pid = frame->thread_times.unix_tid = WIRE_NO_UNIX_TASK;
+    RuntimeStatus status = wire_lookup(frame, frame->input.get_process_info.handle, WIRE_HANDLE_THREAD, &handle);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    GuestThreadHandleRequest request = {.handle = handle.native, .calling_thread_id = frame->connection->thread_id};
+    GuestThreadRecord thread;
+    WineBridgeNtStatus result = wire_call(frame, false, PROCESSES_QUERY_THREAD, &request, sizeof(request),
+                                          &thread, sizeof(thread), NULL);
+    if (result == WINE_BRIDGE_STATUS_SUCCESS) {
+        frame->thread_times.creation_time = thread.start_time;
+        frame->thread_times.exit_time = thread.exit_time;
+    }
+    return result;
+}
+
+WineBridgeNtStatus wire_object_queue_apc(WireFrame *frame)
+{
+    WireHandle thread;
+    RuntimeStatus status = wire_lookup(frame, frame->queue_apc.handle, WIRE_HANDLE_THREAD, &thread);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    if (frame->queue_apc.reserve_handle) {
+        WireHandle reserve;
+        status = wire_lookup(frame, frame->queue_apc.reserve_handle, WIRE_HANDLE_RESERVE, &reserve);
+        if (status != RUNTIME_STATUS_OK)
+            return wire_status(status);
+    }
+    bool self = false;
+    status = processes_guest_thread_queue_apc(frame->connection->runtime, wire_pid(frame), thread.native,
+        frame->connection->thread_id, frame->data.data, frame->data.size, &self);
+    frame->apc_output.self = self;
+    return wire_status(status);
+}
+
 typedef struct WireProcessCensus {
     WireListProcessesReply *totals;
     WineBridgeProtocolReply *reply;

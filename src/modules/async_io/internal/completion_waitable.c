@@ -1,6 +1,39 @@
 #include "async_internal.h"
 #include "synchronization.h"
 
+static RuntimeStatus create_readiness_event(SynchronizationDomain *domain, bool ready, ServerObject **out_event)
+{
+    const SynchronizationCreateRequest request = {.initial.event = {.manual_reset = true, .signaled = ready}};
+    SynchronizationCreateReply reply;
+    RuntimeStatus status = synchronization_create(domain, SYNCHRONIZATION_EVENT, &request, &reply);
+    if (status == RUNTIME_STATUS_OK)
+        *out_event = reply.object;
+    return status;
+}
+
+static RuntimeStatus set_readiness_event(ServerObject *event, bool ready)
+{
+    const SynchronizationEventRequest request = {.object = event,
+        .operation = ready ? SYNCHRONIZATION_SET_EVENT : SYNCHRONIZATION_RESET_EVENT};
+    bool previous;
+    return synchronization_operate_event(&request, &previous);
+}
+
+RuntimeStatus async_io_completion_waitable(RuntimeContext *runtime, GuestProcess *process, ServerHandle handle,
+                                           ServerObject **out_object)
+{
+    if (!out_object)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    IoCompletionPort *port;
+    RuntimeStatus status = async_lookup_completion_port(runtime, process, handle, &port);
+    if (status == RUNTIME_STATUS_OK) {
+        status = async_port_waitable(port, synchronization_get_domain(runtime), create_readiness_event,
+                                     set_readiness_event, out_object);
+        io_completion_port_release(port);
+    }
+    return status;
+}
+
 static bool reservation_ready(void *context, const SynchronizationThread *thread)
 {
     (void)thread;

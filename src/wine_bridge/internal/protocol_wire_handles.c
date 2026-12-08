@@ -23,6 +23,7 @@ typedef struct WireSlot {
     WireDirectoryEntry *directory_entry;
     uint16_t generation;
     uint16_t next_free;
+    bool aliased;
 } WireSlot;
 
 typedef struct WireStagedMappingFd {
@@ -233,7 +234,8 @@ static WireSlot *lookup_wire_slot(WireFrame *frame, uint32_t handle, WireHandleK
 
 static bool uses_process_handle(WireHandleKind kind)
 {
-    return kind == WIRE_HANDLE_PROCESS || kind == WIRE_HANDLE_THREAD || kind == WIRE_HANDLE_WAITABLE;
+    return kind == WIRE_HANDLE_PROCESS || kind == WIRE_HANDLE_THREAD || kind == WIRE_HANDLE_WAITABLE ||
+           kind == WIRE_HANDLE_RESERVE;
 }
 
 static bool inheritable_wire_kind(WireHandleKind kind)
@@ -388,10 +390,9 @@ RuntimeStatus wine_bridge_protocol_inherit_handles(GuestProcess *parent, GuestPr
     return status;
 }
 
-static RuntimeStatus resolve_wire_slot(WireFrame *frame, uint32_t handle, WireHandleKind kind,
-                                       WireHandle *out_handle, bool remove)
+static RuntimeStatus resolve_slot_locked(WireFrame *frame, uint32_t handle, WireHandleKind kind,
+                                        WireHandle *out_handle, bool remove)
 {
-    wire_lock_handles();
     WireSlot *slot = lookup_wire_slot(frame, handle, kind);
     RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
     if (slot && remove && (slot->handle.flags & WIRE_HANDLE_PROTECT_FROM_CLOSE)) {
@@ -406,6 +407,11 @@ static RuntimeStatus resolve_wire_slot(WireFrame *frame, uint32_t handle, WireHa
             release_wire_handle(&slot->handle);
             out_handle->mapping = NULL;
             slot->handle = (WireHandle){0};
+            if (slot->aliased) {
+                if (find_handle(state, out_handle->kind, out_handle->native))
+                    out_handle->kind = WIRE_HANDLE_NONE;
+                slot->aliased = false;
+            }
             if (slot->generation < WIRE_GENERATION_MAXIMUM) {
                 ++slot->generation;
                 slot->next_free = state->free_slot;
@@ -415,6 +421,60 @@ static RuntimeStatus resolve_wire_slot(WireFrame *frame, uint32_t handle, WireHa
             }
         }
     }
+    return status;
+}
+
+static RuntimeStatus resolve_wire_slot(WireFrame *frame, uint32_t handle, WireHandleKind kind,
+                                       WireHandle *out_handle, bool remove)
+{
+    wire_lock_handles();
+    RuntimeStatus status = resolve_slot_locked(frame, handle, kind, out_handle, remove);
+    wire_unlock_handles();
+    return status;
+}
+
+static WineBridgeNtStatus duplicate_object_slot_locked(WireFrame *frame, const WireDuplicateHandleRequest *request,
+                                                       uint32_t *out_cookie)
+{
+    WireSlot *source = lookup_wire_slot(frame, request->source_handle, WIRE_HANDLE_ANY);
+    if (!source)
+        return WINE_BRIDGE_STATUS_INVALID_HANDLE;
+    WireHandle copy = source->handle;
+    bool close_source = (request->options & GUEST_DUPLICATE_CLOSE_SOURCE) != 0;
+    if (close_source && (copy.flags & WIRE_HANDLE_PROTECT_FROM_CLOSE))
+        return WIRE_STATUS_HANDLE_NOT_CLOSABLE;
+    copy.flags = wire_flags_from_attributes(request->attributes);
+    if (!(request->options & GUEST_DUPLICATE_SAME_ACCESS) &&
+        copy.kind != WIRE_HANDLE_STATION && copy.kind != WIRE_HANDLE_DESKTOP) {
+        if (!(copy.access & (WIRE_GENERIC_ALL | WIRE_MAXIMUM_ALLOWED)) &&
+            (request->access & ~(copy.access | WIRE_MAXIMUM_ALLOWED)))
+            return WINE_BRIDGE_STATUS_ACCESS_DENIED;
+        if (!(request->access & WIRE_MAXIMUM_ALLOWED))
+            copy.access = request->access;
+    }
+    RuntimeStatus status = retain_wire_handle(&copy);
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    WireProcess *state = *process_slot(frame->connection->process);
+    status = allocate_wire_slot(state, copy, out_cookie);
+    if (status != RUNTIME_STATUS_OK) {
+        release_wire_handle(&copy);
+        return wire_status(status);
+    }
+    if (copy.kind == WIRE_HANDLE_FILE || copy.kind == WIRE_HANDLE_PIPE || copy.kind == WIRE_HANDLE_AFD ||
+        copy.kind == WIRE_HANDLE_NSI || copy.kind == WIRE_HANDLE_PORT) {
+        find_wire_slot(state, request->source_handle, copy.kind)->aliased = true;
+        find_wire_slot(state, *out_cookie, copy.kind)->aliased = true;
+    }
+    return close_source ? wire_status(resolve_slot_locked(frame, request->source_handle, copy.kind, &copy, true)) :
+                          WINE_BRIDGE_STATUS_SUCCESS;
+}
+
+WineBridgeNtStatus wire_duplicate_object_slot(WireFrame *frame, const WireDuplicateHandleRequest *request,
+                                             uint32_t *out_cookie)
+{
+    wire_lock_handles();
+    WineBridgeNtStatus status = duplicate_object_slot_locked(frame, request, out_cookie);
     wire_unlock_handles();
     return status;
 }
@@ -612,6 +672,16 @@ const WireHandle *wire_lookup_handle_locked(WireFrame *frame, uint32_t cookie)
 {
     WireSlot *slot = lookup_wire_slot(frame, cookie, WIRE_HANDLE_ANY);
     return slot ? &slot->handle : NULL;
+}
+
+void wire_clear_delete_on_close_locked(WireFrame *frame, ServerHandle native)
+{
+    WireProcess *state = *process_slot(frame->connection->process);
+    for (size_t index = 0; index < state->count; ++index) {
+        WireHandle *handle = &state->slots[index].handle;
+        if (handle->kind == WIRE_HANDLE_FILE && handle->native == native)
+            handle->options &= ~FILE_SYSTEM_OPEN_DELETE_ON_CLOSE;
+    }
 }
 
 RuntimeStatus wire_publish_handle_locked(WireFrame *frame, WireHandle handle, uint32_t *out_cookie)

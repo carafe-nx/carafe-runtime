@@ -82,6 +82,9 @@ RuntimeStatus async_deliver_wake(AsyncQueue *queue, PendingAsyncOperation *pendi
 bool async_should_post(AsyncResult result, bool was_pending, uint32_t flags);
 RuntimeStatus io_completion_port_retain_open(IoCompletionPort *port);
 RuntimeStatus async_lookup_completion_port(RuntimeContext *, GuestProcess *, ServerHandle, IoCompletionPort **);
+RuntimeStatus async_port_waitable(IoCompletionPort *, SynchronizationDomain *,
+    RuntimeStatus (*create)(SynchronizationDomain *, bool, ServerObject **),
+    RuntimeStatus (*update)(ServerObject *, bool), ServerObject **);
 RuntimeStatus async_create_completion_reservation(IoCompletionPort *, void *domain,
     RuntimeStatus (*create_waitable)(void *domain, IoCompletionReservation *, ServerObject **),
     RuntimeStatus (*notify_waitable)(ServerObject *), IoCompletionReservation **);

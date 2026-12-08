@@ -7,6 +7,7 @@
 #include "named_pipes.h"
 
 #include "protocol_io_internal.h"
+#include "protocol_codec_internal.h"
 
 #define WIRE_STATUS_BUFFER_OVERFLOW UINT32_C(0x80000005)
 
@@ -232,19 +233,69 @@ WineBridgeNtStatus wire_io_compare_file_identity(WireFrame *frame, const WireHan
 
 WineBridgeNtStatus wire_io_set_file_disposition(WireFrame *frame)
 {
-    enum { WIRE_DISPOSITION_DELETE = 1 };
+    enum { WIRE_DISPOSITION_DELETE = 1, WIRE_DISPOSITION_ON_CLOSE = 8 };
     const WireSetFdDispositionRequest *input = &frame->input.set_fd_disposition;
-    if (input->flags & ~WIRE_DISPOSITION_DELETE)
-        return FILE_SYSTEM_NOT_SUPPORTED;
+    wire_lock_handles();
+    const WireHandle *file = wire_lookup_handle_locked(frame, input->handle);
+    if (!file || file->kind != WIRE_HANDLE_FILE) {
+        WineBridgeNtStatus status = file ? WIRE_STATUS_OBJECT_TYPE_MISMATCH : WINE_BRIDGE_STATUS_INVALID_HANDLE;
+        wire_unlock_handles();
+        return status;
+    }
+    if (!(file->access & FILE_SYSTEM_DELETE_ACCESS)) {
+        wire_unlock_handles();
+        return FILE_SYSTEM_ACCESS_DENIED;
+    }
+    bool on_close = (input->flags & WIRE_DISPOSITION_ON_CLOSE) != 0;
+    const FileSystemRequest request = {.handle = file->native, .arguments.delete_pending =
+        (input->flags & WIRE_DISPOSITION_DELETE) || (!on_close && (file->options & FILE_SYSTEM_OPEN_DELETE_ON_CLOSE))};
+    FileSystemReply reply;
+    FileSystemStatus status = file_system_execute(frame->connection->runtime, frame->connection->process,
+                                                 FILE_SYSTEM_OP_SET_DELETE, &request, &reply);
+    if (on_close && status == FILE_SYSTEM_SUCCESS)
+        wire_clear_delete_on_close_locked(frame, file->native);
+    wire_unlock_handles();
+    return status;
+}
+
+static WineBridgeNtStatus wire_disk_operation(WireFrame *frame, uint32_t cookie, FileSystemOperation operation,
+                                               FileSystemRequest *request)
+{
     WireHandle file;
-    RuntimeStatus status = wire_lookup(frame, input->handle, WIRE_HANDLE_FILE, &file);
+    RuntimeStatus status = wire_lookup(frame, cookie, WIRE_HANDLE_ANY, &file);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
-    const FileSystemRequest request = {.handle = file.native,
-        .arguments.delete_pending = (input->flags & WIRE_DISPOSITION_DELETE) != 0};
+    if (file.kind != WIRE_HANDLE_FILE)
+        return WIRE_STATUS_OBJECT_TYPE_MISMATCH;
+    if (operation == FILE_SYSTEM_OP_TRUNCATE && !(file.access & FILE_SYSTEM_WRITE_DATA))
+        return FILE_SYSTEM_ACCESS_DENIED;
+    request->handle = file.native;
     FileSystemReply reply;
-    return file_system_execute(frame->connection->runtime, frame->connection->process,
-                               FILE_SYSTEM_OP_SET_DELETE, &request, &reply);
+    return file_system_execute(frame->connection->runtime, frame->connection->process, operation, request, &reply);
+}
+
+WineBridgeNtStatus wire_io_file_range(WireFrame *frame)
+{
+    bool lock = frame->header->opcode == WIRE_LOCK_FILE;
+    const WireFileRangeRequest *range = lock ? &frame->lock_file.range : &frame->unlock_file;
+    FileSystemRequest request = {.arguments.range = {
+        .offset = range->offset, .length = range->count, .exclusive = lock && !frame->lock_file.shared
+    }};
+    WineBridgeNtStatus status = wire_disk_operation(frame, range->handle,
+        lock ? FILE_SYSTEM_OP_LOCK : FILE_SYSTEM_OP_UNLOCK, &request);
+    if (status == FILE_SYSTEM_FILE_IS_A_DIRECTORY)
+        return FILE_SYSTEM_INVALID_DEVICE_REQUEST;
+    if (lock && status == FILE_SYSTEM_LOCK_NOT_GRANTED)
+        return frame->lock_file.wait ? WIRE_STATUS_PENDING : FILE_SYSTEM_FILE_LOCK_CONFLICT;
+    return status;
+}
+
+WineBridgeNtStatus wire_io_set_file_eof(WireFrame *frame)
+{
+    if (frame->file_eof.eof > INT64_MAX)
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    FileSystemRequest request = {.arguments.truncate_size = frame->file_eof.eof};
+    return wire_disk_operation(frame, frame->file_eof.handle, FILE_SYSTEM_OP_TRUNCATE, &request);
 }
 
 WineBridgeNtStatus wire_io_directory_query(WireFrame *frame)
@@ -263,23 +314,53 @@ WineBridgeNtStatus wire_io_set_file_name(WireFrame *frame)
 {
     enum { WIRE_RENAME_REPLACE = 1 };
     const WireSetFdNameRequest *input = &frame->input.set_fd_name;
-    if (input->root || input->link || (input->flags & ~WIRE_RENAME_REPLACE))
+    if (input->link || (input->flags & ~WIRE_RENAME_REPLACE))
         return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
-    if (!input->name_length || input->name_length > frame->data.size)
+    if (!input->name_length || input->name_length > frame->data.size || input->name_length % sizeof(uint16_t))
         return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
     WireHandle handle;
     RuntimeStatus status = wire_lookup(frame, input->handle, WIRE_HANDLE_FILE, &handle);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
+    if (!(handle.access & FILE_SYSTEM_DELETE_ACCESS))
+        return FILE_SYSTEM_ACCESS_DENIED;
     char *name;
-    status = wire_utf8((WineBridgeBytes){frame->data.data, input->name_length}, &name);
-    if (status != RUNTIME_STATUS_OK)
-        return wire_status(status);
-    const FileSystemRequest request = {.handle = handle.native,
-        .arguments.rename = {.path = name, .replace = (input->flags & WIRE_RENAME_REPLACE) != 0}};
-    FileSystemReply reply;
-    FileSystemStatus answer = file_system_execute(frame->connection->runtime, frame->connection->process,
-                                                 FILE_SYSTEM_OP_RENAME, &request, &reply);
+    size_t unix_length = input->root ? frame->data.size - input->name_length : 0;
+    if (unix_length) {
+        const char *bytes = (const char *)frame->data.data + input->name_length;
+        if (unix_length >= FILE_SYSTEM_PATH_CAPACITY || memchr(bytes, 0, unix_length))
+            return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+        name = malloc(unix_length + 1);
+        if (!name)
+            return WINE_BRIDGE_STATUS_NO_MEMORY;
+        memcpy(name, bytes, unix_length);
+        name[unix_length] = 0;
+    } else {
+        status = wire_utf8((WineBridgeBytes){frame->data.data, input->name_length}, &name);
+        if (status != RUNTIME_STATUS_OK)
+            return wire_status(status);
+    }
+    char resolved[FILE_SYSTEM_PATH_CAPACITY];
+    const char *target = name;
+    WineBridgeNtStatus answer = WINE_BRIDGE_STATUS_SUCCESS;
+    const char *device = strchr(name, ':');
+    if (unix_length && (name[0] == '/' || (device && device > name + 1 && device[1] == '/'))) {
+        answer = file_system_host_to_nt(frame->connection->runtime, name, resolved, sizeof(resolved));
+        target = resolved;
+    } else if (input->root) {
+        WireHandle root;
+        status = wire_lookup(frame, input->root, WIRE_HANDLE_FILE, &root);
+        answer = status == RUNTIME_STATUS_OK ?
+            wire_io_relative_disk_path(frame, &root, name, resolved, sizeof(resolved)) : wire_status(status);
+        target = resolved;
+    }
+    if (answer == WINE_BRIDGE_STATUS_SUCCESS) {
+        const FileSystemRequest request = {.handle = handle.native,
+            .arguments.rename = {.path = target, .replace = (input->flags & WIRE_RENAME_REPLACE) != 0}};
+        FileSystemReply reply;
+        answer = file_system_execute(frame->connection->runtime, frame->connection->process,
+                                     FILE_SYSTEM_OP_RENAME, &request, &reply);
+    }
     free(name);
     return answer;
 }

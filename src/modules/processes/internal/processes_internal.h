@@ -9,6 +9,7 @@
 
 typedef struct ProcessesDomain ProcessesDomain;
 typedef struct GuestThread GuestThread;
+typedef struct GuestUserApc GuestUserApc;
 
 typedef struct GuestExitState {
     bool signaled;
@@ -66,6 +67,8 @@ struct GuestThread {
     GuestProcess *process;
     ServerObject *waitable;
     SynchronizationThread *synchronization;
+    GuestUserApc *first_apc;
+    GuestUserApc *last_apc;
     void (*request_checkpoint)(void *);
     void (*wake_on_termination)(void *);
     void *termination_wait;

@@ -1104,6 +1104,17 @@ static void raw_close(WineBridgeConnection *connection, uint32_t handle)
     expect_raw(connection, PROTOCOL_CLOSE, &handle, 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
 }
 
+static uint32_t duplicate_same_object(WineBridgeConnection *connection, uint32_t source)
+{
+    const uint32_t request[] = {WIRE_CURRENT_PROCESS, source, WIRE_CURRENT_PROCESS, 0, 0, GUEST_DUPLICATE_SAME_ACCESS, 0};
+    uint32_t duplicate[2];
+    RAW(connection, WIRE_DUPLICATE_HANDLE, request, duplicate);
+    CHECK(duplicate[0] && duplicate[0] != source);
+    const uint32_t compare[] = {source, duplicate[0], 0};
+    expect_raw(connection, WIRE_COMPARE_OBJECTS, compare, 3, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    return duplicate[0];
+}
+
 static WineBridgeBytes make_attributes(void *buffer, size_t capacity, uint32_t root, uint32_t flags,
                                        const char *name)
 {
@@ -1363,6 +1374,42 @@ static void wait_wire_thread(const TestGuest *guest, uint32_t handle, WineBridge
     expect_raw(guest->connection, PROTOCOL_SELECT, wait, 7, segments, 2, reply, 2, NULL, 0, expected, 0);
 }
 
+static void check_thread_times(WineBridgeConnection *connection, uint32_t thread, bool exited)
+{
+    uint32_t reply[6];
+    expect_raw(connection, WIRE_GET_THREAD_TIMES, &thread, 1, NULL, 0, reply, 6, NULL, 0, NT_SUCCESS, 0);
+    int64_t times[2];
+    memcpy(times, reply, sizeof(times));
+    CHECK(times[0] > 0 && (exited ? times[1] >= times[0] : times[1] == 0));
+    CHECK(reply[4] == UINT32_MAX && reply[5] == UINT32_MAX);
+}
+
+static void test_wire_user_apc(WineBridgeConnection *connection)
+{
+    const uint32_t allocate[] = {0};
+    uint32_t reserve[2], reply[2];
+    RAW(connection, WIRE_ALLOCATE_RESERVE_OBJECT, allocate, reserve);
+    const uint32_t request[] = {WIRE_CURRENT_THREAD, reserve[0], 0};
+    RAW(connection, WIRE_QUEUE_APC, request, reply);
+    CHECK(!reply[0] && reply[1]);
+    uint64_t call[8] = {1, 0x12345678, 42};
+    const WineBridgeBytes data = {call, sizeof(call)};
+    expect_raw(connection, WIRE_QUEUE_APC, request, 3, &data, 1, reply, 2, NULL, 0, NT_SUCCESS, 0);
+    uint32_t wait[] = {2, 0, 0, 0, 0, 0, 0};
+    const uint32_t previous[10] = {0};
+    const WineBridgeBytes selection = {previous, sizeof(previous)};
+    uint64_t received[8];
+    expect_raw(connection, PROTOCOL_SELECT, wait, 7, &selection, 1, reply, 2, received, sizeof(received),
+               NT_TIMEOUT, 0);
+    wait[0] |= 1;
+    expect_raw(connection, PROTOCOL_SELECT, wait, 7, &selection, 1, reply, 2, received, sizeof(received),
+               UINT32_C(0xc0), sizeof(call));
+    CHECK(!memcmp(call, received, sizeof(call)) && !reply[0]);
+    expect_raw(connection, PROTOCOL_SELECT, wait, 7, &selection, 1, reply, 2, received, sizeof(received),
+               NT_TIMEOUT, 0);
+    raw_close(connection, reserve[0]);
+}
+
 static void expect_pipe_reader(int reader, bool writer_open)
 {
     CHECK(fcntl(reader, F_SETFL, O_NONBLOCK) == 0);
@@ -1452,6 +1499,7 @@ static void test_wire_thread_lifecycle(const TestGuest *guest)
     expect_pipe_reader(worker.wait_pipe[0], false);
     CHECK(close(worker.reply_pipe[0]) == 0 && close(worker.wait_pipe[0]) == 0);
     wait_wire_thread(guest, thread[1], NT_SUCCESS);
+    check_thread_times(parent, thread[1], true);
     RAW(parent, THREAD_INFO, query, info);
     CHECK(!info[2] && !info[3] && info[8] == THREAD_EXIT_CODE && info[12] == (THREAD_TERMINATED | THREAD_LAST));
     RAW(parent, THREAD_TERMINATE, remote, counter);
@@ -1623,6 +1671,8 @@ static void test_wire_processes(RuntimeContext *runtime, const TestGuest *guest)
     CHECK(thread_info[0] == guest->object.id && thread_info[1] == guest->thread.id);
     enum { PROTOCOL_GET_OBJECT_INFO = 246 };
     const uint32_t current_thread[] = {UINT32_MAX - 1};
+    check_thread_times(connection, current_thread[0], false);
+    test_wire_user_apc(connection);
     const uint32_t opened_thread[] = {thread[0]};
     uint32_t object_info[4];
     RAW(connection, PROTOCOL_GET_OBJECT_INFO, current_thread, object_info);
@@ -1717,6 +1767,7 @@ static uint32_t raw_afd_stream(WineBridgeConnection *connection)
     enum { AFD_CREATE_SOCKET = 0x00120320, AFD_OVERLAPPED = 1 };
     uint32_t socket = raw_open_file(connection, "\\Device\\Afd\\Endpoint", 0, 0);
     const uint32_t parameters[] = {NETWORK_FAMILY_IPV4, NETWORK_SOCKET_STREAM, 0, AFD_OVERLAPPED};
+    raw_close(connection, duplicate_same_object(connection, socket));
     raw_afd_ioctl(connection, socket, AFD_CREATE_SOCKET, parameters, sizeof(parameters), NULL, 0, 0);
     return socket;
 }
@@ -2325,6 +2376,7 @@ static void test_wire_file_mapping_coherence(RuntimeContext *runtime, const Test
     uint32_t section[2];
     RAW(connection, PROTOCOL_CREATE_MAPPING, create, section);
     CHECK(section[0] && !section[1]);
+    raw_close(connection, duplicate_same_object(connection, section[0]));
     raw_close(connection, file_handle);
 
     uint32_t info[] = {section[0], SECTION_MAP_WRITE, 0};
@@ -2517,19 +2569,47 @@ static void test_wire_file_and_fd(RuntimeContext *runtime, const TestGuest *gues
                entry, sizeof(entry), NT_SUCCESS, 24);
     memcpy(&name_size, entry, sizeof(name_size));
     CHECK(name_size == sizeof(filename) && !memcmp(entry + sizeof(name_size), filename, sizeof(filename)));
-    raw_close(connection, folder);
-    char source_path[FILE_SYSTEM_PATH_CAPACITY], renamed_host[128], renamed_path[FILE_SYSTEM_PATH_CAPACITY];
+    char source_path[FILE_SYSTEM_PATH_CAPACITY], renamed_host[128];
     CHECK(file_system_host_to_nt(runtime, host_path, source_path, sizeof(source_path)) == FILE_SYSTEM_SUCCESS);
     CHECK(snprintf(renamed_host, sizeof(renamed_host), "%s/renamed.dat", directory) > 0);
-    CHECK(file_system_host_to_nt(runtime, renamed_host, renamed_path, sizeof(renamed_path)) == FILE_SYSTEM_SUCCESS);
-    uint32_t source = raw_open_file(connection, source_path, FILE_SYSTEM_DELETE_ACCESS, FILE_SYSTEM_OPEN_NON_DIRECTORY);
+    uint32_t original = raw_open_file(connection, source_path, FILE_SYSTEM_DELETE_ACCESS | FILE_SYSTEM_WRITE_DATA,
+                                      FILE_SYSTEM_OPEN_NON_DIRECTORY);
+    uint32_t source = duplicate_same_object(connection, original);
+    uint32_t range[] = {original, 0, 0, 5, 0, 0, 0}, lock_reply[2];
+    RAW(connection, WIRE_LOCK_FILE, range, lock_reply);
+    CHECK(!lock_reply[0] && !lock_reply[1]);
+    raw_close(connection, original);
+    range[0] = source;
+    expect_raw(connection, WIRE_LOCK_FILE, range, 7, NULL, 0, lock_reply, 2, NULL, 0, FILE_SYSTEM_FILE_LOCK_CONFLICT, 0);
+    range[6] = 1;
+    expect_raw(connection, WIRE_LOCK_FILE, range, 7, NULL, 0, lock_reply, 2, NULL, 0, ASYNC_STATUS_PENDING, 0);
+    expect_raw(connection, WIRE_UNLOCK_FILE, range, 5, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    expect_raw(connection, WIRE_UNLOCK_FILE, range, 5, NULL, 0, NULL, 0, NULL, 0, FILE_SYSTEM_RANGE_NOT_LOCKED, 0);
+    const uint32_t eof[] = {source, 3, 0};
+    expect_raw(connection, WIRE_SET_FD_EOF_INFO, eof, 3, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    CHECK(lseek(descriptor, 0, SEEK_END) == 3);
     uint16_t rename_buffer[FILE_SYSTEM_NAME_CAPACITY * 2];
-    const WineBridgeBytes rename_name = path_data(renamed_path, rename_buffer,
-                                                 sizeof(rename_buffer) / sizeof(*rename_buffer));
-    const uint32_t rename[] = {source, 0, (uint32_t)rename_name.size, 0, 0};
-    expect_raw(connection, PROTOCOL_SET_FILE_NAME, rename, 5, &rename_name, 1, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    const WineBridgeBytes rename_data[] = {
+        path_data("renamed.dat", rename_buffer, sizeof(rename_buffer) / sizeof(*rename_buffer)),
+        {"renamed.dat", sizeof("renamed.dat") - 1}
+    };
+    const uint32_t rename[] = {source, folder, (uint32_t)rename_data[0].size, 0, 0};
+    expect_raw(connection, PROTOCOL_SET_FILE_NAME, rename, 5, rename_data, 2, NULL, 0, NULL, 0, NT_SUCCESS, 0);
     CHECK(access(host_path, F_OK) == -1 && errno == ENOENT && access(renamed_host, F_OK) == 0);
     raw_close(connection, source);
+    raw_close(connection, folder);
+    CHECK(file_system_host_to_nt(runtime, renamed_host, source_path, sizeof(source_path)) == FILE_SYSTEM_SUCCESS);
+    original = raw_open_file(connection, source_path, FILE_SYSTEM_DELETE_ACCESS,
+                             FILE_SYSTEM_OPEN_NON_DIRECTORY | FILE_SYSTEM_OPEN_DELETE_ON_CLOSE);
+    source = duplicate_same_object(connection, original);
+    enum { DISPOSITION_POSIX = 2, DISPOSITION_ON_CLOSE = 8 };
+    const uint32_t cancel_delete[] = {original, DISPOSITION_ON_CLOSE | DISPOSITION_POSIX, 0};
+    expect_raw(connection, PROTOCOL_SET_FILE_DISPOSITION, cancel_delete, 3, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    raw_close(connection, original);
+    const uint32_t keep_file[] = {source, DISPOSITION_POSIX, 0};
+    expect_raw(connection, PROTOCOL_SET_FILE_DISPOSITION, keep_file, 3, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    raw_close(connection, source);
+    CHECK(access(renamed_host, F_OK) == 0);
     folder = raw_open_file(connection, nt_path, FILE_SYSTEM_DELETE_ACCESS, FILE_SYSTEM_OPEN_DIRECTORY);
     enum { DISPOSITION_DELETE = 1 };
     const uint32_t disposition[] = {folder, DISPOSITION_DELETE, 0};
@@ -2575,6 +2655,7 @@ static void test_wire_pipe(RuntimeContext *runtime, const TestGuest *server, sem
                                1, 0, WIRE_PIPE_CAPACITY, 0, 0, 0, 0};
     uint32_t pipe[2];
     expect_raw(connection, PROTOCOL_CREATE_PIPE, create, 11, &pipe_name, 1, pipe, 2, NULL, 0, NT_SUCCESS, 0);
+    raw_close(connection, duplicate_same_object(connection, pipe[0]));
     raw_close(connection, directory);
     CHECK(pipe[0] && pipe[1] == 1);
     const uint32_t pipe_fd_request[] = {pipe[0]};
@@ -2742,6 +2823,9 @@ static void test_wire_registry(RuntimeContext *runtime, const TestGuest *guest)
     const uint32_t create[] = {3, REGISTRY_KEY_VOLATILE, 0};
     uint32_t key[2];
     expect_raw(connection, PROTOCOL_CREATE_KEY, create, 3, &key_name, 1, key, 2, NULL, 0, NT_SUCCESS, 0);
+    uint32_t duplicate_key = duplicate_same_object(connection, key[0]);
+    raw_close(connection, key[0]);
+    key[0] = duplicate_key;
     const uint16_t name[] = {'D', 'a', 't', 'a'};
     const uint32_t value = UINT32_C(0x87654321);
     WineBridgeBytes set_data[] = {{name, sizeof(name)}, {&value, sizeof(value)}};
@@ -2873,6 +2957,31 @@ static void test_wire_synchronous_pipe(const TestGuest *guest, sem_t *ready)
 static void test_wire_completion_wait(RuntimeContext *runtime, const TestGuest *guest)
 {
     WineBridgeConnection *connection = guest->connection;
+    uint8_t attributes[96];
+    WineBridgeBytes named = make_attributes(attributes, sizeof(attributes), 0, 0, "TestCompletionPort");
+    const uint32_t create_named[] = {WIRE_SYNCHRONIZE | 3, 0, 0};
+    uint32_t created[2], opened[2], removed_named[8];
+    expect_raw(connection, WIRE_CREATE_COMPLETION, create_named, 3, &named, 1, created, 2, NULL, 0, NT_SUCCESS, 0);
+    uint16_t name[32];
+    WineBridgeBytes open_name = path_data("testcompletionport", name, 32);
+    const uint32_t open_named[] = {WIRE_SYNCHRONIZE | 3, WIRE_OBJ_CASE_INSENSITIVE, 0};
+    expect_raw(connection, WIRE_OPEN_COMPLETION, open_named, 3, &open_name, 1, opened, 2, NULL, 0, NT_SUCCESS, 0);
+    raw_close(connection, duplicate_same_object(connection, opened[0]));
+    const uint32_t equal[] = {created[0], opened[0], 0};
+    expect_raw(connection, WIRE_COMPARE_OBJECTS, equal, 3, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    wait_wire_thread(guest, opened[0], NT_TIMEOUT);
+    const uint32_t post_named[] = {created[0], 13, 0, 47, 0, 29, 0, 0, NT_SUCCESS};
+    expect_raw(connection, WIRE_ADD_COMPLETION, post_named, 9, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    raw_close(connection, created[0]);
+    wait_wire_thread(guest, opened[0], NT_SUCCESS);
+    wait_wire_thread(guest, opened[0], NT_SUCCESS);
+    const uint32_t remove_named[] = {opened[0], 0, 0};
+    RAW(connection, WIRE_REMOVE_COMPLETION, remove_named, removed_named);
+    CHECK(removed_named[0] == post_named[1]);
+    wait_wire_thread(guest, opened[0], NT_TIMEOUT);
+    raw_close(connection, opened[0]);
+    expect_raw(connection, WIRE_OPEN_COMPLETION, open_named, 3, &open_name, 1, opened, 2, NULL, 0,
+               WIRE_STATUS_OBJECT_NAME_NOT_FOUND, 0);
     const uint32_t create[] = {3, 0, 0};
     uint32_t port[2];
     RAW(connection, PROTOCOL_CREATE_PORT, create, port);
@@ -3041,6 +3150,32 @@ static void test_wire_send_message(RuntimeContext *runtime, const TestGuest *par
     expect_raw(sender, GET_MESSAGE_REPLY, &cancel, 1, NULL, 0, result, 2, NULL, 0, UINT32_C(0x102), 0);
     expect_raw(receiver->connection, GET_MESSAGE, get, 9, NULL, 0, message, 12, copy, sizeof(copy),
                ASYNC_STATUS_PENDING, 0);
+    enum { MSG_NOTIFY = 2, MSG_CALLBACK = 3, MSG_CALLBACK_RESULT = 4, MSG_POSTED = 6 };
+    send[1] = MSG_NOTIFY;
+    expect_raw(sender, SEND_MESSAGE, send, 11, &body, 1, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    expect_raw(receiver->connection, GET_MESSAGE, get, 9, NULL, 0, message, 12, copy, sizeof(copy),
+               NT_SUCCESS, sizeof(copy));
+    CHECK(message[6] == MSG_NOTIFY && !memcmp(copy, request_data, sizeof(copy)));
+    expect_raw(sender, GET_MESSAGE_REPLY, &cancel, 1, NULL, 0, result, 2, NULL, 0, NT_INVALID_HANDLE, 0);
+    send[1] = MSG_CALLBACK;
+    const uint64_t callback[3] = {UINT64_C(0x1234567887654321), 17, 0};
+    const WineBridgeBytes callback_data = {callback, sizeof(callback)};
+    expect_raw(sender, SEND_MESSAGE, send, 11, &callback_data, 1, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    expect_raw(receiver->connection, GET_MESSAGE, get, 9, NULL, 0, message, 12, NULL, 0, NT_SUCCESS, 0);
+    CHECK(message[6] == MSG_CALLBACK);
+    const uint32_t callback_reply[] = {1, 21, 0};
+    expect_raw(receiver->connection, REPLY_MESSAGE, callback_reply, 3, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    uint64_t returned_callback[3];
+    expect_raw(sender, GET_MESSAGE, get, 9, NULL, 0, message, 12, returned_callback, sizeof(returned_callback),
+               NT_SUCCESS, sizeof(returned_callback));
+    CHECK(message[6] == MSG_CALLBACK_RESULT && message[0] == window && message[1] == WM_COPYDATA);
+    CHECK(returned_callback[0] == callback[0] && returned_callback[1] == callback[1] && returned_callback[2] == 21);
+    send[1] = MSG_POSTED;
+    expect_raw(sender, SEND_MESSAGE, send, 11, &body, 1, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    const uint32_t get_posted[] = {GET_REMOVE | (WINDOWING_QUEUE_POSTED << GET_QUEUE_SHIFT), window,
+        WM_COPYDATA, WM_COPYDATA, 0, 0, 0, 0, 0};
+    expect_raw(receiver->connection, GET_MESSAGE, get_posted, 9, NULL, 0, message, 12, NULL, 0, NT_SUCCESS, 0);
+    CHECK(message[6] == MSG_POSTED && message[1] == WM_COPYDATA);
     OK(wine_bridge_disconnect(sender));
     OK(processes_guest_thread_exit(runtime, sender_thread.id, 0));
 }
@@ -3182,8 +3317,10 @@ static void test_wire_raw_mouse_keyboard(WineBridgeConnection *connection, uint3
           mouse.hardware.raw_input[3] == MOUSE_USAGE);
     CHECK(mouse.report[1] == 1 && !mouse.report[3] && !mouse.report[4]);
 
-    const uint32_t drag[] = {0, 0, 88, 88, 0, 0x8001, 0, 0, 0, 0, 0, 0, 0};
-    RAW(connection, WIRE_SEND_HARDWARE_MESSAGE, drag, position);
+    const uint32_t drag[] = {0, 0, 88, 88, 0, 0x8001, 0, 0, 0, 1, 0, 0, 0};
+    const int32_t raw_point[] = {7, -5};
+    const WineBridgeBytes raw_motion = {raw_point, sizeof(raw_point)};
+    expect_raw(connection, WIRE_SEND_HARDWARE_MESSAGE, drag, 13, &raw_motion, 1, position, 6, NULL, 0, NT_SUCCESS, 0);
     const uint32_t get_buffer[] = {RAW_HEADER_SIZE, 1, 0};
     uint32_t buffer_reply[4], buffered[(RAW_HEADER_SIZE + MOUSE_REPORT_SIZE) / sizeof(uint32_t)];
     expect_raw(connection, WIRE_GET_RAWINPUT_BUFFER, get_buffer, 3, NULL, 0, buffer_reply, 4,
@@ -3240,10 +3377,12 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     const uint32_t create_scope[] = {1, 0, 0};
     uint32_t station[2];
     expect_raw(connection, PROTOCOL_CREATE_STATION, create_scope, 3, &name, 1, station, 2, NULL, 0, NT_SUCCESS, 0);
+    raw_close(connection, duplicate_same_object(connection, station[0]));
     expect_raw(connection, PROTOCOL_SET_STATION, station, 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
     name = make_attributes(attributes, sizeof(attributes), station[0], 0, "WireDesktop");
     uint32_t desktop[2];
     expect_raw(connection, PROTOCOL_CREATE_DESKTOP, create_scope, 3, &name, 1, desktop, 2, NULL, 0, NT_SUCCESS, 0);
+    raw_close(connection, duplicate_same_object(connection, desktop[0]));
     uint32_t desktop_result[4];
     CHECK(wine_bridge_current_process() == parent->process);
     OK(wine_bridge_bind_current_connection(connection));

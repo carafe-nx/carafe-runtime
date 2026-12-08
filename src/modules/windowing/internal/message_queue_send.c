@@ -104,6 +104,31 @@ RuntimeStatus windowing_send_message(RuntimeContext *context, GuestProcess *proc
     return status;
 }
 
+RuntimeStatus windowing_send_notification(RuntimeContext *runtime, GuestProcess *process, uint32_t receiver_thread_id,
+                                          const WindowingMessage *message, uint64_t *out_token)
+{
+    if (!receiver_thread_id || !windowing_queue_valid_message(message) || !out_token)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(runtime, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingThread *receiver;
+    status = windowing_thread_get(guest, receiver_thread_id, &receiver);
+    if (status == RUNTIME_STATUS_OK && guest->state->next_send == UINT64_MAX)
+        status = RUNTIME_STATUS_LIMIT_REACHED;
+    if (status == RUNTIME_STATUS_OK) {
+        WindowingMessage sent = *message;
+        sent.category = WINDOWING_QUEUE_SENT;
+        sent.send_token = guest->state->next_send + 1;
+        status = windowing_queue_enqueue_locked(receiver, &receiver->sent, &sent, 1, NULL);
+        if (status == RUNTIME_STATUS_OK)
+            *out_token = ++guest->state->next_send;
+    }
+    windowing_unlock_state(guest->state);
+    return status;
+}
+
 static WindowingSend **send_link(WindowingThread *sender, uint64_t token)
 {
     WindowingSend **link = &sender->sends;
@@ -189,6 +214,7 @@ void windowing_queue_take_sent_locked(WindowingThread *thread, WindowingMessage 
 {
     WindowingQueuedMessage *sent = thread->sent.head;
     *out_message = sent->message;
-    sent->send->delivered = true;
+    if (sent->send)
+        sent->send->delivered = true;
     windowing_queue_remove_locked(thread, &thread->sent, &thread->sent.head);
 }

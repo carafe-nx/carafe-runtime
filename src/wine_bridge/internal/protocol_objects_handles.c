@@ -20,6 +20,7 @@ WineBridgeNtStatus wire_object_close_wire_handle(WireFrame *frame, uint32_t cook
     case WIRE_HANDLE_PROCESS:
     case WIRE_HANDLE_THREAD:
     case WIRE_HANDLE_WAITABLE:
+    case WIRE_HANDLE_RESERVE:
         return wire_status(processes_handle_close(frame->connection->runtime, wire_pid(frame), handle.native));
     case WIRE_HANDLE_FILE:
     case WIRE_HANDLE_AFD:
@@ -61,11 +62,26 @@ WineBridgeNtStatus wire_object_duplicate_wire_handle(WireFrame *frame)
     status = wire_lookup(frame, input->source_handle, kind, &source);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
-    if (source.kind != WIRE_HANDLE_PROCESS && source.kind != WIRE_HANDLE_THREAD &&
-        source.kind != WIRE_HANDLE_WAITABLE)
-        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
     if ((input->options & GUEST_DUPLICATE_CLOSE_SOURCE) && (source.flags & WIRE_HANDLE_PROTECT_FROM_CLOSE))
         return WIRE_STATUS_HANDLE_NOT_CLOSABLE;
+
+    if (source.kind != WIRE_HANDLE_PROCESS && source.kind != WIRE_HANDLE_THREAD &&
+        source.kind != WIRE_HANDLE_WAITABLE && source.kind != WIRE_HANDLE_RESERVE) {
+        if (input->options & ~(GUEST_DUPLICATE_SAME_ACCESS | GUEST_DUPLICATE_CLOSE_SOURCE))
+            return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+        const ServerHandle processes[] = {source_process.native, destination_process.native};
+        for (size_t index = 0; index < sizeof(processes) / sizeof(*processes); ++index) {
+            if (processes[index] == GUEST_CURRENT_PROCESS_HANDLE)
+                continue;
+            ServerObject *object;
+            status = processes_handle_lookup(frame->connection->runtime, process_id, processes[index],
+                                             GUEST_PROCESS_DUPLICATE_ACCESS, &object);
+            if (status != RUNTIME_STATUS_OK)
+                return wire_status(status);
+            server_object_release(object);
+        }
+        return wire_duplicate_object_slot(frame, input, &frame->output.duplicate_handle.handle);
+    }
 
     RuntimeContext *runtime = frame->connection->runtime;
     const GuestHandleDuplicate request = {
@@ -122,8 +138,20 @@ WineBridgeNtStatus wire_object_compare_wire_objects(WireFrame *frame)
         return WINE_BRIDGE_STATUS_SUCCESS;
     if (first.kind == WIRE_HANDLE_PROCESS || first.kind == WIRE_HANDLE_THREAD)
         return first.identity == second.identity ? WINE_BRIDGE_STATUS_SUCCESS : WIRE_STATUS_NOT_SAME_OBJECT;
-    if (first.kind != WIRE_HANDLE_WAITABLE)
-        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
+    if (first.kind == WIRE_HANDLE_PORT) {
+        bool same;
+        status = async_io_same_completion(frame->connection->runtime, frame->connection->process,
+                                          first.native, second.native, &same);
+        if (status != RUNTIME_STATUS_OK)
+            return wire_status(status);
+        return same ? WINE_BRIDGE_STATUS_SUCCESS : WIRE_STATUS_NOT_SAME_OBJECT;
+    }
+    if (first.kind != WIRE_HANDLE_WAITABLE && first.kind != WIRE_HANDLE_RESERVE) {
+        bool same = first.kind == WIRE_HANDLE_MAPPING ? first.mapping == second.mapping :
+            first.kind == WIRE_HANDLE_OBJECT_DIRECTORY ? first.object_directory == second.object_directory :
+            first.native == second.native;
+        return same ? WINE_BRIDGE_STATUS_SUCCESS : WIRE_STATUS_NOT_SAME_OBJECT;
+    }
 
     RuntimeContext *runtime = frame->connection->runtime;
     uint32_t pid = wire_pid(frame);
@@ -137,6 +165,12 @@ WineBridgeNtStatus wire_object_compare_wire_objects(WireFrame *frame)
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
     return same ? WINE_BRIDGE_STATUS_SUCCESS : WIRE_STATUS_NOT_SAME_OBJECT;
+}
+
+WineBridgeNtStatus wire_object_set_permanence(WireFrame *frame)
+{
+    (void)frame;
+    return WINE_BRIDGE_STATUS_SUCCESS;
 }
 
 WineBridgeNtStatus wire_object_object_directory(WireFrame *frame)
