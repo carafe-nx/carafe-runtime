@@ -31,6 +31,8 @@ static size_t count;
 static jmp_buf home_wait;
 static bool fail_exit_request;
 static uint32_t process_handle;
+static uint32_t existing_proxy;
+static bool proxy_active;
 static RuntimeContext *runtime;
 static bool user_close;
 static const char report[] = "recovery.txt";
@@ -120,10 +122,19 @@ Result appletRestartProgram(const void *payload, size_t size)
     return 0;
 }
 
+uint32_t *appletGetServiceSession_Proxy(void)
+{
+    return proxy_active ? &existing_proxy : NULL;
+}
+
+bool serviceIsActive(uint32_t *service)
+{
+    return service && *service != 0;
+}
+
 void appletExit(void)
 {
-    assert(__nx_applet_exit_mode == 1);
-    record(CLOSE_APPLET);
+    abort();
 }
 
 Result smInitialize(void)
@@ -204,18 +215,25 @@ static void check_exit_events(enum ExitOutcome outcome)
         assert(count >= offset + 2 && events[offset] == RESTART && events[offset + 1] == SLEEP_RESTART);
         offset += 2;
     }
-    const enum ExitEvent exit_request[] = {CLOSE_APPLET, OPEN_SM, OPEN_APPLET_OE, OPEN_PROXY,
-        GET_SELF_CONTROLLER, REQUEST_EXIT, CLOSE_SELF_CONTROLLER, CLOSE_PROXY, CLOSE_APPLET_OE, CLOSE_SM};
-    size_t request_count = sizeof(exit_request) / sizeof(*exit_request);
-    assert(count >= offset + request_count && !memcmp(events + offset, exit_request, sizeof(exit_request)));
-    offset += request_count;
+    if (proxy_active) {
+        const enum ExitEvent exit_request[] = {GET_SELF_CONTROLLER, REQUEST_EXIT, CLOSE_SELF_CONTROLLER};
+        size_t request_count = sizeof(exit_request) / sizeof(*exit_request);
+        assert(count >= offset + request_count && !memcmp(events + offset, exit_request, sizeof(exit_request)));
+        offset += request_count;
+    } else {
+        const enum ExitEvent exit_request[] = {OPEN_SM, OPEN_APPLET_OE, OPEN_PROXY, GET_SELF_CONTROLLER,
+            REQUEST_EXIT, CLOSE_SELF_CONTROLLER, CLOSE_PROXY, CLOSE_APPLET_OE, CLOSE_SM};
+        size_t request_count = sizeof(exit_request) / sizeof(*exit_request);
+        assert(count >= offset + request_count && !memcmp(events + offset, exit_request, sizeof(exit_request)));
+        offset += request_count;
+    }
     if (fail_exit_request)
         assert(count == offset + 1 && events[offset] == EXIT_PROCESS);
     else
         assert(count == offset + 2 && events[offset] == SLEEP_HOME && events[offset + 1] == SLEEP_HOME);
 }
 
-static void check_exit(uint32_t code, bool close_requested, enum ExitOutcome outcome)
+static void check_exit(uint32_t code, bool close_requested, bool active_proxy, enum ExitOutcome outcome)
 {
     pid_t child = fork();
     assert(child >= 0);
@@ -228,6 +246,8 @@ static void check_exit(uint32_t code, bool close_requested, enum ExitOutcome out
     assert(mkdtemp(directory) && chdir(directory) == 0);
     assert(runtime_create(&runtime) == RUNTIME_STATUS_OK);
     user_close = close_requested;
+    proxy_active = active_proxy;
+    existing_proxy = active_proxy ? APPLICATION_PROXY : 0;
     fail_exit_request = outcome == IPC_FAILURE || outcome == RESTART_TIMEOUT_IPC_FAILURE;
     process_handle = close_requested ? 0 : UINT32_C(0x1234);
     snprintf(marker, sizeof(marker), "[EXIT] NtTerminateProcess(self) exit_code=0x%08x", code);
@@ -236,6 +256,7 @@ static void check_exit(uint32_t code, bool close_requested, enum ExitOutcome out
         wine_nx_leave_process("the program terminated itself");
     wine_nx_leave_process("second call");
     check_exit_events(outcome);
+    assert(!__nx_applet_exit_mode);
     WineDisplayRelaunch recovery = {0};
     if (outcome == RESTART_TIMEOUT || outcome == RESTART_TIMEOUT_IPC_FAILURE) {
         assert(wine_display_take_recovery(report, &recovery) == RUNTIME_STATUS_OK);
@@ -249,11 +270,13 @@ static void check_exit(uint32_t code, bool close_requested, enum ExitOutcome out
 
 int main(void)
 {
-    check_exit(0, false, HOME_MENU);
-    check_exit(1, false, HOME_MENU);
-    check_exit(0, false, IPC_FAILURE);
-    check_exit(3, false, RESTART_TIMEOUT);
-    check_exit(UINT32_C(0xc0000005), false, RESTART_TIMEOUT_IPC_FAILURE);
-    check_exit(UINT32_C(0xc0000005), true, HOME_MENU);
+    check_exit(0, false, true, HOME_MENU);
+    check_exit(1, false, true, HOME_MENU);
+    check_exit(0, false, true, IPC_FAILURE);
+    check_exit(0, false, false, HOME_MENU);
+    check_exit(0, false, false, IPC_FAILURE);
+    check_exit(3, false, true, RESTART_TIMEOUT);
+    check_exit(UINT32_C(0xc0000005), false, true, RESTART_TIMEOUT_IPC_FAILURE);
+    check_exit(UINT32_C(0xc0000005), true, true, HOME_MENU);
     return 0;
 }

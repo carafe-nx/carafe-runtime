@@ -398,15 +398,24 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
     if (status != RUNTIME_STATUS_OK)
         return status;
     init_environment();
+    status = logging_flush(launch->runtime);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
     NTSTATUS nt_status = map_guest_image(path, &nt_name, machine);
     if (nt_status != STATUS_SUCCESS)
         return wine_frontend_report_startup_status("map main image", nt_status);
+    status = logging_flush(launch->runtime);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
     main_image_info.Machine = wine_machine;
     nt_status = wine_nx_virtual_alloc_first_teb();
     if (nt_status != STATUS_SUCCESS)
         return wine_frontend_report_startup_status("allocate initial TEB/PEB", nt_status);
     TEB *teb = thread->teb;
     carafe_runtime_tracef("[BOOT] initial TEB %p PEB %p", teb, teb->Peb);
+    status = logging_flush(launch->runtime);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
     wine_nx_set_active_pe_teb(teb);
     init_cpu_info();
     status = wine_frontend_configure_peb(launch, teb, nt_name.Buffer + PE_NT_PREFIX_LENGTH);
@@ -432,6 +441,9 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
     }
     if (nt_status != STATUS_SUCCESS)
         return wine_frontend_report_startup_status("prepare PE loader", nt_status);
+    status = logging_flush(launch->runtime);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
     status = wine_frontend_publish_bootstrap(launch->runtime, teb, (uintptr_t)main_image_info.TransferAddress);
     if (status != RUNTIME_STATUS_OK)
         return status;

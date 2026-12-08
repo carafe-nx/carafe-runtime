@@ -303,7 +303,7 @@ static void test_wide_profile(uint64_t start)
     aslr_end = wide_profile_end;
     MemoryView guest;
     uint64_t native_end;
-    bool low_layout = start == MEMORY_LOW_BASE;
+    bool low_layout = start < MEMORY_WIDE_BASE;
     uintptr_t expected = low_layout ? MEMORY_WIDE_BASE + MEMORY_PAGE_SIZE : NATIVE_PREFERRED_ADDRESS;
     virtmemLock();
     assert(memory_switch_compact_guest_window(&guest, &native_end) == RUNTIME_STATUS_OK);
@@ -403,6 +403,7 @@ int main(void)
 {
     test_wide_profile(MEMORY_LOW_BASE);
     test_wide_profile(UINT64_C(0x8000000));
+    test_wide_profile(MEMORY_WIDE_BASE);
     test_early_virtmem_finders();
     test_compact_reservation();
     test_fragmented_commit(BACKING_UNIT, LARGE_COMMIT_SIZE, false);

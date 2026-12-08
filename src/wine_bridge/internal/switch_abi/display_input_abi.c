@@ -1,5 +1,6 @@
 #include <limits.h>
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -95,6 +96,7 @@ static void loading_dismissed(RuntimeContext *runtime, const char *reason)
     RuntimeStatus status = length < 0 || (size_t)length >= sizeof(marker) ? RUNTIME_STATUS_INTERNAL_ERROR :
                            logging_publish(runtime, marker);
     report_display_error(runtime, status, "wine_bridge: first picture marker publication failed");
+    report_display_error(runtime, logging_flush(runtime), "wine_bridge: first picture marker flush failed");
     wine_nx_fb_present();
 }
 #endif
@@ -546,16 +548,26 @@ const char *carafeWindowsLocale(void)
         [SetLanguage_ENGB] = "en-GB", [SetLanguage_FRCA] = "fr-CA", [SetLanguage_ES419] = "es-MX",
         [SetLanguage_ZHHANS] = "zh-CN", [SetLanguage_ZHHANT] = "zh-TW", [SetLanguage_PTBR] = "pt-BR"
     };
-    if (R_FAILED(setInitialize()))
-        return locales[SetLanguage_ENUS];
-    uint64_t code;
-    SetLanguage language;
-    Result status = setGetLanguageCode(&code);
-    if (R_SUCCEEDED(status))
-        status = setMakeLanguage(code, &language);
-    setExit();
-    return R_SUCCEEDED(status) && (unsigned int)language < SetLanguage_Total && locales[language]
-        ? locales[language] : locales[SetLanguage_ENUS];
+    static pthread_mutex_t locale_mutex = PTHREAD_MUTEX_INITIALIZER;
+    static const char *cached_locale;
+    pthread_mutex_lock(&locale_mutex);
+    if (!cached_locale) {
+        const char *resolved = locales[SetLanguage_ENUS];
+        if (R_SUCCEEDED(setInitialize())) {
+            uint64_t code;
+            SetLanguage language;
+            Result status = setGetLanguageCode(&code);
+            if (R_SUCCEEDED(status))
+                status = setMakeLanguage(code, &language);
+            setExit();
+            if (R_SUCCEEDED(status) && (unsigned int)language < SetLanguage_Total && locales[language])
+                resolved = locales[language];
+        }
+        cached_locale = resolved;
+    }
+    const char *result = cached_locale;
+    pthread_mutex_unlock(&locale_mutex);
+    return result;
 }
 
 void wine_nx_cursor_show(int visible)

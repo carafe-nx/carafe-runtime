@@ -21,7 +21,6 @@ extern uint32_t wine_bridge_guest_exit_code(void);
 extern void wine_nx_input_thread_stop(void) __attribute__((weak));
 extern void wine_bridge_quiesce_live_settings(void);
 extern int horizon_registry_flush(void);
-extern uint32_t __nx_applet_exit_mode;
 enum { CMD_OPEN_APPLICATION_PROXY = 0, CMD_GET_SELF_CONTROLLER = 1, CMD_EXIT = 0 };
 
 #ifdef __SWITCH__
@@ -49,11 +48,23 @@ extern Result smGetService(Service *service, const char *name);
 extern void serviceClose(Service *service);
 extern Handle envGetOwnProcessHandle(void);
 extern Result dispatch_applet_command(Service *session, uint32_t command, Handle process, Service *child);
-extern void appletExit(void);
+extern Service *appletGetServiceSession_Proxy(void);
+extern bool serviceIsActive(Service *service);
 extern void svcExitProcess(void);
 #endif
 
 static atomic_bool leaving;
+
+static Result request_exit_on_proxy(Service *proxy)
+{
+    Service self_controller;
+    Result result = dispatch_applet_command(proxy, CMD_GET_SELF_CONTROLLER, INVALID_HANDLE, &self_controller);
+    if (R_SUCCEEDED(result)) {
+        result = dispatch_applet_command(&self_controller, CMD_EXIT, INVALID_HANDLE, NULL);
+        serviceClose(&self_controller);
+    }
+    return result;
+}
 
 static Result request_application_exit(Service *applet_oe)
 {
@@ -63,18 +74,16 @@ static Result request_application_exit(Service *applet_oe)
         process == INVALID_HANDLE ? CUR_PROCESS_HANDLE : process, &proxy);
     if (R_FAILED(result))
         return result;
-    Service self_controller;
-    result = dispatch_applet_command(&proxy, CMD_GET_SELF_CONTROLLER, INVALID_HANDLE, &self_controller);
-    if (R_SUCCEEDED(result)) {
-        result = dispatch_applet_command(&self_controller, CMD_EXIT, INVALID_HANDLE, NULL);
-        serviceClose(&self_controller);
-    }
+    result = request_exit_on_proxy(&proxy);
     serviceClose(&proxy);
     return result;
 }
 
 static Result request_home_menu_exit(void)
 {
+    Service *proxy = appletGetServiceSession_Proxy();
+    if (proxy && serviceIsActive(proxy))
+        return request_exit_on_proxy(proxy);
     Result result = smInitialize();
     if (R_FAILED(result))
         return result;
@@ -144,8 +153,6 @@ void wine_nx_leave_process(const char *why)
         }
     }
 #endif
-    __nx_applet_exit_mode = 1;
-    appletExit();
     if (R_FAILED(request_home_menu_exit())) {
         svcExitProcess();
         return;
