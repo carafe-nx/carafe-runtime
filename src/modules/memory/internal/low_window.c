@@ -36,7 +36,7 @@ static RuntimeStatus read_guest_window(void)
     if (address_range.end == MEMORY_RUNTIME_VIRTUAL_LIMIT) {
         protected_guest_window = (MemoryView){MEMORY_LOW_BASE, MEMORY_WIDE_BASE - MEMORY_LOW_BASE};
         native_tls_end = address_range.end;
-        reserve_low_addresses = address_range.start < MEMORY_WIDE_BASE;
+        reserve_low_addresses = address_range.start == MEMORY_LOW_BASE;
         return RUNTIME_STATUS_OK;
     }
     if (address_range.end > MEMORY_WIDE_BASE)
