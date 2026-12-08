@@ -769,68 +769,20 @@ static void test_absolute_touch(RuntimeContext *context)
     CHECK(!input.placed && !input.moved && input.pressed == WINDOWING_POINTER_LEFT);
     sample.touching = false;
     poll_touch(context, &sample, &input);
-}
+    CHECK(!input.buttons && input.released == WINDOWING_POINTER_LEFT);
 
-static void test_relative_touch(RuntimeContext *context)
-{
-    enum { POLL_NS = 20000000, ONE_SECOND_NS = 1000000000 };
-    WindowingDisplaySample sample = {.touching = true, .touch_x = 200, .touch_y = 150};
-    WindowingDisplayInput input;
     OK(windowing_set_cursor_visible(context, false));
-    for (unsigned int poll = 0; poll < 5; ++poll) {
-        OK(windowing_pointer_set_position(context, 640, 360));
-        sample.now_ns += POLL_NS;
-        poll_touch(context, &sample, &input);
-        CHECK(input.x == 640 && input.y == 360 && !input.placed && !input.moved && !input.dx && !input.dy);
-        CHECK(!input.buttons && !input.pressed && !input.released);
-    }
-
-    for (unsigned int step = 0; step < 5; ++step) {
-        sample.touch_x += 6;
-        sample.touch_y += 4;
-        OK(windowing_submit_display_sample(context, &sample));
-    }
-    OK(windowing_take_display_input(context, &input));
-    CHECK(input.x == 670 && input.y == 380 && !input.placed && input.dx == 30 && input.dy == 20);
-    CHECK(!input.buttons && !input.pressed && !input.released);
-    sample.touching = false;
-    poll_touch(context, &sample, &input);
-    CHECK(!input.buttons && !input.pressed && !input.released);
-
-    sample.now_ns += ONE_SECOND_NS;
-    sample.touching = true;
-    poll_touch(context, &sample, &input);
-    CHECK(!input.placed && !input.buttons && !input.pressed && !input.released);
-    int32_t down_x = sample.touch_x;
-    for (int32_t jitter = 2; jitter <= 12; jitter += 2) {
-        sample.touch_x = down_x + jitter;
-        poll_touch(context, &sample, &input);
-        CHECK(input.x == 670 && input.y == 380 && !input.moved && !input.dx && !input.dy);
-        CHECK(!input.buttons && !input.pressed && !input.released);
-    }
-    sample.now_ns += POLL_NS;
-    sample.touching = false;
-    poll_touch(context, &sample, &input);
-    CHECK(input.x == 670 && input.y == 380 && !input.placed && !input.dx && !input.dy);
-    CHECK(!input.buttons && input.pressed == WINDOWING_POINTER_LEFT && input.released == WINDOWING_POINTER_LEFT);
-    OK(windowing_take_display_input(context, &input));
-    CHECK(!input.buttons && !input.pressed && !input.released);
-
-    OK(windowing_set_cursor_visible(context, true));
     OK(windowing_pointer_set_position(context, 640, 360));
     sample.touching = true;
+    sample.touch_x = 320;
+    sample.touch_y = 240;
     poll_touch(context, &sample, &input);
-    CHECK(input.x == 640 && input.y == 360 && !input.placed && !input.dx && !input.dy && !input.buttons);
-    sample.now_ns += ONE_SECOND_NS;
-    poll_touch(context, &sample, &input);
-    CHECK(!input.placed && !input.dx && !input.dy && !input.buttons);
+    CHECK(input.placed && input.moved && input.x == 320 && input.y == 240 && !input.dx && !input.dy);
+    CHECK(input.buttons == WINDOWING_POINTER_LEFT && input.pressed == WINDOWING_POINTER_LEFT && !input.released);
     sample.touching = false;
     poll_touch(context, &sample, &input);
-    CHECK(!input.buttons && !input.pressed && !input.released);
-    OK(windowing_pointer_follow(context, 640, 360));
-    sample.touching = true;
-    poll_touch(context, &sample, &input);
-    CHECK(input.placed && input.x == sample.touch_x && input.y == sample.touch_y && input.buttons == WINDOWING_POINTER_LEFT);
+    CHECK(!input.buttons && !input.pressed && input.released == WINDOWING_POINTER_LEFT);
+    OK(windowing_set_cursor_visible(context, true));
 }
 
 static void test_floating_keyboard(RuntimeContext *context)
@@ -940,9 +892,6 @@ static void test_touch_hits_scaled_monitor(RuntimeContext *context)
 int main(void)
 {
     RuntimeContext *context = start_runtime();
-    test_relative_touch(context);
-    OK(runtime_destroy(context));
-    context = start_runtime();
     test_default_desktop_inheritance(context);
     test_desktop_locator(context);
     test_guest_isolation(context);
