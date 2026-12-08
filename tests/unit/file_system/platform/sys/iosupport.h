@@ -16,6 +16,7 @@ typedef struct {
     int (*close_r)(struct _reent *, void *);
     ssize_t (*write_r)(struct _reent *, void *, const char *, size_t);
     int (*ftruncate_r)(struct _reent *, void *, off_t);
+    int (*fsync_r)(struct _reent *, void *);
     int (*fstat_r)(struct _reent *, void *, struct stat *);
     int (*stat_r)(struct _reent *, const char *, struct stat *);
     int (*lstat_r)(struct _reent *, const char *, struct stat *);

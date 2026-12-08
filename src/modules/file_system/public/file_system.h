@@ -25,10 +25,10 @@ typedef enum FileSystemNativeEntryType {
 FileSystemNativeEntryType file_system_native_entry_type(const char *path);
 /* Queries a native path using the active runtime's entry cache when available. */
 FileSystemNativeEntryType file_system_lookup_entry_type(RuntimeContext *runtime, const char *path);
-/* Returns the total bytes delivered by the mounted file device read hooks. */
+/* Returns the total bytes delivered by successful sdmc: reads through the cache hook. */
 uint64_t file_system_device_bytes_read(void);
-/* Disables read buffering until unmount and returns the bytes freed immediately.
- * Readers already using a buffer release it when their read finishes. */
+/* Releases idle SD read buffers and returns the number of bytes freed immediately.
+ * Active reads release their buffers on completion. Pool sizing resumes after five seconds. */
 size_t file_system_reclaim_cache(void);
 /* Publishes the installed file device cache configuration to the runtime log. */
 void file_system_log_device_caches(RuntimeContext *runtime);

@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #include "display_restart_abi.h"
@@ -64,7 +65,7 @@ bool eventActive(Event *event)
 
 Result eventWait(Event *event, uint64_t timeout)
 {
-    CHECK(event == &active->event && timeout != 0);
+    CHECK(event == &active->event && timeout == 200 * NANOSECONDS_PER_MILLISECOND);
     if (atomic_load(&active->message) != NO_MESSAGE)
         return 0;
     svcSleepThread(NANOSECONDS_PER_MILLISECOND);
@@ -215,6 +216,25 @@ static void dispatch_applet_message(AppletHookType message, unsigned pump_count)
         CHECK(++waits < WAIT_LIMIT_MS);
         svcSleepThread(NANOSECONDS_PER_MILLISECOND);
     }
+}
+
+void test_periodic_sd_flush(RuntimeContext *runtime, int descriptor, off_t size)
+{
+    SaveLifecycleFixture fixture = {.runtime = runtime, .caller = pthread_self(), .event = {true}};
+    active = &fixture;
+    atomic_store(&fixture.message, NO_MESSAGE);
+    FileSystemSaveWorker worker = {0};
+    CHECK(file_system_start_save_worker(&worker, runtime) == RUNTIME_STATUS_OK);
+    struct stat info;
+    for (unsigned waits = 0;; ++waits) {
+        CHECK(!fstat(descriptor, &info));
+        if (info.st_size == size)
+            break;
+        CHECK(waits < WAIT_LIMIT_MS);
+        svcSleepThread(NANOSECONDS_PER_MILLISECOND);
+    }
+    file_system_stop_save_worker(&worker);
+    active = NULL;
 }
 
 void test_save_lifecycle(RuntimeContext *runtime)

@@ -4,7 +4,7 @@
 
 #include "logging.h"
 
-enum { SAVE_POLL_NS = 250 * 1000 * 1000, SAVE_STOP_WAIT_NS = 1000 * 1000 };
+enum { SAVE_POLL_NS = 200 * 1000 * 1000, SAVE_STOP_WAIT_NS = 1000 * 1000 };
 
 static pthread_mutex_t exit_lock_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -62,6 +62,8 @@ static void *save_commit_worker(void *context)
         } else {
             svcSleepThread(SAVE_POLL_NS);
         }
+        if (file_system_flush_sd_writes())
+            (void)logging_write(worker->runtime, "file_system: SD write flush failed");
         if (!atomic_load(&worker->exit_requested))
             report_commit_error(worker->runtime, file_system_commit_save_when_due(worker->runtime));
     }

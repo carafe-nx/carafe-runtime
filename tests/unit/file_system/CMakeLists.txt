@@ -3,7 +3,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(save_worker_dir "${PROJECT_SOURCE_DIR}/src/modules/file_system/internal")
     set(native_lookup_dir "${PROJECT_SOURCE_DIR}/src/wine_bridge/internal")
     add_library(test_horizon_entry OBJECT test_horizon_entry.c "${save_worker_dir}/horizon_entry.c"
-                "${save_worker_dir}/devoptab_cache.c"
+                "${save_worker_dir}/devoptab_cache.c" "${save_worker_dir}/sd_write_window.c"
                 "${PROJECT_SOURCE_DIR}/src/modules/memory/internal/switch_backing_heap.c"
                 "${save_worker_dir}/title_save.c"
                 "${native_lookup_dir}/native_file_lookup.c")

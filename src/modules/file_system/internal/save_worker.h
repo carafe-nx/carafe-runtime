@@ -22,5 +22,6 @@ RuntimeStatus file_system_start_save_worker(FileSystemSaveWorker *worker, Runtim
 void file_system_stop_save_worker(FileSystemSaveWorker *worker);
 RuntimeStatus file_system_save_worker_set_exit_lock(FileSystemSaveWorker *worker, bool locked, bool *previous);
 FileSystemStatus file_system_commit_save_when_due(RuntimeContext *runtime);
+int file_system_flush_sd_writes(void);
 
 #endif
