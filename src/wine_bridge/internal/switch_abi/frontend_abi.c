@@ -364,6 +364,35 @@ static RuntimeStatus configure_fex(RuntimeContext *runtime)
     return status;
 }
 
+#ifdef __SWITCH__
+static u64 query_memory_info(InfoType type)
+{
+    u64 value;
+    return R_SUCCEEDED(svcGetInfo(&value, type, CUR_PROCESS_HANDLE, 0)) ? value : 0;
+}
+
+static RuntimeStatus log_switch_memory_layout(RuntimeContext *runtime)
+{
+    const u64 bytes_per_megabyte = 1024 * 1024;
+    const u64 aslr = query_memory_info(InfoType_AslrRegionAddress);
+    const u64 heap = query_memory_info(InfoType_HeapRegionAddress);
+    const u64 alias = query_memory_info(InfoType_AliasRegionAddress);
+    const u64 stack = query_memory_info(InfoType_StackRegionAddress);
+    const u64 total_memory = query_memory_info(InfoType_TotalMemorySize);
+    const u64 used_memory = query_memory_info(InfoType_UsedMemorySize);
+
+    carafe_runtime_tracef("[MEM] aslr=0x%llx..0x%llx heap=0x%llx..0x%llx alias=0x%llx..0x%llx stack=0x%llx..0x%llx",
+        (unsigned long long)aslr, (unsigned long long)(aslr + query_memory_info(InfoType_AslrRegionSize)),
+        (unsigned long long)heap, (unsigned long long)(heap + query_memory_info(InfoType_HeapRegionSize)),
+        (unsigned long long)alias, (unsigned long long)(alias + query_memory_info(InfoType_AliasRegionSize)),
+        (unsigned long long)stack, (unsigned long long)(stack + query_memory_info(InfoType_StackRegionSize)));
+    carafe_runtime_tracef("[MEM] ram used=%lluMB/%lluMB",
+        (unsigned long long)(used_memory / bytes_per_megabyte),
+        (unsigned long long)(total_memory / bytes_per_megabyte));
+    return logging_flush(runtime);
+}
+#endif
+
 static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *path, UNICODE_STRING nt_name,
                                   GuestMachine machine, GuestExecutionMode mode)
 {
@@ -378,8 +407,14 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
     __wine_unixlib_handle = wine_nx_get_ntdll_unixlib_handle();
     wine_nx_syscall_dispatcher_ptr = __wine_syscall_dispatcher;
     wine_nx_unix_call_dispatcher_ptr = wine_nx_pe_unix_call_dispatcher;
+    RuntimeStatus status;
+#ifdef __SWITCH__
+    status = log_switch_memory_layout(launch->runtime);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+#endif
     carafe_runtime_tracef("[BOOT] Wine virtual_init");
-    RuntimeStatus status = logging_flush(launch->runtime);
+    status = logging_flush(launch->runtime);
     if (status != RUNTIME_STATUS_OK)
         return status;
     virtual_init();
@@ -398,12 +433,18 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
     if (status != RUNTIME_STATUS_OK)
         return status;
     init_environment();
+    carafe_runtime_tracef("[BOOT] Wine init_environment done");
+    status = logging_flush(launch->runtime);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    carafe_runtime_tracef("[BOOT] map main image");
     status = logging_flush(launch->runtime);
     if (status != RUNTIME_STATUS_OK)
         return status;
     NTSTATUS nt_status = map_guest_image(path, &nt_name, machine);
     if (nt_status != STATUS_SUCCESS)
         return wine_frontend_report_startup_status("map main image", nt_status);
+    carafe_runtime_tracef("[BOOT] map main image done");
     status = logging_flush(launch->runtime);
     if (status != RUNTIME_STATUS_OK)
         return status;
@@ -428,6 +469,10 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
         carafe_runtime_tracef("[BOOT] shared data clock start: %d", clock_error);
         return clock_error == ENOMEM || clock_error == EAGAIN ? RUNTIME_STATUS_OUT_OF_MEMORY : RUNTIME_STATUS_IO_ERROR;
     }
+    carafe_runtime_tracef("[BOOT] prepare PE loader mode=%d", (int)mode);
+    status = logging_flush(launch->runtime);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
     if (mode == GUEST_EXECUTION_WOW64_X86) {
         nt_status = wine_frontend_prepare_wow64(teb, &nt_name);
     } else if (mode == GUEST_EXECUTION_ARM64EC_X64) {
@@ -441,10 +486,15 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
     }
     if (nt_status != STATUS_SUCCESS)
         return wine_frontend_report_startup_status("prepare PE loader", nt_status);
+    carafe_runtime_tracef("[BOOT] prepare PE loader done");
     status = logging_flush(launch->runtime);
     if (status != RUNTIME_STATUS_OK)
         return status;
     status = wine_frontend_publish_bootstrap(launch->runtime, teb, (uintptr_t)main_image_info.TransferAddress);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    carafe_runtime_tracef("[BOOT] bootstrap published entry=%p", main_image_info.TransferAddress);
+    status = logging_flush(launch->runtime);
     if (status != RUNTIME_STATUS_OK)
         return status;
     if (mode == GUEST_EXECUTION_WOW64_X86)
