@@ -34,6 +34,8 @@ RuntimeStatus windowing_desktop(RuntimeContext *, GuestProcess *, WindowingHandl
 RuntimeStatus windowing_get_scope(RuntimeContext *, GuestProcess *, uint32_t thread_id, WindowingDesktopScope *);
 RuntimeStatus windowing_select_station(RuntimeContext *, GuestProcess *, WindowingHandle);
 RuntimeStatus windowing_select_desktop(RuntimeContext *, GuestProcess *, uint32_t thread_id, WindowingHandle);
+/* Opens the station input desktop or selects a desktop belonging to that station. */
+RuntimeStatus windowing_input_desktop(RuntimeContext *, GuestProcess *, WindowingHandle selection, WindowingHandle *);
 
 typedef struct WindowingDesktopLocator {
     uint64_t id;
@@ -237,6 +239,17 @@ RuntimeStatus windowing_set_capture_window(RuntimeContext *, GuestProcess *, uin
 /* Sets layered-window attributes or returns existing attributes. NOT_FOUND indicates no attributes. */
 RuntimeStatus windowing_layered_attributes(RuntimeContext *, GuestProcess *, WindowingHandle window,
                                           bool set, WindowingLayeredAttributes *);
+typedef struct WindowingPropertyData {
+    uint32_t atom;
+    uint32_t string;
+    uint64_t data;
+} WindowingPropertyData;
+
+/* Copies whole property records that fit and reports the total number of properties. */
+RuntimeStatus windowing_list_properties(RuntimeContext *, GuestProcess *, uint32_t window, void *records,
+                                        size_t capacity, uint32_t *total);
+RuntimeStatus windowing_set_owner(RuntimeContext *, GuestProcess *, uint32_t window, uint32_t owner,
+                                  uint32_t *previous, uint32_t *current);
 RuntimeStatus windowing_user_lookup(RuntimeContext *, GuestProcess *, uint32_t handle, WindowingHandle *);
 RuntimeStatus windowing_user_export(RuntimeContext *, GuestProcess *, WindowingHandle, uint32_t *out_handle);
 RuntimeStatus windowing_user_window_value(RuntimeContext *, GuestProcess *, uint32_t handle,
@@ -517,11 +530,22 @@ RuntimeStatus windowing_advance_timers(RuntimeContext *, uint64_t now_ms);
 RuntimeStatus windowing_open_clipboard(RuntimeContext *, GuestProcess *, uint32_t thread_id, WindowingHandle window);
 RuntimeStatus windowing_empty_clipboard(RuntimeContext *, GuestProcess *, uint32_t thread_id);
 RuntimeStatus windowing_close_clipboard(RuntimeContext *, GuestProcess *, uint32_t thread_id);
+/* Closes the clipboard and returns its owner and the viewer to notify after changes. */
+RuntimeStatus windowing_finish_clipboard(RuntimeContext *, GuestProcess *, uint32_t thread_id,
+                                         uint32_t *viewer, uint32_t *owner);
 RuntimeStatus windowing_set_clipboard(RuntimeContext *, GuestProcess *, uint32_t thread_id,
                                       uint32_t format, const void *data, size_t size);
 RuntimeStatus windowing_get_clipboard(RuntimeContext *, GuestProcess *, uint32_t thread_id,
                                       uint32_t format, void *data, size_t capacity, size_t *out_size);
 RuntimeStatus windowing_clipboard_owner(RuntimeContext *, GuestProcess *, WindowingHandle *);
+RuntimeStatus windowing_clipboard_formats(RuntimeContext *, GuestProcess *, uint32_t format, void *records,
+                                         size_t capacity, uint32_t *count);
+RuntimeStatus windowing_next_clipboard_format(RuntimeContext *, GuestProcess *, uint32_t thread, uint32_t previous,
+                                              uint32_t *next);
+RuntimeStatus windowing_release_clipboard(RuntimeContext *, GuestProcess *, uint32_t owner, uint32_t *viewer);
+RuntimeStatus windowing_clipboard_viewer(RuntimeContext *, GuestProcess *, uint32_t viewer, uint32_t previous,
+                                         uint32_t *old_viewer, uint32_t *owner);
+RuntimeStatus windowing_clipboard_listener(RuntimeContext *, GuestProcess *, uint32_t window, bool add);
 
 typedef struct WindowingClipboardInfo {
     uint32_t window, owner, viewer, sequence;

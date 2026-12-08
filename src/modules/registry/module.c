@@ -96,6 +96,7 @@ RuntimeStatus registry_acquire_guest(RuntimeContext *context, GuestProcess *proc
 
 static void release_binding(RegistryGuestBinding *guest)
 {
+    registry_end_guest_notifications(guest->store, guest->process);
     registry_store_release(guest->store);
     free(guest);
 }

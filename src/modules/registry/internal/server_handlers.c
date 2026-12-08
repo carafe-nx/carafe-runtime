@@ -45,7 +45,10 @@ static RuntimeStatus dispatch_operation(RegistryStore *store, uint32_t opcode, c
 {
     switch (opcode) {
     case REGISTRY_OPCODE_CREATE_KEY:
-        return registry_create_key(store, input->key, input->name, input->options, &output->key);
+        return registry_create_class_key(store, input->key, input->name, input->options, input->data,
+                                         input->data_size, &output->key);
+    case REGISTRY_OPCODE_RENAME_KEY:
+        return registry_rename_key(store, input->key, input->name);
     case REGISTRY_OPCODE_OPEN_KEY:
         return registry_open_key(store, input->key, input->name, input->options, &output->key);
     case REGISTRY_OPCODE_DELETE_KEY:
@@ -113,7 +116,7 @@ RuntimeStatus registry_register_handlers(ServerBus *bus)
     static const RegistryOpcode opcodes[] = {
         REGISTRY_OPCODE_CREATE_KEY, REGISTRY_OPCODE_OPEN_KEY, REGISTRY_OPCODE_DELETE_KEY, REGISTRY_OPCODE_ENUM_KEY,
         REGISTRY_OPCODE_SET_VALUE, REGISTRY_OPCODE_QUERY_VALUE, REGISTRY_OPCODE_ENUM_VALUE, REGISTRY_OPCODE_DELETE_VALUE,
-        REGISTRY_OPCODE_FLUSH_KEY, REGISTRY_OPCODE_LOAD_KEY, REGISTRY_OPCODE_UNLOAD_KEY
+        REGISTRY_OPCODE_FLUSH_KEY, REGISTRY_OPCODE_LOAD_KEY, REGISTRY_OPCODE_UNLOAD_KEY, REGISTRY_OPCODE_RENAME_KEY
     };
     for (size_t index = 0; index < sizeof(opcodes) / sizeof(*opcodes); ++index) {
         RuntimeStatus status = server_bus_register_handler(bus, opcodes[index], handle_registry);

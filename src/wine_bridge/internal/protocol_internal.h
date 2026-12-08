@@ -7,6 +7,21 @@
 #include "memory.h"
 
 enum {
+    WIRE_SET_REGISTRY_NOTIFICATION = 98,
+    WIRE_RENAME_KEY = 99,
+    WIRE_SET_ASYNC_DIRECT_RESULT = 135,
+    WIRE_SET_WINDOW_OWNER = 145,
+    WIRE_UPDATE_WINDOW_ZORDER = 165,
+    WIRE_GET_WINDOW_PROPERTIES = 170,
+    WIRE_ENUM_WINSTATION = 177,
+    WIRE_OPEN_INPUT_DESKTOP = 180,
+    WIRE_SET_INPUT_DESKTOP = 181,
+    WIRE_GET_CLIPBOARD_FORMATS = 213,
+    WIRE_ENUM_CLIPBOARD_FORMATS = 214,
+    WIRE_RELEASE_CLIPBOARD = 215,
+    WIRE_SET_CLIPBOARD_VIEWER = 217,
+    WIRE_ADD_CLIPBOARD_LISTENER = 218,
+    WIRE_REMOVE_CLIPBOARD_LISTENER = 219,
     WIRE_INIT_THREAD = 6,
     WIRE_GET_THREAD_TIMES = 15,
     WIRE_SET_THREAD_INFO = 16,
@@ -289,6 +304,7 @@ typedef enum WireHandleKind {
     WIRE_HANDLE_MAPPING,
     WIRE_HANDLE_AFD,
     WIRE_HANDLE_NSI,
+    WIRE_HANDLE_DIRECT_ASYNC,
     WIRE_HANDLE_PIPE,
     WIRE_HANDLE_PORT,
     WIRE_HANDLE_KEY,
@@ -315,6 +331,50 @@ typedef struct WireHandle {
     };
 } WireHandle;
 
+typedef struct WireSingleArgument {
+    WineBridgeRequestHeader header;
+    uint32_t value;
+} WireSingleArgument;
+
+typedef struct WirePairArguments {
+    WineBridgeRequestHeader header;
+    uint32_t first, second, padding;
+} WirePairArguments;
+
+typedef struct WireSingleResult {
+    WineBridgeReplyHeader header;
+    uint32_t value, padding;
+} WireSingleResult;
+
+typedef struct WirePairResult {
+    WineBridgeReplyHeader header;
+    uint32_t first, second;
+} WirePairResult;
+
+typedef struct WireZorder {
+    WineBridgeRequestHeader header;
+    uint32_t window;
+    WireRectangle rectangle;
+} WireZorder;
+
+typedef struct WireOpenInputDesktop {
+    WineBridgeRequestHeader header;
+    uint32_t flags, access, attributes;
+} WireOpenInputDesktop;
+
+typedef struct WireDirectResult {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint64_t information;
+    uint32_t status;
+    int32_t mark_pending;
+} WireDirectResult;
+
+typedef struct WireRegistryNotification {
+    WineBridgeRequestHeader header;
+    uint32_t key, event, subtree, filter, padding;
+} WireRegistryNotification;
+
 typedef struct WireFrame {
     WineBridgeConnection *connection;
     const WineBridgeRequestHeader *header;
@@ -324,6 +384,12 @@ typedef struct WireFrame {
         WireFileRangeRequest unlock_file;
         WireFileEofRequest file_eof;
         WireQueueApcRequest queue_apc;
+        WireSingleArgument argument;
+        WirePairArguments arguments;
+        WireRegistryNotification notification;
+        WireZorder zorder;
+        WireOpenInputDesktop open_input_desktop;
+        WireDirectResult direct_result;
         WireInitThreadRequest init_thread;
         WireSetThreadInfoRequest set_thread_info;
         WireMappingRequest mapping_input;
@@ -336,6 +402,8 @@ typedef struct WireFrame {
         WireFixedReply output;
         WireThreadTimesReply thread_times;
         WireQueueApcReply apc_output;
+        WireSingleResult result;
+        WirePairResult results;
         WireMappingReply mapping_output;
         WireDirectoryHandleReply directory_output;
         WireSetHandleInfoReply handle_info_output;
@@ -362,6 +430,7 @@ typedef struct WirePipeWrite {
 WineBridgeNtStatus wine_wire_objects(WireFrame *frame);
 WineBridgeNtStatus wine_wire_io(WireFrame *frame);
 WineBridgeNtStatus wine_wire_user(WireFrame *frame);
+WineBridgeNtStatus wire_set_async_direct_result(WireFrame *frame);
 WineBridgeNtStatus wine_wire_mapping(WireFrame *frame);
 WineBridgeNtStatus wine_wire_descriptor(WireFrame *frame);
 WineBridgeNtStatus wire_io_file_range(WireFrame *frame);

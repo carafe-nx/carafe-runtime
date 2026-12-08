@@ -10,6 +10,8 @@ enum {
 #define WIRE_STATUS_BUFFER_OVERFLOW UINT32_C(0x80000005)
 #define WIRE_STATUS_OBJECT_NAME_NOT_FOUND UINT32_C(0xc0000034)
 #define WIRE_STATUS_INVALID_OBJECT_NAME UINT32_C(0xc0000033)
+#define WIRE_STATUS_CLIPBOARD_NOT_OPEN UINT32_C(0xc001058a)
+#define WIRE_STATUS_INVALID_OWNER UINT32_C(0xc000005a)
 
 WineBridgeNtStatus wire_user_named_scope(WireFrame *frame, bool station, bool create)
 {
@@ -183,6 +185,31 @@ WineBridgeNtStatus wire_user_clipboard_request(WireFrame *frame)
     uint32_t thread = frame->connection->thread_id;
     RuntimeStatus status;
     switch (frame->header->opcode) {
+    case WIRE_GET_CLIPBOARD_FORMATS:
+        status = windowing_clipboard_formats(runtime, process, frame->argument.value, frame->reply->data,
+                                             frame->reply->capacity / sizeof(uint32_t), &frame->result.value);
+        if (status == RUNTIME_STATUS_OK && !frame->argument.value)
+            frame->reply->size = frame->result.value * sizeof(uint32_t);
+        return wire_status(status);
+    case WIRE_ENUM_CLIPBOARD_FORMATS:
+        status = windowing_next_clipboard_format(runtime, process, thread, frame->argument.value, &frame->result.value);
+        return status == RUNTIME_STATUS_PERMISSION_DENIED ? WIRE_STATUS_CLIPBOARD_NOT_OPEN : wire_status(status);
+    case WIRE_RELEASE_CLIPBOARD:
+        status = windowing_release_clipboard(runtime, process, frame->argument.value, &frame->results.first);
+        if (status == RUNTIME_STATUS_PERMISSION_DENIED)
+            return WIRE_STATUS_INVALID_OWNER;
+        return status == RUNTIME_STATUS_NOT_FOUND ? WIRE_STATUS_INVALID_WINDOW_HANDLE : wire_status(status);
+    case WIRE_SET_CLIPBOARD_VIEWER:
+        status = windowing_clipboard_viewer(runtime, process, frame->arguments.first, frame->arguments.second,
+                                            &frame->results.first, &frame->results.second);
+        if (status == RUNTIME_STATUS_BUSY)
+            return ASYNC_STATUS_PENDING;
+        return status == RUNTIME_STATUS_NOT_FOUND ? WIRE_STATUS_INVALID_WINDOW_HANDLE : wire_status(status);
+    case WIRE_ADD_CLIPBOARD_LISTENER:
+    case WIRE_REMOVE_CLIPBOARD_LISTENER:
+        status = windowing_clipboard_listener(runtime, process, frame->argument.value,
+                                              frame->header->opcode == WIRE_ADD_CLIPBOARD_LISTENER);
+        return status == RUNTIME_STATUS_NOT_FOUND ? WIRE_STATUS_INVALID_WINDOW_HANDLE : wire_status(status);
     case WIRE_GET_CLIPBOARD_INFO: {
         WindowingClipboardInfo info;
         status = windowing_clipboard_info(runtime, process, &info);
@@ -204,9 +231,8 @@ WineBridgeNtStatus wire_user_clipboard_request(WireFrame *frame)
                                             wire_status(status);
     }
     case WIRE_CLOSE_CLIPBOARD:
-        status = windowing_close_clipboard(runtime, process, thread);
-        return status == RUNTIME_STATUS_OK ? clipboard_owner(frame, &frame->output.close_clipboard.owner) :
-                                            wire_status(status);
+        return wire_status(windowing_finish_clipboard(runtime, process, thread, &frame->output.close_clipboard.viewer,
+                                                       &frame->output.close_clipboard.owner));
     case WIRE_EMPTY_CLIPBOARD:
         return wire_status(windowing_empty_clipboard(runtime, process, thread));
     case WIRE_SET_CLIPBOARD_DATA:

@@ -54,6 +54,21 @@ CHECK_THREAD_WIRE_LAYOUT(get_directory_entries, WireGetDirectoryEntriesRequest, 
                          WIRE_GET_DIRECTORY_ENTRIES);
 CHECK_THREAD_WIRE_LAYOUT(set_cursor, WireSetCursorRequest, WireSetCursorReply, WIRE_SET_CURSOR);
 
+CHECK_THREAD_WIRE_LAYOUT(set_registry_notification, WireRegistryNotification, WineBridgeReplyHeader, WIRE_SET_REGISTRY_NOTIFICATION);
+CHECK_THREAD_WIRE_LAYOUT(rename_key, WireSingleArgument, WineBridgeReplyHeader, WIRE_RENAME_KEY);
+CHECK_THREAD_WIRE_LAYOUT(set_async_direct_result, WireDirectResult, WireSingleResult, WIRE_SET_ASYNC_DIRECT_RESULT);
+CHECK_THREAD_WIRE_LAYOUT(set_window_owner, WirePairArguments, WirePairResult, WIRE_SET_WINDOW_OWNER);
+CHECK_THREAD_WIRE_LAYOUT(update_window_zorder, WireZorder, WineBridgeReplyHeader, WIRE_UPDATE_WINDOW_ZORDER);
+CHECK_THREAD_WIRE_LAYOUT(get_window_properties, WireSingleArgument, WireSingleResult, WIRE_GET_WINDOW_PROPERTIES);
+CHECK_THREAD_WIRE_LAYOUT(enum_winstation, WireSingleArgument, WirePairResult, WIRE_ENUM_WINSTATION);
+CHECK_THREAD_WIRE_LAYOUT(open_input_desktop, WireOpenInputDesktop, WireSingleResult, WIRE_OPEN_INPUT_DESKTOP);
+CHECK_THREAD_WIRE_LAYOUT(set_input_desktop, WireSingleArgument, WineBridgeReplyHeader, WIRE_SET_INPUT_DESKTOP);
+CHECK_THREAD_WIRE_LAYOUT(get_clipboard_formats, WireSingleArgument, WireSingleResult, WIRE_GET_CLIPBOARD_FORMATS);
+CHECK_THREAD_WIRE_LAYOUT(enum_clipboard_formats, WireSingleArgument, WireSingleResult, WIRE_ENUM_CLIPBOARD_FORMATS);
+CHECK_THREAD_WIRE_LAYOUT(release_clipboard, WireSingleArgument, WirePairResult, WIRE_RELEASE_CLIPBOARD);
+CHECK_THREAD_WIRE_LAYOUT(set_clipboard_viewer, WirePairArguments, WirePairResult, WIRE_SET_CLIPBOARD_VIEWER);
+CHECK_THREAD_WIRE_LAYOUT(add_clipboard_listener, WireSingleArgument, WineBridgeReplyHeader, WIRE_ADD_CLIPBOARD_LISTENER);
+CHECK_THREAD_WIRE_LAYOUT(remove_clipboard_listener, WireSingleArgument, WineBridgeReplyHeader, WIRE_REMOVE_CLIPBOARD_LISTENER);
 #undef CHECK_THREAD_WIRE_LAYOUT
 
 _Static_assert(sizeof(struct context_data) == WIRE_THREAD_CONTEXT_SIZE, "thread context wire size");
@@ -75,6 +90,21 @@ static const WireLayout wire_layouts[] = {
     [WIRE_LOCK_FILE] = {sizeof(WireLockFileRequest), sizeof(WireLockFileReply), wire_io_file_range},
     [WIRE_UNLOCK_FILE] = {sizeof(WireFileRangeRequest), sizeof(WineBridgeReplyHeader), wire_io_file_range},
     [WIRE_SET_FD_EOF_INFO] = {sizeof(WireFileEofRequest), sizeof(WineBridgeReplyHeader), wire_io_set_file_eof},
+    [WIRE_SET_REGISTRY_NOTIFICATION] = {sizeof(WireRegistryNotification), sizeof(WineBridgeReplyHeader), wire_object_registry_request},
+    [WIRE_RENAME_KEY] = {sizeof(WireSingleArgument), sizeof(WineBridgeReplyHeader), wire_object_registry_request},
+    [WIRE_SET_ASYNC_DIRECT_RESULT] = {sizeof(WireDirectResult), sizeof(WireSingleResult), wire_set_async_direct_result},
+    [WIRE_SET_WINDOW_OWNER] = {sizeof(WirePairArguments), sizeof(WirePairResult), wine_wire_user},
+    [WIRE_UPDATE_WINDOW_ZORDER] = {sizeof(WireZorder), sizeof(WineBridgeReplyHeader), wine_wire_user},
+    [WIRE_GET_WINDOW_PROPERTIES] = {sizeof(WireSingleArgument), sizeof(WireSingleResult), wine_wire_user},
+    [WIRE_ENUM_WINSTATION] = {sizeof(WireSingleArgument), sizeof(WirePairResult), wine_wire_user},
+    [WIRE_OPEN_INPUT_DESKTOP] = {sizeof(WireOpenInputDesktop), sizeof(WireSingleResult), wine_wire_user},
+    [WIRE_SET_INPUT_DESKTOP] = {sizeof(WireSingleArgument), sizeof(WineBridgeReplyHeader), wine_wire_user},
+    [WIRE_GET_CLIPBOARD_FORMATS] = {sizeof(WireSingleArgument), sizeof(WireSingleResult), wine_wire_user},
+    [WIRE_ENUM_CLIPBOARD_FORMATS] = {sizeof(WireSingleArgument), sizeof(WireSingleResult), wine_wire_user},
+    [WIRE_RELEASE_CLIPBOARD] = {sizeof(WireSingleArgument), sizeof(WirePairResult), wine_wire_user},
+    [WIRE_SET_CLIPBOARD_VIEWER] = {sizeof(WirePairArguments), sizeof(WirePairResult), wine_wire_user},
+    [WIRE_ADD_CLIPBOARD_LISTENER] = {sizeof(WireSingleArgument), sizeof(WineBridgeReplyHeader), wine_wire_user},
+    [WIRE_REMOVE_CLIPBOARD_LISTENER] = {sizeof(WireSingleArgument), sizeof(WineBridgeReplyHeader), wine_wire_user},
     [WIRE_NEW_THREAD] = {sizeof(WireNewThreadRequest), sizeof(WireNewThreadReply), wine_wire_objects},
     [WIRE_INIT_THREAD] = {sizeof(WireInitThreadRequest), sizeof(WireInitThreadReply), wine_wire_objects},
     [WIRE_TERMINATE_PROCESS] = {sizeof(WireTerminateProcessRequest), sizeof(WireTerminateProcessReply), wine_wire_objects},

@@ -13,6 +13,7 @@ extern "C" {
 
 typedef struct RegistryStore RegistryStore;
 typedef uint64_t RegistryKey;
+typedef struct ServerObject ServerObject;
 
 enum { REGISTRY_ABSOLUTE_PATH = 0 };
 
@@ -179,6 +180,13 @@ RuntimeStatus registry_flush_key(RegistryStore *store, RegistryKey key);
 RuntimeStatus registry_flush_all(RuntimeContext *context, GuestProcess *process);
 RuntimeStatus registry_unload_key(RegistryStore *store, RegistryKey key);
 
+typedef RuntimeStatus (*RegistryChangeEvent)(ServerObject *, bool signaled);
+
+/* Arms a one-shot event on this key or its subtree. The store retains the event until delivery. */
+RuntimeStatus registry_watch_key(RuntimeContext *, GuestProcess *, RegistryKey, uint32_t handle,
+                                 ServerObject *event, RegistryChangeEvent change_event, bool subtree, uint32_t filter);
+void registry_key_handle_closed(RuntimeContext *, GuestProcess *, RegistryKey, uint32_t handle);
+
 typedef enum RegistryOpcode {
     REGISTRY_OPCODE_CREATE_KEY = 86,
     REGISTRY_OPCODE_OPEN_KEY = 87,
@@ -188,6 +196,7 @@ typedef enum RegistryOpcode {
     REGISTRY_OPCODE_QUERY_VALUE = 92,
     REGISTRY_OPCODE_ENUM_VALUE = 93,
     REGISTRY_OPCODE_DELETE_VALUE = 94,
+    REGISTRY_OPCODE_RENAME_KEY = 99,
     REGISTRY_OPCODE_FLUSH_KEY = 544,
     REGISTRY_OPCODE_LOAD_KEY = 545,
     REGISTRY_OPCODE_UNLOAD_KEY = 546

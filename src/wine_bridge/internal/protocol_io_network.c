@@ -13,6 +13,25 @@ enum {
     WIRE_AFD_GETSOCKNAME = 0x0001202f,
     WIRE_AFD_EVENT_SELECT = 0x00012087,
     WIRE_AFD_GET_EVENTS = 0x0001208b,
+    WIRE_AFD_GET_INFO = 0x00120368,
+    WIRE_AFD_SHUTDOWN = 0x00120330,
+    WIRE_AFD_GET_SO_BROADCAST = 0x00120370,
+    WIRE_AFD_SET_SO_BROADCAST = 0x00120374,
+    WIRE_AFD_GET_SO_ERROR = 0x00120378,
+    WIRE_AFD_GET_SO_KEEPALIVE = 0x0012037c,
+    WIRE_AFD_SET_SO_KEEPALIVE = 0x00120380,
+    WIRE_AFD_SET_SO_LINGER = 0x00120388,
+    WIRE_AFD_GET_SO_OOBINLINE = 0x0012038c,
+    WIRE_AFD_SET_SO_OOBINLINE = 0x00120390,
+    WIRE_AFD_SET_SO_RCVBUF = 0x00120394,
+    WIRE_AFD_GET_SO_RCVBUF = 0x00120398,
+    WIRE_AFD_SET_SO_SNDBUF = 0x001203ac,
+    WIRE_AFD_GET_SO_SNDBUF = 0x001203b0,
+    WIRE_AFD_SET_IP_HDRINCL = 0x001203dc,
+    WIRE_AFD_GET_IPV6_V6ONLY = 0x0012045c,
+    WIRE_AFD_SET_IPV6_V6ONLY = 0x00120460,
+    WIRE_AFD_GET_TCP_NODELAY = 0x00120470,
+    WIRE_AFD_SET_TCP_NODELAY = 0x00120474,
     WIRE_AFD_WINE_CREATE = 0x00120320,
     WIRE_AFD_WINE_ACCEPT = 0x00120324,
     WIRE_AFD_WINE_ACCEPT_INTO = 0x00120328,
@@ -163,7 +182,7 @@ static WineBridgeNtStatus afd_create(WireFrame *frame, const WireHandle *handle)
         return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
     const NetworkSocketParameters parameters = {
         .family = (uint16_t)input.family, .type = (uint16_t)input.type, .protocol = input.protocol,
-        .overlapped = (input.flags & WIRE_SOCKET_FLAG_OVERLAPPED) != 0
+        .ipv6_only = input.family == NETWORK_FAMILY_IPV6, .overlapped = (input.flags & WIRE_SOCKET_FLAG_OVERLAPPED) != 0
     };
     return attach_afd_socket(frame, handle, &parameters);
 }
@@ -664,6 +683,26 @@ static WineBridgeNtStatus afd_readable_bytes(WireFrame *frame, Networking *netwo
     return WINE_BRIDGE_STATUS_SUCCESS;
 }
 
+static WineBridgeNtStatus afd_integer_option(WireFrame *frame, Networking *networking, NetworkSocketKey key,
+                                             NetworkSocketOption option, bool writing)
+{
+    int value = 0;
+    if (writing) {
+        if (frame->data.size < sizeof(value))
+            return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+        memcpy(&value, frame->data.data, sizeof(value));
+    } else if (frame->reply->capacity < sizeof(value)) {
+        return WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL;
+    }
+    NetworkError error = {0};
+    RuntimeStatus status = network_socket_integer_option(networking, key, option, writing, &value, &error);
+    if (status == RUNTIME_STATUS_OK && !writing) {
+        memcpy(frame->reply->data, &value, sizeof(value));
+        frame->reply->size = sizeof(value);
+    }
+    return error.ntstatus ? error.ntstatus : wire_status(status);
+}
+
 WineBridgeNtStatus wire_io_afd_ioctl(WireFrame *frame, const WireHandle *handle)
 {
     switch (frame->input.ioctl.code) {
@@ -686,6 +725,54 @@ WineBridgeNtStatus wire_io_afd_ioctl(WireFrame *frame, const WireHandle *handle)
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
     switch (frame->input.ioctl.code) {
+    case WIRE_AFD_GET_INFO: {
+        NetworkSocketParameters parameters;
+        status = network_socket_settings(networking, key, &parameters, NULL);
+        if (status != RUNTIME_STATUS_OK)
+            return wire_status(status);
+        int32_t info[] = {parameters.family, parameters.type, parameters.protocol};
+        if (frame->reply->capacity < sizeof(info))
+            return WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL;
+        memcpy(frame->reply->data, info, sizeof(info));
+        frame->reply->size = sizeof(info);
+        return WINE_BRIDGE_STATUS_SUCCESS;
+    }
+    case WIRE_AFD_SHUTDOWN:
+        return afd_integer_option(frame, networking, key, NETWORK_SOCKET_SHUTDOWN, true);
+    case WIRE_AFD_GET_SO_BROADCAST:
+        return afd_integer_option(frame, networking, key, NETWORK_SOCKET_BROADCAST, false);
+    case WIRE_AFD_SET_SO_BROADCAST:
+        return afd_integer_option(frame, networking, key, NETWORK_SOCKET_BROADCAST, true);
+    case WIRE_AFD_GET_SO_ERROR:
+        return afd_integer_option(frame, networking, key, NETWORK_SOCKET_SOCKET_ERROR, false);
+    case WIRE_AFD_GET_SO_KEEPALIVE:
+        return afd_integer_option(frame, networking, key, NETWORK_SOCKET_KEEPALIVE, false);
+    case WIRE_AFD_SET_SO_KEEPALIVE:
+        return afd_integer_option(frame, networking, key, NETWORK_SOCKET_KEEPALIVE, true);
+    case WIRE_AFD_SET_SO_LINGER:
+        return afd_integer_option(frame, networking, key, NETWORK_SOCKET_LINGER, true);
+    case WIRE_AFD_GET_SO_OOBINLINE:
+        return afd_integer_option(frame, networking, key, NETWORK_SOCKET_OOBINLINE, false);
+    case WIRE_AFD_SET_SO_OOBINLINE:
+        return afd_integer_option(frame, networking, key, NETWORK_SOCKET_OOBINLINE, true);
+    case WIRE_AFD_SET_SO_RCVBUF:
+        return afd_integer_option(frame, networking, key, NETWORK_SOCKET_RECEIVE_BUFFER, true);
+    case WIRE_AFD_GET_SO_RCVBUF:
+        return afd_integer_option(frame, networking, key, NETWORK_SOCKET_RECEIVE_BUFFER, false);
+    case WIRE_AFD_SET_SO_SNDBUF:
+        return afd_integer_option(frame, networking, key, NETWORK_SOCKET_SEND_BUFFER, true);
+    case WIRE_AFD_GET_SO_SNDBUF:
+        return afd_integer_option(frame, networking, key, NETWORK_SOCKET_SEND_BUFFER, false);
+    case WIRE_AFD_SET_IP_HDRINCL:
+        return afd_integer_option(frame, networking, key, NETWORK_SOCKET_IP_HEADER_INCLUDED, true);
+    case WIRE_AFD_GET_IPV6_V6ONLY:
+        return afd_integer_option(frame, networking, key, NETWORK_SOCKET_IPV6_ONLY, false);
+    case WIRE_AFD_SET_IPV6_V6ONLY:
+        return afd_integer_option(frame, networking, key, NETWORK_SOCKET_IPV6_ONLY, true);
+    case WIRE_AFD_GET_TCP_NODELAY:
+        return afd_integer_option(frame, networking, key, NETWORK_SOCKET_NO_DELAY, false);
+    case WIRE_AFD_SET_TCP_NODELAY:
+        return afd_integer_option(frame, networking, key, NETWORK_SOCKET_NO_DELAY, true);
     case WIRE_AFD_WINE_CONNECT: return afd_connect(frame, networking, key);
     case WIRE_AFD_WINE_FIONREAD: return afd_readable_bytes(frame, networking, key);
     case WIRE_AFD_WINE_GET_SO_REUSEADDR: return afd_reuse_address(frame, networking, key, false);
@@ -741,10 +828,21 @@ WineBridgeNtStatus wire_io_socket_io(WireFrame *frame, bool writing)
     uint32_t wait = 0;
     AsyncSubmission submission;
     registration.direction = writing ? ASYNC_WRITE : ASYNC_READ;
-    registration.count = NETWORK_SOCKET_ASYNC_DEFER;
-    status = wire_submit_pipe_io(frame, &registration, !force_async, &wait, &submission);
+    bool direct = !(handle.options & WIRE_FILE_SYNCHRONOUS_IO);
+    registration.count = direct ? 0 : NETWORK_SOCKET_ASYNC_DEFER;
+    status = wire_submit_pipe_io(frame, &registration, !direct && !force_async, &wait, &submission);
     if (status != RUNTIME_STATUS_OK)
         return wire_status(status);
+    if (submission.result.status == ASYNC_STATUS_ALERTED) {
+        WireHandle operation = {.kind = WIRE_HANDLE_DIRECT_ASYNC, .native = submission.id};
+        status = wire_publish(frame, operation, false, &wait);
+        if (status != RUNTIME_STATUS_OK) {
+            AsyncResult failed = {.status = wire_status(status)};
+            RuntimeStatus cleanup = async_queue_set_result(async_io_runtime_queue(frame->connection->runtime),
+                                                           wire_pid(frame), submission.id, failed, false);
+            return wire_status(cleanup == RUNTIME_STATUS_OK ? status : cleanup);
+        }
+    }
     if (submission.id) {
         status = network_socket_track_operation(networking, key, writing, submission.id);
         if (status != RUNTIME_STATUS_OK && status != RUNTIME_STATUS_NOT_FOUND)
@@ -762,113 +860,400 @@ WineBridgeNtStatus wire_io_socket_io(WireFrame *frame, bool writing)
     return submission.result.status;
 }
 
-static bool is_nsi_index_luid(const WireNsiModule *module, uint32_t table)
+WineBridgeNtStatus wire_set_async_direct_result(WireFrame *frame)
 {
-    static const uint8_t guid_tail[] = {0x91, 0x23, 0, 0x50, 0x04, 0x77, 0x59, 0xbc};
-    return table == WIRE_NSI_INDEX_LUID_TABLE && module->length == sizeof(*module) &&
-           module->type == WIRE_NSI_MODULE_GUID && module->guid_word == UINT32_C(0xeb004a11) &&
-           module->guid_short[0] == 0x9b1a && module->guid_short[1] == 0x11d4 &&
-           !memcmp(module->guid_tail, guid_tail, sizeof(guid_tail));
+    if (frame->data.size || frame->direct_result.status == ASYNC_STATUS_ALERTED)
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    WireHandle operation;
+    RuntimeStatus status = wire_remove(frame, frame->direct_result.handle, WIRE_HANDLE_DIRECT_ASYNC, &operation);
+    if (status == RUNTIME_STATUS_NOT_FOUND)
+        return WINE_BRIDGE_STATUS_SUCCESS;
+    if (status != RUNTIME_STATUS_OK)
+        return wire_status(status);
+    AsyncResult result = {.status = frame->direct_result.status, .information = frame->direct_result.information};
+    status = async_queue_set_result(async_io_runtime_queue(frame->connection->runtime), wire_pid(frame),
+                                    operation.native, result, frame->direct_result.mark_pending != 0);
+    return status == RUNTIME_STATUS_NOT_FOUND ? WINE_BRIDGE_STATUS_SUCCESS : wire_status(status);
+}
+
+enum {
+    NSI_INTERFACE_INFO = 0, NSI_IP_INTERFACE = 7, NSI_UNICAST = 10, NSI_FORWARD = 16,
+};
+typedef struct NsiName {
+    uint16_t length, text[257];
+} NsiName;
+
+typedef struct NsiPhysicalAddress {
+    uint16_t length;
+    uint8_t bytes[32];
+} NsiPhysicalAddress;
+
+typedef struct NsiInterfaceSettings {
+    uint8_t network_guid[16];
+    uint32_t admin_status;
+    NsiName alias;
+    NsiPhysicalAddress physical;
+    uint16_t padding;
+    NsiName second_name;
+    uint32_t reserved;
+} NsiInterfaceSettings;
+
+typedef struct NsiInterfaceCounters {
+    uint32_t operational, flags, media_state, reserved, mtu, padding;
+    uint64_t transmit_speed, receive_speed, reserved2[3];
+    uint64_t in_drops, in_errors, in_bytes, in_unicast, in_multicast, in_broadcast;
+    uint64_t out_bytes, out_unicast, out_multicast, out_broadcast, out_errors, out_drops, reserved3[7];
+} NsiInterfaceCounters;
+
+typedef struct NsiInterfaceIdentity {
+    uint32_t index;
+    NsiName description;
+    uint32_t type, access, reserved, connection;
+    uint8_t guid[16];
+    uint16_t present;
+    NsiPhysicalAddress permanent;
+    uint32_t flags, media, medium;
+} NsiInterfaceIdentity;
+
+typedef struct NsiIpInterfaceSettings {
+    uint32_t reserved[7], metric, reserved2[22], mtu, reserved3[29];
+} NsiIpInterfaceSettings;
+
+typedef struct NsiIpInterfaceState {
+    uint32_t index, reserved[3], connected, reserved2[17];
+} NsiIpInterfaceState;
+
+typedef struct NsiRouteKey {
+    uint32_t reserved, prefix;
+    uint8_t prefix_length, padding[3];
+    uint32_t reserved2[3];
+    uint64_t luid, second_luid;
+    uint32_t next_hop, reserved3;
+} NsiRouteKey;
+
+typedef struct NsiUnicastKey {
+    uint64_t luid;
+    uint32_t address, padding;
+} NsiUnicastKey;
+
+typedef struct NsiRouteSettings {
+    uint32_t site_prefix, valid_lifetime, preferred_lifetime, metric, protocol;
+    uint8_t loopback, autoconf, publish, immortal;
+    uint32_t reserved[2];
+} NsiRouteSettings;
+
+typedef struct NsiWireRow {
+    union { uint32_t index; uint64_t luid; NsiRouteKey route; NsiUnicastKey unicast; } key;
+    union {
+        NsiInterfaceSettings info;
+        NsiIpInterfaceSettings interface;
+        struct { uint32_t preferred, valid, prefix_origin, suffix_origin, prefix_length, reserved[2]; } unicast;
+        NsiRouteSettings route;
+    } settings;
+    union {
+        NsiInterfaceCounters info;
+        NsiIpInterfaceState interface;
+        struct { uint32_t scope, dad_state; } unicast;
+        struct { uint32_t reserved[4], prefix; } route;
+    } state;
+    union { uint64_t luid; NsiInterfaceIdentity info; uint32_t interface[8]; uint32_t route[2]; } identity;
+} NsiWireRow;
+
+typedef struct NsiTable {
+    uint32_t module, id, sizes[4];
+    NetworkNsiTable native;
+    uint16_t family;
+} NsiTable;
+
+#define NSI_NDIS_MODULE UINT32_C(0xeb004a11)
+#define NSI_IPV4_MODULE UINT32_C(0xeb004a00)
+#define NSI_IPV6_MODULE UINT32_C(0xeb004a01)
+
+static const NsiTable nsi_tables[] = {
+    {NSI_NDIS_MODULE, NSI_INTERFACE_INFO,
+     {8, sizeof(NsiInterfaceSettings), sizeof(NsiInterfaceCounters), sizeof(NsiInterfaceIdentity)},
+     NETWORK_NSI_INTERFACES, NETWORK_FAMILY_UNSPECIFIED},
+    {NSI_NDIS_MODULE, WIRE_NSI_INDEX_LUID_TABLE, {4, 0, 0, 8}, NETWORK_NSI_INTERFACES, NETWORK_FAMILY_UNSPECIFIED},
+    {NSI_IPV4_MODULE, NSI_IP_INTERFACE, {8, sizeof(NsiIpInterfaceSettings), sizeof(NsiIpInterfaceState), 32},
+     NETWORK_NSI_INTERFACES, NETWORK_FAMILY_IPV4},
+    {NSI_IPV6_MODULE, NSI_IP_INTERFACE, {8, sizeof(NsiIpInterfaceSettings), sizeof(NsiIpInterfaceState), 32},
+     NETWORK_NSI_INTERFACES, NETWORK_FAMILY_IPV6},
+    {NSI_IPV4_MODULE, NSI_UNICAST, {sizeof(NsiUnicastKey), 28, 8, 8}, NETWORK_NSI_UNICAST, NETWORK_FAMILY_IPV4},
+    {NSI_IPV6_MODULE, NSI_UNICAST, {24, 28, 8, 8}, NETWORK_NSI_UNICAST, NETWORK_FAMILY_IPV6},
+    {NSI_IPV4_MODULE, NSI_FORWARD, {sizeof(NsiRouteKey), sizeof(NsiRouteSettings), 20, 8},
+     NETWORK_NSI_ROUTES, NETWORK_FAMILY_IPV4},
+    {NSI_IPV6_MODULE, NSI_FORWARD, {72, sizeof(NsiRouteSettings), 32, 8}, NETWORK_NSI_ROUTES, NETWORK_FAMILY_IPV6}
+};
+
+static const NsiTable *find_nsi_table(const WireNsiModule *module, uint32_t id)
+{
+    static const uint8_t tail[] = {0x91, 0x23, 0, 0x50, 0x04, 0x77, 0x59, 0xbc};
+    if (module->length != sizeof(*module) || module->type != WIRE_NSI_MODULE_GUID ||
+        module->guid_short[0] != 0x9b1a || module->guid_short[1] != 0x11d4 ||
+        memcmp(module->guid_tail, tail, sizeof(tail)))
+        return NULL;
+    for (size_t i = 0; i < sizeof(nsi_tables) / sizeof(*nsi_tables); ++i)
+        if (nsi_tables[i].module == module->guid_word && nsi_tables[i].id == id)
+            return &nsi_tables[i];
+    return NULL;
+}
+
+static void nsi_interface_info(const NetworkInterface *interface, NsiWireRow *row)
+{
+    enum { LOOPBACK_TYPE = 24, INTERFACE_UP = 1, INTERFACE_DOWN = 2, MEDIA_DISCONNECTED = 2 };
+    NsiInterfaceSettings *settings = &row->settings.info;
+    settings->admin_status = interface->up ? INTERFACE_UP : INTERFACE_DOWN;
+    for (size_t i = 0; i < sizeof(interface->name) && interface->name[i]; ++i) {
+        settings->alias.text[i] = (uint8_t)interface->name[i];
+        settings->alias.length += sizeof(uint16_t);
+    }
+    settings->physical.length = interface->hardware_address_length < sizeof(settings->physical.bytes) ?
+        interface->hardware_address_length : sizeof(settings->physical.bytes);
+    memcpy(settings->physical.bytes, interface->hardware_address, settings->physical.length);
+    row->state.info = (NsiInterfaceCounters){
+        .operational = interface->connected ? INTERFACE_UP : INTERFACE_DOWN,
+        .media_state = interface->connected ? 1 : MEDIA_DISCONNECTED,
+        .flags = interface->connected ? 0 : MEDIA_DISCONNECTED, .mtu = interface->mtu,
+        .transmit_speed = interface->speed, .receive_speed = interface->speed,
+        .in_bytes = interface->received_bytes, .out_bytes = interface->sent_bytes,
+        .in_multicast = interface->received_multicast, .out_multicast = interface->sent_multicast,
+        .in_unicast = interface->received_packets < interface->received_multicast ? 0 :
+            interface->received_packets - interface->received_multicast,
+        .out_unicast = interface->sent_packets < interface->sent_multicast ? 0 :
+            interface->sent_packets - interface->sent_multicast,
+        .in_errors = interface->receive_errors, .out_errors = interface->send_errors,
+        .in_drops = interface->receive_drops, .out_drops = interface->send_drops
+    };
+    bool hardware = interface->type != LOOPBACK_TYPE;
+    row->identity.info = (NsiInterfaceIdentity){.index = interface->index, .description = settings->alias,
+        .type = interface->type, .access = hardware ? 2 : 1, .connection = 1,
+        .present = hardware, .permanent = settings->physical, .flags = hardware};
+    memcpy(row->identity.info.guid, &interface->index, sizeof(interface->index));
+    memcpy(row->identity.info.guid + 10, "NetDev", 6);
+}
+
+typedef struct NsiSnapshot {
+    NetworkInterface *interfaces;
+    size_t interface_count, count;
+    void *entries;
+} NsiSnapshot;
+
+static RuntimeStatus read_nsi_rows(Networking *networking, NetworkNsiTable table, uint16_t family,
+                                   size_t width, void **entries, size_t *count)
+{
+    RuntimeStatus status = network_nsi_query(networking, table, family, 0, NULL, 0, count);
+    if (status != RUNTIME_STATUS_OK || !*count)
+        return status;
+    if (*count > SIZE_MAX / width || *count > UINT32_MAX)
+        return RUNTIME_STATUS_LIMIT_REACHED;
+    size_t capacity = *count;
+    *entries = malloc(capacity * width);
+    if (!*entries)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    return network_nsi_query(networking, table, family, 0, *entries, capacity, count);
+}
+
+static RuntimeStatus nsi_snapshot(Networking *networking, const NsiTable *table, NsiSnapshot *snapshot)
+{
+    if (table->family == NETWORK_FAMILY_IPV6)
+        return RUNTIME_STATUS_OK;
+    void *interfaces = NULL;
+    RuntimeStatus status = read_nsi_rows(networking, NETWORK_NSI_INTERFACES, NETWORK_FAMILY_UNSPECIFIED,
+                                         sizeof(NetworkInterface), &interfaces, &snapshot->interface_count);
+    snapshot->interfaces = interfaces;
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    if (table->native == NETWORK_NSI_INTERFACES) {
+        snapshot->count = snapshot->interface_count;
+        return RUNTIME_STATUS_OK;
+    }
+    size_t width = table->native == NETWORK_NSI_ROUTES ? sizeof(NetworkRoute) : sizeof(NetworkUnicast);
+    return read_nsi_rows(networking, table->native, table->family, width, &snapshot->entries, &snapshot->count);
+}
+
+static bool encode_nsi_row(const NsiTable *table, const NsiSnapshot *snapshot, size_t i, NsiWireRow *row)
+{
+    const NetworkInterface *interface;
+    const NetworkUnicast *address = NULL;
+    const NetworkRoute *route = NULL;
+    if (table->native == NETWORK_NSI_INTERFACES) {
+        interface = &snapshot->interfaces[i];
+    } else {
+        uint32_t index;
+        if (table->native == NETWORK_NSI_UNICAST) {
+            address = (const NetworkUnicast *)snapshot->entries + i;
+            index = address->interface_index;
+        } else {
+            route = (const NetworkRoute *)snapshot->entries + i;
+            index = route->interface_index;
+        }
+        size_t j = 0;
+        while (j < snapshot->interface_count && snapshot->interfaces[j].index != index)
+            ++j;
+        if (j == snapshot->interface_count)
+            return false;
+        interface = &snapshot->interfaces[j];
+    }
+    uint64_t luid = network_interface_luid(interface);
+    row->key.luid = luid;
+    switch (table->id) {
+    case WIRE_NSI_INDEX_LUID_TABLE:
+        row->key.index = interface->index;
+        row->identity.luid = luid;
+        break;
+    case NSI_INTERFACE_INFO:
+        nsi_interface_info(interface, row);
+        break;
+    case NSI_IP_INTERFACE:
+        row->settings.interface.metric = interface->metric;
+        row->settings.interface.mtu = interface->mtu;
+        row->state.interface.index = interface->index;
+        row->state.interface.connected = interface->connected;
+        break;
+    case NSI_UNICAST:
+        memcpy(&row->key.unicast.address, address->address.bytes, sizeof(uint32_t));
+        row->settings.unicast.preferred = row->settings.unicast.valid = UINT32_MAX;
+        row->settings.unicast.prefix_length = address->prefix_length;
+        row->state.unicast.dad_state = 4;
+        break;
+    case NSI_FORWARD:
+        row->key.route = (NsiRouteKey){.luid = luid, .second_luid = luid, .prefix_length = route->prefix_length};
+        memcpy(&row->key.route.prefix, route->prefix.bytes, sizeof(uint32_t));
+        memcpy(&row->key.route.next_hop, route->next_hop.bytes, sizeof(uint32_t));
+        row->settings.route = (NsiRouteSettings){.valid_lifetime = UINT32_MAX, .preferred_lifetime = UINT32_MAX,
+            .metric = route->metric, .protocol = 2, .loopback = route->loopback, .immortal = 1};
+        row->state.route.prefix = row->key.route.prefix;
+        row->identity.route[1] = interface->index;
+        break;
+    }
+    return true;
+}
+
+static bool nsi_key_matches(const NsiTable *table, const NsiWireRow *row, const void *key)
+{
+    if (table->id == NSI_FORWARD) {
+        NsiRouteKey candidate;
+        memcpy(&candidate, key, sizeof(candidate));
+        return candidate.luid == row->key.route.luid && candidate.prefix == row->key.route.prefix &&
+            candidate.prefix_length == row->key.route.prefix_length && candidate.next_hop == row->key.route.next_hop;
+    }
+    size_t size = table->id == NSI_UNICAST ? offsetof(NsiUnicastKey, padding) : table->sizes[0];
+    return !memcmp(&row->key, key, size);
+}
+
+typedef struct NsiQuery {
+    const NsiTable *table;
+    uint32_t sizes[4], count, part, offset;
+    const void *key;
+} NsiQuery;
+
+static WineBridgeNtStatus run_nsi_query(WireFrame *frame, const NsiQuery *query)
+{
+    const NsiTable *table = query->table;
+    if (!table)
+        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
+    uint64_t total = query->key ? 0 : sizeof(uint32_t);
+    size_t offsets[4] = {0};
+    for (size_t part = 0; part < 4; ++part) {
+        if (query->sizes[part] && query->sizes[part] != table->sizes[part])
+            return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+        if (part || !query->key) {
+            offsets[part] = (size_t)total;
+            total += (uint64_t)query->sizes[part] * query->count;
+        }
+    }
+    if (query->part) {
+        uint32_t size = table->sizes[query->part];
+        if (query->offset > size || frame->reply->capacity > size - query->offset)
+            return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+        total = frame->reply->capacity;
+    }
+    if (total > frame->reply->capacity)
+        return table->id == WIRE_NSI_INDEX_LUID_TABLE ? WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL : WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    if (query->key && query->sizes[0] != table->sizes[0])
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    uint8_t *output = frame->reply->data;
+    if (total)
+        memset(output, 0, (size_t)total);
+    NsiSnapshot snapshot = {0};
+    RuntimeStatus native = nsi_snapshot(networking_runtime(frame->connection->runtime), table, &snapshot);
+    WineBridgeNtStatus status = wire_status(native);
+    if (native == RUNTIME_STATUS_OK) {
+        uint32_t written = 0;
+        status = query->key ? WIRE_STATUS_OBJECT_NAME_NOT_FOUND : WINE_BRIDGE_STATUS_SUCCESS;
+        for (size_t i = 0; i < snapshot.count; ++i) {
+            NsiWireRow row = {0};
+            if (!encode_nsi_row(table, &snapshot, i, &row))
+                continue;
+            const void *parts[] = {&row.key, &row.settings, &row.state, &row.identity};
+            if (query->key && !nsi_key_matches(table, &row, query->key))
+                continue;
+            if (query->part) {
+                if (total)
+                    memcpy(output, (const uint8_t *)parts[query->part] + query->offset, (size_t)total);
+            } else if (written < query->count) {
+                for (size_t part = query->key ? 1 : 0; part < 4; ++part)
+                    if (query->sizes[part])
+                        memcpy(output + offsets[part] + (size_t)written * query->sizes[part],
+                               parts[part], query->sizes[part]);
+            }
+            ++written;
+            if (query->key) {
+                status = WINE_BRIDGE_STATUS_SUCCESS;
+                break;
+            }
+        }
+        if (!query->key) {
+            if (written > query->count && (query->sizes[0] || query->sizes[1] || query->sizes[2] || query->sizes[3])) {
+                written = query->count;
+                status = WIRE_STATUS_BUFFER_OVERFLOW;
+            }
+            memcpy(output, &written, sizeof(written));
+        }
+        if (status == WINE_BRIDGE_STATUS_SUCCESS || status == WIRE_STATUS_BUFFER_OVERFLOW)
+            frame->reply->size = (size_t)total;
+    }
+    free(snapshot.entries);
+    free(snapshot.interfaces);
+    return status;
 }
 
 WineBridgeNtStatus wire_io_nsi_enumerate(WireFrame *frame)
 {
-    WireNsiEnumerate request;
-    if (frame->data.size != sizeof(request))
+    WireNsiEnumerate input;
+    if (frame->data.size != sizeof(input))
         return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
-    memcpy(&request, frame->data.data, sizeof(request));
-    if (!is_nsi_index_luid(&request.module, request.table))
-        return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
-    if ((request.key_size && request.key_size != sizeof(uint32_t)) || request.rw_size || request.dynamic_size ||
-        (request.static_size && request.static_size != sizeof(uint64_t)))
-        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
-
-    uint64_t total = sizeof(uint32_t) + (uint64_t)(request.key_size + request.static_size) * request.count;
-    if (total > frame->reply->capacity)
-        return WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL;
-    size_t count;
-    Networking *networking = networking_runtime(frame->connection->runtime);
-    RuntimeStatus status = network_nsi_query(networking, NETWORK_NSI_INTERFACES, NETWORK_FAMILY_UNSPECIFIED,
-                                             0, NULL, 0, &count);
-    if (status != RUNTIME_STATUS_OK || count > UINT32_MAX)
-        return status == RUNTIME_STATUS_OK ? WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL : wire_status(status);
-    uint32_t written = (uint32_t)count;
-    if (request.key_size || request.static_size) {
-        size_t capacity = count < request.count ? count : request.count;
-        if (capacity > SIZE_MAX / sizeof(NetworkInterface))
-            return WINE_BRIDGE_STATUS_BUFFER_TOO_SMALL;
-        NetworkInterface *rows = capacity ? malloc(capacity * sizeof(*rows)) : NULL;
-        if (capacity && !rows)
-            return WINE_BRIDGE_STATUS_NO_MEMORY;
-        if (capacity)
-            status = network_nsi_query(networking, NETWORK_NSI_INTERFACES, NETWORK_FAMILY_UNSPECIFIED,
-                                       0, rows, capacity, &count);
-        if (status == RUNTIME_STATUS_OK || status == RUNTIME_STATUS_LIMIT_REACHED) {
-            written = (uint32_t)(count < capacity ? count : capacity);
-            uint8_t *output = frame->reply->data;
-            memset(output, 0, (size_t)total);
-            for (size_t index = 0; index < written; ++index) {
-                if (request.key_size)
-                    memcpy(output + sizeof(written) + index * sizeof(uint32_t), &rows[index].index, sizeof(uint32_t));
-                if (request.static_size) {
-                    uint64_t luid = network_interface_luid(&rows[index]);
-                    memcpy(output + sizeof(written) + (size_t)request.count * request.key_size + index * sizeof(luid),
-                           &luid, sizeof(luid));
-                }
-            }
-        }
-        free(rows);
-        if (status != RUNTIME_STATUS_OK && status != RUNTIME_STATUS_LIMIT_REACHED)
-            return wire_status(status);
-    }
-    memcpy(frame->reply->data, &written, sizeof(written));
-    frame->reply->size = (size_t)total;
-    return written < count ? WIRE_STATUS_BUFFER_OVERFLOW : WINE_BRIDGE_STATUS_SUCCESS;
+    memcpy(&input, frame->data.data, sizeof(input));
+    NsiQuery query = {.table = find_nsi_table(&input.module, input.table), .count = input.count,
+                      .sizes = {input.key_size, input.rw_size, input.dynamic_size, input.static_size}};
+    return run_nsi_query(frame, &query);
 }
 
 WineBridgeNtStatus wire_io_nsi_get_index(WireFrame *frame, bool parameter)
 {
-    uint32_t index, size, offset = 0;
+    const size_t header_size = parameter ? offsetof(WireNsiGetParameter, index) : offsetof(WireNsiGetAll, index);
+    if (frame->data.size < header_size)
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    NsiQuery query = {.count = 1, .key = (const uint8_t *)frame->data.data + header_size};
     if (parameter) {
-        WireNsiGetParameter request;
-        if (frame->data.size != sizeof(request))
+        WireNsiGetParameter input = {0};
+        memcpy(&input, frame->data.data, header_size);
+        if (input.parameter > WIRE_NSI_STATIC_PARAMETER)
             return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
-        memcpy(&request, frame->data.data, sizeof(request));
-        if (!is_nsi_index_luid(&request.module, request.table))
-            return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
-        if (request.key_size != sizeof(index) || request.parameter != WIRE_NSI_STATIC_PARAMETER ||
-            request.offset > sizeof(uint64_t) || frame->reply->capacity > sizeof(uint64_t) - request.offset)
-            return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
-        index = request.index;
-        offset = request.offset;
-        size = (uint32_t)frame->reply->capacity;
+        query.table = find_nsi_table(&input.module, input.table);
+        query.part = input.parameter + 1;
+        query.offset = input.offset;
+        query.sizes[0] = input.key_size;
     } else {
-        WireNsiGetAll request;
-        if (frame->data.size != sizeof(request))
-            return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
-        memcpy(&request, frame->data.data, sizeof(request));
-        if (!is_nsi_index_luid(&request.module, request.table))
-            return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
-        if (request.key_size != sizeof(index) || request.rw_size || request.dynamic_size ||
-            (request.static_size && request.static_size != sizeof(uint64_t)) ||
-            request.static_size > frame->reply->capacity)
-            return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
-        index = request.index;
-        size = request.static_size;
+        WireNsiGetAll input = {0};
+        memcpy(&input, frame->data.data, header_size);
+        query.table = find_nsi_table(&input.module, input.table);
+        query.sizes[0] = input.key_size;
+        query.sizes[1] = input.rw_size;
+        query.sizes[2] = input.dynamic_size;
+        query.sizes[3] = input.static_size;
     }
-    if (!index)
-        return WIRE_STATUS_OBJECT_NAME_NOT_FOUND;
-    size_t count;
-    NetworkInterface row;
-    RuntimeStatus status = network_nsi_query(networking_runtime(frame->connection->runtime), NETWORK_NSI_INTERFACES,
-                                             NETWORK_FAMILY_UNSPECIFIED, index, &row, 1, &count);
-    if (status != RUNTIME_STATUS_OK)
-        return wire_status(status);
-    if (count != 1 || row.index != index)
-        return WIRE_STATUS_OBJECT_NAME_NOT_FOUND;
-    uint64_t luid = network_interface_luid(&row);
-    if (size)
-        memcpy(frame->reply->data, (const uint8_t *)&luid + offset, size);
-    frame->reply->size = size;
-    return WINE_BRIDGE_STATUS_SUCCESS;
+    if (query.sizes[0] > frame->data.size - header_size)
+        return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+    return run_nsi_query(frame, &query);
 }

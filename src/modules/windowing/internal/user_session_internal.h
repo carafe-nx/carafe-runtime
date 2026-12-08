@@ -115,6 +115,8 @@ __attribute__((visibility("hidden")))
 void windowing_user_end_update_locked(SharedObject *object);
 __attribute__((visibility("hidden")))
 bool windowing_user_names_equal(const uint16_t *left, const uint16_t *right, size_t units);
+RuntimeStatus windowing_property_atom(WindowingState *, const uint16_t *name, size_t units, bool add, uint32_t *atom);
+void windowing_release_property_atom(WindowingState *state, uint32_t atom);
 __attribute__((visibility("hidden")))
 bool windowing_user_class_matches_locked(const WindowingClass *window_class, uint32_t atom,
                                          const uint16_t *name, size_t units);

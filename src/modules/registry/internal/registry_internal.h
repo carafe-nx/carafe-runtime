@@ -60,7 +60,9 @@ typedef struct RegistryNode {
     unsigned depth;
     uint32_t flags;
     bool protected_key;
-    uint16_t name[];
+    struct RegistryNotification *notifications;
+    uint16_t *name;
+    uint16_t original_name[];
 } RegistryNode;
 
 typedef struct RegistrySlot {
@@ -129,6 +131,13 @@ RuntimeStatus registry_pack_value(RegistryStore *store, const RegistryServerRequ
                                   RegistryServerReply *output, unsigned char *payload, size_t capacity);
 RuntimeStatus registry_describe_key(RegistryStore *store, const RegistryServerRequest *input,
                                      RegistryServerReply *output, unsigned char *payload, size_t capacity);
+RuntimeStatus registry_create_class_key(RegistryStore *, RegistryKey, RegistryName, uint32_t,
+                                        const void *class_name, size_t class_bytes, RegistryKeyInfo *);
+RuntimeStatus registry_rename_key(RegistryStore *, RegistryKey, RegistryName);
+enum { REGISTRY_CHANGE_NAME = 1, REGISTRY_CHANGE_LAST_SET = 4 };
+void registry_notify_change(RegistryNode *, uint32_t filter);
+void registry_end_node_notifications(RegistryNode *);
+void registry_end_guest_notifications(RegistryStore *, GuestProcess *);
 RuntimeStatus registry_register_handlers(ServerBus *bus);
 RuntimeStatus registry_acquire_guest(RuntimeContext *context, GuestProcess *process, RegistryStore **out_store);
 

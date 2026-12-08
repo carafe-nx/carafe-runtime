@@ -10,16 +10,19 @@ enum {
     WIRE_KEY_SET_VALUE = 2,
     WIRE_KEY_CREATE_SUB_KEY = 4,
     WIRE_KEY_ENUMERATE_SUB_KEYS = 8,
+    WIRE_KEY_NOTIFY = 16,
+    WIRE_REGISTRY_EVENT_MODIFY = 2,
     WIRE_DELETE_ACCESS = 0x10000,
 };
 
 #define WIRE_STATUS_KEY_DELETED UINT32_C(0xc000017c)
+#define WIRE_STATUS_CANNOT_DELETE UINT32_C(0xc0000121)
 
 static bool registry_access(uint32_t access, uint32_t required)
 {
     const uint32_t all_rights = WIRE_GENERIC_ALL | WIRE_MAXIMUM_ALLOWED;
     if (access & (WIRE_GENERIC_READ | all_rights))
-        access |= WIRE_KEY_QUERY_VALUE | WIRE_KEY_ENUMERATE_SUB_KEYS;
+        access |= WIRE_KEY_QUERY_VALUE | WIRE_KEY_ENUMERATE_SUB_KEYS | WIRE_KEY_NOTIFY;
     if (access & (WIRE_GENERIC_WRITE | all_rights))
         access |= WIRE_KEY_SET_VALUE | WIRE_KEY_CREATE_SUB_KEY;
     if (access & all_rights)
@@ -206,9 +209,49 @@ static WineBridgeNtStatus registry_operation(WireFrame *frame, uint32_t cookie, 
     return answer;
 }
 
+static RuntimeStatus change_notification_event(ServerObject *event, bool signaled)
+{
+    SynchronizationEventRequest operation = {event, signaled ? SYNCHRONIZATION_SET_EVENT : SYNCHRONIZATION_RESET_EVENT};
+    bool previous;
+    return synchronization_operate_event(&operation, &previous);
+}
+
 WineBridgeNtStatus wire_object_registry_request(WireFrame *frame)
 {
     switch (frame->header->opcode) {
+    case WIRE_RENAME_KEY: {
+        WineBridgeNtStatus status = registry_operation(frame, frame->argument.value, WIRE_DELETE_ACCESS, frame->data,
+                                                      (RegistryServerRequest){0});
+        return status == WINE_BRIDGE_STATUS_NAME_COLLISION ? WIRE_STATUS_CANNOT_DELETE : status;
+    }
+    case WIRE_SET_REGISTRY_NOTIFICATION: {
+        if (frame->data.size)
+            return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
+        WireHandle key, event;
+        RuntimeStatus status = wire_lookup(frame, frame->notification.key, WIRE_HANDLE_KEY, &key);
+        if (status != RUNTIME_STATUS_OK)
+            return wire_status(status);
+        if (!registry_access(key.access, WIRE_KEY_NOTIFY))
+            return WINE_BRIDGE_STATUS_ACCESS_DENIED;
+        status = wire_lookup(frame, frame->notification.event, WIRE_HANDLE_WAITABLE, &event);
+        ServerObject *object = NULL;
+        if (status == RUNTIME_STATUS_OK)
+            status = processes_handle_lookup(frame->connection->runtime, wire_pid(frame), event.native,
+                                             WIRE_REGISTRY_EVENT_MODIFY, &object);
+        if (status != RUNTIME_STATUS_OK)
+            return wire_status(status);
+        status = registry_watch_key(frame->connection->runtime, frame->connection->process, key.native,
+                                    frame->notification.key, object, change_notification_event, frame->notification.subtree != 0,
+                                    frame->notification.filter);
+        server_object_release(object);
+        if (status == RUNTIME_STATUS_OK &&
+            wire_lookup(frame, frame->notification.key, WIRE_HANDLE_KEY, &key) != RUNTIME_STATUS_OK)
+            registry_key_handle_closed(frame->connection->runtime, frame->connection->process, key.native,
+                                       frame->notification.key);
+        if (status == RUNTIME_STATUS_INVALID_ARGUMENT)
+            return WINE_BRIDGE_STATUS_INVALID_HANDLE;
+        return status == RUNTIME_STATUS_OK ? ASYNC_STATUS_PENDING : wire_status(status);
+    }
     case WIRE_CREATE_KEY: {
         WireAttributes attributes;
         RuntimeStatus status = wire_attributes(frame->data, &attributes);
@@ -216,9 +259,8 @@ WineBridgeNtStatus wire_object_registry_request(WireFrame *frame)
             return wire_status(status);
         if (attributes.remaining.size % sizeof(uint16_t))
             return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
-        if (attributes.remaining.size)
-            return WINE_BRIDGE_STATUS_NOT_IMPLEMENTED;
-        RegistryServerRequest request = {.options = frame->input.create_key.options};
+        RegistryServerRequest request = {.options = frame->input.create_key.options, .data = attributes.remaining.data,
+                                         .data_size = attributes.remaining.size};
         return registry_operation(frame, attributes.value.rootdir, WIRE_KEY_CREATE_SUB_KEY, attributes.name, request);
     }
     case WIRE_OPEN_KEY:

@@ -28,6 +28,7 @@
 #include "protocol_963_ports.h"
 #include "protocol_objects_internal.h"
 #include "settings_chord.h"
+#include "test_bridge_net_win_parity.h"
 #include "../../../src/modules/file_system/internal/file_system_internal.h"
 #include "../../../src/modules/file_system/internal/romfs_index.h"
 
@@ -985,7 +986,7 @@ static WineBridgeReplyHeader raw_request(WineBridgeConnection *connection, uint3
     return result;
 }
 
-static void expect_raw(WineBridgeConnection *connection, uint32_t opcode,
+void expect_raw(WineBridgeConnection *connection, uint32_t opcode,
                        const uint32_t *fixed, size_t words, const WineBridgeBytes *segments, size_t count,
                        uint32_t *output, size_t output_words, void *data, size_t capacity,
                        WineBridgeNtStatus expected, size_t expected_data)
@@ -1099,7 +1100,7 @@ static void test_wire_atoms(WineBridgeConnection *first, WineBridgeConnection *s
                copied, sizeof(copied), NT_INVALID_HANDLE, 0);
 }
 
-static void raw_close(WineBridgeConnection *connection, uint32_t handle)
+void raw_close(WineBridgeConnection *connection, uint32_t handle)
 {
     expect_raw(connection, PROTOCOL_CLOSE, &handle, 1, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
 }
@@ -1115,7 +1116,7 @@ static uint32_t duplicate_same_object(WineBridgeConnection *connection, uint32_t
     return duplicate[0];
 }
 
-static WineBridgeBytes make_attributes(void *buffer, size_t capacity, uint32_t root, uint32_t flags,
+WineBridgeBytes make_attributes(void *buffer, size_t capacity, uint32_t root, uint32_t flags,
                                        const char *name)
 {
     size_t units = strlen(name);
@@ -1741,7 +1742,7 @@ static void wire_async_fields(uint32_t *fields, uint32_t handle, AsyncResult *io
     memcpy(fields + 8, &context, sizeof(context));
 }
 
-static uint32_t raw_open_file(WineBridgeConnection *connection, const char *path, uint32_t access, uint32_t options)
+uint32_t raw_open_file(WineBridgeConnection *connection, const char *path, uint32_t access, uint32_t options)
 {
     uint16_t encoded[FILE_SYSTEM_NAME_CAPACITY * 2];
     WineBridgeBytes name = path_data(path, encoded, sizeof(encoded) / sizeof(*encoded));
@@ -1752,7 +1753,7 @@ static uint32_t raw_open_file(WineBridgeConnection *connection, const char *path
     return output[0];
 }
 
-static void raw_afd_ioctl(WineBridgeConnection *connection, uint32_t socket, uint32_t code,
+void raw_afd_ioctl(WineBridgeConnection *connection, uint32_t socket, uint32_t code,
                           const void *input, size_t input_size, void *output, size_t output_size, size_t reply_size)
 {
     uint32_t ioctl[11] = {code, socket};
@@ -1866,6 +1867,19 @@ static void test_wire_afd_tcp(RuntimeContext *runtime, WineBridgeConnection *con
     const uint32_t connect_user[] = {0, CONNECT_USER, 0};
     expect_raw(connection, AFD_GET_ASYNC_RESULT, connect_user, 3, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
     finish_wire_async_apc(connection, pending, CONNECT_DATA_SIZE);
+    enum { DIRECT_READ_USER = 101 };
+    AsyncResult direct_iosb = {.status = ASYNC_STATUS_PENDING};
+    uint32_t receive[13] = {0}, direct_reply[4];
+    wire_async_fields(receive + 1, accepted, &direct_iosb, 0);
+    receive[5] = DIRECT_READ_USER;
+    expect_raw(connection, WIRE_RECV_SOCKET, receive, 13, NULL, 0, direct_reply, 4, NULL, 0, ASYNC_STATUS_ALERTED, 0);
+    const uint32_t direct[] = {direct_reply[0], 0, 0, ASYNC_STATUS_PENDING, 0};
+    expect_raw(connection, WIRE_SET_ASYNC_DIRECT_RESULT, direct, 5, NULL, 0, direct_reply, 2, NULL, 0, 0, 0);
+    test_socket_shutdown(connection, client, accepted);
+    wait_for_async_notification(ready);
+    pending = wait_for_wire_async_apc(connection, DIRECT_READ_USER, (uintptr_t)&direct_iosb, ASYNC_STATUS_ALERTED, 0, true);
+    finish_wire_async_apc(connection, pending, 0);
+    CHECK(direct_iosb.status == NT_SUCCESS);
     raw_close(connection, third_client);
     raw_close(connection, target);
     raw_close(connection, second_client);
@@ -1929,6 +1943,7 @@ static void test_wire_network_devices(RuntimeContext *runtime, const TestGuest *
         NSI_ENUMERATE = 0x00121000, NSI_MODULE_SIZE = 24, NSI_GUID = 1, NSI_INDEX_LUID_TABLE = 2
     };
     WineBridgeConnection *connection = guest->connection;
+    test_network_parity(connection);
     test_wire_afd_tcp(runtime, connection, ready);
     uint32_t afd = raw_open_file(connection, "\\Device\\Afd\\Endpoint", 0, 0);
     uint32_t ioctl[11] = {AFD_CREATE_SOCKET, afd};
@@ -2854,6 +2869,7 @@ static void test_wire_registry(RuntimeContext *runtime, const TestGuest *guest)
                                          sizeof(root_text) / sizeof(*root_text));
     uint32_t root[2];
     expect_raw(connection, PROTOCOL_OPEN_KEY, open_root, 3, &root_name, 1, root, 2, NULL, 0, NT_SUCCESS, 0);
+    test_registry_parity(connection, root[0]);
     child_name = make_attributes(relative_attributes, sizeof(relative_attributes), root[0], 0, "Child");
     expect_raw(connection, PROTOCOL_CREATE_KEY, create, 3, &child_name, 1, child, 2, NULL, 0, NT_SUCCESS, 0);
 
@@ -3687,6 +3703,7 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     RAW(connection, 216, empty, clipboard_info);
     CHECK(!clipboard_info[0] && clipboard_info[1] == window[0] && clipboard_info[3] == 2);
 
+    test_window_parity(connection, window[0], child[0], desktop[0]);
     enum { INITIALIZE_WINDOW_INFO = 147, STYLE_LAYERED = 0x00080000, LAYERED_ALPHA = 0x02 };
     const uint32_t initialize_layered[] = {child[0], 0, STYLE_LAYERED};
     expect_raw(connection, INITIALIZE_WINDOW_INFO, initialize_layered, 3, NULL, 0, NULL, 0,

@@ -5,6 +5,7 @@
 
 #include "logging.h"
 #include "named_pipes.h"
+#include "registry.h"
 #include "protocol_codec_internal.h"
 
 enum {
@@ -590,7 +591,10 @@ RuntimeStatus wire_lookup(WireFrame *frame, uint32_t handle, WireHandleKind kind
 
 RuntimeStatus wire_remove(WireFrame *frame, uint32_t handle, WireHandleKind kind, WireHandle *out_handle)
 {
-    return resolve_wire_slot(frame, handle, kind, out_handle, true);
+    RuntimeStatus status = resolve_wire_slot(frame, handle, kind, out_handle, true);
+    if (status == RUNTIME_STATUS_OK && out_handle->kind == WIRE_HANDLE_KEY)
+        registry_key_handle_closed(frame->connection->runtime, frame->connection->process, out_handle->native, handle);
+    return status;
 }
 
 RuntimeStatus wire_deliver_iosb(WireFrame *frame, const AsyncRegistration *registration, AsyncResult result)

@@ -116,6 +116,17 @@ static RuntimeStatus query_or_remove_atom(WindowingAtom **table, uint32_t atom, 
     return RUNTIME_STATUS_OK;
 }
 
+RuntimeStatus windowing_property_atom(WindowingState *state, const uint16_t *name, size_t units, bool add, uint32_t *atom)
+{
+    return find_or_add_atom(&state->system_atoms, name, units, add, atom);
+}
+
+void windowing_release_property_atom(WindowingState *state, uint32_t atom)
+{
+    if (atom > USER_FIRST_STRING_ATOM)
+        (void)query_or_remove_atom(&state->system_atoms, atom, true, NULL, NULL, 0);
+}
+
 RuntimeStatus windowing_atom(RuntimeContext *context, const WindowingAtomRequest *request,
                              WindowingAtomResult *result, void *name, size_t capacity)
 {

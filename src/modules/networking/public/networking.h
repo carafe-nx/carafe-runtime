@@ -89,7 +89,18 @@ typedef enum NetworkSocketCommand {
 } NetworkSocketCommand;
 
 typedef enum NetworkSocketOption {
-    NETWORK_SOCKET_REUSE_ADDRESS
+    NETWORK_SOCKET_REUSE_ADDRESS,
+    NETWORK_SOCKET_BROADCAST,
+    NETWORK_SOCKET_KEEPALIVE,
+    NETWORK_SOCKET_OOBINLINE,
+    NETWORK_SOCKET_RECEIVE_BUFFER,
+    NETWORK_SOCKET_SEND_BUFFER,
+    NETWORK_SOCKET_NO_DELAY,
+    NETWORK_SOCKET_LINGER,
+    NETWORK_SOCKET_IP_HEADER_INCLUDED,
+    NETWORK_SOCKET_SOCKET_ERROR,
+    NETWORK_SOCKET_IPV6_ONLY,
+    NETWORK_SOCKET_SHUTDOWN
 } NetworkSocketOption;
 
 enum { NETWORK_INTERFACE_NAME_SIZE = 64, NETWORK_HARDWARE_ADDRESS_SIZE = 32 };
@@ -170,6 +181,7 @@ typedef struct NetworkBackendOps {
     int (*boolean_option)(void *context, NetworkTransport socket, NetworkSocketOption option,
                           bool writing, bool *enabled);
     int (*readable_bytes)(void *context, NetworkTransport socket, uint32_t *out_size);
+    int (*integer_option)(void *, NetworkTransport, NetworkSocketOption, bool writing, int *value);
 } NetworkBackendOps;
 
 /* Copies backend ops and borrows queue, backend context and optional event ops until destroy.
@@ -194,6 +206,9 @@ RuntimeStatus network_socket_export_descriptor(Networking *, NetworkSocketKey, i
 /* Sets the option from enabled or reads its current value into enabled. */
 RuntimeStatus network_socket_boolean_option(Networking *, NetworkSocketKey, NetworkSocketOption option,
                                             bool writing, bool *enabled, NetworkError *out_error);
+/* Reads or sets a socket option on the specified incarnation. Linger packs two 16-bit fields. */
+RuntimeStatus network_socket_integer_option(Networking *, NetworkSocketKey, NetworkSocketOption,
+                                            bool writing, int *value, NetworkError *out_error);
 /* Returns the pending byte count without consuming data. */
 RuntimeStatus network_socket_readable_bytes(Networking *, NetworkSocketKey, uint32_t *out_size,
                                             NetworkError *out_error);

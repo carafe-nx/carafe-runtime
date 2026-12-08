@@ -197,6 +197,7 @@ RuntimeStatus registry_allocate_node(RegistryStore *store, RegistryNode *parent,
     node->parent = parent;
     node->depth = parent ? parent->depth + 1 : 0;
     node->flags = flags;
+    node->name = node->original_name;
     node->name_size = name.size;
     if (name.size) {
         memcpy(node->name, name.data, name.size * sizeof(*node->name));
@@ -219,6 +220,9 @@ void registry_free_node(RegistryStore *store, RegistryNode *node)
     for (size_t index = 0; index < node->value_count; ++index) {
         free_value(node->values[index]);
     }
+    registry_end_node_notifications(node);
+    if (node->name != node->original_name)
+        free(node->name);
     free(node->children);
     free(node->values);
     uint32_t slot = (uint32_t)node->id;
@@ -506,9 +510,9 @@ RuntimeStatus registry_locate_path(RegistryStore *store, RegistryKey parent, Reg
 }
 
 static RuntimeStatus resolve_key(RegistryStore *store, RegistryKey parent, RegistryName name, uint32_t options,
-                                 bool create, bool device, RegistryKeyInfo *info)
+                                 bool create, bool device, const void *class_name, size_t class_bytes, RegistryKeyInfo *info)
 {
-    if (!store || !info) {
+    if (!store || !info || (class_bytes && !class_name) || class_bytes % sizeof(uint16_t)) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }
     RegistryWide path;
@@ -516,6 +520,11 @@ static RuntimeStatus resolve_key(RegistryStore *store, RegistryKey parent, Regis
     RuntimeStatus status = registry_decode_name(name, REGISTRY_MAX_PATH_UNITS, &path, &allocation);
     if (status != RUNTIME_STATUS_OK) {
         return status;
+    }
+    uint16_t *class_copy = class_bytes ? malloc(class_bytes) : NULL;
+    if (class_bytes && !class_copy) {
+        free(allocation);
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
     }
     registry_mutex_lock(&store->tree_mutex);
     uint32_t lookup_options = options;
@@ -540,6 +549,7 @@ static RuntimeStatus resolve_key(RegistryStore *store, RegistryKey parent, Regis
             RegistryWide suffix = device ? location.remaining_path : location.missing;
             status = registry_make_path(store, location.node, suffix, options & ~REGISTRY_KEY_OPEN_LINK, &node);
             if (status == RUNTIME_STATUS_OK) {
+                registry_notify_change(location.node, REGISTRY_CHANGE_NAME);
                 touch_key(node);
                 if (!(node->flags & REGISTRY_KEY_VOLATILE) || location.missing_ancestors) {
                     registry_mark_changed(location.node);
@@ -550,6 +560,16 @@ static RuntimeStatus resolve_key(RegistryStore *store, RegistryKey parent, Regis
             }
         }
     }
+    if (status == RUNTIME_STATUS_OK && class_copy) {
+        RegistryNode *node = registry_get_node(store, info->key);
+        memcpy(class_copy, class_name, class_bytes);
+        free(node->class_name);
+        node->class_name = class_copy;
+        node->class_size = class_bytes / sizeof(uint16_t);
+        registry_mark_changed(node);
+    } else {
+        free(class_copy);
+    }
     registry_mutex_unlock(&store->tree_mutex);
     free(allocation);
     return status;
@@ -558,10 +578,16 @@ static RuntimeStatus resolve_key(RegistryStore *store, RegistryKey parent, Regis
 RuntimeStatus registry_create_key(RegistryStore *store, RegistryKey parent, RegistryName path,
                                   uint32_t options, RegistryKeyInfo *info)
 {
+    return registry_create_class_key(store, parent, path, options, NULL, 0, info);
+}
+
+RuntimeStatus registry_create_class_key(RegistryStore *store, RegistryKey parent, RegistryName path,
+                                       uint32_t options, const void *class_name, size_t class_bytes, RegistryKeyInfo *info)
+{
     if (options & ~(REGISTRY_KEY_VOLATILE | REGISTRY_KEY_CREATE_LINK | REGISTRY_KEY_OPEN_LINK)) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }
-    return resolve_key(store, parent, path, options, true, false, info);
+    return resolve_key(store, parent, path, options, true, false, class_name, class_bytes, info);
 }
 
 RuntimeStatus registry_open_key(RegistryStore *store, RegistryKey parent, RegistryName path,
@@ -570,13 +596,62 @@ RuntimeStatus registry_open_key(RegistryStore *store, RegistryKey parent, Regist
     if (options & ~REGISTRY_KEY_OPEN_LINK) {
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     }
-    return resolve_key(store, parent, path, options, false, false, info);
+    return resolve_key(store, parent, path, options, false, false, NULL, 0, info);
 }
 
 RuntimeStatus registry_create_device_key(RegistryStore *store, RegistryKey parent, RegistryName path,
                                          RegistryKeyInfo *info)
 {
-    return resolve_key(store, parent, path, REGISTRY_KEY_VOLATILE, true, true, info);
+    return resolve_key(store, parent, path, REGISTRY_KEY_VOLATILE, true, true, NULL, 0, info);
+}
+
+static RuntimeStatus rename_node(RegistryNode *node, RegistryWide name)
+{
+    RegistryNode *parent = node->parent;
+    if (!parent || node->protected_key || node->hive_name || find_child(parent, name))
+        return RUNTIME_STATUS_ALREADY_EXISTS;
+    uint16_t *copy = malloc(name.size * sizeof(*copy));
+    if (!copy)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    memcpy(copy, name.data, name.size * sizeof(*copy));
+    size_t old = child_position(parent, node_name(node));
+    --parent->child_count;
+    memmove(parent->children + old, parent->children + old + 1,
+            (parent->child_count - old) * sizeof(*parent->children));
+    size_t position = child_position(parent, name);
+    memmove(parent->children + position + 1, parent->children + position,
+            (parent->child_count - position) * sizeof(*parent->children));
+    parent->children[position] = node;
+    ++parent->child_count;
+    if (node->name != node->original_name)
+        free(node->name);
+    node->name = copy;
+    node->name_size = name.size;
+    registry_mark_changed(node);
+    registry_notify_change(node, REGISTRY_CHANGE_NAME);
+    return RUNTIME_STATUS_OK;
+}
+
+RuntimeStatus registry_rename_key(RegistryStore *store, RegistryKey key, RegistryName name)
+{
+    RegistryWide wide;
+    uint16_t *decoded;
+    RuntimeStatus status = registry_decode_name(name, REGISTRY_MAX_KEY_UNITS, &wide, &decoded);
+    if (status == RUNTIME_STATUS_LIMIT_REACHED)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    RegistryWide suffix = wide;
+    if (!wide.size || take_component(&suffix).size != wide.size) {
+        free(decoded);
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    registry_mutex_lock(&store->tree_mutex);
+    RegistryNode *node = registry_get_node(store, key);
+    status = node ? rename_node(node, wide) : RUNTIME_STATUS_NOT_FOUND;
+    registry_mutex_unlock(&store->tree_mutex);
+    free(decoded);
+    return status;
 }
 
 RuntimeStatus registry_delete_key(RegistryStore *store, RegistryKey key)
@@ -593,6 +668,7 @@ RuntimeStatus registry_delete_key(RegistryStore *store, RegistryKey key)
         } else {
             registry_mark_changed(node);
             touch_key(node->parent);
+            registry_notify_change(node->parent, REGISTRY_CHANGE_NAME);
             registry_remove_node(store, node);
             status = RUNTIME_STATUS_OK;
         }
@@ -884,6 +960,8 @@ static RuntimeStatus access_value(RegistryStore *store, RegistryKey key, Registr
             }
             break;
         }
+        if (status == RUNTIME_STATUS_OK && operation != REGISTRY_VALUE_QUERY)
+            registry_notify_change(node, REGISTRY_CHANGE_LAST_SET);
     }
     registry_mutex_unlock(&store->tree_mutex);
     free(allocation);

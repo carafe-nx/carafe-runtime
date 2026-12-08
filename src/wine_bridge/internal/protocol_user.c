@@ -122,6 +122,42 @@ WineBridgeNtStatus wine_wire_user(WireFrame *frame)
     if (frame->data.size)
         return WINE_BRIDGE_STATUS_INVALID_PARAMETER;
     switch (opcode) {
+    case WIRE_SET_WINDOW_OWNER:
+        return wire_status(windowing_set_owner(frame->connection->runtime, frame->connection->process,
+            frame->arguments.first, frame->arguments.second, &frame->results.second, &frame->results.first));
+    case WIRE_UPDATE_WINDOW_ZORDER: {
+        WindowingHandle native;
+        return wire_status(windowing_user_lookup(frame->connection->runtime, frame->connection->process,
+                                                 frame->zorder.window, &native));
+    }
+    case WIRE_GET_WINDOW_PROPERTIES: {
+        size_t capacity = frame->reply->capacity / sizeof(WindowingPropertyData);
+        uint32_t count = 0;
+        RuntimeStatus status = windowing_list_properties(frame->connection->runtime, frame->connection->process,
+            frame->argument.value, frame->reply->data, capacity, &count);
+        if (status == RUNTIME_STATUS_OK) {
+            frame->result.value = count;
+            frame->reply->size = (count < capacity ? count : capacity) * sizeof(WindowingPropertyData);
+        }
+        return wire_status(status);
+    }
+    case WIRE_ENUM_WINSTATION:
+        return WINE_BRIDGE_STATUS_SUCCESS;
+    case WIRE_OPEN_INPUT_DESKTOP:
+    case WIRE_SET_INPUT_DESKTOP: {
+        bool set = opcode == WIRE_SET_INPUT_DESKTOP;
+        WireHandle desktop = {.kind = WIRE_HANDLE_DESKTOP};
+        RuntimeStatus status = set ? wire_lookup(frame, frame->argument.value, WIRE_HANDLE_DESKTOP, &desktop) :
+                                     RUNTIME_STATUS_OK;
+        if (status == RUNTIME_STATUS_OK)
+            status = windowing_input_desktop(frame->connection->runtime, frame->connection->process,
+                                             desktop.native, &desktop.native);
+        if (!set && status == RUNTIME_STATUS_OK) {
+            desktop.access = frame->open_input_desktop.access;
+            status = wire_publish(frame, desktop, false, &frame->result.value);
+        }
+        return wire_status(status);
+    }
     case WIRE_DELETE_ATOM: return wire_user_atom_handle(frame, true, false);
     case WIRE_GET_ATOM_INFORMATION: return wire_user_atom_handle(frame, false, false);
     case WIRE_GET_USER_ATOM_NAME: return wire_user_atom_handle(frame, false, true);
@@ -218,6 +254,12 @@ WineBridgeNtStatus wine_wire_user(WireFrame *frame)
     case WIRE_CLOSE_CLIPBOARD:
     case WIRE_EMPTY_CLIPBOARD:
     case WIRE_GET_CLIPBOARD_DATA:
+    case WIRE_GET_CLIPBOARD_FORMATS:
+    case WIRE_ENUM_CLIPBOARD_FORMATS:
+    case WIRE_RELEASE_CLIPBOARD:
+    case WIRE_SET_CLIPBOARD_VIEWER:
+    case WIRE_ADD_CLIPBOARD_LISTENER:
+    case WIRE_REMOVE_CLIPBOARD_LISTENER:
     case WIRE_GET_CLIPBOARD_INFO:
         return wire_user_clipboard_request(frame);
     default:

@@ -1,6 +1,7 @@
 carafe_add_module(NAME carafe_module_registry SOURCES
     module.c
     internal/key_tree.c
+    internal/registry_notifications.c
     internal/reg_parser.c
     internal/reg_serializer.c
     internal/registry_store.c

@@ -280,6 +280,7 @@ RuntimeStatus network_socket_accept(Networking *networking, NetworkSocketKey lis
         listening_socket->previous_events &= ~NETWORK_AFD_ACCEPT;
         status = network_transport_status(error, out_error);
         if (status == RUNTIME_STATUS_OK) {
+            socket->bound = true;
             socket->connection_events = NETWORK_AFD_CONNECT;
             reserve_socket(networking, socket, listener.process_id, handle);
         }
@@ -313,6 +314,8 @@ static int accept_into_locked(Networking *networking, NetworkSocket *source, Net
     if (!error) {
         error = networking->backend.close(networking->backend_context, destination->transport);
         destination->transport = accepted;
+        destination->bound = true;
+        destination->parameters.ipv6_only = source->parameters.ipv6_only;
         destination->connection_events = NETWORK_AFD_CONNECT;
     }
     return error;
@@ -804,6 +807,38 @@ RuntimeStatus network_socket_export_descriptor(Networking *networking, NetworkSo
         int error = networking->backend.duplicate_descriptor(networking->backend_context, socket->transport,
                                                                out_descriptor);
         status = network_transport_status(error, out_error);
+    }
+    pthread_mutex_unlock(&networking->lock);
+    return status;
+}
+
+RuntimeStatus network_socket_integer_option(Networking *networking, NetworkSocketKey key, NetworkSocketOption option,
+                                            bool writing, int *value, NetworkError *out_error)
+{
+    if (!networking || !value)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    network_transport_status(0, out_error);
+    if (pthread_mutex_lock(&networking->lock))
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    NetworkSocket *socket = network_find_socket(networking, key);
+    RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
+    if (socket) {
+        if (option == NETWORK_SOCKET_IPV6_ONLY && writing && socket->bound) {
+            status = RUNTIME_STATUS_INVALID_ARGUMENT;
+        } else if (option == NETWORK_SOCKET_IPV6_ONLY && socket->parameters.family != NETWORK_FAMILY_IPV6) {
+            status = writing ? RUNTIME_STATUS_OK : RUNTIME_STATUS_INVALID_ARGUMENT;
+        } else if (option == NETWORK_SOCKET_IPV6_ONLY && !writing) {
+            *value = socket->parameters.ipv6_only;
+            status = RUNTIME_STATUS_OK;
+        } else if (!networking->backend.integer_option) {
+            status = RUNTIME_STATUS_NOT_SUPPORTED;
+        } else {
+            int error = networking->backend.integer_option(networking->backend_context, socket->transport,
+                                                           option, writing, value);
+            status = network_transport_status(error, out_error);
+            if (!error && option == NETWORK_SOCKET_IPV6_ONLY)
+                socket->parameters.ipv6_only = *value != 0;
+        }
     }
     pthread_mutex_unlock(&networking->lock);
     return status;

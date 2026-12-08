@@ -128,6 +128,7 @@ static RuntimeStatus create_station(WindowingGuest *guest, const char *name, Win
         release_station(station);
         return status;
     }
+    station->input_desktop = station->default_desktop;
     memcpy(station->name, name, size);
     station->next = guest->stations;
     guest->stations = station;
@@ -318,6 +319,27 @@ RuntimeStatus windowing_get_scope(RuntimeContext *context, GuestProcess *process
         *out_scope = (WindowingDesktopScope){ guest->station->object.handle, desktop->object.handle };
         windowing_unlock_state(guest->state);
     }
+    return status;
+}
+
+RuntimeStatus windowing_input_desktop(RuntimeContext *context, GuestProcess *process, WindowingHandle selection,
+                                      WindowingHandle *output)
+{
+    if (!output)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingDesktop *desktop = selection ? windowing_lookup_handle(guest, selection, WINDOWING_OBJECT_DESKTOP) :
+                                            guest->station->input_desktop;
+    if (desktop && desktop->station == guest->station) {
+        guest->station->input_desktop = desktop;
+        *output = desktop->object.handle;
+    } else {
+        status = RUNTIME_STATUS_NOT_FOUND;
+    }
+    windowing_unlock_state(guest->state);
     return status;
 }
 

@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -238,6 +239,50 @@ static int backend_boolean_option(void *context, NetworkTransport transport, Net
     if (getsockopt(descriptor, SOL_SOCKET, SO_REUSEADDR, &value, &size))
         return errno;
     *enabled = value != 0;
+    return 0;
+}
+
+static int backend_integer_option(void *context, NetworkTransport transport, NetworkSocketOption option,
+                                  bool writing, int *value)
+{
+    (void)context;
+    int level = SOL_SOCKET;
+    int name;
+    int descriptor = (int)transport;
+    switch (option) {
+    case NETWORK_SOCKET_BROADCAST: name = SO_BROADCAST; break;
+    case NETWORK_SOCKET_KEEPALIVE: name = SO_KEEPALIVE; break;
+    case NETWORK_SOCKET_OOBINLINE: name = SO_OOBINLINE; break;
+    case NETWORK_SOCKET_RECEIVE_BUFFER: name = SO_RCVBUF; break;
+    case NETWORK_SOCKET_SEND_BUFFER: name = SO_SNDBUF; break;
+    case NETWORK_SOCKET_NO_DELAY: level = IPPROTO_TCP; name = TCP_NODELAY; break;
+    case NETWORK_SOCKET_IP_HEADER_INCLUDED: level = IPPROTO_IP; name = IP_HDRINCL; break;
+    case NETWORK_SOCKET_SOCKET_ERROR: name = SO_ERROR; break;
+    case NETWORK_SOCKET_IPV6_ONLY:
+#ifdef __SWITCH__
+        return 0;
+#else
+        level = IPPROTO_IPV6;
+        name = IPV6_V6ONLY;
+        break;
+#endif
+    case NETWORK_SOCKET_SHUTDOWN:
+        return shutdown(descriptor, *value) ? errno : 0;
+    case NETWORK_SOCKET_LINGER: {
+        struct linger linger = {.l_onoff = (uint16_t)*value, .l_linger = (uint32_t)*value >> 16};
+        return setsockopt(descriptor, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)) ? errno : 0;
+    }
+    default: return ENOPROTOOPT;
+    }
+    socklen_t size = sizeof(*value);
+    if (writing)
+        return setsockopt(descriptor, level, name, value, size) ? errno : 0;
+    if (getsockopt(descriptor, level, name, value, &size))
+        return errno;
+    if (option == NETWORK_SOCKET_SOCKET_ERROR)
+        *value = network_error_from_errno(*value).winsock;
+    else if (level == SOL_SOCKET && name != SO_RCVBUF && name != SO_SNDBUF)
+        *value = !!*value;
     return 0;
 }
 
@@ -549,6 +594,7 @@ static RuntimeStatus backend_dns_servers(void *context, uint16_t family, Network
 const NetworkBackendOps network_backend_operations = {
     .duplicate_descriptor = backend_duplicate_descriptor,
     .boolean_option = backend_boolean_option,
+    .integer_option = backend_integer_option,
     .readable_bytes = backend_readable_bytes,
     .open = backend_open,
     .close = backend_close,

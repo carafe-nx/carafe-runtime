@@ -41,8 +41,7 @@ struct WindowingProperty {
     WindowingProperty *next;
     uint64_t value;
     uint32_t atom;
-    size_t units;
-    uint16_t name[];
+    bool string, owns_atom;
 };
 
 static WindowingWindow *next_list_window(WindowingWindow *window, const WindowingWindow *parent, bool children)
@@ -373,30 +372,91 @@ RuntimeStatus windowing_user_window_styles(RuntimeContext *context, GuestProcess
     return status;
 }
 
+RuntimeStatus windowing_set_owner(RuntimeContext *context, GuestProcess *process, uint32_t handle, uint32_t owner,
+                                  uint32_t *previous, uint32_t *current)
+{
+    if (!previous || !current)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingWindow *window = lookup_user_window(guest, handle);
+    WindowingWindow *new_owner = owner ? lookup_user_window(guest, owner) : NULL;
+    if (!window || (owner && !new_owner)) {
+        status = RUNTIME_STATUS_NOT_FOUND;
+    } else {
+        *previous = window->user_owner;
+        *current = window->user_owner = windowing_user_handle_of(new_owner);
+    }
+    windowing_unlock_state(guest->state);
+    return status;
+}
+
+RuntimeStatus windowing_list_properties(RuntimeContext *context, GuestProcess *process, uint32_t handle, void *records,
+                                        size_t capacity, uint32_t *total)
+{
+    if (!total || (capacity && !records))
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingGuest *guest;
+    RuntimeStatus status = windowing_lock_guest(context, process, &guest);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    WindowingWindow *window = lookup_user_window(guest, handle);
+    *total = 0;
+    if (!window)
+        status = RUNTIME_STATUS_NOT_FOUND;
+    for (WindowingProperty *property = window ? window->properties : NULL; property; property = property->next) {
+        if (*total < capacity) {
+            WindowingPropertyData record = {.atom = property->atom, .string = property->string,
+                                            .data = property->value};
+            memcpy((uint8_t *)records + *total * sizeof(record), &record, sizeof(record));
+        }
+        ++*total;
+    }
+    windowing_unlock_state(guest->state);
+    return status;
+}
+
 static RuntimeStatus window_property(WindowingWindow *window, WindowingPropertyOperation operation, uint32_t atom,
                                      const uint16_t *name, size_t units, uint64_t value, uint64_t *out_value)
 {
+    bool string = units != 0;
+    bool add = string && operation == WINDOWING_SET_PROPERTY;
+    if (string) {
+        RuntimeStatus status = windowing_property_atom(window->object.state, name, units, add, &atom);
+        if (status != RUNTIME_STATUS_OK)
+            return status == RUNTIME_STATUS_NOT_FOUND ? RUNTIME_STATUS_OK : status;
+    }
     WindowingProperty **link = &window->properties;
-    while (*link && !(atom ? (*link)->atom == atom :
-          (*link)->units == units && windowing_user_names_equal((*link)->name, name, units)))
+    while (*link && (*link)->atom != atom)
         link = &(*link)->next;
-    if (*link) {
-        *out_value = (*link)->value;
-        if (operation == WINDOWING_SET_PROPERTY) {
-            (*link)->value = value;
-        } else if (operation == WINDOWING_REMOVE_PROPERTY) {
-            WindowingProperty *property = *link;
-            *link = property->next;
-            free(property);
-        }
-    } else if (operation == WINDOWING_SET_PROPERTY) {
-        WindowingProperty *property = malloc(sizeof(*property) + units * sizeof(*name));
-        if (!property)
+    WindowingProperty *property = *link;
+    if (!property && operation == WINDOWING_SET_PROPERTY) {
+        property = calloc(1, sizeof(*property));
+        if (!property) {
+            if (add)
+                windowing_release_property_atom(window->object.state, atom);
             return RUNTIME_STATUS_OUT_OF_MEMORY;
-        *property = (WindowingProperty){.value = value, .atom = atom, .units = units};
-        if (units)
-            memcpy(property->name, name, units * sizeof(*name));
-        *link = property;
+        }
+        property->atom = atom;
+        property->next = window->properties;
+        window->properties = property;
+    }
+    if (!property)
+        return RUNTIME_STATUS_OK;
+    *out_value = property->value;
+    if (operation == WINDOWING_SET_PROPERTY) {
+        if (add && property->owns_atom)
+            windowing_release_property_atom(window->object.state, atom);
+        property->owns_atom |= add;
+        property->string = string;
+        property->value = value;
+    } else if (operation == WINDOWING_REMOVE_PROPERTY) {
+        *link = property->next;
+        if (property->owns_atom)
+            windowing_release_property_atom(window->object.state, atom);
+        free(property);
     }
     return RUNTIME_STATUS_OK;
 }
@@ -534,6 +594,8 @@ void windowing_user_release_window_data_locked(WindowingWindow *window)
     while (window->properties) {
         WindowingProperty *property = window->properties;
         window->properties = property->next;
+        if (property->owns_atom)
+            windowing_release_property_atom(window->object.state, property->atom);
         free(property);
     }
 }

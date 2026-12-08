@@ -141,14 +141,15 @@ struct WindowingGuest {
 struct WindowingStation {
     WindowingObject object;
     WindowingStation *next;
-    WindowingDesktop *desktops, *default_desktop;
+    WindowingDesktop *desktops, *default_desktop, *input_desktop;
     size_t references;
     uint32_t flags;
     uint64_t monitor_revision;
     WindowingMonitor *monitors;
     size_t monitor_bytes;
     WindowingThread *clipboard_opener;
-    WindowingWindow *clipboard_window, *clipboard_owner;
+    WindowingWindow *clipboard_window, *clipboard_owner, *clipboard_viewer, *clipboard_listeners;
+    uint32_t clipboard_open_sequence;
     WindowingClipboardFormat *formats;
     size_t clipboard_bytes;
     uint32_t clipboard_sequence;
@@ -219,6 +220,7 @@ struct WindowingWindow {
     WindowingDesktopLocator locator;
     WindowingClass *window_class;
     WindowingProperty *properties;
+    WindowingWindow *next_clipboard_listener;
     uint16_t *title;
     size_t title_units;
     WindowingRectangle *region;
