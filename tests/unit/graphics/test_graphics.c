@@ -936,6 +936,10 @@ static void test_concurrent_screen_claim_while_detaching(void)
 static void *claim_display_during_shutdown(void *context)
 {
     ConcurrentClaimAttempt *attempt = context;
+    CHECK(pthread_mutex_lock(attempt->barrier_lock) == 0);
+    *attempt->ready_count = 1;
+    CHECK(pthread_cond_broadcast(attempt->barrier_condition) == 0);
+    CHECK(pthread_mutex_unlock(attempt->barrier_lock) == 0);
     attempt->status = graphics_gl_acquire_display(attempt->runtime, attempt->process, &attempt->native);
     return NULL;
 }
@@ -955,9 +959,29 @@ static void test_shutdown_during_presenter_detach(void)
         CHECK(pthread_cond_timedwait(&backend->present_condition, &backend->present_lock, &deadline) == 0);
     CHECK(pthread_mutex_unlock(&backend->present_lock) == 0);
 
-    ConcurrentClaimAttempt claim = {.runtime = runtime, .process = &fixture.first_process};
+    pthread_mutex_t start_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t start_condition = PTHREAD_COND_INITIALIZER;
+    unsigned int started = 0;
+    ConcurrentClaimAttempt claim = {
+        .runtime = runtime, .process = &fixture.first_process,
+        .barrier_lock = &start_lock, .barrier_condition = &start_condition, .ready_count = &started
+    };
     pthread_t claim_thread;
     CHECK(pthread_create(&claim_thread, NULL, claim_display_during_shutdown, &claim) == 0);
+
+    CHECK(pthread_mutex_lock(&start_lock) == 0);
+    while (!started)
+        CHECK(pthread_cond_timedwait(&start_condition, &start_lock, &deadline) == 0);
+    struct timespec settle;
+    CHECK(timespec_get(&settle, TIME_UTC) == TIME_UTC);
+    enum { CLAIM_SETTLE_NS = 10 * 1000 * 1000L, NANOSECONDS_PER_SECOND = 1000000000L };
+    settle.tv_nsec += CLAIM_SETTLE_NS;
+    if (settle.tv_nsec >= NANOSECONDS_PER_SECOND) {
+        ++settle.tv_sec;
+        settle.tv_nsec -= NANOSECONDS_PER_SECOND;
+    }
+    (void)pthread_cond_timedwait(&start_condition, &start_lock, &settle);
+    CHECK(pthread_mutex_unlock(&start_lock) == 0);
 
     CHECK(pthread_mutex_lock(&backend->present_lock) == 0);
     backend->block_framebuffer_end = false;

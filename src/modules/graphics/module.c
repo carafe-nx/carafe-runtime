@@ -65,6 +65,10 @@ RuntimeStatus graphics_lock_for_screen_claim(RuntimeContext *runtime, GraphicsEn
         return status;
     GraphicsEngine *engine = *out_engine;
     GraphicsDisplay *display = &engine->display;
+    if (display->presenter_started && pthread_equal(display->presenter, pthread_self())) {
+        graphics_unlock();
+        return RUNTIME_STATUS_BUSY;
+    }
     if (!display->presenter_stopping &&
         (display->frame_in_flight || display->detach_requested ||
          (display->presenter_started && engine->screen_source == GRAPHICS_SURFACE_NONE && !display->editing))) {
