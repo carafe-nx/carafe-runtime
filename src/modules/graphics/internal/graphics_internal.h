@@ -80,7 +80,6 @@ void graphics_unlock(void);
 RuntimeStatus graphics_wait_for_framebuffer(GraphicsEngine *engine);
 RuntimeStatus graphics_start_presenter(GraphicsEngine *engine, const GraphicsDisplayOverlay *overlay);
 void graphics_request_frame(GraphicsEngine *engine);
-void graphics_detach_presenter_compositor(GraphicsEngine *engine);
 RuntimeStatus graphics_present_display(GraphicsEngine *engine, const GraphicsDisplayOverlay *overlay);
 void graphics_display_detach(GraphicsEngine *engine);
 void graphics_display_cleanup(GraphicsEngine *engine);

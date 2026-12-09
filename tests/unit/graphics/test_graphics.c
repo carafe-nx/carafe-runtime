@@ -868,6 +868,108 @@ static void test_presenter_detaches_on_screen_claim(void)
     finish_fixture(&fixture);
 }
 
+typedef struct ConcurrentClaimAttempt {
+    RuntimeContext *runtime;
+    GuestProcess *process;
+    pthread_mutex_t *barrier_lock;
+    pthread_cond_t *barrier_condition;
+    unsigned int *ready_count;
+    RuntimeStatus status;
+    void *native;
+} ConcurrentClaimAttempt;
+
+static void *claim_display_concurrently(void *context)
+{
+    ConcurrentClaimAttempt *attempt = context;
+    CHECK(pthread_mutex_lock(attempt->barrier_lock) == 0);
+    ++*attempt->ready_count;
+    CHECK(pthread_cond_broadcast(attempt->barrier_condition) == 0);
+    while (*attempt->ready_count < 3)
+        CHECK(pthread_cond_wait(attempt->barrier_condition, attempt->barrier_lock) == 0);
+    CHECK(pthread_mutex_unlock(attempt->barrier_lock) == 0);
+    attempt->status = graphics_gl_acquire_display(attempt->runtime, attempt->process, &attempt->native);
+    return NULL;
+}
+
+static void test_concurrent_screen_claim_while_detaching(void)
+{
+    Fixture fixture;
+    initialize_fixture(&fixture);
+    FakeGraphics *backend = &fixture.backend;
+    RuntimeContext *runtime = backend->runtime;
+    CHECK_OK(graphics_compositor_start(runtime, NULL));
+    unsigned int frame = wait_for_display(backend, 0, UINT32_C(0xff000000));
+
+    pthread_mutex_t barrier_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t barrier_condition = PTHREAD_COND_INITIALIZER;
+    unsigned int ready_count = 0;
+    ConcurrentClaimAttempt first = {
+        .runtime = runtime, .process = &fixture.first_process, .barrier_lock = &barrier_lock,
+        .barrier_condition = &barrier_condition, .ready_count = &ready_count
+    };
+    ConcurrentClaimAttempt second = {
+        .runtime = runtime, .process = &fixture.second_process, .barrier_lock = &barrier_lock,
+        .barrier_condition = &barrier_condition, .ready_count = &ready_count
+    };
+    pthread_t first_thread, second_thread;
+    CHECK(pthread_create(&first_thread, NULL, claim_display_concurrently, &first) == 0);
+    CHECK(pthread_create(&second_thread, NULL, claim_display_concurrently, &second) == 0);
+
+    struct timespec deadline = display_test_deadline();
+    CHECK(pthread_mutex_lock(&barrier_lock) == 0);
+    while (ready_count < 2)
+        CHECK(pthread_cond_timedwait(&barrier_condition, &barrier_lock, &deadline) == 0);
+    ready_count = 3;
+    CHECK(pthread_cond_broadcast(&barrier_condition) == 0);
+    CHECK(pthread_mutex_unlock(&barrier_lock) == 0);
+
+    CHECK(pthread_join(first_thread, NULL) == 0);
+    CHECK(pthread_join(second_thread, NULL) == 0);
+    CHECK((first.status == RUNTIME_STATUS_OK && second.status == RUNTIME_STATUS_BUSY) ||
+          (second.status == RUNTIME_STATUS_OK && first.status == RUNTIME_STATUS_BUSY));
+    GuestProcess *winner = first.status == RUNTIME_STATUS_OK ? first.process : second.process;
+    CHECK_OK(graphics_gl_release_display(runtime, winner));
+    (void)wait_for_display(backend, frame, UINT32_C(0xff000000));
+    finish_fixture(&fixture);
+}
+
+static void *claim_display_during_shutdown(void *context)
+{
+    ConcurrentClaimAttempt *attempt = context;
+    attempt->status = graphics_gl_acquire_display(attempt->runtime, attempt->process, &attempt->native);
+    return NULL;
+}
+
+static void test_shutdown_during_presenter_detach(void)
+{
+    Fixture fixture;
+    initialize_fixture(&fixture);
+    FakeGraphics *backend = &fixture.backend;
+    RuntimeContext *runtime = backend->runtime;
+    backend->block_framebuffer_end = true;
+    CHECK_OK(graphics_compositor_start(runtime, NULL));
+
+    struct timespec deadline = display_test_deadline();
+    CHECK(pthread_mutex_lock(&backend->present_lock) == 0);
+    while (!backend->entered_framebuffer_end)
+        CHECK(pthread_cond_timedwait(&backend->present_condition, &backend->present_lock, &deadline) == 0);
+    CHECK(pthread_mutex_unlock(&backend->present_lock) == 0);
+
+    ConcurrentClaimAttempt claim = {.runtime = runtime, .process = &fixture.first_process};
+    pthread_t claim_thread;
+    CHECK(pthread_create(&claim_thread, NULL, claim_display_during_shutdown, &claim) == 0);
+
+    CHECK(pthread_mutex_lock(&backend->present_lock) == 0);
+    backend->block_framebuffer_end = false;
+    CHECK(pthread_cond_broadcast(&backend->present_condition) == 0);
+    CHECK(pthread_mutex_unlock(&backend->present_lock) == 0);
+
+    finish_fixture(&fixture);
+    CHECK(pthread_join(claim_thread, NULL) == 0);
+    CHECK(claim.status == RUNTIME_STATUS_OK || claim.status == RUNTIME_STATUS_BUSY ||
+          claim.status == RUNTIME_STATUS_NOT_FOUND);
+}
+
 int main(void)
 {
     test_reservation_and_swapchain_lifecycle();
@@ -881,5 +983,7 @@ int main(void)
     test_presenter_schedules_layer_and_fallback_frames();
     test_presenter_refreshes_idle_overlay();
     test_presenter_detaches_on_screen_claim();
+    test_concurrent_screen_claim_while_detaching();
+    test_shutdown_during_presenter_detach();
     return EXIT_SUCCESS;
 }

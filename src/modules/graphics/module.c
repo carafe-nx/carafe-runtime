@@ -63,13 +63,29 @@ RuntimeStatus graphics_lock_for_screen_claim(RuntimeContext *runtime, GraphicsEn
     RuntimeStatus status = graphics_lock(runtime, out_engine);
     if (status != RUNTIME_STATUS_OK)
         return status;
-    GraphicsDisplay *display = &(*out_engine)->display;
-    if ((display->frame_in_flight || display->detach_requested) && !display->presenter_stopping) {
+    GraphicsEngine *engine = *out_engine;
+    GraphicsDisplay *display = &engine->display;
+    if (!display->presenter_stopping &&
+        (display->frame_in_flight || display->detach_requested ||
+         (display->presenter_started && engine->screen_source == GRAPHICS_SURFACE_NONE && !display->editing))) {
         ++display->screen_claim_waiters;
         while ((display->frame_in_flight || display->detach_requested) && !display->presenter_stopping) {
             if (pthread_cond_wait(&graphics_present_idle, &graphics_lock_state) != 0) {
                 status = RUNTIME_STATUS_INTERNAL_ERROR;
                 break;
+            }
+        }
+        if (status == RUNTIME_STATUS_OK && display->presenter_started && !display->presenter_stopping &&
+            engine->screen_source == GRAPHICS_SURFACE_NONE && !display->editing) {
+            display->detach_requested = true;
+            if (pthread_cond_signal(&graphics_frame_requested) != 0)
+                abort();
+            graphics_wake_idle_waiters();
+            while (display->detach_requested && !display->presenter_stopping) {
+                if (pthread_cond_wait(&graphics_present_idle, &graphics_lock_state) != 0) {
+                    status = RUNTIME_STATUS_INTERNAL_ERROR;
+                    break;
+                }
             }
         }
         if (!--display->screen_claim_waiters)
@@ -157,22 +173,6 @@ static void *present_display_frames(void *context)
     graphics_wake_idle_waiters();
     graphics_unlock();
     return NULL;
-}
-
-void graphics_detach_presenter_compositor(GraphicsEngine *engine)
-{
-    GraphicsDisplay *display = &engine->display;
-    ++display->screen_claim_waiters;
-    display->detach_requested = true;
-    if (pthread_cond_signal(&graphics_frame_requested) != 0)
-        abort();
-    graphics_wake_idle_waiters();
-    while (display->detach_requested && !display->presenter_stopping) {
-        if (pthread_cond_wait(&graphics_present_idle, &graphics_lock_state) != 0)
-            abort();
-    }
-    if (!--display->screen_claim_waiters)
-        graphics_wake_idle_waiters();
 }
 
 void graphics_request_frame(GraphicsEngine *engine)
