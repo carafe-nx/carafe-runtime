@@ -808,6 +808,25 @@ static void check_associative_slots_and_direct_threshold(void)
 
     CHECK(!device->close_r(&call, &direct_fd));
     CHECK(!device->close_r(&call, &fd));
+
+    const off_t straddle_offset = FILE_SYSTEM_READ_BLOCK - 16;
+    char straddle_seed[32];
+    for (size_t index = 0; index < sizeof(straddle_seed); ++index)
+        straddle_seed[index] = (char)('A' + index);
+    int writer = open(path, O_RDWR);
+    CHECK(writer >= 0 && pwrite(writer, straddle_seed, sizeof(straddle_seed), straddle_offset) ==
+          (ssize_t)sizeof(straddle_seed) && !close(writer));
+
+    int straddle_fd;
+    CHECK(!device->open_r(&call, &straddle_fd, path, O_RDONLY, 0));
+    CHECK(device->seek_r(&call, &straddle_fd, straddle_offset, SEEK_SET) == straddle_offset);
+    reads = native_reads;
+    char straddle_read[32];
+    CHECK(device->read_r(&call, &straddle_fd, straddle_read, sizeof(straddle_read)) == (ssize_t)sizeof(straddle_read));
+    CHECK(!memcmp(straddle_read, straddle_seed, sizeof(straddle_seed)));
+    CHECK(native_reads == reads + 2);
+    CHECK(!device->close_r(&call, &straddle_fd));
+
     file_system_restore_device_caches();
     CHECK(!unlink(path));
 }

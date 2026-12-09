@@ -759,7 +759,7 @@ static int sync_handle_position(CachedDevice *device, struct _reent *reentrancy,
 static ssize_t cached_read(CachedDevice *device, struct _reent *reentrancy, void *descriptor, char *buffer,
                            size_t length)
 {
-    ReadSlice slices[1 + DIRECT_READ_BYTES / FILE_SYSTEM_READ_BLOCK];
+    ReadSlice slices[2 + (DIRECT_READ_BYTES - 1) / FILE_SYSTEM_READ_BLOCK];
     size_t slice_count = 0;
     pthread_mutex_t *cursor = cursor_mutex(device, descriptor);
     if (length && length < DIRECT_READ_BYTES)
