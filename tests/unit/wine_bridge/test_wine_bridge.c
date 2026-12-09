@@ -3785,6 +3785,7 @@ static void shutdown_frontend(void *context, const WineFrontendLaunch *launch)
 typedef struct FrontendSettingsFixture {
     bool fex, dxvk_config, hud, environment;
     bool raw_fex, raw_dxvk;
+    bool descriptor_default_false, descriptor_override_after_default;
     const char *compatibility[8];
     const char *expected_dll_overrides;
     bool dll_overrides_match;
@@ -3803,8 +3804,14 @@ static RuntimeStatus check_frontend_environment(void *context, const char *name,
     else if (!strcmp(name, "FEX_MANUALSETTING"))
         fixture->raw_fex = !strcmp(value, "3");
     else if (!strcmp(name, "DXVK_CONFIG")) {
+        const char *default_descriptor = strstr(value, "dxvk.enableDescriptorBuffer = False;");
+        const char *override_descriptor = strstr(value, "dxvk.enableDescriptorBuffer = True;");
+        fixture->descriptor_default_false = default_descriptor != NULL;
+        fixture->descriptor_override_after_default =
+            default_descriptor && override_descriptor && override_descriptor > default_descriptor;
         fixture->dxvk_config = strstr(value, "d3d9.presentInterval = 0;") &&
-            strstr(value, "d3d9.maxFrameRate = 45;") && strstr(value, "d3d9.floatEmulation = Strict;");
+            strstr(value, "d3d9.maxFrameRate = 45;") && strstr(value, "d3d9.floatEmulation = Strict;") &&
+            fixture->descriptor_default_false;
         fixture->raw_dxvk = strstr(value, "dxvk.manualSetting = True;") != NULL;
     } else if (!strcmp(name, "DXVK_HUD"))
         fixture->hud = !strcmp(value, "fps");
@@ -3842,6 +3849,15 @@ static void test_frontend_settings(RuntimeContext *runtime)
     OK(wine_frontend_emit_environment(&config, check_frontend_environment, &settings));
     CHECK(settings.fex && settings.dxvk_config && settings.hud && settings.environment);
     CHECK(settings.raw_fex && settings.raw_dxvk && !strcmp(config_option(&config, "orchestrator"), "0"));
+
+    static const char descriptor_override[] =
+        "{\"lang\":\"en\",\"graphics\":{\"hud\":\"off\"},"
+        "\"options\":{\"dxvk-enableDescriptorBuffer\":\"True\"}}";
+    CarafeConfig descriptor_config;
+    OK(config_parse(descriptor_override, sizeof(descriptor_override) - 1, &descriptor_config));
+    FrontendSettingsFixture descriptor_settings = {0};
+    OK(wine_frontend_emit_environment(&descriptor_config, check_frontend_environment, &descriptor_settings));
+    CHECK(descriptor_settings.descriptor_default_false && descriptor_settings.descriptor_override_after_default);
     const struct { CarafeConfigRenderer renderer; const char *overrides; } renderers[] = {
         {CARAFE_CONFIG_RENDERER_WINED3D, "d3d8,d3d9,d3d10core,d3d11,dxgi=b"},
         {CARAFE_CONFIG_RENDERER_DXVK, "d3d8,d3d9,d3d10core,d3d11,dxgi=n;d3d12,d3d12core=b"},

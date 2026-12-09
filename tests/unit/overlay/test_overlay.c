@@ -1,3 +1,7 @@
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -7,8 +11,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <time.h>
+#endif
 
 #include "overlay.h"
+#include "overlay_loading.h"
 
 void test_loading_picture(void);
 int render_loading_preview(int argc, char **argv);
@@ -402,7 +412,7 @@ static void test_shutdown_flush(void)
 
     assert(overlay_copy_loading_picture(runtime, &loading_picture, false, &picture_generation) == RUNTIME_STATUS_OK);
     assert(!overlay_finish_loading(NULL));
-    for (unsigned frame = 1; frame < 30; ++frame) {
+    for (unsigned frame = 1; frame < 5; ++frame) {
         assert(!overlay_loading_vulkan_frame_presented(runtime));
         assert(overlay_loading_active(runtime));
         assert(overlay_loading_step(runtime) == OVERLAY_LOADING_FIRST_PICTURE);
@@ -411,6 +421,19 @@ static void test_shutdown_flush(void)
     assert(overlay_loading_step(runtime) == OVERLAY_LOADING_COMPLETE);
     assert(!overlay_loading_vulkan_frame_presented(runtime));
     assert(!overlay_loading_active(runtime) && !overlay_finish_loading(runtime));
+
+    assert(overlay_open_loading(runtime) == RUNTIME_STATUS_OK);
+    assert(!overlay_loading_vulkan_frame_presented(runtime));
+    assert(overlay_loading_active(runtime));
+    assert(overlay_loading_step(runtime) == OVERLAY_LOADING_FIRST_PICTURE);
+#ifdef _WIN32
+    Sleep(520);
+#else
+    struct timespec delay = {0, 520 * 1000000L};
+    assert(nanosleep(&delay, NULL) == 0);
+#endif
+    assert(overlay_loading_vulkan_frame_presented(runtime));
+    assert(overlay_loading_step(runtime) == OVERLAY_LOADING_COMPLETE);
     assert(overlay_copy_loading_picture(runtime, &loading_picture, false, &picture_generation) ==
            RUNTIME_STATUS_NOT_FOUND);
     assert(overlay_loading_generation(runtime) == 0);

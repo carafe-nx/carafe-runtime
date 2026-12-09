@@ -34,7 +34,8 @@ enum {
     NANOSECONDS_PER_MILLISECOND = 1000000,
     BYTES_PER_MEBIBYTE = 1024 * 1024,
     LOADING_PIXEL_BYTES = 4,
-    VULKAN_FRAMES_SHOWN = 30
+    VULKAN_FRAMES_SHOWN = 5,
+    VULKAN_DISMISS_MS = 500
 };
 
 #define PACKAGED_SPLASH "romfs:/carafe/loading/NintendoLogo.png"
@@ -65,6 +66,7 @@ typedef struct OverlayLoadingProgress {
     uint64_t started_at;
     uint64_t last_progress_at;
     uint64_t bytes_read;
+    uint64_t first_vulkan_at;
     uint32_t vulkan_frames;
     bool override_menu;
     bool menu_available;
@@ -278,10 +280,14 @@ bool overlay_loading_vulkan_frame_presented(RuntimeContext *runtime)
 {
     if (lock_active_loading(runtime) != RUNTIME_STATUS_OK)
         return false;
+    uint64_t now = monotonic_ms();
+    if (!progress.vulkan_frames)
+        progress.first_vulkan_at = now;
     ++progress.vulkan_frames;
-    progress.last_progress_at = monotonic_ms();
+    progress.last_progress_at = now;
     bool finished = false;
-    if (progress.vulkan_frames >= VULKAN_FRAMES_SHOWN)
+    if (progress.vulkan_frames >= VULKAN_FRAMES_SHOWN ||
+        (now >= progress.first_vulkan_at && now - progress.first_vulkan_at >= VULKAN_DISMISS_MS))
         finished = advance_loading_locked(runtime, OVERLAY_LOADING_COMPLETE);
     else
         (void)advance_loading_locked(runtime, OVERLAY_LOADING_FIRST_PICTURE);

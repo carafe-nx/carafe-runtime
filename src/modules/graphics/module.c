@@ -64,9 +64,9 @@ RuntimeStatus graphics_lock_for_screen_claim(RuntimeContext *runtime, GraphicsEn
     if (status != RUNTIME_STATUS_OK)
         return status;
     GraphicsDisplay *display = &(*out_engine)->display;
-    if (display->frame_in_flight && !display->presenter_stopping) {
+    if ((display->frame_in_flight || display->detach_requested) && !display->presenter_stopping) {
         ++display->screen_claim_waiters;
-        while (display->frame_in_flight && !display->presenter_stopping) {
+        while ((display->frame_in_flight || display->detach_requested) && !display->presenter_stopping) {
             if (pthread_cond_wait(&graphics_present_idle, &graphics_lock_state) != 0) {
                 status = RUNTIME_STATUS_INTERNAL_ERROR;
                 break;
@@ -117,12 +117,20 @@ static void *present_display_frames(void *context)
     GraphicsDisplay *display = &engine->display;
     graphics_relock();
     while (!display->presenter_stopping) {
+        if (display->detach_requested) {
+#if defined(__SWITCH__)
+            graphics_switch_compositor_detach(display);
+#endif
+            display->detach_requested = false;
+            graphics_wake_idle_waiters();
+            continue;
+        }
         if (display->screen_claim_waiters) {
             if (pthread_cond_wait(&graphics_present_idle, &graphics_lock_state) != 0)
                 abort();
             continue;
         }
-        while (!display->frame_requested && !display->presenter_stopping) {
+        while (!display->frame_requested && !display->detach_requested && !display->presenter_stopping) {
             int error = wait_for_display_frame(&display->overlay);
             if (error == ETIMEDOUT)
                 break;
@@ -131,6 +139,8 @@ static void *present_display_frames(void *context)
         }
         if (display->presenter_stopping)
             break;
+        if (display->detach_requested)
+            continue;
         display->frame_requested = false;
         display->frame_in_flight = true;
         const GraphicsDisplayOverlay *overlay = display->overlay.draw ? &display->overlay : NULL;
@@ -140,8 +150,29 @@ static void *present_display_frames(void *context)
         if (display->present_status != RUNTIME_STATUS_OK)
             (void)logging_write(engine->runtime, "graphics: display presentation failed");
     }
+#if defined(__SWITCH__)
+    graphics_switch_compositor_detach(display);
+#endif
+    display->detach_requested = false;
+    graphics_wake_idle_waiters();
     graphics_unlock();
     return NULL;
+}
+
+void graphics_detach_presenter_compositor(GraphicsEngine *engine)
+{
+    GraphicsDisplay *display = &engine->display;
+    ++display->screen_claim_waiters;
+    display->detach_requested = true;
+    if (pthread_cond_signal(&graphics_frame_requested) != 0)
+        abort();
+    graphics_wake_idle_waiters();
+    while (display->detach_requested && !display->presenter_stopping) {
+        if (pthread_cond_wait(&graphics_present_idle, &graphics_lock_state) != 0)
+            abort();
+    }
+    if (!--display->screen_claim_waiters)
+        graphics_wake_idle_waiters();
 }
 
 void graphics_request_frame(GraphicsEngine *engine)

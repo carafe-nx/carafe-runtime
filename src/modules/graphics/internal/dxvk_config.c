@@ -51,7 +51,7 @@ RuntimeStatus graphics_emit_system_dxvk_options(const GraphicsDxvkOptions *optio
         {GRAPHICS_DXVK_ENVIRONMENT, "DXVK_SHADER_CACHE_PATH", options->shader_cache.dxvk_directory},
         {GRAPHICS_DXVK_CONFIG, "dxgi.syncInterval", interval},
         {GRAPHICS_DXVK_CONFIG, "d3d9.presentInterval", interval},
-        {GRAPHICS_DXVK_CONFIG, "dxvk.enableDescriptorBuffer", strcmp(hud, "0") ? "False" : NULL},
+        {GRAPHICS_DXVK_CONFIG, "dxvk.enableDescriptorBuffer", "False"},
         {GRAPHICS_DXVK_CONFIG, "dxgi.maxFrameRate", limit},
         {GRAPHICS_DXVK_CONFIG, "d3d9.maxFrameRate", limit},
         {GRAPHICS_DXVK_CONFIG, "dxvk.maxFrameRate", limit}

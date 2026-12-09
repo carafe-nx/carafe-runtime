@@ -574,6 +574,7 @@ typedef struct EmittedOptions {
     size_t config_count;
     bool has_shader_path;
     bool has_rate_limit;
+    bool has_descriptor_buffer_disabled;
 } EmittedOptions;
 
 static RuntimeStatus emit_option(void *context, GraphicsDxvkTarget target, const char *name, const char *value)
@@ -587,6 +588,8 @@ static RuntimeStatus emit_option(void *context, GraphicsDxvkTarget target, const
         options->has_shader_path = strcmp(value, "C:\\cache\\dxvk") == 0;
     if (strcmp(name, "d3d9.maxFrameRate") == 0)
         options->has_rate_limit = strcmp(value, "45") == 0;
+    if (strcmp(name, "dxvk.enableDescriptorBuffer") == 0)
+        options->has_descriptor_buffer_disabled = strcmp(value, "False") == 0;
     return RUNTIME_STATUS_OK;
 }
 
@@ -623,7 +626,13 @@ static void test_direct_submission_mesa_observer_and_config(void)
     CHECK_OK(graphics_configure_shader_cache(runtime, &options.shader_cache));
     CHECK_OK(graphics_emit_system_dxvk_options(&options, emit_option, &emitted));
     CHECK(emitted.environment_count == 4 && emitted.config_count == 6);
-    CHECK(emitted.has_shader_path && emitted.has_rate_limit && backend->cache_count == 1);
+    CHECK(emitted.has_shader_path && emitted.has_rate_limit && emitted.has_descriptor_buffer_disabled &&
+          backend->cache_count == 1);
+
+    const GraphicsDxvkOptions hud_off_options = {.hud = "0"};
+    EmittedOptions hud_off_emitted = {0};
+    CHECK_OK(graphics_emit_system_dxvk_options(&hud_off_options, emit_option, &hud_off_emitted));
+    CHECK(hud_off_emitted.config_count == 3 && hud_off_emitted.has_descriptor_buffer_disabled);
     CHECK(strcmp(graphics_system_dxvk_manifest_key(), "system-dxvk") == 0);
     finish_fixture(&fixture);
 }
@@ -843,6 +852,22 @@ static void test_presenter_refreshes_idle_overlay(void)
     finish_fixture(&fixture);
 }
 
+static void test_presenter_detaches_on_screen_claim(void)
+{
+    Fixture fixture;
+    initialize_fixture(&fixture);
+    FakeGraphics *backend = &fixture.backend;
+    RuntimeContext *runtime = backend->runtime;
+    CHECK_OK(graphics_compositor_start(runtime, NULL));
+    unsigned int frame = wait_for_display(backend, 0, UINT32_C(0xff000000));
+    void *native = NULL;
+    CHECK_OK(graphics_gl_acquire_display(runtime, &fixture.first_process, &native));
+    CHECK(native == backend && backend->framebuffer_closes == 1);
+    CHECK_OK(graphics_gl_release_display(runtime, &fixture.first_process));
+    (void)wait_for_display(backend, frame, UINT32_C(0xff000000));
+    finish_fixture(&fixture);
+}
+
 int main(void)
 {
     test_reservation_and_swapchain_lifecycle();
@@ -855,5 +880,6 @@ int main(void)
     test_presenter_releases_lock_during_frame_submission();
     test_presenter_schedules_layer_and_fallback_frames();
     test_presenter_refreshes_idle_overlay();
+    test_presenter_detaches_on_screen_claim();
     return EXIT_SUCCESS;
 }

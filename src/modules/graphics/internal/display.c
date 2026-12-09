@@ -41,9 +41,14 @@ void graphics_display_detach(GraphicsEngine *engine)
 {
     if (engine->display.frame_in_flight)
         abort();
+    if (engine->display.presenter_started && !engine->display.presenter_stopping &&
+        !pthread_equal(engine->display.presenter, pthread_self())) {
+        graphics_detach_presenter_compositor(engine);
+    } else {
 #if defined(__SWITCH__)
-    graphics_switch_compositor_detach(&engine->display);
+        graphics_switch_compositor_detach(&engine->display);
 #endif
+    }
     if (engine->display.framebuffer_open) {
         engine->backend.close_framebuffer(engine->backend_context);
         engine->display.framebuffer_open = false;

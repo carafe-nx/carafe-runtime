@@ -27,7 +27,7 @@ typedef struct GraphicsDisplay {
     RuntimeStatus present_status;
     bool compositor_enabled, framebuffer_open, editing, dirty, fallback_dirty;
     bool presenter_started, frame_requested, presenter_stopping, compositor_failed, vsync_disabled;
-    bool frame_in_flight;
+    bool frame_in_flight, detach_requested;
 } GraphicsDisplay;
 
 typedef struct GraphicsWindowReservation {
@@ -80,6 +80,7 @@ void graphics_unlock(void);
 RuntimeStatus graphics_wait_for_framebuffer(GraphicsEngine *engine);
 RuntimeStatus graphics_start_presenter(GraphicsEngine *engine, const GraphicsDisplayOverlay *overlay);
 void graphics_request_frame(GraphicsEngine *engine);
+void graphics_detach_presenter_compositor(GraphicsEngine *engine);
 RuntimeStatus graphics_present_display(GraphicsEngine *engine, const GraphicsDisplayOverlay *overlay);
 void graphics_display_detach(GraphicsEngine *engine);
 void graphics_display_cleanup(GraphicsEngine *engine);
