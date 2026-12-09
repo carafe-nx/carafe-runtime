@@ -16,6 +16,8 @@
 
 enum {
     CHUNKS_PER_FILE = 8,
+    DIRECT_READ_BYTES = 64 * 1024,
+    HIT_STACK_BYTES = 4096,
     MEBIBYTE = 1024 * 1024,
     POOL_MIN_CHUNKS = 32 * MEBIBYTE / FILE_SYSTEM_READ_BLOCK,
     POOL_MAX_CHUNKS = 192 * MEBIBYTE / FILE_SYSTEM_READ_BLOCK,
@@ -49,6 +51,11 @@ typedef struct CachedHandle {
     uint64_t rename_generation;
     unsigned path_bucket;
     ReadChunk *chunks[CHUNKS_PER_FILE];
+    uint64_t chunk_used_at[CHUNKS_PER_FILE];
+    uint64_t chunk_clock;
+    off_t position;
+    bool position_known;
+    bool position_synced;
     SdWriteWindow window;
     struct CachedHandle *next_writer;
     bool bufferable;
@@ -209,6 +216,20 @@ static void discard_chunk(ReadChunk *chunk)
         unlink_idle(chunk);
         free_chunk(chunk);
     }
+}
+
+static void touch_chunk(ReadChunk *chunk)
+{
+    if (chunk->borrowers || chunk == newest_chunk)
+        return;
+    unlink_idle(chunk);
+    chunk->older = newest_chunk;
+    chunk->newer = NULL;
+    if (newest_chunk)
+        newest_chunk->newer = chunk;
+    else
+        oldest_chunk = chunk;
+    newest_chunk = chunk;
 }
 
 static void pin_chunk(ReadChunk *chunk)
@@ -378,16 +399,16 @@ static uint64_t data_generation(CachedDevice *device, unsigned bucket)
 
 static void changed_file(CachedDevice *device, unsigned bucket)
 {
-    uint64_t revision = __atomic_add_fetch(&device->revision, 1, __ATOMIC_RELAXED);
+    uint64_t revision = __atomic_add_fetch(&device->revision, 1, __ATOMIC_RELEASE);
     if (bucket < PATH_BUCKETS)
-        device->writes[bucket] = revision;
+        __atomic_store_n(&device->writes[bucket], revision, __ATOMIC_RELEASE);
     else
-        device->generation = revision;
+        __atomic_store_n(&device->generation, revision, __ATOMIC_RELEASE);
 }
 
 static void changed_tree(CachedDevice *device)
 {
-    __atomic_add_fetch(&device->tree, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&device->tree, 1, __ATOMIC_RELEASE);
     changed_file(device, PATH_BUCKETS);
 }
 
@@ -408,9 +429,21 @@ uint64_t file_system_device_bytes_read(void)
 
 static unsigned handle_bucket(CachedDevice *device, const CachedHandle *handle)
 {
-    if (!handle || handle->rename_generation != device->rename_generation)
+    uint64_t rename_generation = __atomic_load_n(&device->rename_generation, __ATOMIC_ACQUIRE);
+    if (!handle || handle->rename_generation != rename_generation)
         return PATH_BUCKETS;
     return handle->path_bucket;
+}
+
+static uint64_t data_generation_atomic(CachedDevice *device, unsigned bucket)
+{
+    uint64_t generation = __atomic_load_n(&device->generation, __ATOMIC_ACQUIRE);
+    if (bucket == PATH_BUCKETS) {
+        uint64_t revision = __atomic_load_n(&device->revision, __ATOMIC_ACQUIRE);
+        return revision > generation ? revision : generation;
+    }
+    uint64_t writes = __atomic_load_n(&device->writes[bucket], __ATOMIC_ACQUIRE);
+    return writes > generation ? writes : generation;
 }
 
 static CachedHandle *lookup_handle(CachedDevice *device, void *descriptor, unsigned *bucket, uint64_t *generation)
@@ -502,10 +535,12 @@ static int cached_open(CachedDevice *device, struct _reent *reentrancy, void *de
     int result = (!device->read_only && shared) ? flush_writes(device, reentrancy, bucket, true, true) : 0;
     if (!result)
         result = device->native->open_r(reentrancy, descriptor, path, flags, mode);
-    acquire(&device->mutex);
-    if (!device->read_only && (flags & (O_CREAT | O_TRUNC)))
-        changed_tree(device);
     if (result >= 0) {
+        pthread_mutex_t *cursor = cursor_mutex(device, descriptor);
+        acquire(cursor);
+        acquire(&device->mutex);
+        if (!device->read_only && (flags & (O_CREAT | O_TRUNC)))
+            changed_tree(device);
         CachedHandle *handle = device->available;
         if (handle)
             device->available = handle->next;
@@ -515,6 +550,9 @@ static int cached_open(CachedDevice *device, struct _reent *reentrancy, void *de
             CachedHandle **head = &device->buckets[descriptor_hash(descriptor) % HANDLE_BUCKETS];
             *handle = (CachedHandle){.next = *head, .descriptor = descriptor, .path_bucket = bucket,
                 .rename_generation = rename_generation,
+                .position = 0,
+                .position_known = !(flags & O_APPEND),
+                .position_synced = true,
                 .bufferable = !device->read_only && (flags & O_ACCMODE) != O_RDONLY &&
                     !(flags & (O_APPEND | O_SYNC)) && device->native->fstat_r && device->native->stat_r};
             *head = handle;
@@ -522,10 +560,15 @@ static int cached_open(CachedDevice *device, struct _reent *reentrancy, void *de
             device->holds_disabled = true;
             --device->opens[bucket];
         }
+        release(&device->mutex);
+        release(cursor);
     } else {
+        acquire(&device->mutex);
+        if (!device->read_only && (flags & (O_CREAT | O_TRUNC)))
+            changed_tree(device);
         --device->opens[bucket];
+        release(&device->mutex);
     }
-    release(&device->mutex);
     return result;
 }
 
@@ -570,17 +613,57 @@ typedef struct ReadSlice {
     size_t size;
 } ReadSlice;
 
+static ReadChunk *find_chunk_in_handle(CachedHandle *handle, off_t aligned, uint64_t generation)
+{
+    for (size_t index = 0; index < CHUNKS_PER_FILE; ++index) {
+        ReadChunk *chunk = handle->chunks[index];
+        if (chunk && chunk->epoch == pool_epoch && chunk->offset == aligned && chunk->generation == generation) {
+            handle->chunk_used_at[index] = ++handle->chunk_clock;
+            return chunk;
+        }
+    }
+    return NULL;
+}
+
+static size_t select_handle_slot(CachedHandle *handle, uint64_t generation)
+{
+    size_t best = 0;
+    uint64_t best_used = UINT64_MAX;
+    bool found_stale = false;
+    for (size_t index = 0; index < CHUNKS_PER_FILE; ++index) {
+        ReadChunk *chunk = handle->chunks[index];
+        if (!chunk) {
+            handle->chunk_used_at[index] = ++handle->chunk_clock;
+            return index;
+        }
+        if (chunk->borrowers)
+            continue;
+        bool stale = chunk->epoch != pool_epoch || chunk->generation != generation;
+        if (stale) {
+            best = index;
+            found_stale = true;
+            break;
+        }
+        if (!found_stale && handle->chunk_used_at[index] < best_used) {
+            best_used = handle->chunk_used_at[index];
+            best = index;
+        }
+    }
+    handle->chunk_used_at[best] = ++handle->chunk_clock;
+    return best;
+}
+
 static ReadChunk *borrow_chunk(CachedDevice *device, struct _reent *reentrancy, CachedHandle *handle,
                                off_t aligned, uint64_t generation)
 {
-    size_t slot = (size_t)(aligned / FILE_SYSTEM_READ_BLOCK) % CHUNKS_PER_FILE;
     acquire(&pool_mutex);
-    ReadChunk *chunk = handle->chunks[slot];
-    if (chunk && chunk->epoch == pool_epoch && chunk->offset == aligned && chunk->generation == generation) {
+    ReadChunk *chunk = find_chunk_in_handle(handle, aligned, generation);
+    if (chunk) {
         pin_chunk(chunk);
         release(&pool_mutex);
         return chunk;
     }
+    size_t slot = select_handle_slot(handle, generation);
     chunk = reserve_chunk(&handle->chunks[slot]);
     release(&pool_mutex);
     if (!chunk)
@@ -627,35 +710,122 @@ static ssize_t collect_read(CachedDevice *device, struct _reent *reentrancy, Cac
         if (chunk->size < FILE_SYSTEM_READ_BLOCK)
             break;
     }
-    if (device->native->seek_r(reentrancy, handle->descriptor, start + (off_t)total, SEEK_SET) < 0)
-        return -1;
+    handle->position = start + (off_t)total;
+    handle->position_known = true;
+    handle->position_synced = false;
     return (ssize_t)total;
+}
+
+static bool try_read_hit(CachedHandle *handle, off_t start, size_t length, uint64_t generation,
+                         char *destination, size_t *out_total)
+{
+    size_t total = 0;
+    acquire(&pool_mutex);
+    while (total < length) {
+        off_t position = start + (off_t)total;
+        off_t aligned = position - position % FILE_SYSTEM_READ_BLOCK;
+        size_t offset = (size_t)(position - aligned);
+        ReadChunk *chunk = find_chunk_in_handle(handle, aligned, generation);
+        if (!chunk) {
+            release(&pool_mutex);
+            return false;
+        }
+        touch_chunk(chunk);
+        if (offset && offset >= chunk->size)
+            break;
+        size_t count = chunk->size - offset;
+        if (count > length - total)
+            count = length - total;
+        memcpy(destination + total, chunk->data + offset, count);
+        total += count;
+        if (chunk->size < FILE_SYSTEM_READ_BLOCK)
+            break;
+    }
+    release(&pool_mutex);
+    *out_total = total;
+    return true;
+}
+
+static int sync_handle_position(CachedDevice *device, struct _reent *reentrancy, CachedHandle *handle)
+{
+    if (!handle || !handle->position_known || handle->position_synced)
+        return 0;
+    if (device->native->seek_r(reentrancy, handle->descriptor, handle->position, SEEK_SET) < 0)
+        return -1;
+    handle->position_synced = true;
+    return 0;
 }
 
 static ssize_t cached_read(CachedDevice *device, struct _reent *reentrancy, void *descriptor, char *buffer,
                            size_t length)
 {
-    ReadSlice slices[1 + FILE_SYSTEM_DIRECT_IO / FILE_SYSTEM_READ_BLOCK];
+    ReadSlice slices[1 + DIRECT_READ_BYTES / FILE_SYSTEM_READ_BLOCK];
     size_t slice_count = 0;
     pthread_mutex_t *cursor = cursor_mutex(device, descriptor);
-    if (length && length < FILE_SYSTEM_DIRECT_IO)
+    if (length && length < DIRECT_READ_BYTES)
         resize_pool();
     acquire(cursor);
-    unsigned bucket;
-    uint64_t generation;
-    CachedHandle *handle = lookup_handle(device, descriptor, &bucket, &generation);
+    CachedHandle *handle = *handle_slot(device, descriptor);
+    unsigned bucket = handle_bucket(device, handle);
+    uint64_t generation = data_generation_atomic(device, bucket);
     if (!device->read_only && flush_writes(device, reentrancy, bucket, true, false)) {
         release(cursor);
         return -1;
     }
     off_t start = -1;
-    if (handle && length && length < FILE_SYSTEM_DIRECT_IO && pool_max)
-        start = device->native->seek_r(reentrancy, descriptor, 0, SEEK_CUR);
+    if (handle && length && length < DIRECT_READ_BYTES && atomic_load_explicit(&pool_max, memory_order_relaxed)) {
+        if (handle->position_known) {
+            start = handle->position;
+        } else {
+            start = device->native->seek_r(reentrancy, descriptor, 0, SEEK_CUR);
+            if (start >= 0) {
+                handle->position = start;
+                handle->position_known = true;
+                handle->position_synced = true;
+            }
+        }
+    }
+    if (start >= 0 && (uint64_t)start <= INT64_MAX - length) {
+        char stack_buffer[HIT_STACK_BYTES];
+        char *copy = length <= sizeof(stack_buffer) ? stack_buffer : malloc(length);
+        if (copy) {
+            size_t hit_total = 0;
+            bool hit = try_read_hit(handle, start, length, generation, copy, &hit_total);
+            if (hit) {
+                handle->position = start + (off_t)hit_total;
+                handle->position_known = true;
+                handle->position_synced = false;
+                release(cursor);
+                if (hit_total > 0) {
+                    memcpy(buffer, copy, hit_total);
+                    __atomic_add_fetch(&loading_bytes_read, (uint64_t)hit_total, __ATOMIC_RELAXED);
+                }
+                if (copy != stack_buffer)
+                    free(copy);
+                return (ssize_t)hit_total;
+            }
+            if (copy != stack_buffer)
+                free(copy);
+        }
+    }
     ssize_t count = 0;
     if (start >= 0 && (uint64_t)start <= INT64_MAX - length)
         count = collect_read(device, reentrancy, handle, start, length, generation, slices, &slice_count);
-    if (!slice_count && !count)
+    if (!slice_count && !count) {
+        if (sync_handle_position(device, reentrancy, handle)) {
+            release(cursor);
+            return -1;
+        }
         count = device->native->read_r(reentrancy, descriptor, buffer, length);
+        if (handle) {
+            if (count >= 0 && handle->position_known)
+                handle->position += count;
+            else {
+                handle->position_known = false;
+                handle->position_synced = true;
+            }
+        }
+    }
     release(cursor);
     if (count > 0) {
         for (size_t index = 0; index < slice_count; ++index) {
@@ -678,13 +848,22 @@ static off_t cached_seek(CachedDevice *device, struct _reent *reentrancy, void *
 {
     pthread_mutex_t *cursor = cursor_mutex(device, descriptor);
     acquire(cursor);
+    CachedHandle *handle = *handle_slot(device, descriptor);
     if (device->read_only || !atomic_load(&device->active_write_windows)) {
+        if (origin == SEEK_CUR && sync_handle_position(device, reentrancy, handle)) {
+            release(cursor);
+            return -1;
+        }
         off_t result = device->native->seek_r(reentrancy, descriptor, offset, origin);
+        if (handle && result >= 0) {
+            handle->position = result;
+            handle->position_known = true;
+            handle->position_synced = true;
+        }
         release(cursor);
         return result;
     }
-    unsigned bucket;
-    CachedHandle *handle = lookup_handle(device, descriptor, &bucket, NULL);
+    unsigned bucket = handle_bucket(device, handle);
     off_t result;
     if (bucket < PATH_BUCKETS) {
         WriteStripe *stripe = &device->write_stripes[bucket % CURSOR_LOCKS];
@@ -693,6 +872,9 @@ static off_t cached_seek(CachedDevice *device, struct _reent *reentrancy, void *
             if (handle->window.data) {
                 if (file_system_seek_window(&handle->window, offset, origin)) {
                     result = handle->window.position;
+                    handle->position = result;
+                    handle->position_known = true;
+                    handle->position_synced = false;
                     release(&stripe->mutex);
                     release(cursor);
                     return result;
@@ -709,7 +891,16 @@ static off_t cached_seek(CachedDevice *device, struct _reent *reentrancy, void *
         release(cursor);
         return -1;
     }
+    if (origin == SEEK_CUR && sync_handle_position(device, reentrancy, handle)) {
+        release(cursor);
+        return -1;
+    }
     result = device->native->seek_r(reentrancy, descriptor, offset, origin);
+    if (handle && result >= 0) {
+        handle->position = result;
+        handle->position_known = true;
+        handle->position_synced = true;
+    }
     release(cursor);
     return result;
 }
@@ -719,8 +910,16 @@ static ssize_t cached_write(CachedDevice *device, struct _reent *reentrancy, voi
 {
     pthread_mutex_t *cursor = cursor_mutex(device, descriptor);
     acquire(cursor);
-    unsigned bucket;
-    CachedHandle *handle = lookup_handle(device, descriptor, &bucket, NULL);
+    CachedHandle *handle = *handle_slot(device, descriptor);
+    if (sync_handle_position(device, reentrancy, handle)) {
+        release(cursor);
+        return -1;
+    }
+    if (handle) {
+        handle->position_known = false;
+        handle->position_synced = true;
+    }
+    unsigned bucket = handle_bucket(device, handle);
     ssize_t result = -1;
     if (bucket < PATH_BUCKETS) {
         WriteStripe *stripe = &device->write_stripes[bucket % CURSOR_LOCKS];
@@ -887,7 +1086,7 @@ static int cached_rename(CachedDevice *device, struct _reent *reentrancy, const 
 {
     acquire(&device->mutex);
     ++device->renames_in_progress;
-    ++device->rename_generation;
+    __atomic_add_fetch(&device->rename_generation, 1, __ATOMIC_RELEASE);
     release(&device->mutex);
     int result = flush_writes(device, reentrancy, PATH_BUCKETS, true, true);
     if (!result)
@@ -895,7 +1094,7 @@ static int cached_rename(CachedDevice *device, struct _reent *reentrancy, const 
     acquire(&device->mutex);
     --device->renames_in_progress;
     if (!result) {
-        ++device->rename_generation;
+        __atomic_add_fetch(&device->rename_generation, 1, __ATOMIC_RELEASE);
         changed_tree(device);
     }
     release(&device->mutex);

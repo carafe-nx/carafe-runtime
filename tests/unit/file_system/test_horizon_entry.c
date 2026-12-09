@@ -22,7 +22,7 @@
 static FsFileSystem save_device;
 static RuntimeContext *staging_runtime;
 static unsigned staged_publications;
-static unsigned native_queries, native_reads, native_stats, native_fstats;
+static unsigned native_queries, native_reads, native_seeks, native_stats, native_fstats;
 static bool fail_after_open, allocate_during_read, fail_next_allocation;
 static unsigned backing_allocations, native_writes;
 static bool fail_write;
@@ -186,6 +186,7 @@ static ssize_t device_read(struct _reent *reentrancy, void *descriptor, char *da
 static off_t device_seek(struct _reent *reentrancy, void *descriptor, off_t offset, int origin)
 {
     (void)reentrancy;
+    ++native_seeks;
     return lseek(*(int *)descriptor, offset, origin);
 }
 
@@ -745,6 +746,72 @@ static void check_romfs_and_save_caches(void)
     CHECK(!save->unlink_r(&save_call, save_path));
 }
 
+static void check_associative_slots_and_direct_threshold(void)
+{
+    enum {
+        CHUNKS_PER_FILE = 8,
+        STRIDE = CHUNKS_PER_FILE * FILE_SYSTEM_READ_BLOCK,
+        FILE_BYTES = CHUNKS_PER_FILE * STRIDE,
+        DIRECT_THRESHOLD = 64 * 1024
+    };
+    const char *path = "sdmc:/cache-8way-direct";
+    int seed = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(seed >= 0 && !ftruncate(seed, FILE_BYTES) && !close(seed));
+    file_system_install_device_caches();
+    const devoptab_t *device = devoptab_list[1];
+    struct _reent call = {.deviceData = device->deviceData};
+    int fd;
+    CHECK(!device->open_r(&call, &fd, path, O_RDONLY, 0));
+
+    unsigned reads = native_reads;
+    for (off_t index = 0; index < CHUNKS_PER_FILE; ++index) {
+        off_t offset = index * STRIDE;
+        char byte;
+        CHECK(device->seek_r(&call, &fd, offset, SEEK_SET) == offset);
+        CHECK(device->read_r(&call, &fd, &byte, 1) == 1 && !byte);
+    }
+    CHECK(native_reads == reads + CHUNKS_PER_FILE);
+
+    reads = native_reads;
+    unsigned seeks = native_seeks;
+    for (off_t index = 0; index < CHUNKS_PER_FILE; ++index) {
+        off_t offset = index * STRIDE + 16;
+        char byte;
+        CHECK(device->seek_r(&call, &fd, offset, SEEK_SET) == offset);
+        CHECK(device->read_r(&call, &fd, &byte, 1) == 1 && !byte);
+    }
+    CHECK(native_reads == reads);
+    CHECK(native_seeks == seeks + CHUNKS_PER_FILE);
+
+    CHECK(device->seek_r(&call, &fd, 0, SEEK_SET) == 0);
+    reads = native_reads;
+    seeks = native_seeks;
+    for (unsigned index = 0; index < 32; ++index) {
+        char buf[64];
+        CHECK(device->read_r(&call, &fd, buf, sizeof(buf)) == (ssize_t)sizeof(buf));
+    }
+    CHECK(native_reads == reads);
+    CHECK(native_seeks == seeks);
+
+    char *direct_buf = malloc(DIRECT_THRESHOLD);
+    CHECK(direct_buf != NULL);
+    int direct_fd;
+    CHECK(!device->open_r(&call, &direct_fd, path, O_RDONLY, 0));
+    reads = native_reads;
+    CHECK(device->read_r(&call, &direct_fd, direct_buf, DIRECT_THRESHOLD) == DIRECT_THRESHOLD);
+    CHECK(native_reads == reads + 1);
+    CHECK(device->seek_r(&call, &direct_fd, 0, SEEK_SET) == 0);
+    char byte;
+    CHECK(device->read_r(&call, &direct_fd, &byte, 1) == 1);
+    CHECK(native_reads == reads + 2);
+    free(direct_buf);
+
+    CHECK(!device->close_r(&call, &direct_fd));
+    CHECK(!device->close_r(&call, &fd));
+    file_system_restore_device_caches();
+    CHECK(!unlink(path));
+}
+
 void test_device_read_cache(RuntimeContext *runtime)
 {
     enum { BLOCK = 1024, READS = 1000, FILE_BYTES = BLOCK * BLOCK };
@@ -823,6 +890,7 @@ void test_device_read_cache(RuntimeContext *runtime)
     check_namespace_flush();
     check_shared_cache_limit();
     check_dynamic_cache_and_reclaim();
+    check_associative_slots_and_direct_threshold();
     CHECK(devoptab_list[1] == &native_sd && devoptab_list[2] == &native_romfs);
     devoptab_list[1] = devoptab_list[2] = NULL;
     CHECK(!rmdir("sdmc:") && !rmdir("romfs:") && !rmdir("save:") && !fchdir(cwd) && !close(cwd) && !rmdir(directory));
