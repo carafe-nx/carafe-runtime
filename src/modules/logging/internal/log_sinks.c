@@ -165,6 +165,9 @@ RuntimeStatus logging_sinks_write(LoggingSinks *sinks, const char *line)
     LoggingPriority priority = classify_line(line);
     RuntimeStatus status = write_line(&sinks->runtime, sinks->sink_budget, priority, record, size);
     status = logging_merge_status(status, write_line(&sinks->mirror, sinks->sink_budget, priority, record, size));
+    if (priority == LOGGING_NORMAL) {
+        atomic_store_explicit(&sinks->pending_flush, true, memory_order_release);
+    }
     return logging_merge_status(status, clipped ? RUNTIME_STATUS_LIMIT_REACHED : RUNTIME_STATUS_OK);
 }
 
@@ -178,7 +181,9 @@ RuntimeStatus logging_sinks_report_dropped(LoggingSinks *sinks, unsigned int dro
     if (size < 0 || (size_t)size >= sizeof(marker)) {
         return RUNTIME_STATUS_INTERNAL_ERROR;
     }
-    return write_budgeted(&sinks->runtime, sinks->sink_budget, LOGGING_URGENT, marker, (size_t)size);
+    RuntimeStatus status = write_budgeted(&sinks->runtime, sinks->sink_budget, LOGGING_URGENT, marker, (size_t)size);
+    atomic_store_explicit(&sinks->pending_flush, true, memory_order_release);
+    return status;
 }
 
 static const char *path_basename(const char *path)
@@ -422,7 +427,11 @@ RuntimeStatus logging_sinks_open_mirror(LoggingSinks *sinks, const char *path)
 RuntimeStatus logging_sinks_flush(LoggingSinks *sinks)
 {
     RuntimeStatus status = flush_sink(&sinks->runtime);
-    return logging_merge_status(status, flush_sink(&sinks->mirror));
+    status = logging_merge_status(status, flush_sink(&sinks->mirror));
+    if (status == RUNTIME_STATUS_OK) {
+        atomic_store_explicit(&sinks->pending_flush, false, memory_order_release);
+    }
+    return status;
 }
 
 RuntimeStatus logging_sinks_publish(LoggingSinks *sinks)
@@ -432,6 +441,7 @@ RuntimeStatus logging_sinks_publish(LoggingSinks *sinks)
     RuntimeStatus status = flush_sink(&sinks->mirror);
     if (fclose(sinks->runtime.file) != 0)
         status = RUNTIME_STATUS_IO_ERROR;
+    atomic_store_explicit(&sinks->pending_flush, false, memory_order_release);
     sinks->runtime.file = fopen(sinks->runtime_path, "ab");
     if (!sinks->runtime.file ||
         setvbuf(sinks->runtime.file, runtime_file_buffer, _IOFBF, sizeof(runtime_file_buffer)) != 0)
@@ -441,6 +451,7 @@ RuntimeStatus logging_sinks_publish(LoggingSinks *sinks)
 
 RuntimeStatus logging_sinks_suspend(LoggingSinks *sinks)
 {
+    atomic_store_explicit(&sinks->pending_flush, false, memory_order_release);
     RuntimeStatus status = suspend_sink(&sinks->runtime);
     return logging_merge_status(status, suspend_sink(&sinks->mirror));
 }

@@ -66,7 +66,23 @@ typedef struct DeviceStat {
     struct stat information;
 } DeviceStat;
 
+typedef struct WriteStripe {
+    pthread_mutex_t mutex;
+    atomic_bool active;
+    CachedHandle *writers;
+} WriteStripe;
+
+enum {
+    DEVICE_SDMC,
+    DEVICE_ROMFS,
+    DEVICE_SAVE,
+    DEVICE_COUNT
+};
+
 typedef struct CachedDevice {
+    const char *prefix;
+    size_t prefix_length;
+    bool read_only;
     int index;
     _Atomic(const devoptab_t *) native;
     atomic_bool installed;
@@ -85,18 +101,16 @@ typedef struct CachedDevice {
     CachedHandle *available;
     size_t handle_count;
     pthread_mutex_t cursor_mutex[CURSOR_LOCKS];
+    WriteStripe write_stripes[CURSOR_LOCKS];
+    atomic_uint active_write_windows;
     DeviceStat stats[STAT_SLOTS];
 } CachedDevice;
 
-typedef struct WriteStripe {
-    pthread_mutex_t mutex;
-    atomic_bool active;
-    CachedHandle *writers;
-} WriteStripe;
-
-static WriteStripe write_stripes[CURSOR_LOCKS];
-static atomic_uint active_write_windows;
-static CachedDevice sd_device;
+static CachedDevice devices[DEVICE_COUNT] = {
+    [DEVICE_SDMC] = { .prefix = "sdmc:/", .prefix_length = sizeof("sdmc:/") - 1, .read_only = false },
+    [DEVICE_ROMFS] = { .prefix = "romfs:/", .prefix_length = sizeof("romfs:/") - 1, .read_only = true },
+    [DEVICE_SAVE] = { .prefix = "save:/", .prefix_length = sizeof("save:/") - 1, .read_only = false },
+};
 static pthread_once_t device_locks_once = PTHREAD_ONCE_INIT;
 static ReadChunk pool[POOL_MAX_CHUNKS];
 static size_t pool_used;
@@ -107,7 +121,13 @@ static ReadChunk *oldest_chunk, *newest_chunk, *free_chunks;
 static size_t pool_slots;
 static pthread_mutex_t pool_mutex = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t loading_bytes_read;
-static const char cache_summary[] = "[SDCACHE] sdmc:/ read/stat cache: 128 KiB chunks, 8 per file, 32 to 192 MiB";
+
+static void format_device_summary(const CachedDevice *device, char *buffer, size_t capacity)
+{
+    snprintf(buffer, capacity,
+             "[SDCACHE] %s read/stat cache: 128 KiB chunks, 8 per file, 32 to 192 MiB shared%s",
+             device->prefix, device->read_only ? " (read-only)" : "");
+}
 
 static void acquire(pthread_mutex_t *mutex)
 {
@@ -123,11 +143,15 @@ static void release(pthread_mutex_t *mutex)
 
 static void initialize_device_locks(void)
 {
-    if (pthread_mutex_init(&sd_device.mutex, NULL))
-        abort();
-    for (size_t slot = 0; slot < CURSOR_LOCKS; ++slot)
-        if (pthread_mutex_init(&sd_device.cursor_mutex[slot], NULL) || pthread_mutex_init(&write_stripes[slot].mutex, NULL))
+    for (size_t index = 0; index < DEVICE_COUNT; ++index) {
+        CachedDevice *device = &devices[index];
+        if (pthread_mutex_init(&device->mutex, NULL))
             abort();
+        for (size_t slot = 0; slot < CURSOR_LOCKS; ++slot)
+            if (pthread_mutex_init(&device->cursor_mutex[slot], NULL) ||
+                pthread_mutex_init(&device->write_stripes[slot].mutex, NULL))
+                abort();
+    }
 }
 
 static size_t descriptor_hash(void *descriptor)
@@ -369,12 +393,12 @@ static void changed_tree(CachedDevice *device)
 
 uint64_t file_system_sd_tree_generation(void)
 {
-    return __atomic_load_n(&sd_device.tree, __ATOMIC_RELAXED);
+    return __atomic_load_n(&devices[DEVICE_SDMC].tree, __ATOMIC_RELAXED);
 }
 
 uint64_t file_system_sd_data_generation(void)
 {
-    return __atomic_load_n(&sd_device.revision, __ATOMIC_RELAXED);
+    return __atomic_load_n(&devices[DEVICE_SDMC].revision, __ATOMIC_RELAXED);
 }
 
 uint64_t file_system_device_bytes_read(void)
@@ -400,7 +424,7 @@ static CachedHandle *lookup_handle(CachedDevice *device, void *descriptor, unsig
     return handle;
 }
 
-static void update_writers(WriteStripe *stripe, CachedHandle *handle, bool was_active)
+static void update_writers(CachedDevice *device, WriteStripe *stripe, CachedHandle *handle, bool was_active)
 {
     if (was_active == (handle->window.data != NULL))
         return;
@@ -409,39 +433,40 @@ static void update_writers(WriteStripe *stripe, CachedHandle *handle, bool was_a
         while (*slot != handle)
             slot = &(*slot)->next_writer;
         *slot = handle->next_writer;
-        atomic_fetch_sub(&active_write_windows, 1);
+        atomic_fetch_sub(&device->active_write_windows, 1);
     } else {
         handle->next_writer = stripe->writers;
         stripe->writers = handle;
-        atomic_fetch_add(&active_write_windows, 1);
+        atomic_fetch_add(&device->active_write_windows, 1);
     }
     atomic_store(&stripe->active, stripe->writers != NULL);
 }
 
-static int send_window(WriteStripe *stripe, CachedHandle *handle, struct _reent *call, bool drop)
+static int send_window(CachedDevice *device, WriteStripe *stripe, CachedHandle *handle, struct _reent *call, bool drop)
 {
     if (!handle->window.data)
         return 0;
-    int result = file_system_send_window(&handle->window, sd_device.native, call, drop);
-    update_writers(stripe, handle, true);
+    int result = file_system_send_window(&handle->window, device->native, call, drop);
+    update_writers(device, stripe, handle, true);
     return result;
 }
 
-static int flush_writes(struct _reent *call, unsigned bucket, bool drop, bool wait_for_writer)
+static int flush_writes(CachedDevice *device, struct _reent *call, unsigned bucket, bool drop, bool wait_for_writer)
 {
-    if (!wait_for_writer && !atomic_load(&active_write_windows))
+    if (device->read_only || (!wait_for_writer && !atomic_load(&device->active_write_windows)))
         return 0;
     size_t first = bucket == PATH_BUCKETS ? 0 : bucket % CURSOR_LOCKS;
     size_t end = bucket == PATH_BUCKETS ? CURSOR_LOCKS : first + 1;
     int error = 0;
     for (size_t slot = first; slot < end; ++slot) {
-        WriteStripe *stripe = &write_stripes[slot];
+        WriteStripe *stripe = &device->write_stripes[slot];
         if (!wait_for_writer && !atomic_load(&stripe->active))
             continue;
         acquire(&stripe->mutex);
         for (CachedHandle *writer = stripe->writers; writer;) {
             CachedHandle *next = writer->next_writer;
-            if ((bucket == PATH_BUCKETS || writer->path_bucket == bucket) && send_window(stripe, writer, call, drop))
+            if ((bucket == PATH_BUCKETS || writer->path_bucket == bucket) &&
+                send_window(device, stripe, writer, call, drop))
                 error = call->_errno ? call->_errno : EIO;
             writer = next;
         }
@@ -454,25 +479,31 @@ static int flush_writes(struct _reent *call, unsigned bucket, bool drop, bool wa
 
 int file_system_flush_sd_writes(void)
 {
-    if (!sd_device.installed)
-        return 0;
-    struct _reent call = {.deviceData = sd_device.native->deviceData};
-    return flush_writes(&call, PATH_BUCKETS, false, false);
+    int error = 0;
+    for (size_t index = 0; index < DEVICE_COUNT; ++index) {
+        CachedDevice *device = &devices[index];
+        if (!device->installed || device->read_only)
+            continue;
+        struct _reent call = {.deviceData = device->native->deviceData};
+        if (flush_writes(device, &call, PATH_BUCKETS, false, false))
+            error = -1;
+    }
+    return error;
 }
 
-static int cached_open(struct _reent *reentrancy, void *descriptor, const char *path, int flags, int mode)
+static int cached_open(CachedDevice *device, struct _reent *reentrancy, void *descriptor, const char *path,
+                       int flags, int mode)
 {
-    CachedDevice *device = &sd_device;
     unsigned bucket = path_bucket(path);
     acquire(&device->mutex);
     bool shared = device->opens[bucket]++ != 0 || bucket == PATH_BUCKETS;
     uint64_t rename_generation = device->rename_generation;
     release(&device->mutex);
-    int result = shared ? flush_writes(reentrancy, bucket, true, true) : 0;
+    int result = (!device->read_only && shared) ? flush_writes(device, reentrancy, bucket, true, true) : 0;
     if (!result)
         result = device->native->open_r(reentrancy, descriptor, path, flags, mode);
     acquire(&device->mutex);
-    if (flags & (O_CREAT | O_TRUNC))
+    if (!device->read_only && (flags & (O_CREAT | O_TRUNC)))
         changed_tree(device);
     if (result >= 0) {
         CachedHandle *handle = device->available;
@@ -484,8 +515,8 @@ static int cached_open(struct _reent *reentrancy, void *descriptor, const char *
             CachedHandle **head = &device->buckets[descriptor_hash(descriptor) % HANDLE_BUCKETS];
             *handle = (CachedHandle){.next = *head, .descriptor = descriptor, .path_bucket = bucket,
                 .rename_generation = rename_generation,
-                .bufferable = (flags & O_ACCMODE) != O_RDONLY && !(flags & (O_APPEND | O_SYNC)) &&
-                    device->native->fstat_r && device->native->stat_r};
+                .bufferable = !device->read_only && (flags & O_ACCMODE) != O_RDONLY &&
+                    !(flags & (O_APPEND | O_SYNC)) && device->native->fstat_r && device->native->stat_r};
             *head = handle;
         } else {
             device->holds_disabled = true;
@@ -498,21 +529,20 @@ static int cached_open(struct _reent *reentrancy, void *descriptor, const char *
     return result;
 }
 
-static int cached_close(struct _reent *reentrancy, void *descriptor)
+static int cached_close(CachedDevice *device, struct _reent *reentrancy, void *descriptor)
 {
-    CachedDevice *device = &sd_device;
     pthread_mutex_t *cursor = cursor_mutex(device, descriptor);
     acquire(cursor);
     unsigned bucket;
     CachedHandle *closing = lookup_handle(device, descriptor, &bucket, NULL);
     int error = 0;
-    if (closing && closing->path_bucket < PATH_BUCKETS) {
-        WriteStripe *stripe = &write_stripes[closing->path_bucket % CURSOR_LOCKS];
+    if (!device->read_only && closing && closing->path_bucket < PATH_BUCKETS) {
+        WriteStripe *stripe = &device->write_stripes[closing->path_bucket % CURSOR_LOCKS];
         acquire(&stripe->mutex);
-        if (send_window(stripe, closing, reentrancy, true)) {
+        if (send_window(device, stripe, closing, reentrancy, true)) {
             error = reentrancy->_errno ? reentrancy->_errno : EIO;
             file_system_drop_window(&closing->window);
-            update_writers(stripe, closing, true);
+            update_writers(device, stripe, closing, true);
         }
         release(&stripe->mutex);
     }
@@ -602,9 +632,9 @@ static ssize_t collect_read(CachedDevice *device, struct _reent *reentrancy, Cac
     return (ssize_t)total;
 }
 
-static ssize_t cached_read(struct _reent *reentrancy, void *descriptor, char *buffer, size_t length)
+static ssize_t cached_read(CachedDevice *device, struct _reent *reentrancy, void *descriptor, char *buffer,
+                           size_t length)
 {
-    CachedDevice *device = &sd_device;
     ReadSlice slices[1 + FILE_SYSTEM_DIRECT_IO / FILE_SYSTEM_READ_BLOCK];
     size_t slice_count = 0;
     pthread_mutex_t *cursor = cursor_mutex(device, descriptor);
@@ -614,7 +644,7 @@ static ssize_t cached_read(struct _reent *reentrancy, void *descriptor, char *bu
     unsigned bucket;
     uint64_t generation;
     CachedHandle *handle = lookup_handle(device, descriptor, &bucket, &generation);
-    if (flush_writes(reentrancy, bucket, true, false)) {
+    if (!device->read_only && flush_writes(device, reentrancy, bucket, true, false)) {
         release(cursor);
         return -1;
     }
@@ -644,12 +674,11 @@ static ssize_t cached_read(struct _reent *reentrancy, void *descriptor, char *bu
     return count;
 }
 
-static off_t cached_seek(struct _reent *reentrancy, void *descriptor, off_t offset, int origin)
+static off_t cached_seek(CachedDevice *device, struct _reent *reentrancy, void *descriptor, off_t offset, int origin)
 {
-    CachedDevice *device = &sd_device;
     pthread_mutex_t *cursor = cursor_mutex(device, descriptor);
     acquire(cursor);
-    if (!atomic_load(&active_write_windows)) {
+    if (device->read_only || !atomic_load(&device->active_write_windows)) {
         off_t result = device->native->seek_r(reentrancy, descriptor, offset, origin);
         release(cursor);
         return result;
@@ -658,7 +687,7 @@ static off_t cached_seek(struct _reent *reentrancy, void *descriptor, off_t offs
     CachedHandle *handle = lookup_handle(device, descriptor, &bucket, NULL);
     off_t result;
     if (bucket < PATH_BUCKETS) {
-        WriteStripe *stripe = &write_stripes[bucket % CURSOR_LOCKS];
+        WriteStripe *stripe = &device->write_stripes[bucket % CURSOR_LOCKS];
         if (atomic_load(&stripe->active)) {
             acquire(&stripe->mutex);
             if (handle->window.data) {
@@ -668,7 +697,7 @@ static off_t cached_seek(struct _reent *reentrancy, void *descriptor, off_t offs
                     release(cursor);
                     return result;
                 }
-                if (send_window(stripe, handle, reentrancy, true)) {
+                if (send_window(device, stripe, handle, reentrancy, true)) {
                     release(&stripe->mutex);
                     release(cursor);
                     return -1;
@@ -676,7 +705,7 @@ static off_t cached_seek(struct _reent *reentrancy, void *descriptor, off_t offs
             }
             release(&stripe->mutex);
         }
-    } else if (flush_writes(reentrancy, bucket, true, false)) {
+    } else if (flush_writes(device, reentrancy, bucket, true, false)) {
         release(cursor);
         return -1;
     }
@@ -685,23 +714,23 @@ static off_t cached_seek(struct _reent *reentrancy, void *descriptor, off_t offs
     return result;
 }
 
-static ssize_t cached_write(struct _reent *reentrancy, void *descriptor, const char *buffer, size_t length)
+static ssize_t cached_write(CachedDevice *device, struct _reent *reentrancy, void *descriptor, const char *buffer,
+                            size_t length)
 {
-    CachedDevice *device = &sd_device;
     pthread_mutex_t *cursor = cursor_mutex(device, descriptor);
     acquire(cursor);
     unsigned bucket;
     CachedHandle *handle = lookup_handle(device, descriptor, &bucket, NULL);
     ssize_t result = -1;
     if (bucket < PATH_BUCKETS) {
-        WriteStripe *stripe = &write_stripes[bucket % CURSOR_LOCKS];
+        WriteStripe *stripe = &device->write_stripes[bucket % CURSOR_LOCKS];
         acquire(&stripe->mutex);
         acquire(&device->mutex);
         bool bufferable = handle->bufferable && length < FILE_SYSTEM_DIRECT_WRITE &&
             device->opens[bucket] == 1 && !device->opens[PATH_BUCKETS] &&
             !device->holds_disabled && !device->renames_in_progress && handle->rename_generation == device->rename_generation;
         release(&device->mutex);
-        if (!bufferable && send_window(stripe, handle, reentrancy, true)) {
+        if (!bufferable && send_window(device, stripe, handle, reentrancy, true)) {
             release(&stripe->mutex);
             release(cursor);
             return -1;
@@ -709,12 +738,12 @@ static ssize_t cached_write(struct _reent *reentrancy, void *descriptor, const c
         if (bufferable) {
             bool was_active = handle->window.data != NULL;
             result = file_system_write_window(&handle->window, device->native, reentrancy, descriptor, buffer, length);
-            update_writers(stripe, handle, was_active);
+            update_writers(device, stripe, handle, was_active);
         }
         release(&stripe->mutex);
         if (!bufferable)
             result = device->native->write_r(reentrancy, descriptor, buffer, length);
-    } else if (!flush_writes(reentrancy, bucket, true, false)) {
+    } else if (!flush_writes(device, reentrancy, bucket, true, false)) {
         result = device->native->write_r(reentrancy, descriptor, buffer, length);
     }
     if (result > 0) {
@@ -726,14 +755,13 @@ static ssize_t cached_write(struct _reent *reentrancy, void *descriptor, const c
     return result;
 }
 
-static int cached_truncate(struct _reent *reentrancy, void *descriptor, off_t length)
+static int cached_truncate(CachedDevice *device, struct _reent *reentrancy, void *descriptor, off_t length)
 {
-    CachedDevice *device = &sd_device;
     pthread_mutex_t *cursor = cursor_mutex(device, descriptor);
     acquire(cursor);
     unsigned bucket;
     CachedHandle *handle = lookup_handle(device, descriptor, &bucket, NULL);
-    int result = flush_writes(reentrancy, bucket, true, false);
+    int result = flush_writes(device, reentrancy, bucket, true, false);
     if (!result)
         result = device->native->ftruncate_r(reentrancy, descriptor, length);
     if (!result) {
@@ -745,28 +773,27 @@ static int cached_truncate(struct _reent *reentrancy, void *descriptor, off_t le
     return result;
 }
 
-static int cached_fsync(struct _reent *reentrancy, void *descriptor)
+static int cached_fsync(CachedDevice *device, struct _reent *reentrancy, void *descriptor)
 {
-    pthread_mutex_t *cursor = cursor_mutex(&sd_device, descriptor);
+    pthread_mutex_t *cursor = cursor_mutex(device, descriptor);
     acquire(cursor);
     unsigned bucket;
-    lookup_handle(&sd_device, descriptor, &bucket, NULL);
-    int result = flush_writes(reentrancy, bucket, true, false);
+    lookup_handle(device, descriptor, &bucket, NULL);
+    int result = flush_writes(device, reentrancy, bucket, true, false);
     if (!result)
-        result = sd_device.native->fsync_r(reentrancy, descriptor);
+        result = device->native->fsync_r(reentrancy, descriptor);
     release(cursor);
     return result;
 }
 
-static int cached_fstat(struct _reent *reentrancy, void *descriptor, struct stat *info)
+static int cached_fstat(CachedDevice *device, struct _reent *reentrancy, void *descriptor, struct stat *info)
 {
-    CachedDevice *device = &sd_device;
     pthread_mutex_t *cursor = cursor_mutex(device, descriptor);
     acquire(cursor);
     unsigned bucket;
     uint64_t generation;
     CachedHandle *handle = lookup_handle(device, descriptor, &bucket, &generation);
-    int result = flush_writes(reentrancy, bucket, true, false);
+    int result = (!device->read_only && flush_writes(device, reentrancy, bucket, true, false)) ? -1 : 0;
     if (!result && handle && handle->has_stat && handle->stat_generation == generation) {
         *info = handle->information;
     } else if (!result) {
@@ -781,16 +808,15 @@ static int cached_fstat(struct _reent *reentrancy, void *descriptor, struct stat
     return result;
 }
 
-static int query_stat(struct _reent *reentrancy, const char *path, struct stat *info, bool no_follow)
+static int query_stat(CachedDevice *device, struct _reent *reentrancy, const char *path, struct stat *info,
+                      bool no_follow)
 {
-    CachedDevice *device = &sd_device;
     int (*query)(struct _reent *, const char *, struct stat *) = no_follow ? device->native->lstat_r : device->native->stat_r;
     unsigned bucket = path_bucket(path);
-    if (flush_writes(reentrancy, bucket, true, false))
+    if (!device->read_only && flush_writes(device, reentrancy, bucket, true, false))
         return -1;
     size_t length = strlen(path);
-    const char *root = "sdmc:/";
-    if (strncmp(path, root, strlen(root)) || length >= FS_MAX_PATH)
+    if (strncmp(path, device->prefix, device->prefix_length) || length >= FS_MAX_PATH)
         return query(reentrancy, path, info);
     DeviceStat *entry = &device->stats[file_system_utf8_case_hash(path, UINT32_C(2166136261)) % STAT_SLOTS];
     acquire(&device->mutex);
@@ -830,16 +856,6 @@ static int query_stat(struct _reent *reentrancy, const char *path, struct stat *
     return result;
 }
 
-static int cached_stat(struct _reent *reentrancy, const char *path, struct stat *info)
-{
-    return query_stat(reentrancy, path, info, false);
-}
-
-static int cached_lstat(struct _reent *reentrancy, const char *path, struct stat *info)
-{
-    return query_stat(reentrancy, path, info, true);
-}
-
 static int finish_mutation(CachedDevice *device, int result)
 {
     if (!result) {
@@ -850,34 +866,30 @@ static int finish_mutation(CachedDevice *device, int result)
     return result;
 }
 
-static int cached_mkdir(struct _reent *reentrancy, const char *path, int mode)
+static int cached_mkdir(CachedDevice *device, struct _reent *reentrancy, const char *path, int mode)
 {
-    CachedDevice *device = &sd_device;
     return finish_mutation(device, device->native->mkdir_r(reentrancy, path, mode));
 }
 
-static int cached_unlink(struct _reent *reentrancy, const char *path)
+static int cached_unlink(CachedDevice *device, struct _reent *reentrancy, const char *path)
 {
-    CachedDevice *device = &sd_device;
-    if (flush_writes(reentrancy, path_bucket(path), true, false))
+    if (flush_writes(device, reentrancy, path_bucket(path), true, false))
         return -1;
     return finish_mutation(device, device->native->unlink_r(reentrancy, path));
 }
 
-static int cached_rmdir(struct _reent *reentrancy, const char *path)
+static int cached_rmdir(CachedDevice *device, struct _reent *reentrancy, const char *path)
 {
-    CachedDevice *device = &sd_device;
     return finish_mutation(device, device->native->rmdir_r(reentrancy, path));
 }
 
-static int cached_rename(struct _reent *reentrancy, const char *from, const char *to)
+static int cached_rename(CachedDevice *device, struct _reent *reentrancy, const char *from, const char *to)
 {
-    CachedDevice *device = &sd_device;
     acquire(&device->mutex);
     ++device->renames_in_progress;
     ++device->rename_generation;
     release(&device->mutex);
-    int result = flush_writes(reentrancy, PATH_BUCKETS, true, true);
+    int result = flush_writes(device, reentrancy, PATH_BUCKETS, true, true);
     if (!result)
         result = device->native->rename_r(reentrancy, from, to);
     acquire(&device->mutex);
@@ -890,10 +902,10 @@ static int cached_rename(struct _reent *reentrancy, const char *from, const char
     return result;
 }
 
-static int cached_utimes(struct _reent *reentrancy, const char *path, const struct timeval values[2])
+static int cached_utimes(CachedDevice *device, struct _reent *reentrancy, const char *path,
+                         const struct timeval values[2])
 {
-    CachedDevice *device = &sd_device;
-    if (flush_writes(reentrancy, path_bucket(path), true, false))
+    if (flush_writes(device, reentrancy, path_bucket(path), true, false))
         return -1;
     int result = device->native->utimes_r(reentrancy, path, values);
     acquire(&device->mutex);
@@ -903,20 +915,59 @@ static int cached_utimes(struct _reent *reentrancy, const char *path, const stru
     return result;
 }
 
-static DIR_ITER *cached_diropen(struct _reent *reentrancy, DIR_ITER *iterator, const char *path)
+static DIR_ITER *cached_diropen(CachedDevice *device, struct _reent *reentrancy, DIR_ITER *iterator, const char *path)
 {
-    if (flush_writes(reentrancy, PATH_BUCKETS, false, false))
+    if (flush_writes(device, reentrancy, PATH_BUCKETS, false, false))
         return NULL;
-    return sd_device.native->diropen_r(reentrancy, iterator, path);
+    return device->native->diropen_r(reentrancy, iterator, path);
 }
 
-void file_system_install_device_caches(void)
+static int sdmc_open(struct _reent *r, void *d, const char *p, int f, int m) { return cached_open(&devices[DEVICE_SDMC], r, d, p, f, m); }
+static int sdmc_close(struct _reent *r, void *d) { return cached_close(&devices[DEVICE_SDMC], r, d); }
+static ssize_t sdmc_read(struct _reent *r, void *d, char *b, size_t l) { return cached_read(&devices[DEVICE_SDMC], r, d, b, l); }
+static off_t sdmc_seek(struct _reent *r, void *d, off_t o, int w) { return cached_seek(&devices[DEVICE_SDMC], r, d, o, w); }
+static ssize_t sdmc_write(struct _reent *r, void *d, const char *b, size_t l) { return cached_write(&devices[DEVICE_SDMC], r, d, b, l); }
+static int sdmc_truncate(struct _reent *r, void *d, off_t l) { return cached_truncate(&devices[DEVICE_SDMC], r, d, l); }
+static int sdmc_fsync(struct _reent *r, void *d) { return cached_fsync(&devices[DEVICE_SDMC], r, d); }
+static int sdmc_fstat(struct _reent *r, void *d, struct stat *s) { return cached_fstat(&devices[DEVICE_SDMC], r, d, s); }
+static int sdmc_stat(struct _reent *r, const char *p, struct stat *s) { return query_stat(&devices[DEVICE_SDMC], r, p, s, false); }
+static int sdmc_lstat(struct _reent *r, const char *p, struct stat *s) { return query_stat(&devices[DEVICE_SDMC], r, p, s, true); }
+static int sdmc_mkdir(struct _reent *r, const char *p, int m) { return cached_mkdir(&devices[DEVICE_SDMC], r, p, m); }
+static int sdmc_unlink(struct _reent *r, const char *p) { return cached_unlink(&devices[DEVICE_SDMC], r, p); }
+static int sdmc_rmdir(struct _reent *r, const char *p) { return cached_rmdir(&devices[DEVICE_SDMC], r, p); }
+static int sdmc_rename(struct _reent *r, const char *f, const char *t) { return cached_rename(&devices[DEVICE_SDMC], r, f, t); }
+static int sdmc_utimes(struct _reent *r, const char *p, const struct timeval v[2]) { return cached_utimes(&devices[DEVICE_SDMC], r, p, v); }
+static DIR_ITER *sdmc_diropen(struct _reent *r, DIR_ITER *i, const char *p) { return cached_diropen(&devices[DEVICE_SDMC], r, i, p); }
+
+static int romfs_open(struct _reent *r, void *d, const char *p, int f, int m) { return cached_open(&devices[DEVICE_ROMFS], r, d, p, f, m); }
+static int romfs_close(struct _reent *r, void *d) { return cached_close(&devices[DEVICE_ROMFS], r, d); }
+static ssize_t romfs_read(struct _reent *r, void *d, char *b, size_t l) { return cached_read(&devices[DEVICE_ROMFS], r, d, b, l); }
+static off_t romfs_seek(struct _reent *r, void *d, off_t o, int w) { return cached_seek(&devices[DEVICE_ROMFS], r, d, o, w); }
+static int romfs_fstat(struct _reent *r, void *d, struct stat *s) { return cached_fstat(&devices[DEVICE_ROMFS], r, d, s); }
+static int romfs_stat(struct _reent *r, const char *p, struct stat *s) { return query_stat(&devices[DEVICE_ROMFS], r, p, s, false); }
+static int romfs_lstat(struct _reent *r, const char *p, struct stat *s) { return query_stat(&devices[DEVICE_ROMFS], r, p, s, true); }
+
+static int save_open(struct _reent *r, void *d, const char *p, int f, int m) { return cached_open(&devices[DEVICE_SAVE], r, d, p, f, m); }
+static int save_close(struct _reent *r, void *d) { return cached_close(&devices[DEVICE_SAVE], r, d); }
+static ssize_t save_read(struct _reent *r, void *d, char *b, size_t l) { return cached_read(&devices[DEVICE_SAVE], r, d, b, l); }
+static off_t save_seek(struct _reent *r, void *d, off_t o, int w) { return cached_seek(&devices[DEVICE_SAVE], r, d, o, w); }
+static ssize_t save_write(struct _reent *r, void *d, const char *b, size_t l) { return cached_write(&devices[DEVICE_SAVE], r, d, b, l); }
+static int save_truncate(struct _reent *r, void *d, off_t l) { return cached_truncate(&devices[DEVICE_SAVE], r, d, l); }
+static int save_fsync(struct _reent *r, void *d) { return cached_fsync(&devices[DEVICE_SAVE], r, d); }
+static int save_fstat(struct _reent *r, void *d, struct stat *s) { return cached_fstat(&devices[DEVICE_SAVE], r, d, s); }
+static int save_stat(struct _reent *r, const char *p, struct stat *s) { return query_stat(&devices[DEVICE_SAVE], r, p, s, false); }
+static int save_lstat(struct _reent *r, const char *p, struct stat *s) { return query_stat(&devices[DEVICE_SAVE], r, p, s, true); }
+static int save_mkdir(struct _reent *r, const char *p, int m) { return cached_mkdir(&devices[DEVICE_SAVE], r, p, m); }
+static int save_unlink(struct _reent *r, const char *p) { return cached_unlink(&devices[DEVICE_SAVE], r, p); }
+static int save_rmdir(struct _reent *r, const char *p) { return cached_rmdir(&devices[DEVICE_SAVE], r, p); }
+static int save_rename(struct _reent *r, const char *f, const char *t) { return cached_rename(&devices[DEVICE_SAVE], r, f, t); }
+static int save_utimes(struct _reent *r, const char *p, const struct timeval v[2]) { return cached_utimes(&devices[DEVICE_SAVE], r, p, v); }
+static DIR_ITER *save_diropen(struct _reent *r, DIR_ITER *i, const char *p) { return cached_diropen(&devices[DEVICE_SAVE], r, i, p); }
+
+static void install_device(size_t device_index)
 {
-    if (pthread_once(&device_locks_once, initialize_device_locks))
-        abort();
-    memory_switch_set_cache_reclaimer(file_system_reclaim_cache);
-    CachedDevice *device = &sd_device;
-    int slot = FindDevice("sdmc:/");
+    CachedDevice *device = &devices[device_index];
+    int slot = FindDevice(device->prefix);
     if (device->installed || slot < 0)
         return;
     const devoptab_t *native = devoptab_list[slot];
@@ -925,77 +976,150 @@ void file_system_install_device_caches(void)
     device->native = native;
     device->index = slot;
     device->hooks = *native;
-    device->hooks.open_r = cached_open;
-    device->hooks.close_r = cached_close;
-    device->hooks.read_r = cached_read;
-    device->hooks.seek_r = cached_seek;
-    if (native->write_r)
-        device->hooks.write_r = cached_write;
-    if (native->diropen_r)
-        device->hooks.diropen_r = cached_diropen;
-    if (native->fsync_r)
-        device->hooks.fsync_r = cached_fsync;
-    if (native->ftruncate_r)
-        device->hooks.ftruncate_r = cached_truncate;
-    if (native->stat_r)
-        device->hooks.stat_r = cached_stat;
-    if (native->lstat_r)
-        device->hooks.lstat_r = cached_lstat;
-    if (native->fstat_r)
-        device->hooks.fstat_r = cached_fstat;
-    if (native->utimes_r)
-        device->hooks.utimes_r = cached_utimes;
-    if (native->unlink_r)
-        device->hooks.unlink_r = cached_unlink;
-    if (native->mkdir_r)
-        device->hooks.mkdir_r = cached_mkdir;
-    if (native->rmdir_r)
-        device->hooks.rmdir_r = cached_rmdir;
-    if (native->rename_r)
-        device->hooks.rename_r = cached_rename;
+    if (device_index == DEVICE_ROMFS) {
+        device->hooks.open_r = romfs_open;
+        device->hooks.close_r = romfs_close;
+        device->hooks.read_r = romfs_read;
+        device->hooks.seek_r = romfs_seek;
+        device->hooks.write_r = NULL;
+        device->hooks.fsync_r = NULL;
+        device->hooks.ftruncate_r = NULL;
+        device->hooks.utimes_r = NULL;
+        device->hooks.unlink_r = NULL;
+        device->hooks.mkdir_r = NULL;
+        device->hooks.rmdir_r = NULL;
+        device->hooks.rename_r = NULL;
+        if (native->stat_r)
+            device->hooks.stat_r = romfs_stat;
+        if (native->lstat_r)
+            device->hooks.lstat_r = romfs_lstat;
+        if (native->fstat_r)
+            device->hooks.fstat_r = romfs_fstat;
+    } else if (device_index == DEVICE_SDMC) {
+        device->hooks.open_r = sdmc_open;
+        device->hooks.close_r = sdmc_close;
+        device->hooks.read_r = sdmc_read;
+        device->hooks.seek_r = sdmc_seek;
+        if (native->write_r)
+            device->hooks.write_r = sdmc_write;
+        if (native->diropen_r)
+            device->hooks.diropen_r = sdmc_diropen;
+        if (native->fsync_r)
+            device->hooks.fsync_r = sdmc_fsync;
+        if (native->ftruncate_r)
+            device->hooks.ftruncate_r = sdmc_truncate;
+        if (native->stat_r)
+            device->hooks.stat_r = sdmc_stat;
+        if (native->lstat_r)
+            device->hooks.lstat_r = sdmc_lstat;
+        if (native->fstat_r)
+            device->hooks.fstat_r = sdmc_fstat;
+        if (native->utimes_r)
+            device->hooks.utimes_r = sdmc_utimes;
+        if (native->unlink_r)
+            device->hooks.unlink_r = sdmc_unlink;
+        if (native->mkdir_r)
+            device->hooks.mkdir_r = sdmc_mkdir;
+        if (native->rmdir_r)
+            device->hooks.rmdir_r = sdmc_rmdir;
+        if (native->rename_r)
+            device->hooks.rename_r = sdmc_rename;
+    } else {
+        device->hooks.open_r = save_open;
+        device->hooks.close_r = save_close;
+        device->hooks.read_r = save_read;
+        device->hooks.seek_r = save_seek;
+        if (native->write_r)
+            device->hooks.write_r = save_write;
+        if (native->diropen_r)
+            device->hooks.diropen_r = save_diropen;
+        if (native->fsync_r)
+            device->hooks.fsync_r = save_fsync;
+        if (native->ftruncate_r)
+            device->hooks.ftruncate_r = save_truncate;
+        if (native->stat_r)
+            device->hooks.stat_r = save_stat;
+        if (native->lstat_r)
+            device->hooks.lstat_r = save_lstat;
+        if (native->fstat_r)
+            device->hooks.fstat_r = save_fstat;
+        if (native->utimes_r)
+            device->hooks.utimes_r = save_utimes;
+        if (native->unlink_r)
+            device->hooks.unlink_r = save_unlink;
+        if (native->mkdir_r)
+            device->hooks.mkdir_r = save_mkdir;
+        if (native->rmdir_r)
+            device->hooks.rmdir_r = save_rmdir;
+        if (native->rename_r)
+            device->hooks.rename_r = save_rename;
+    }
     device->installed = true;
     devoptab_list[slot] = &device->hooks;
-    fprintf(stderr, "%s\n", cache_summary);
+    char summary[160];
+    format_device_summary(device, summary, sizeof(summary));
+    fprintf(stderr, "%s\n", summary);
+}
+
+void file_system_install_device_caches(void)
+{
+    if (pthread_once(&device_locks_once, initialize_device_locks))
+        abort();
+    memory_switch_set_cache_reclaimer(file_system_reclaim_cache);
+    for (size_t index = 0; index < DEVICE_COUNT; ++index)
+        install_device(index);
 }
 
 void file_system_log_device_caches(RuntimeContext *runtime)
 {
-    if (sd_device.installed)
-        (void)logging_write(runtime, cache_summary);
+    for (size_t index = 0; index < DEVICE_COUNT; ++index) {
+        if (!devices[index].installed)
+            continue;
+        char summary[160];
+        format_device_summary(&devices[index], summary, sizeof(summary));
+        (void)logging_write(runtime, summary);
+    }
 }
 
-void file_system_restore_device_caches(void)
+static void restore_device(CachedDevice *device)
 {
-    CachedDevice *device = &sd_device;
-    if (device->installed) {
+    if (!device->installed)
+        return;
+    if (!device->read_only) {
         struct _reent call = {.deviceData = device->native->deviceData};
-        if (flush_writes(&call, PATH_BUCKETS, true, false)) {
-            fprintf(stderr, "[SDCACHE] shutdown flush failed (%d)\n", call._errno);
+        if (flush_writes(device, &call, PATH_BUCKETS, true, false)) {
+            fprintf(stderr, "[SDCACHE] %s shutdown flush failed (%d)\n", device->prefix, call._errno);
             for (size_t index = 0; index < CURSOR_LOCKS; ++index) {
-                WriteStripe *stripe = &write_stripes[index];
+                WriteStripe *stripe = &device->write_stripes[index];
                 acquire(&stripe->mutex);
                 while (stripe->writers) {
                     CachedHandle *handle = stripe->writers;
                     file_system_drop_window(&handle->window);
-                    update_writers(stripe, handle, true);
+                    update_writers(device, stripe, handle, true);
                 }
                 release(&stripe->mutex);
             }
         }
-        if (devoptab_list[device->index] == &device->hooks)
-            devoptab_list[device->index] = device->native;
-        acquire(&device->mutex);
-        device->installed = false;
-        for (size_t index = 0; index < device->handle_count; ++index)
-            discard_handle(&device->handles[index]);
-        changed_tree(device);
-        memset(device->buckets, 0, sizeof(device->buckets));
-        memset(device->opens, 0, sizeof(device->opens));
-        device->holds_disabled = false;
-        device->available = NULL;
-        device->handle_count = 0;
-        release(&device->mutex);
     }
+    if (devoptab_list[device->index] == &device->hooks)
+        devoptab_list[device->index] = device->native;
+    acquire(&device->mutex);
+    device->installed = false;
+    for (size_t index = 0; index < device->handle_count; ++index)
+        discard_handle(&device->handles[index]);
+    changed_tree(device);
+    memset(device->buckets, 0, sizeof(device->buckets));
+    memset(device->opens, 0, sizeof(device->opens));
+    device->holds_disabled = false;
+    device->available = NULL;
+    device->handle_count = 0;
+    release(&device->mutex);
+}
+
+void file_system_restore_device_caches(void)
+{
+    for (size_t index = 0; index < DEVICE_COUNT; ++index)
+        restore_device(&devices[index]);
     memory_switch_set_cache_reclaimer(NULL);
     file_system_reclaim_cache();
     acquire(&pool_mutex);

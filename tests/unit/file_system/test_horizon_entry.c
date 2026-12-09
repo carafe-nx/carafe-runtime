@@ -323,6 +323,7 @@ void test_save_file_times(RuntimeContext *runtime)
     const struct timeval custom[2] = {{.tv_sec = 1000000000}, {.tv_sec = 1234567890}};
     CHECK(!device->utimes_r(&reentrancy, original, custom));
     CHECK(device->write_r(&reentrancy, descriptor, "A", 1) == 1);
+    CHECK(!device->fsync_r(&reentrancy, descriptor));
     FileSystemState *state = file_system_lock_state(runtime);
     CHECK(state);
     FileSystemOpenFile reader = {.path = original, .descriptor = *descriptor};
@@ -331,6 +332,7 @@ void test_save_file_times(RuntimeContext *runtime)
     CHECK(file_system_cache_read(state, &reader, 0, &byte, 1, &count) == FILE_SYSTEM_SUCCESS &&
           count == 1 && byte == 'A');
     CHECK(lseek(*descriptor, 0, SEEK_SET) == 0 && device->write_r(&reentrancy, descriptor, "B", 1) == 1);
+    CHECK(!device->fsync_r(&reentrancy, descriptor));
     CHECK(file_system_cache_read(state, &reader, 0, &byte, 1, &count) == FILE_SYSTEM_SUCCESS &&
           count == 1 && byte == 'B');
     file_system_invalidate_reads(state, &reader);
@@ -404,9 +406,11 @@ static void check_other_devices(const devoptab_t *save, struct _reent *reentranc
         CHECK(device->read_r(&calls[index], &descriptors[index], &byte, 1) == 1 && byte == (char)('S' + index));
         CHECK(!device->close_r(&calls[index], &descriptors[index]) && !unlink(paths[index]));
     }
-    CHECK(native_reads == reads + 1);
-    CHECK(file_system_device_bytes_read() - initial_bytes == 2);
-    CHECK(devoptab_list[2] == &native_romfs && save->read_r == native_save.read_r);
+    CHECK(native_reads == reads);
+    CHECK(file_system_device_bytes_read() - initial_bytes == 4);
+    CHECK(devoptab_list[2] != &native_romfs && save->read_r != native_save.read_r);
+    CHECK(devoptab_list[2]->write_r == NULL && devoptab_list[2]->ftruncate_r == NULL &&
+          devoptab_list[2]->unlink_r == NULL);
 }
 
 static void check_partial_open(RuntimeContext *runtime, const devoptab_t *device, struct _reent *reentrancy,
@@ -674,6 +678,73 @@ static void check_save_tree(RuntimeContext *runtime)
     free(writer);
 }
 
+static void check_romfs_and_save_caches(void)
+{
+    enum { BLOCK = 1024, READS = 1000, FILE_BYTES = BLOCK * BLOCK };
+    const devoptab_t *romfs = devoptab_list[2];
+    const devoptab_t *save = devoptab_list[0];
+    CHECK(romfs && romfs != &native_romfs && romfs->write_r == NULL && romfs->ftruncate_r == NULL &&
+          romfs->fsync_r == NULL && romfs->unlink_r == NULL && romfs->mkdir_r == NULL &&
+          romfs->rmdir_r == NULL && romfs->rename_r == NULL && romfs->utimes_r == NULL);
+    CHECK(save && save != &native_save);
+
+    const char *rom_path = "romfs:/rom-cache-test";
+    char *data = malloc(FILE_BYTES);
+    CHECK(data);
+    for (size_t index = 0; index < FILE_BYTES; ++index)
+        data[index] = (char)(index / BLOCK + index);
+    int seed = open(rom_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(seed >= 0 && write(seed, data, FILE_BYTES) == FILE_BYTES && !close(seed));
+
+    struct _reent rom_call = {.deviceData = romfs->deviceData};
+    int rom_fd;
+    unsigned writes = native_writes;
+    CHECK(!romfs->open_r(&rom_call, &rom_fd, rom_path, O_RDONLY, 0));
+    unsigned reads = native_reads;
+    uint64_t bytes = file_system_device_bytes_read();
+    char block[BLOCK];
+    for (unsigned index = 0; index < READS; ++index) {
+        CHECK(romfs->read_r(&rom_call, &rom_fd, block, BLOCK) == BLOCK);
+        CHECK(!memcmp(block, data + index * BLOCK, BLOCK));
+    }
+    CHECK(native_reads - reads <= 16);
+    CHECK(native_writes == writes);
+    CHECK(file_system_device_bytes_read() - bytes == READS * BLOCK);
+    struct stat info;
+    unsigned stats = native_stats;
+    CHECK(!romfs->stat_r(&rom_call, rom_path, &info) && info.st_size == FILE_BYTES);
+    CHECK(!romfs->stat_r(&rom_call, rom_path, &info) && native_stats == stats + 1);
+
+    const char *save_path = "save:/save-cache-test";
+    struct _reent save_call = {.deviceData = save->deviceData};
+    int save_writer;
+    int save_reader;
+    CHECK(!save->open_r(&save_call, &save_writer, save_path, O_RDWR | O_CREAT | O_EXCL, 0600));
+    writes = native_writes;
+    CHECK(save->write_r(&save_call, &save_writer, "ABCD", 4) == 4 && native_writes == writes);
+    CHECK(!save->open_r(&save_call, &save_reader, save_path, O_RDONLY, 0) && native_writes == writes + 1);
+    char buf[8];
+    CHECK(save->read_r(&save_call, &save_reader, buf, 4) == 4 && !memcmp(buf, "ABCD", 4));
+    reads = native_reads;
+    CHECK(!save->seek_r(&save_call, &save_reader, 0, SEEK_SET));
+    CHECK(save->read_r(&save_call, &save_reader, buf, 4) == 4 && !memcmp(buf, "ABCD", 4));
+    CHECK(native_reads == reads);
+    CHECK(!save->seek_r(&save_call, &save_writer, 0, SEEK_SET));
+    CHECK(save->write_r(&save_call, &save_writer, "Z", 1) == 1);
+    CHECK(!save->seek_r(&save_call, &save_reader, 0, SEEK_SET));
+    CHECK(save->read_r(&save_call, &save_reader, buf, 4) == 4 && !memcmp(buf, "ZBCD", 4));
+    CHECK(!save->ftruncate_r(&save_call, &save_writer, 2));
+    CHECK(!save->seek_r(&save_call, &save_reader, 0, SEEK_SET));
+    CHECK(save->read_r(&save_call, &save_reader, buf, 4) == 2 && !memcmp(buf, "ZB", 2));
+
+    CHECK(file_system_reclaim_cache() > 0 && !file_system_reclaim_cache());
+    CHECK(!romfs->close_r(&rom_call, &rom_fd));
+    CHECK(!unlink(rom_path));
+    free(data);
+    CHECK(!save->close_r(&save_call, &save_reader) && !save->close_r(&save_call, &save_writer));
+    CHECK(!save->unlink_r(&save_call, save_path));
+}
+
 void test_device_read_cache(RuntimeContext *runtime)
 {
     enum { BLOCK = 1024, READS = 1000, FILE_BYTES = BLOCK * BLOCK };
@@ -748,6 +819,7 @@ void test_device_read_cache(RuntimeContext *runtime)
     free(writer);
     free(data);
     file_system_install_device_caches();
+    check_romfs_and_save_caches();
     check_namespace_flush();
     check_shared_cache_limit();
     check_dynamic_cache_and_reclaim();

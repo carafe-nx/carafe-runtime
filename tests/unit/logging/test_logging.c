@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -7,9 +8,11 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "logging.h"
 #include "runtime.h"
+#include "../../../src/modules/logging/internal/log_sinks.h"
 
 extern int wine_nx_runtime_verbose;
 void horizon_trace(const char *format, ...);
@@ -473,6 +476,51 @@ static void test_trace_verbosity(void)
     assert(file_size(runtime_path) == (long)(strlen(quiet_log) + sizeof("[VA] reservation 8\n") - 1));
 }
 
+static void sleep_ms(unsigned int milliseconds)
+{
+    struct timespec delay = {
+        .tv_sec = (time_t)(milliseconds / 1000u),
+        .tv_nsec = (long)(milliseconds % 1000u) * 1000000L
+    };
+    nanosleep(&delay, NULL);
+}
+
+static void test_periodic_flush(void)
+{
+    logging_set_flush_interval_for_test(20);
+    RuntimeContext *context = start_runtime(0);
+    assert(logging_open_mirror(context, mirror_path) == RUNTIME_STATUS_OK);
+    uint64_t initial_flushes = logging_periodic_flush_count_for_test();
+    assert(logging_write(context, "buffered line 1") == RUNTIME_STATUS_OK);
+    assert(file_size(runtime_path) == 0);
+
+    for (unsigned int attempt = 0; attempt < 50; ++attempt) {
+        if ((uint64_t)file_size(runtime_path) == strlen("buffered line 1\n"))
+            break;
+        sleep_ms(10);
+    }
+    check_file(runtime_path, "buffered line 1\n");
+    check_file(mirror_path, "buffered line 1\n");
+    uint64_t after_first_flush = logging_periodic_flush_count_for_test();
+    assert(after_first_flush == initial_flushes + 1);
+
+    sleep_ms(100);
+    assert(logging_periodic_flush_count_for_test() == after_first_flush);
+
+    assert(logging_write(context, "buffered line 2") == RUNTIME_STATUS_OK);
+    for (unsigned int attempt = 0; attempt < 50; ++attempt) {
+        if ((uint64_t)file_size(runtime_path) == strlen("buffered line 1\nbuffered line 2\n"))
+            break;
+        sleep_ms(10);
+    }
+    check_file(runtime_path, "buffered line 1\nbuffered line 2\n");
+    check_file(mirror_path, "buffered line 1\nbuffered line 2\n");
+    assert(logging_periodic_flush_count_for_test() == after_first_flush + 1);
+
+    assert(runtime_destroy(context) == RUNTIME_STATUS_OK);
+    logging_set_flush_interval_for_test(0);
+}
+
 int main(void)
 {
     test_budget_and_terminal_records();
@@ -487,6 +535,7 @@ int main(void)
     test_published_record_and_continued_logging();
     test_suspend_and_resume();
     test_trace_verbosity();
+    test_periodic_flush();
     assert(remove(runtime_path) == 0);
     assert(remove(mirror_path) == 0);
     assert(remove(second_mirror_path) == 0);

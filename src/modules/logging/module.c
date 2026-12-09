@@ -11,10 +11,9 @@
 #else
 #include <errno.h>
 #include <pthread.h>
+#include <time.h>
 #ifdef __SWITCH__
 #include <switch.h>
-#else
-#include <time.h>
 #endif
 #endif
 
@@ -24,7 +23,10 @@
 enum {
     LOG_LOCK_ATTEMPTS = 50,
     LOG_LOCK_RETRY_MILLISECONDS = 1,
-    NANOSECONDS_PER_MILLISECOND = 1000000
+    LOG_PERIODIC_FLUSH_MILLISECONDS = 5000,
+    MILLISECONDS_PER_SECOND = 1000,
+    NANOSECONDS_PER_MILLISECOND = 1000000,
+    NANOSECONDS_PER_SECOND = 1000000000
 };
 
 typedef struct DiagnosticRegistration {
@@ -41,6 +43,8 @@ typedef struct RuntimeLogging {
 
 static RuntimeLogging runtime_logging;
 static atomic_uint dropped_lines;
+static atomic_uint_fast32_t periodic_flush_interval_ms = LOG_PERIODIC_FLUSH_MILLISECONDS;
+static atomic_uint_fast64_t periodic_flush_count;
 
 #ifdef _WIN32
 static SRWLOCK logging_lock = SRWLOCK_INIT;
@@ -355,6 +359,167 @@ RuntimeStatus logging_collect_snapshot(RuntimeContext *context, LoggingDiagnosti
                 : registration.collect(registration.user_data, emit_to_log, context);
 }
 
+static int initialize_logging(RuntimeContext *context);
+static void report_lifecycle_failure(RuntimeStatus status);
+
+#ifdef _WIN32
+static HANDLE flush_thread;
+static HANDLE flush_stop_event;
+static bool flush_thread_running;
+
+static DWORD WINAPI flush_worker(LPVOID context)
+{
+    (void)context;
+    for (;;) {
+        DWORD interval = (DWORD)atomic_load_explicit(&periodic_flush_interval_ms, memory_order_relaxed);
+        DWORD wait_result = WaitForSingleObject(flush_stop_event, interval);
+        if (wait_result == WAIT_OBJECT_0)
+            break;
+        if (wait_result == WAIT_TIMEOUT &&
+            atomic_load_explicit(&runtime_logging.sinks.pending_flush, memory_order_acquire)) {
+            if (lock_logging() == RUNTIME_STATUS_OK) {
+                if (runtime_logging.context && runtime_logging.sinks.runtime.file &&
+                    atomic_load_explicit(&runtime_logging.sinks.pending_flush, memory_order_relaxed)) {
+                    if (logging_sinks_flush(&runtime_logging.sinks) == RUNTIME_STATUS_OK)
+                        atomic_fetch_add_explicit(&periodic_flush_count, 1, memory_order_relaxed);
+                }
+                (void)unlock_logging(RUNTIME_STATUS_OK);
+            }
+        }
+    }
+    return 0;
+}
+
+static RuntimeStatus start_flush_thread(void)
+{
+    flush_stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!flush_stop_event)
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    flush_thread = CreateThread(NULL, 0, flush_worker, NULL, 0, NULL);
+    if (!flush_thread) {
+        CloseHandle(flush_stop_event);
+        flush_stop_event = NULL;
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    }
+    flush_thread_running = true;
+    return RUNTIME_STATUS_OK;
+}
+
+static void stop_flush_thread(void)
+{
+    if (!flush_thread_running)
+        return;
+    SetEvent(flush_stop_event);
+    WaitForSingleObject(flush_thread, INFINITE);
+    CloseHandle(flush_thread);
+    CloseHandle(flush_stop_event);
+    flush_thread = NULL;
+    flush_stop_event = NULL;
+    flush_thread_running = false;
+}
+#else
+static pthread_t flush_thread;
+static pthread_mutex_t flush_timer_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t flush_timer_cond;
+static bool flush_timer_cond_initialized;
+static bool flush_thread_running;
+static bool flush_stop_requested;
+
+static void *flush_worker(void *context)
+{
+    (void)context;
+    if (pthread_mutex_lock(&flush_timer_mutex) != 0)
+        return NULL;
+    while (!flush_stop_requested) {
+        uint32_t interval = atomic_load_explicit(&periodic_flush_interval_ms, memory_order_relaxed);
+        struct timespec deadline;
+        clock_gettime(CLOCK_MONOTONIC, &deadline);
+        deadline.tv_sec += (time_t)(interval / MILLISECONDS_PER_SECOND);
+        long nsec = deadline.tv_nsec + (long)(interval % MILLISECONDS_PER_SECOND) * NANOSECONDS_PER_MILLISECOND;
+        if (nsec >= NANOSECONDS_PER_SECOND) {
+            ++deadline.tv_sec;
+            nsec -= NANOSECONDS_PER_SECOND;
+        }
+        deadline.tv_nsec = nsec;
+        int wait_result = pthread_cond_timedwait(&flush_timer_cond, &flush_timer_mutex, &deadline);
+        if (flush_stop_requested)
+            break;
+        if (wait_result == ETIMEDOUT &&
+            atomic_load_explicit(&runtime_logging.sinks.pending_flush, memory_order_acquire)) {
+            pthread_mutex_unlock(&flush_timer_mutex);
+            if (lock_logging() == RUNTIME_STATUS_OK) {
+                if (runtime_logging.context && runtime_logging.sinks.runtime.file &&
+                    atomic_load_explicit(&runtime_logging.sinks.pending_flush, memory_order_relaxed)) {
+                    if (logging_sinks_flush(&runtime_logging.sinks) == RUNTIME_STATUS_OK)
+                        atomic_fetch_add_explicit(&periodic_flush_count, 1, memory_order_relaxed);
+                }
+                (void)unlock_logging(RUNTIME_STATUS_OK);
+            }
+            if (pthread_mutex_lock(&flush_timer_mutex) != 0)
+                return NULL;
+        }
+    }
+    pthread_mutex_unlock(&flush_timer_mutex);
+    return NULL;
+}
+
+static RuntimeStatus start_flush_thread(void)
+{
+    pthread_condattr_t attributes;
+    if (pthread_condattr_init(&attributes) != 0)
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    int clock_result = pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC);
+    int cond_result = clock_result == 0 ? pthread_cond_init(&flush_timer_cond, &attributes) : clock_result;
+    pthread_condattr_destroy(&attributes);
+    if (cond_result != 0)
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    flush_timer_cond_initialized = true;
+    if (pthread_mutex_lock(&flush_timer_mutex) != 0) {
+        pthread_cond_destroy(&flush_timer_cond);
+        flush_timer_cond_initialized = false;
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    }
+    flush_stop_requested = false;
+    pthread_mutex_unlock(&flush_timer_mutex);
+    if (pthread_create(&flush_thread, NULL, flush_worker, NULL) != 0) {
+        pthread_cond_destroy(&flush_timer_cond);
+        flush_timer_cond_initialized = false;
+        return RUNTIME_STATUS_INTERNAL_ERROR;
+    }
+    flush_thread_running = true;
+    return RUNTIME_STATUS_OK;
+}
+
+static void stop_flush_thread(void)
+{
+    if (!flush_thread_running)
+        return;
+    if (pthread_mutex_lock(&flush_timer_mutex) == 0) {
+        flush_stop_requested = true;
+        pthread_cond_signal(&flush_timer_cond);
+        pthread_mutex_unlock(&flush_timer_mutex);
+    }
+    pthread_join(flush_thread, NULL);
+    flush_thread_running = false;
+    if (flush_timer_cond_initialized) {
+        pthread_cond_destroy(&flush_timer_cond);
+        flush_timer_cond_initialized = false;
+    }
+}
+#endif
+
+void logging_set_flush_interval_for_test(uint32_t milliseconds)
+{
+    atomic_store_explicit(&periodic_flush_interval_ms,
+                          milliseconds ? milliseconds : LOG_PERIODIC_FLUSH_MILLISECONDS,
+                          memory_order_relaxed);
+}
+
+uint64_t logging_periodic_flush_count_for_test(void)
+{
+    return atomic_load_explicit(&periodic_flush_count, memory_order_relaxed);
+}
+
 static int initialize_logging(RuntimeContext *context)
 {
     if (!context) {
@@ -368,7 +533,20 @@ static int initialize_logging(RuntimeContext *context)
         return unlock_logging(RUNTIME_STATUS_BUSY);
     }
     runtime_logging.context = context;
-    return unlock_logging(RUNTIME_STATUS_OK);
+    status = unlock_logging(RUNTIME_STATUS_OK);
+    if (status != RUNTIME_STATUS_OK) {
+        return status;
+    }
+    status = start_flush_thread();
+    if (status != RUNTIME_STATUS_OK) {
+        if (lock_logging() == RUNTIME_STATUS_OK) {
+            if (runtime_logging.context == context)
+                runtime_logging.context = NULL;
+            (void)unlock_logging(RUNTIME_STATUS_OK);
+        }
+        return status;
+    }
+    return RUNTIME_STATUS_OK;
 }
 
 static void report_lifecycle_failure(RuntimeStatus status)
@@ -386,6 +564,7 @@ static void process_exited(RuntimeContext *context, GuestProcess *process)
 
 static void shutdown_logging(RuntimeContext *context)
 {
+    stop_flush_thread();
     RuntimeStatus status = lock_active_runtime(context);
     if (status != RUNTIME_STATUS_OK) {
         report_lifecycle_failure(status);
