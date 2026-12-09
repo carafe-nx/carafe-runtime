@@ -117,6 +117,13 @@ RuntimeStatus orchestrator_set_thread_affinity(Orchestrator *orchestrator, Orche
 RuntimeStatus orchestrator_mesa_queue_registered(Orchestrator *orchestrator, OrchestratorThreadId thread_id,
                                                  OrchestratorThreadRole role);
 
+/* Maps a guest or runtime thread name to its orchestrator scheduling role. */
+OrchestratorThreadRole orchestrator_role_for_thread_name(const char *name);
+
+/* Updates a registered worker thread's role and applies its role-preferred placement. */
+RuntimeStatus orchestrator_set_thread_role(Orchestrator *orchestrator, OrchestratorThreadId thread_id,
+                                           OrchestratorThreadRole role);
+
 /* Notify before a contended wait and after it returns, including errors. Pair every successful
  * start with one end. Nested waits keep the boost until the last end. A failed end still consumes
  * the notification and a later rebalance can retry restoring priority. */

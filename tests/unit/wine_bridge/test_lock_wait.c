@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <switch/kernel/thread.h>
 
 #include "lock_wait_abi.h"
@@ -11,9 +12,12 @@
 static int runtime_token, process_token, orchestrator_token;
 static s32 priority = 59;
 static s32 expected_wait_priority;
-static unsigned queries, changes, waits;
+static unsigned queries, changes, waits, role_updates;
+static OrchestratorThreadRole last_role = ORCHESTRATOR_GUEST_WORKER;
 static bool reject_boost;
 static bool rebalance_during_wait;
+
+void wine_nx_thread_set_name(unsigned int tid, const char *name);
 
 Result __wrap_svcArbitrateLock(u32 wait_tag, u32 *location, u32 self_tag);
 
@@ -40,6 +44,22 @@ RuntimeStatus orchestrator_set_thread_affinity(Orchestrator *orchestrator, Orche
     (void)id;
     (void)mask;
     abort();
+}
+
+OrchestratorThreadRole orchestrator_role_for_thread_name(const char *name)
+{
+    if (name && !strcmp(name, "dxvk-cs"))
+        return ORCHESTRATOR_DXVK_QUEUE;
+    return ORCHESTRATOR_GUEST_WORKER;
+}
+
+RuntimeStatus orchestrator_set_thread_role(Orchestrator *orchestrator, OrchestratorThreadId id,
+                                           OrchestratorThreadRole role)
+{
+    CHECK(orchestrator == (Orchestrator *)&orchestrator_token && id == threadGetCurHandle());
+    ++role_updates;
+    last_role = role;
+    return RUNTIME_STATUS_OK;
 }
 
 Handle threadGetCurHandle(void)
@@ -87,8 +107,9 @@ RuntimeStatus wine_bridge_thread_exited(RuntimeContext *runtime, OrchestratorThr
 
 RuntimeStatus logging_write(RuntimeContext *runtime, const char *line)
 {
-    (void)runtime;
-    (void)line;
+    CHECK(runtime == wine_bridge_active_runtime());
+    if (strncmp(line, "[CORES] ", 8) == 0)
+        return RUNTIME_STATUS_OK;
     abort();
 }
 
@@ -112,7 +133,9 @@ int main(void)
 {
     RuntimeContext *runtime = wine_bridge_active_runtime();
     GuestProcess *process = (GuestProcess *)&process_token;
-    wine_bridge_track_lock_wait_thread(runtime, process, false);
+    wine_bridge_track_lock_wait_thread(runtime, process, 101, false);
+    wine_nx_thread_set_name(101, "dxvk-cs");
+    CHECK(role_updates == 1 && last_role == ORCHESTRATOR_DXVK_QUEUE);
     arbitrate(58);
     CHECK(priority == 59 && changes == 2 && waits == 1);
     wine_bridge_suppress_lock_wait_tracking(true);
@@ -129,7 +152,7 @@ int main(void)
     rebalance_during_wait = false;
     wine_bridge_untrack_lock_wait_thread();
     priority = 55;
-    wine_bridge_track_lock_wait_thread(runtime, process, true);
+    wine_bridge_track_lock_wait_thread(runtime, process, 102, true);
     unsigned registered_queries = queries;
     arbitrate(55);
     CHECK(queries == registered_queries && changes == 4 && waits == 5);

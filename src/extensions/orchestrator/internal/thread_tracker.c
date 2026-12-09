@@ -1,6 +1,7 @@
 #include "orchestrator_state.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 void orchestrator_lock(Orchestrator *orchestrator)
 {
@@ -297,9 +298,9 @@ static RuntimeStatus apply_affinity(Orchestrator *orchestrator, OrchestratorTrac
     }
     if (target == ORCHESTRATOR_SYSTEM_CORE) {
         RuntimeStatus status = orchestrator_apply_priority(orchestrator, thread, ORCHESTRATOR_SYSTEM_PRIORITY);
-        if (status != RUNTIME_STATUS_OK) {
-            return status;
-        }
+    if (status != RUNTIME_STATUS_OK) {
+        return status;
+    }
     }
     RuntimeStatus status = orchestrator->platform.set_affinity(orchestrator->platform_data,
                                                                thread->registration.native_thread,
@@ -321,6 +322,52 @@ static RuntimeStatus apply_thread_plan(Orchestrator *orchestrator, OrchestratorT
     RuntimeStatus priority_status = orchestrator_apply_priority(
         orchestrator, thread, orchestrator_target_priority(thread, thread->current_core_mask));
     return affinity_status != RUNTIME_STATUS_OK ? affinity_status : priority_status;
+}
+
+OrchestratorThreadRole orchestrator_role_for_thread_name(const char *name)
+{
+    if (!name || !name[0])
+        return ORCHESTRATOR_GUEST_WORKER;
+    if (!strcmp(name, "dxvk-cs") || !strcmp(name, "wined3d_cs") || !strcmp(name, "vkd3d_queue"))
+        return ORCHESTRATOR_DXVK_QUEUE;
+    if (!strcmp(name, "dxvk-shader") || !strcmp(name, "dxvk-shader-h") ||
+        !strcmp(name, "dxvk-shader-n") || !strcmp(name, "dxvk-shader-l"))
+        return ORCHESTRATOR_DXVK_COMPILER;
+    return ORCHESTRATOR_GUEST_WORKER;
+}
+
+RuntimeStatus orchestrator_set_thread_role(Orchestrator *orchestrator, OrchestratorThreadId thread_id,
+                                           OrchestratorThreadRole role)
+{
+    if (orchestrator == NULL || thread_id == 0 ||
+        role < ORCHESTRATOR_GUEST_WORKER || role > ORCHESTRATOR_SERVER_CONNECTION) {
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    orchestrator_lock(orchestrator);
+    OrchestratorTrackedThread *thread = orchestrator_find_thread(orchestrator, thread_id);
+    if (thread == NULL) {
+        orchestrator_unlock(orchestrator);
+        return RUNTIME_STATUS_NOT_FOUND;
+    }
+    if (thread->registration.role == ORCHESTRATOR_GAME_MAIN ||
+        thread->registration.role == ORCHESTRATOR_SERVER_CONNECTION ||
+        role == ORCHESTRATOR_GAME_MAIN || role == ORCHESTRATOR_SERVER_CONNECTION) {
+        orchestrator_unlock(orchestrator);
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    }
+    if (thread->registration.role == role) {
+        orchestrator_unlock(orchestrator);
+        return RUNTIME_STATUS_OK;
+    }
+    thread->registration.role = role;
+    set_role_affinity(thread);
+    RuntimeStatus status = RUNTIME_STATUS_OK;
+    if (!thread->registration.affinity_fixed && !thread->pipeline_home_mask) {
+        uint32_t changed = 0;
+        status = apply_thread_plan(orchestrator, thread, &changed);
+    }
+    orchestrator_unlock(orchestrator);
+    return status;
 }
 
 RuntimeStatus orchestrator_rebalance(Orchestrator *orchestrator, const OrchestratorCoreSample *sample,

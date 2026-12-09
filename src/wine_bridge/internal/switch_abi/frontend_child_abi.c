@@ -119,7 +119,7 @@ NTSTATUS carafe_wine_attach_worker(DWORD thread_id)
         if (memory_pid != (worker_child ? worker_child->client.process_id : 0))
             return STATUS_INVALID_CID;
 #if CARAFE_ENABLE_ORCHESTRATOR
-        wine_bridge_track_lock_wait_thread(worker_connection->runtime, worker_connection->process, false);
+        wine_bridge_track_lock_wait_thread(worker_connection->runtime, worker_connection->process, thread_id, false);
 #endif
     }
     return (NTSTATUS)wine_bridge_runtime_to_ntstatus(status);
@@ -525,7 +525,7 @@ static void *run_child_thread(void *argument)
     wine_nx_set_active_pe_teb(child->thread->teb);
     horizon_pin_current_thread(0);
 #if CARAFE_ENABLE_ORCHESTRATOR
-    wine_bridge_track_lock_wait_thread(child->runtime, child->connection->process, true);
+    wine_bridge_track_lock_wait_thread(child->runtime, child->connection->process, child->client.thread_id, true);
 #endif
     child_executing = true;
     horizon_trace("[CHILD] enter PE %p pid=%u", child->entry, child->client.process_id);

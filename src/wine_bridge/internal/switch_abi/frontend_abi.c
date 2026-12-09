@@ -51,7 +51,7 @@ extern NTSTATUS (WINAPI *wine_nx_unix_call_dispatcher_ptr)(unixlib_handle_t, uns
 
 static _Thread_local GuestMachine bootstrap_machine;
 static _Thread_local uint32_t startup_failure_code;
-enum { ARM64_STACK_ALIGNMENT = 16 };
+enum { ARM64_STACK_ALIGNMENT = 16, MAIN_THREAD_PROGRAM_PRIORITY = 0x3b };
 
 int wine_nx_fex_active;
 
@@ -499,9 +499,16 @@ static RuntimeStatus launch_wine(const WineFrontendLaunch *launch, const char *p
         return status;
     if (mode == GUEST_EXECUTION_WOW64_X86)
         wine_frontend_enable_wow64_thread_start();
+    s32 priority = -1;
+    Result priority_query = svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
+    Result priority_result = svcSetThreadPriority(CUR_THREAD_HANDLE, MAIN_THREAD_PROGRAM_PRIORITY);
+    carafe_runtime_tracef("[BOOT] main thread priority %d -> %d rc=%x (query=%x)",
+                          (int)priority, (int)MAIN_THREAD_PROGRAM_PRIORITY,
+                          (unsigned int)priority_result, (unsigned int)priority_query);
     horizon_pin_current_thread(0);
 #if CARAFE_ENABLE_ORCHESTRATOR
-    wine_bridge_track_lock_wait_thread(launch->runtime, wine_bridge_current_process(), true);
+    wine_bridge_track_lock_wait_thread(launch->runtime, wine_bridge_current_process(),
+                                       HandleToULong(teb->ClientId.UniqueThread), true);
 #endif
     SERVER_START_REQ(init_process_done)
     {

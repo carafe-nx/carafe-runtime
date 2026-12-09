@@ -581,6 +581,32 @@ static void explicit_application_affinity_survives_rebalance(void)
     orchestrator_destroy(orchestrator);
 }
 
+static void thread_name_role_and_dxvk_core3_placement(void)
+{
+    CHECK(orchestrator_role_for_thread_name("dxvk-cs") == ORCHESTRATOR_DXVK_QUEUE);
+    CHECK(orchestrator_role_for_thread_name("wined3d_cs") == ORCHESTRATOR_DXVK_QUEUE);
+    CHECK(orchestrator_role_for_thread_name("vkd3d_queue") == ORCHESTRATOR_DXVK_QUEUE);
+    CHECK(orchestrator_role_for_thread_name("dxvk-shader") == ORCHESTRATOR_DXVK_COMPILER);
+    CHECK(orchestrator_role_for_thread_name("dxvk-shader-h") == ORCHESTRATOR_DXVK_COMPILER);
+    CHECK(orchestrator_role_for_thread_name("dxvk-shader-n") == ORCHESTRATOR_DXVK_COMPILER);
+    CHECK(orchestrator_role_for_thread_name("dxvk-shader-l") == ORCHESTRATOR_DXVK_COMPILER);
+    CHECK(orchestrator_role_for_thread_name("other") == ORCHESTRATOR_GUEST_WORKER);
+    CHECK(orchestrator_role_for_thread_name(NULL) == ORCHESTRATOR_GUEST_WORKER);
+
+    MockPlatform platform = {0};
+    Orchestrator *orchestrator = create_orchestrator(&platform, ORCHESTRATOR_ALL_CORES);
+    OrchestratorThreadRegistration worker = registration(&game, 1, ORCHESTRATOR_GUEST_WORKER,
+                                                         CORE_ZERO | CORE_ONE | CORE_TWO, ORCHESTRATOR_ALL_CORES);
+    CHECK(orchestrator_thread_created(orchestrator, &worker) == RUNTIME_STATUS_OK);
+    CHECK(orchestrator_set_thread_role(orchestrator, 1, ORCHESTRATOR_DXVK_QUEUE) == RUNTIME_STATUS_OK);
+    CHECK(platform.core_masks[1] == ORCHESTRATOR_SYSTEM_CORE);
+    CHECK(platform.priorities[1] == 63);
+    CHECK(orchestrator_set_thread_role(orchestrator, 1, ORCHESTRATOR_GUEST_WORKER) == RUNTIME_STATUS_OK);
+    CHECK(platform.core_masks[1] == ORCHESTRATOR_APPLICATION_CORES);
+    CHECK(platform.priorities[1] == 59);
+    orchestrator_destroy(orchestrator);
+}
+
 int main(void)
 {
     replay_placement_and_release();
@@ -598,5 +624,6 @@ int main(void)
     the_runtime_descriptor_cleans_up_on_process_exit();
     pipeline_affinity_is_scoped_to_the_registered_native_thread();
     explicit_application_affinity_survives_rebalance();
+    thread_name_role_and_dxvk_core3_placement();
     return EXIT_SUCCESS;
 }
