@@ -446,13 +446,14 @@ static HRESULT submit_render_samples(WineAudioBuffer *buffer, const AudioRelease
         return AUDIO_OUT_OF_ORDER;
     if (request->frames > buffer->reserved_frames)
         return AUDIO_INVALID_SIZE;
+    RuntimeStatus status = RUNTIME_STATUS_OK;
     if (request->frames) {
         const BYTE *samples = request->flags & AUDIO_BUFFER_SILENT ? NULL : buffer->scratch;
-        RuntimeStatus status = audio_stream_write(buffer->runtime, buffer->stream, samples, request->frames);
-        if (status != RUNTIME_STATUS_OK)
-            return audio_client_status(status);
+        status = audio_stream_write(buffer->runtime, buffer->stream, samples, request->frames);
     }
     buffer->reserved_frames = 0;
+    if (status != RUNTIME_STATUS_OK)
+        return audio_client_status(status);
     return audio_client_status(audio_pump(buffer->runtime));
 }
 

@@ -98,6 +98,21 @@ static void *scratch_mapping;
 static SIZE_T scratch_bytes;
 static ULONG_PTR last_zero_bits;
 static uint32_t queued_periods;
+static RuntimeStatus forced_write_status = RUNTIME_STATUS_OK;
+
+RuntimeStatus __real_audio_stream_write(RuntimeContext *runtime, AudioStreamHandle handle,
+                                        const void *samples, uint32_t source_frames);
+
+RuntimeStatus __wrap_audio_stream_write(RuntimeContext *runtime, AudioStreamHandle handle,
+                                        const void *samples, uint32_t source_frames)
+{
+    if (forced_write_status != RUNTIME_STATUS_OK) {
+        RuntimeStatus status = forced_write_status;
+        forced_write_status = RUNTIME_STATUS_OK;
+        return status;
+    }
+    return __real_audio_stream_write(runtime, handle, samples, source_frames);
+}
 
 NTSTATUS WINAPI NtAllocateVirtualMemory(HANDLE process, void **address, ULONG_PTR zero_bits, SIZE_T *size,
                                        ULONG allocation_type, ULONG protection)
@@ -223,6 +238,13 @@ static void verify_audio_stream(GuestAudioArguments *guest, bool wow64)
     memset(scratch, 0x7f, scratch_bytes);
 
     ReleaseBuffer submit = {.stream = guest->stream, .frames = PLAYED_FRAMES};
+    forced_write_status = RUNTIME_STATUS_LIMIT_REACHED;
+    CHECK(calls[RELEASE_RENDER_BUFFER](&submit) == STATUS_SUCCESS && submit.result == AUDIO_BUFFER_TOO_LARGE);
+    CHECK(calls[GET_RENDER_BUFFER](wow64 ? (void *)&render32 : &render) == STATUS_SUCCESS);
+    CHECK((wow64 ? render32.result : render.result) == S_OK);
+    if (wow64)
+        scratch = (void *)(uintptr_t)guest->scratch;
+    memset(scratch, 0x7f, scratch_bytes);
     CHECK(calls[RELEASE_RENDER_BUFFER](&submit) == STATUS_SUCCESS && submit.result == S_OK);
     AudioStreamArguments command = {.stream = guest->stream};
     CHECK(calls[START_STREAM](&command) == STATUS_SUCCESS && command.result == S_OK);

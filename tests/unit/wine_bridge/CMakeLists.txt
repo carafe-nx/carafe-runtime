@@ -15,6 +15,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND CARAFE
     target_include_directories(test_wine_bridge PRIVATE "${audio_abi_dir}")
     target_include_directories(test_wine_bridge SYSTEM PRIVATE ${CARAFE_TEST_WINE_INCLUDE_DIRS})
     target_compile_definitions(test_wine_bridge PRIVATE CARAFE_TEST_AUDIO_ABI)
+    target_link_options(test_wine_bridge PRIVATE "LINKER:--wrap=audio_stream_write")
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CARAFE_ENABLE_CONFIG AND CARAFE_ENABLE_OVERLAY)
     set(settings_abi "${PROJECT_SOURCE_DIR}/src/wine_bridge/internal/switch_abi/display_settings_abi.c")

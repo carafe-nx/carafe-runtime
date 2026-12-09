@@ -402,6 +402,11 @@ static void test_shutdown_flush(void)
 
     assert(overlay_copy_loading_picture(runtime, &loading_picture, false, &picture_generation) == RUNTIME_STATUS_OK);
     assert(!overlay_finish_loading(NULL));
+    for (unsigned frame = 1; frame < 30; ++frame) {
+        assert(!overlay_loading_vulkan_frame_presented(runtime));
+        assert(overlay_loading_active(runtime));
+        assert(overlay_loading_step(runtime) == OVERLAY_LOADING_FIRST_PICTURE);
+    }
     assert(overlay_loading_vulkan_frame_presented(runtime));
     assert(overlay_loading_step(runtime) == OVERLAY_LOADING_COMPLETE);
     assert(!overlay_loading_vulkan_frame_presented(runtime));

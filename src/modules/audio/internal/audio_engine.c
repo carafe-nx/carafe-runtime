@@ -473,7 +473,7 @@ static RuntimeStatus create_stream(AudioEngine *engine, GuestProcess *owner,
     }
     stream->source_capacity = config->source_capacity_frames;
     stream->event_driven = config->event_driven != 0;
-    stream->output_capacity = (uint32_t)audio_resampler_output_count(&stream->resampler, stream->source_capacity);
+    stream->output_capacity = (uint32_t)audio_resampler_output_count(&stream->resampler, stream->source_capacity) + 1;
     stream->ring = malloc(stream->output_capacity * sizeof(*stream->ring));
     if (!stream->ring) {
         free_stream(stream);
@@ -674,7 +674,8 @@ static uint64_t played_source_frames(const AudioStream *stream)
     uint64_t whole_seconds = stream->output_played / AUDIO_OUTPUT_RATE;
     uint64_t remaining_frames = stream->output_played % AUDIO_OUTPUT_RATE;
     uint32_t source_rate = stream->resampler.source.sample_rate;
-    return whole_seconds * source_rate + remaining_frames * source_rate / AUDIO_OUTPUT_RATE;
+    uint64_t played = whole_seconds * source_rate + remaining_frames * source_rate / AUDIO_OUTPUT_RATE;
+    return played < stream->source_written ? played : stream->source_written;
 }
 
 static RuntimeStatus write_source_frames(AudioStream *stream, const void *samples, uint32_t source_frames)

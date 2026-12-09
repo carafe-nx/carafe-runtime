@@ -910,6 +910,27 @@ static void test_device_clock(void)
     CHECK_OK(runtime_destroy(fixture.runtime));
 }
 
+static void test_resampling_rounding_and_clamping(void)
+{
+    enum { LOW_RATE = 11025, CAPACITY_FRAMES = 220, INITIAL_FRAMES = 111 };
+    AudioFixture fixture = {0};
+    initialize_audio_fixture(&fixture);
+    AudioStreamHandle stream = open_mono_stream(&fixture, NULL, LOW_RATE, CAPACITY_FRAMES,
+                                                AUDIO_RESAMPLING_LINEAR);
+    CHECK_OK(audio_stream_write(fixture.runtime, stream, NULL, INITIAL_FRAMES));
+    CHECK_OK(audio_stream_start(fixture.runtime, stream));
+    CHECK_OK(audio_pump(fixture.runtime));
+    complete_periods(&fixture, 1);
+    AudioStreamState partial = stream_state(&fixture, stream);
+    CHECK(partial.source_played_frames <= partial.source_written_frames);
+    CHECK(partial.source_available_frames > 0);
+    CHECK_OK(audio_stream_write(fixture.runtime, stream, NULL, partial.source_available_frames));
+    drain_audio(&fixture);
+    AudioStreamState drained = stream_state(&fixture, stream);
+    CHECK(drained.source_played_frames == drained.source_written_frames);
+    CHECK_OK(runtime_destroy(fixture.runtime));
+}
+
 static void test_endpoint_properties(void)
 {
     WineAudioPropertyKey endpoint = {0x1da5d803, 0xd492, 0x4edd,
@@ -964,6 +985,7 @@ int main(void)
     test_pcm_formats();
     test_shared_output_and_process_exit();
     test_device_clock();
+    test_resampling_rounding_and_clamping();
     test_endpoint_properties();
     test_decoder_framing();
     test_demuxer_stream();
