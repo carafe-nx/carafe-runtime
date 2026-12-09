@@ -20,15 +20,13 @@
 #include "../protocol_internal.h"
 
 #if CARAFE_ENABLE_OVERLAY
-extern unsigned long long wine_nx_file_read_bytes;
 static atomic_uint_fast64_t loading_read_start;
 static _Atomic(RuntimeContext *) loading_read_runtime;
 
 void wine_bridge_loading_reads_begin(RuntimeContext *runtime)
 {
     file_system_log_device_caches(runtime);
-    uint64_t bytes = __atomic_load_n(&wine_nx_file_read_bytes, __ATOMIC_RELAXED);
-    atomic_store_explicit(&loading_read_start, bytes, memory_order_relaxed);
+    atomic_store_explicit(&loading_read_start, file_system_device_bytes_read(), memory_order_relaxed);
     atomic_store_explicit(&loading_read_runtime, runtime, memory_order_release);
 }
 
@@ -37,7 +35,7 @@ uint64_t wine_bridge_loading_bytes_read(RuntimeContext *runtime)
     if (atomic_load_explicit(&loading_read_runtime, memory_order_acquire) != runtime)
         return 0;
     uint64_t start = atomic_load_explicit(&loading_read_start, memory_order_relaxed);
-    return __atomic_load_n(&wine_nx_file_read_bytes, __ATOMIC_RELAXED) - start;
+    return file_system_device_bytes_read() - start;
 }
 #endif
 
