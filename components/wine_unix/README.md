@@ -26,8 +26,8 @@ translation. The archives retain the pinned call sites and any code mixed with
 those Wine-facing entry points. They do not compile Autorun's in-process
 Horizon server (`horizon.c`, `horizon_network.c`, `horizon_nsi.c`), its
 runtime startup, memory or compositor backend, or the native network, audio,
-media and input Unix-call providers. [The bridge](../../src/wine_bridge/README.md)
-must route those provider contracts to the modules. Graphics, VM and FEX
+media and input Unix-call providers. [The bridge](../../src/wine_bridge/)
+routes those provider contracts to the modules. Graphics, VM and FEX
 hot paths still need direct adapters.
 
 The component does not build Box64, SDL2 or SDL2_ttf, `usb_storage.c`, any
