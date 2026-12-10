@@ -36,8 +36,8 @@ when the host address space extends beyond 4 GiB.
 
 ## Output artifacts
 
-The build preserves the layout and archive formats used by `carafe` and
-`carafe-lab`. The loader accepts the legacy runtime name in `carafe/argv`.
+The build preserves the layout and archive formats used by `carafe`. The loader
+accepts the legacy runtime name in `carafe/argv`.
 Symbolization tools should use the renamed ELF.
 
 - `out/layout/` — ready-to-pack NSP runtime tree:
@@ -46,7 +46,7 @@ Symbolization tools should use the renamed ELF.
   - `control/`, `logo/` (default Switch icon and logo)
   - `mono/` (optional Wine Mono archive)
 - `out/symbols/` — `carafe-runtime.elf` with debug symbols (never packed into NSP; used on PC
-  and in `Carafe Lab` to symbolize crash addresses).
+  to symbolize crash addresses).
 - `out/carafe-runtime.bin` — packed runtime archive consumed by the desktop `carafe` app.
 
 With Wine Unix enabled, the Switch runtime takes the executable and arguments from the loader

@@ -56,8 +56,8 @@ and bridged components retain their own licenses:
 
 | Component | License |
 |---|---|
-| `carafe-runtime` (`src/core/`, `src/modules/`, `src/extensions/`) | GPL-3.0-or-later |
-| `src/wine_bridge/` (our Wine adapter layer) & Wine-derived files | LGPL-2.1-or-later |
+| `carafe-runtime` (`src/core/`, `src/modules/`, `src/extensions/`, `src/wine_bridge/`) | GPL-3.0-or-later |
+| `Wine` (external component) | LGPL-2.1-or-later |
 | `FEX` (external component) | MIT |
 | `DXVK`, `dxwrapper` (external components) | Zlib |
 | `nx-hbloader` (`loader/`) | ISC |
