@@ -1,0 +1,55 @@
+name: Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libpng-dev \
+            libjpeg-dev \
+            libfreetype-dev \
+            libharfbuzz-dev \
+            libavcodec-dev \
+            libavformat-dev \
+            libavutil-dev \
+            libswresample-dev \
+            libswscale-dev
+
+      - name: Check module boundaries
+        run: python3 scripts/check-boundaries.py
+
+      - name: Configure host tests
+        run: |
+          cmake -S . -B build-host -G Ninja \
+            -DCARAFE_HOST_TESTS=ON \
+            -DCARAFE_ENABLE_CONFIG=ON \
+            -DCARAFE_ENABLE_OVERLAY=ON \
+            -DCARAFE_ENABLE_ORCHESTRATOR=ON
+
+      - name: Build host tests
+        run: cmake --build build-host
+
+      - name: Run host unit tests
+        run: ctest --test-dir build-host --output-on-failure

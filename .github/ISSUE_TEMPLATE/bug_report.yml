@@ -1,0 +1,79 @@
+name: Bug report
+description: Something in Carafe Runtime does not work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Questions go to
+        [Q&A](https://github.com/carafe-nx/carafe/discussions/categories/q-a), and how a particular game runs
+        goes to [Compatibility](https://github.com/carafe-nx/carafe/discussions/categories/compatibility).
+
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where does it happen?
+      options:
+        - When building the runtime (Docker / CMake / host tests)
+        - When a game starts or runs on the Switch
+        - In the in-game overlay or settings menu
+    validations:
+      required: true
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Build or launch …
+        2. Trigger …
+        3. …
+
+  - type: input
+    id: runtime-version
+    attributes:
+      label: Carafe Runtime version or commit
+      description: Release tag or git commit SHA of `carafe-runtime`.
+      placeholder: v0.1.0 or commit SHA
+    validations:
+      required: true
+
+  - type: input
+    id: switch
+    attributes:
+      label: Switch firmware and Atmosphère versions
+      description: Needed when the problem happens on the console.
+      placeholder: firmware 19.0.1, Atmosphère 1.8.0
+
+  - type: input
+    id: game
+    attributes:
+      label: Game and its version
+      description: Needed when the problem is about a game.
+      placeholder: OpenTTD 15.3, 32-bit
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Attach `carafe-runtime.log` (and `carafe-overlay.log` if relevant) from the Switch, or paste the build/test
+        output for a host build failure.
+
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Before you send
+      options:
+        - label: I searched the existing issues and did not find this bug.
+          required: true
+        - label: This report contains no firmware, keys, games or links to them.
+          required: true
