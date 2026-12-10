@@ -1,64 +1,71 @@
-# Carafe Runtime
+<div align="center">
 
-Modular Windows compatibility runtime for Nintendo Switch (Horizon OS), built as a clean,
-extensible C11 modular monolith with a stable C ABI (ready for incremental Rust modules).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/github/banner-dark.png">
+  <img src="assets/github/banner-light.png" alt="Carafe" width="447">
+</picture>
 
-`carafe-runtime` owns everything that runs on the Switch inside an NSP: the Horizon OS runtime
-core, Wine bridge, CPU translation integration (FEX), Vulkan/GPU integration (Mesa NVK/NAK,
-DXVK, dxwrapper), and optional Carafe extensions (`loader`, `config`, `overlay`, `orchestrator`).
-The desktop application and NSP packer live in `carafe`.
+**Windows compatibility runtime for Nintendo Switch**
 
-## Architecture at a glance
+[![Release](https://img.shields.io/github/v/release/carafe-nx/carafe-runtime?include_prereleases&label=release)](https://github.com/carafe-nx/carafe-runtime/releases)
+[![License](https://img.shields.io/github/license/carafe-nx/carafe-runtime)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Nintendo%20Switch-E60012?logo=nintendoswitch&logoColor=white)](docs/development.md)
 
-- **Explicit entry point:** `src/main.c` creates the runtime, discovers built-in and external
-  modules, resolves dependencies, and transfers control to Wine.
-- **Modular monolith (`src/modules/`):** independent subsystems (`memory`, `processes`,
-  `synchronization`, `named_pipes`, `async_io`, `file_system`, `networking`, `windowing`,
-  `registry`, `audio`, `logging`, `translation`, `graphics`) with strict `public/` vs `internal/`
-  boundaries.
-- **Two execution paths:**
-  - `server_bus` (`O(1)` opcode dispatch table) for OS object operations (`CreateProcess`,
-    `CreateFile`, `CreateNamedPipe`, `CreateWindow`, waits).
-  - `hot_path` (direct function pointers, zero dispatch overhead) for graphics, FEX JIT,
-    memory allocation, and fast synchronization.
-- **Lean by design:** no Autorun UI launcher, no SDL2/SDL2_ttf, no Box64, no USB storage driver.
+[![C11](https://img.shields.io/badge/C11-00599C?logo=c&logoColor=white)](CMakeLists.txt)
+[![Wine](https://img.shields.io/badge/Wine-11.18-800000?logo=wine&logoColor=white)](https://www.winehq.org)
+[![FEX](https://img.shields.io/badge/FEX-x86%2Fx64%20JIT-1F2937)](components/fex/README.md)
+[![DXVK](https://img.shields.io/badge/DXVK-Vulkan-AC162C)](components/dxvk/README.md)
+[![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)](docker/README.md)
 
-## Build-time extensions and external modules
+</div>
 
-Carafe-specific features live in `src/extensions/` and are enabled with CMake options (disabled
-by default for minimal standalone runtime builds):
+`carafe-runtime` owns everything that runs inside an NSP on Nintendo Switch (Horizon OS): the Horizon OS compatibility layer, the Wine bridge, CPU translation (FEX), the Vulkan/GPU stack (Mesa NVK/NAK, DXVK, dxwrapper), the loader, and the in-game overlay.
 
-- `-DCARAFE_ENABLE_LOADER=ON|OFF`
-- `-DCARAFE_ENABLE_CONFIG=ON|OFF`
-- `-DCARAFE_ENABLE_OVERLAY=ON|OFF`
-- `-DCARAFE_ENABLE_ORCHESTRATOR=ON|OFF`
-- `-DCARAFE_ENABLE_DXWRAPPER=ON|OFF`
-- `-DCARAFE_ENABLE_MONO=ON|OFF`
+The desktop app and NSP packer live in [Carafe](https://github.com/carafe-nx/carafe).
 
-External developers can extend the runtime without forking `carafe-runtime`:
+## How it works
 
-- `-DCARAFE_EXTERNAL_MODULES_DIR=/path/to/modules` — auto-discovers and links external modules
-  implementing `RuntimeModule` (`CARAFE_REGISTER_MODULE`).
-- `-DCARAFE_EXTRA_PATCHES_DIR=/path/to/patches` — applies additional component patches on top
-  of `components/<name>/patches/`.
+- **Core and subsystems (`src/core/`, `src/modules/`):** memory, processes and threads, synchronization, filesystem (with SD/RomFS/Save caching), networking, registry, audio, graphics, windowing and input, logging, and FEX integration.
+- **Wine bridge (`src/wine_bridge/`):** connects Wine server requests and Unix call tables to the Switch runtime layer.
+- **Carafe extensions (`src/extensions/`):**
+  - `loader` — title startup and launch arguments;
+  - `config` — loading and saving per-title settings (`carafe.json`);
+  - `overlay` — loading screen, frame counter (HUD), in-game settings menu, and on-screen keyboard;
+  - `orchestrator` — Switch core placement and thread priority management.
+- **Components (`components/`, `loader/`):** patches and build recipes for Wine, FEX, DXVK, dxwrapper, Wine Mono, and the `nx-hbloader`-based loader.
+
+## Build options and external modules
+
+Carafe-specific features live in `src/extensions/` and are toggled via CMake options (off by default for minimal standalone builds):
+
+- `-DCARAFE_ENABLE_LOADER=ON|OFF` — Carafe loader integration
+- `-DCARAFE_ENABLE_CONFIG=ON|OFF` — `carafe.json` configuration support
+- `-DCARAFE_ENABLE_OVERLAY=ON|OFF` — overlay, HUD, and Switch settings menu
+- `-DCARAFE_ENABLE_ORCHESTRATOR=ON|OFF` — thread core placement and priorities
+- `-DCARAFE_ENABLE_DXWRAPPER=ON|OFF` — dxwrapper support
+- `-DCARAFE_ENABLE_MONO=ON|OFF` — Wine Mono support
+
+External modules and component patches can be added without forking `carafe-runtime`:
+
+- `-DCARAFE_EXTERNAL_MODULES_DIR=/path/to/modules` — auto-discovers and links external `RuntimeModule` implementations (`CARAFE_REGISTER_MODULE`).
+- `-DCARAFE_EXTRA_PATCHES_DIR=/path/to/patches` — applies additional component patches on top of `components/<name>/patches/`.
 
 ## Documentation
 
 - [AGENTS.md](AGENTS.md) — engineering rules and workflow for contributors and agents.
-- [docs/architecture.md](docs/architecture.md) — system structure, call paths, and scope.
+- [docs/architecture.md](docs/architecture.md) — system structure, call paths, and module scope.
 - [docs/module-contract.md](docs/module-contract.md) — `RuntimeModule` contract and external SDK.
-- [docs/development.md](docs/development.md) — Docker build, outputs (`layout/`, `symbols/`), and testing.
+- [docs/development.md](docs/development.md) — Docker build, outputs (`out/layout/`, `out/symbols/`, `out/carafe-runtime.bin`), and testing.
 
 ## Licensing
 
-`carafe-runtime` is licensed under **GPL-3.0-or-later** (matching `carafe`), while third-party
-and bridged components retain their own licenses:
+`carafe-runtime` is licensed under **GPL-3.0-or-later** (matching [Carafe](https://github.com/carafe-nx/carafe)), while third-party components retain their own licenses:
 
 | Component | License |
 |---|---|
-| `carafe-runtime` (`src/core/`, `src/modules/`, `src/extensions/`, `src/wine_bridge/`) | GPL-3.0-or-later |
-| `Wine` (external component) | LGPL-2.1-or-later |
-| `FEX` (external component) | MIT |
-| `DXVK`, `dxwrapper` (external components) | Zlib |
-| `nx-hbloader` (`loader/`) | ISC |
-| `Mesa NVK/NAK` (external component) | MIT |
+| `Wine` | LGPL-2.1-or-later |
+| `FEX` | MIT |
+| `DXVK` | Zlib |
+| `dxwrapper` | Zlib |
+| `nx-hbloader` | ISC |
+| `Mesa NVK/NAK` | MIT |
