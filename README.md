@@ -21,6 +21,8 @@
 
 `carafe-runtime` owns everything that runs inside an NSP on Nintendo Switch (Horizon OS): the Horizon OS compatibility layer, the Wine bridge, CPU translation (FEX), the Vulkan/GPU stack (Mesa NVK/NAK, DXVK, dxwrapper), the loader, and the in-game overlay.
 
+Built on the implementation of [Autorun](https://github.com/autorunhq/autorun).
+
 The desktop app and NSP packer live in [Carafe](https://github.com/carafe-nx/carafe).
 
 ## How it works
