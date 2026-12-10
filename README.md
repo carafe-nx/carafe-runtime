@@ -13,9 +13,9 @@
 
 [![C11](https://img.shields.io/badge/C11-00599C?logo=c&logoColor=white)](CMakeLists.txt)
 [![Wine](https://img.shields.io/badge/Wine-11.18-800000?logo=wine&logoColor=white)](https://www.winehq.org)
-[![FEX](https://img.shields.io/badge/FEX-x86%2Fx64%20JIT-1F2937)](components/fex/README.md)
-[![DXVK](https://img.shields.io/badge/DXVK-Vulkan-AC162C)](components/dxvk/README.md)
-[![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)](docker/README.md)
+[![FEX](https://img.shields.io/badge/FEX-x86%2Fx64%20JIT-1F2937)](docs/components.md#fex)
+[![DXVK](https://img.shields.io/badge/DXVK-Vulkan-AC162C)](docs/components.md#dxvk)
+[![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)](docs/development.md#docker-build)
 
 </div>
 
@@ -56,6 +56,7 @@ External modules and component patches can be added without forking `carafe-runt
 - [docs/architecture.md](docs/architecture.md) — system structure, call paths, and module scope.
 - [docs/module-contract.md](docs/module-contract.md) — `RuntimeModule` contract and external SDK.
 - [docs/development.md](docs/development.md) — Docker build, outputs (`out/layout/`, `out/symbols/`, `out/carafe-runtime.bin`), and testing.
+- [docs/components.md](docs/components.md) — upstream component builds, patches, and staging (FEX, DXVK, dxwrapper, Mono, Wine PE, Wine Unix).
 
 ## Licensing
 
