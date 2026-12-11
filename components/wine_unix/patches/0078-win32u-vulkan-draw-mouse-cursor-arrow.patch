@@ -1,5 +1,5 @@
 diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
-index aa1db54..9ceb16e 100644
+index aa1db54..6f45d56 100644
 --- a/dlls/win32u/vulkan.c
 +++ b/dlls/win32u/vulkan.c
 @@ -303,6 +303,7 @@ struct swapchain
@@ -31,7 +31,7 @@ index aa1db54..9ceb16e 100644
  #endif
      if (!nx_swapchain_displaced( swapchain ))
      {
-@@ -4610,6 +4618,209 @@ static void nx_osk_present( struct vulkan_queue *queue, VkPresentInfoKHR *presen
+@@ -4610,6 +4618,235 @@ static void nx_osk_present( struct vulkan_queue *queue, VkPresentInfoKHR *presen
      present_info->waitSemaphoreCount = 1;
      present_info->pWaitSemaphores = &per->done;
  }
@@ -48,6 +48,8 @@ index aa1db54..9ceb16e 100644
 +    VkCommandPool pool;
 +    VkCommandBuffer *cmds;
 +    VkSemaphore *done;
++    VkFence *fences;
++    BOOL *fence_unsignaled;
 +    VkBuffer buffer;
 +    VkDeviceMemory memory;
 +    BOOL ready, failed;
@@ -59,6 +61,8 @@ index aa1db54..9ceb16e 100644
 +
 +    for (i = 0; cursor->done && i < cursor->count; i++)
 +        device->p_vkDestroySemaphore( device->host.device, cursor->done[i], NULL );
++    for (i = 0; cursor->fences && i < cursor->count; i++)
++        device->p_vkDestroyFence( device->host.device, cursor->fences[i], NULL );
 +    if (cursor->pool) device->p_vkDestroyCommandPool( device->host.device, cursor->pool, NULL );
 +    if (cursor->buffer) device->p_vkDestroyBuffer( device->host.device, cursor->buffer, NULL );
 +    if (cursor->memory) device->p_vkFreeMemory( device->host.device, cursor->memory, NULL );
@@ -66,6 +70,8 @@ index aa1db54..9ceb16e 100644
 +    cursor->buffer = VK_NULL_HANDLE;
 +    cursor->memory = VK_NULL_HANDLE;
 +    if (cursor->done) memset( cursor->done, 0, cursor->count * sizeof(*cursor->done) );
++    if (cursor->fences) memset( cursor->fences, 0, cursor->count * sizeof(*cursor->fences) );
++    if (cursor->fence_unsignaled) memset( cursor->fence_unsignaled, 0, cursor->count * sizeof(*cursor->fence_unsignaled) );
 +    cursor->ready = FALSE;
 +}
 +
@@ -74,6 +80,8 @@ index aa1db54..9ceb16e 100644
 +    nx_cursor_release( device, cursor );
 +    free( cursor->cmds );
 +    free( cursor->done );
++    free( cursor->fences );
++    free( cursor->fence_unsignaled );
 +    free( cursor->images );
 +    free( cursor );
 +}
@@ -89,6 +97,8 @@ index aa1db54..9ceb16e 100644
 +    VkCommandPoolCreateInfo pool_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
 +    VkCommandBufferAllocateInfo cmd_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
 +    VkSemaphoreCreateInfo semaphore_info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
++    VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
++                                    .flags = VK_FENCE_CREATE_SIGNALED_BIT};
 +    VkMemoryRequirements req;
 +    void *pixels;
 +    uint32_t i, t;
@@ -100,6 +110,8 @@ index aa1db54..9ceb16e 100644
 +            !(cursor->images = calloc( cursor->count, sizeof(*cursor->images) )) ||
 +            !(cursor->cmds = calloc( cursor->count, sizeof(*cursor->cmds) )) ||
 +            !(cursor->done = calloc( cursor->count, sizeof(*cursor->done) )) ||
++            !(cursor->fences = calloc( cursor->count, sizeof(*cursor->fences) )) ||
++            !(cursor->fence_unsignaled = calloc( cursor->count, sizeof(*cursor->fence_unsignaled) )) ||
 +            device->p_vkGetSwapchainImagesKHR( device->host.device, swapchain->obj.host.swapchain, &cursor->count, cursor->images ))
 +            cursor->failed = TRUE;
 +    }
@@ -135,7 +147,10 @@ index aa1db54..9ceb16e 100644
 +    cmd_info.commandBufferCount = cursor->count;
 +    if (device->p_vkAllocateCommandBuffers( device->host.device, &cmd_info, cursor->cmds )) goto failed;
 +    for (i = 0; i < cursor->count; i++)
++    {
 +        if (device->p_vkCreateSemaphore( device->host.device, &semaphore_info, NULL, &cursor->done[i] )) goto failed;
++        if (device->p_vkCreateFence( device->host.device, &fence_info, NULL, &cursor->fences[i] )) goto failed;
++    }
 +    cursor->family = family;
 +    cursor->ready = TRUE;
 +    nx_vk_trace( "[NXVK] mouse arrow copied over %u images", cursor->count );
@@ -203,6 +218,11 @@ index aa1db54..9ceb16e 100644
 +    if (!count) return;
 +
 +    cmd = cursor->cmds[index];
++    if (!cursor->fence_unsignaled[index])
++    {
++        if (device->p_vkWaitForFences( device->host.device, 1, &cursor->fences[index], VK_TRUE, UINT64_MAX ))
++            return;
++    }
 +    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 +    if (device->p_vkBeginCommandBuffer( cmd, &begin )) return;
 +    barrier.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
@@ -234,14 +254,20 @@ index aa1db54..9ceb16e 100644
 +    submit.pCommandBuffers = &cmd;
 +    submit.signalSemaphoreCount = 1;
 +    submit.pSignalSemaphores = &cursor->done[index];
-+    if (device->p_vkQueueSubmit( queue->host.queue, 1, &submit, VK_NULL_HANDLE )) return;
++    if (!cursor->fence_unsignaled[index])
++    {
++        if (device->p_vkResetFences( device->host.device, 1, &cursor->fences[index] )) return;
++        cursor->fence_unsignaled[index] = TRUE;
++    }
++    if (device->p_vkQueueSubmit( queue->host.queue, 1, &submit, cursor->fences[index] )) return;
++    cursor->fence_unsignaled[index] = FALSE;
 +    present_info->waitSemaphoreCount = 1;
 +    present_info->pWaitSemaphores = &cursor->done[index];
 +}
  #endif
  
  static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentInfoKHR *client_present_info )
-@@ -4716,6 +4927,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+@@ -4716,6 +4953,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
      pthread_mutex_lock( &present_lock );
  #ifdef __SWITCH__
      nx_osk_present( queue, present_info, client_swapchains, &pool );
@@ -249,7 +275,7 @@ index aa1db54..9ceb16e 100644
  #endif
  #ifdef WINE_NX_MESA_SWITCH
      if (present_info->swapchainCount)
-@@ -5674,6 +5886,11 @@ static void nx_displace_swapchain( struct swapchain *swapchain )
+@@ -5674,6 +5912,11 @@ static void nx_displace_swapchain( struct swapchain *swapchain )
          nx_osk_free( device, swapchain->nx_osk );
          swapchain->nx_osk = NULL;
      }
