@@ -91,7 +91,7 @@ def main(arguments):
         return
     options, paths = build_options(arguments)
     asset_mounts = carafe_asset_mounts()
-    jobs = os.environ.get("JOBS", "2")
+    jobs = os.environ.get("JOBS", str(os.cpu_count() or 4))
     if not re.fullmatch(r"[1-9][0-9]*", jobs):
         raise ValueError("JOBS must be a positive integer")
     workspace = hashlib.sha256(os.fsencode(os.path.normcase(ROOT))).hexdigest()

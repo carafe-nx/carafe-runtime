@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export LC_ALL=C
-export JOBS=${JOBS:-2}
+export JOBS=${JOBS:-$(nproc)}
 
 phase=$1
 workspace=$2

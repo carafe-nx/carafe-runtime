@@ -15,7 +15,7 @@ source_directory="$cache_directory/source"
 object_directory="$cache_directory/obj"
 payload_directory="$cache_directory/payload"
 stamp="$cache_directory/build.stamp"
-jobs=${JOBS:-2}
+jobs=${JOBS:-$(nproc)}
 export PATH="${WINE_NX_LLVM_MINGW:-/opt/llvm-mingw}/bin:$PATH"
 
 source "$component_directory/revision.txt"

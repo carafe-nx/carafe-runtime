@@ -98,7 +98,7 @@ build_architecture()
         [ "$module" != d3d10core ] || module=d3d10
         set -- "$@" "src/$module/$dll"
     done
-    ninja -C "$arch_build" -j "${JOBS:-2}" "$@"
+    ninja -C "$arch_build" -j "${JOBS:-$(nproc)}" "$@"
     for dll_path do
         cp "$arch_build/$dll_path" "$destination/"
     done

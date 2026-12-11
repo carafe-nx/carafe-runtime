@@ -15,7 +15,7 @@ source_directory="$cache_directory/source"
 wow64_build="$cache_directory/wow64"
 arm64ec_build="$cache_directory/arm64ec"
 stamp="$cache_directory/build.stamp"
-jobs=${JOBS:-2}
+jobs=${JOBS:-$(nproc)}
 export PATH="${WINE_NX_LLVM_MINGW:-/opt/llvm-mingw}/bin:$PATH"
 
 source "$component_directory/revision.txt"
