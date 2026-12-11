@@ -366,27 +366,66 @@ RuntimeStatus windowing_display_generation(RuntimeContext *runtime, uint64_t *ou
     return status;
 }
 
+static const char *const cursor_arrow_rows[] = {
+    "B", "BB", "BWB", "BWWB", "BWWWB", "BWWWWB", "BWWWWWB", "BWWWWWWB", "BWWWWWWWB",
+    "BWWWWWWWWB", "BWWWWWWWWWB", "BWWWWWWBBBBB", "BWWWBWWB", "BWWBBWWB", "BWB  BWWB",
+    "BB   BWWB", "B     BWWB", "      BWWB", "       BB"
+};
+
+_Static_assert(sizeof(cursor_arrow_rows) / sizeof(*cursor_arrow_rows) == WINDOWING_CURSOR_HEIGHT,
+               "Cursor arrow height");
+
+static uint32_t cursor_arrow_pixel(uint32_t row, uint32_t column)
+{
+    const char *line = cursor_arrow_rows[row];
+    for (uint32_t index = 0; index <= column; ++index) {
+        if (!line[index])
+            return 0;
+        if (index == column) {
+            if (line[index] == 'B')
+                return UINT32_C(0xff000000);
+            if (line[index] == 'W')
+                return UINT32_C(0xffffffff);
+            return 0;
+        }
+    }
+    return 0;
+}
+
+RuntimeStatus windowing_cursor_frame(RuntimeContext *runtime, WindowingCursorFrame *out_frame)
+{
+    if (!out_frame)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingState *state;
+    RuntimeStatus status = windowing_lock_state(runtime, &state);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    if (!state->display.cursor_visible) {
+        windowing_unlock_state(state);
+        return RUNTIME_STATUS_NOT_FOUND;
+    }
+    out_frame->x = (int32_t)state->display.x;
+    out_frame->y = (int32_t)state->display.y;
+    for (uint32_t row = 0; row < WINDOWING_CURSOR_HEIGHT; ++row)
+        for (uint32_t column = 0; column < WINDOWING_CURSOR_WIDTH; ++column)
+            out_frame->pixels[row * WINDOWING_CURSOR_WIDTH + column] = cursor_arrow_pixel(row, column);
+    windowing_unlock_state(state);
+    return RUNTIME_STATUS_OK;
+}
+
 static WindowingRectangle draw_cursor(const WindowingDisplayState *display, uint32_t *pixels, uint32_t width,
                                       uint32_t height, size_t stride)
 {
-    enum { CURSOR_WIDTH = 12 };
-    static const char *const arrow[] = {
-        "B", "BB", "BWB", "BWWB", "BWWWB", "BWWWWB", "BWWWWWB", "BWWWWWWB", "BWWWWWWWB",
-        "BWWWWWWWWB", "BWWWWWWWWWB", "BWWWWWWBBBBB", "BWWWBWWB", "BWWBBWWB", "BWB  BWWB",
-        "BB   BWWB", "B     BWWB", "      BWWB", "       BB"
-    };
     uint32_t x = (uint32_t)(display->x * width / WINDOWING_TOUCH_WIDTH);
     uint32_t y = (uint32_t)(display->y * height / WINDOWING_TOUCH_HEIGHT);
-    uint32_t cursor_height = sizeof(arrow) / sizeof(*arrow);
-    uint32_t drawn_width = width - x < CURSOR_WIDTH ? width - x : CURSOR_WIDTH;
-    uint32_t drawn_height = height - y < cursor_height ? height - y : cursor_height;
+    uint32_t drawn_width = width - x < WINDOWING_CURSOR_WIDTH ? width - x : WINDOWING_CURSOR_WIDTH;
+    uint32_t drawn_height = height - y < WINDOWING_CURSOR_HEIGHT ? height - y : WINDOWING_CURSOR_HEIGHT;
     for (uint32_t row = 0; row < drawn_height; ++row) {
         uint32_t *destination = pixels + (y + row) * stride + x;
-        for (uint32_t column = 0; column < drawn_width && arrow[row][column]; ++column) {
-            if (arrow[row][column] == 'B')
-                destination[column] = UINT32_C(0xff000000);
-            if (arrow[row][column] == 'W')
-                destination[column] = UINT32_C(0xffffffff);
+        for (uint32_t column = 0; column < drawn_width; ++column) {
+            uint32_t pixel = cursor_arrow_pixel(row, column);
+            if (pixel)
+                destination[column] = pixel;
         }
     }
     return (WindowingRectangle){(int32_t)x, (int32_t)y, (int32_t)(x + drawn_width), (int32_t)(y + drawn_height)};

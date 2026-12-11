@@ -889,6 +889,26 @@ static void test_touch_hits_scaled_monitor(RuntimeContext *context)
     OK(runtime_notify_process_exited(context, &guest));
 }
 
+static void test_cursor_frame_export(RuntimeContext *context)
+{
+    WindowingCursorFrame frame;
+    CHECK(windowing_cursor_frame(NULL, &frame) == RUNTIME_STATUS_INVALID_ARGUMENT);
+    CHECK(windowing_cursor_frame(context, NULL) == RUNTIME_STATUS_INVALID_ARGUMENT);
+
+    OK(windowing_set_cursor_visible(context, false));
+    CHECK(windowing_cursor_frame(context, &frame) == RUNTIME_STATUS_NOT_FOUND);
+
+    OK(windowing_pointer_set_position(context, 321, 123));
+    OK(windowing_set_cursor_visible(context, true));
+    OK(windowing_cursor_frame(context, &frame));
+    CHECK(frame.x == 321 && frame.y == 123);
+    CHECK(frame.pixels[0] == UINT32_C(0xff000000));
+    CHECK(frame.pixels[1] == 0);
+    CHECK(frame.pixels[2 * WINDOWING_CURSOR_WIDTH + 1] == UINT32_C(0xffffffff));
+    CHECK(frame.pixels[18 * WINDOWING_CURSOR_WIDTH + 7] == UINT32_C(0xff000000));
+    CHECK(frame.pixels[18 * WINDOWING_CURSOR_WIDTH + 9] == 0);
+}
+
 int main(void)
 {
     RuntimeContext *context = start_runtime();
@@ -906,6 +926,7 @@ int main(void)
     test_display_input(context);
     test_pointer_clamps_to_scaled_display(context);
     test_touch_hits_scaled_monitor(context);
+    test_cursor_frame_export(context);
     OK(runtime_destroy(context));
     context = start_runtime();
     test_floating_keyboard(context);

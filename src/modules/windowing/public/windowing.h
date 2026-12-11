@@ -763,6 +763,18 @@ RuntimeStatus windowing_pointer_set_position(RuntimeContext *, int32_t x, int32_
 RuntimeStatus windowing_set_display_cursor_bounds(RuntimeContext *, const WindowingRectangle *clip);
 RuntimeStatus windowing_set_cursor_visible(RuntimeContext *, bool visible);
 
+enum {
+    WINDOWING_CURSOR_WIDTH = 12,
+    WINDOWING_CURSOR_HEIGHT = 19
+};
+
+typedef struct WindowingCursorFrame {
+    int32_t x, y;
+    uint32_t pixels[WINDOWING_CURSOR_WIDTH * WINDOWING_CURSOR_HEIGHT];
+} WindowingCursorFrame;
+
+RuntimeStatus windowing_cursor_frame(RuntimeContext *, WindowingCursorFrame *out_frame);
+
 /* Get visible overlay geometry, or NOT_FOUND when hidden. Copy into caller-owned
  * BGRA or RGBA rows and return the generation copied. Stride is measured in bytes. */
 RuntimeStatus windowing_osk_frame(RuntimeContext *, uint32_t width, uint32_t height, WindowingOskFrame *);

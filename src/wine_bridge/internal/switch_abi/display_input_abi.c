@@ -579,6 +579,25 @@ void wine_nx_cursor_show(int visible)
         wine_nx_fb_present();
 }
 
+int wine_nx_cursor_frame(int *x, int *y, uint32_t *argb)
+{
+    if (!x || !y || !argb)
+        return 0;
+    RuntimeContext *runtime = wine_bridge_active_runtime();
+    WindowingCursorFrame frame;
+    RuntimeStatus status = windowing_cursor_frame(runtime, &frame);
+    if (status == RUNTIME_STATUS_NOT_FOUND)
+        return 0;
+    if (status != RUNTIME_STATUS_OK) {
+        report_display_error(runtime, status, "wine_bridge: cursor frame query failed");
+        return 0;
+    }
+    *x = (int)frame.x;
+    *y = (int)frame.y;
+    memcpy(argb, frame.pixels, sizeof(frame.pixels));
+    return 1;
+}
+
 void wine_nx_input_take(struct input_snapshot *out)
 {
     if (!out)
