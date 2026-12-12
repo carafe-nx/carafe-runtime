@@ -282,6 +282,7 @@ RuntimeStatus windowing_queue_input(WindowingWindow *, const WindowingMessage *,
 RuntimeStatus windowing_queue_raw_input(WindowingWindow *, const WindowingMessage *);
 RuntimeStatus windowing_reparent_locked(WindowingWindow *, WindowingWindow *);
 WindowingWindow *windowing_pointer_target(WindowingDesktop *, int32_t, int32_t);
+WindowingWindow *windowing_mouse_target(WindowingDesktop *, WindowingWindow *, int32_t, int32_t);
 WindowingWindow *lookup_user_window(WindowingGuest *, uint32_t);
 
 bool windowing_window_visible(const WindowingWindow *);

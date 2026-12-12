@@ -1041,7 +1041,7 @@ static WindowingWindow *hardware_target(WindowingThread *caller, WindowingWindow
     }
     if (foreground->capture)
         return foreground->capture;
-    return explicit_window ? explicit_window : windowing_pointer_target(desktop, x, y);
+    return windowing_mouse_target(desktop, explicit_window, x, y);
 }
 
 static uint32_t mouse_key_flags(const WindowingInputState *state, uint32_t buttons)

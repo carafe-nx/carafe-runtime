@@ -121,9 +121,8 @@ static WindowingScreenPoint map_raw_monitor_point(const WindowingStation *statio
     };
 }
 
-WindowingWindow *windowing_pointer_target(WindowingDesktop *desktop, int32_t x, int32_t y)
+static WindowingWindow *pointer_target_at_point(WindowingDesktop *desktop, WindowingScreenPoint point)
 {
-    WindowingScreenPoint point = map_raw_monitor_point(desktop->station, (WindowingScreenPoint){x, y});
     for (WindowingWindow *root = desktop->roots; root; root = root->sibling) {
         if (!root->visible)
             continue;
@@ -133,6 +132,33 @@ WindowingWindow *windowing_pointer_target(WindowingDesktop *desktop, int32_t x, 
                 return window;
     }
     return NULL;
+}
+
+WindowingWindow *windowing_pointer_target(WindowingDesktop *desktop, int32_t x, int32_t y)
+{
+    return pointer_target_at_point(desktop, map_raw_monitor_point(desktop->station, (WindowingScreenPoint){x, y}));
+}
+
+WindowingWindow *windowing_mouse_target(WindowingDesktop *desktop, WindowingWindow *explicit_window,
+                                        int32_t x, int32_t y)
+{
+    WindowingScreenPoint point = map_raw_monitor_point(desktop->station, (WindowingScreenPoint){x, y});
+    WindowingWindow *scope = explicit_window ? explicit_window : pointer_target_at_point(desktop, point);
+    if (!scope)
+        return NULL;
+    const WindowingWindow *deep = scope;
+    for (;;) {
+        const WindowingWindow *child = child_at_point(deep, point);
+        if (!child)
+            break;
+        deep = child;
+    }
+    if (deep->thread == scope->thread)
+        return scope;
+    WindowingWindow *target = (WindowingWindow *)deep;
+    while (target != scope && target->parent && target->parent->thread == deep->thread)
+        target = target->parent;
+    return target;
 }
 
 static size_t list_windows_at_point(const WindowingWindow *root, WindowingScreenPoint point, void *output,

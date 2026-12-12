@@ -1231,6 +1231,144 @@ static void test_attach_thread_input_star_root_exit(RuntimeContext *context)
     OK(runtime_notify_process_exited(context, &guest));
 }
 
+static void test_mouse_cross_thread_child_routing(RuntimeContext *context)
+{
+    GuestProcess guest = { 515 };
+    bind_guest(context, &guest);
+    enum {
+        TID1 = 1201,
+        TID2 = 1202,
+        WS_CHILD = 0x40000000,
+        WS_EX_LAYERED = 0x00080000,
+        WS_EX_TRANSPARENT = 0x00000020
+    };
+    uint32_t desktop_top = 0, desktop_msg = 0;
+    OK(windowing_get_desktop_windows(context, &guest, TID1, &desktop_top, &desktop_msg));
+    WindowingDesktopLocator atom_locator;
+    uint32_t atom = 0;
+    OK(windowing_register_class(context, &guest, &(WindowingClassRegistration){.atom = 64}, &atom, &atom_locator));
+
+    WindowingUserWindowResult top = {0};
+    OK(windowing_create_user_window(context, &guest, &(WindowingUserWindowRequest){
+        .thread_id = TID1, .parent = desktop_top, .atom = atom}, &top));
+    WindowingHandle top_handle = 0, surface = 0;
+    OK(windowing_user_lookup(context, &guest, top.handle, &top_handle));
+    WindowingRectangle top_bounds = {0, 0, 400, 400};
+    OK(windowing_position_user_window(context, &guest, top_handle,
+        (WindowingWindowGeometry){top_bounds, top_bounds, top_bounds, top_bounds, WINDOWING_WINDOW_PAINT_SURFACE},
+        true, false, WINDOWING_STACK_TOP, 0, &surface));
+    uint32_t prev = 0;
+    OK(windowing_set_input_window(context, &guest, TID1, top.handle, true, &prev));
+
+    WindowingUserWindowResult same_child = {0};
+    OK(windowing_create_user_window(context, &guest, &(WindowingUserWindowRequest){
+        .thread_id = TID1, .parent = top.handle, .style = WS_CHILD, .atom = atom}, &same_child));
+    WindowingHandle same_child_handle = 0;
+    OK(windowing_user_lookup(context, &guest, same_child.handle, &same_child_handle));
+    WindowingRectangle same_bounds = {10, 10, 90, 90};
+    OK(windowing_position_user_window(context, &guest, same_child_handle,
+        (WindowingWindowGeometry){same_bounds, same_bounds, same_bounds, same_bounds, 0},
+        true, false, WINDOWING_STACK_TOP, 0, &surface));
+
+    WindowingUserWindowResult foreign_child = {0};
+    OK(windowing_create_user_window(context, &guest, &(WindowingUserWindowRequest){
+        .thread_id = TID2, .parent = top.handle, .style = WS_CHILD, .atom = atom}, &foreign_child));
+    WindowingHandle foreign_child_handle = 0;
+    OK(windowing_user_lookup(context, &guest, foreign_child.handle, &foreign_child_handle));
+    WindowingRectangle foreign_bounds = {110, 10, 250, 200};
+    OK(windowing_position_user_window(context, &guest, foreign_child_handle,
+        (WindowingWindowGeometry){foreign_bounds, foreign_bounds, foreign_bounds, foreign_bounds, 0},
+        true, false, WINDOWING_STACK_TOP, 0, &surface));
+
+    WindowingUserWindowResult grandchild = {0};
+    OK(windowing_create_user_window(context, &guest, &(WindowingUserWindowRequest){
+        .thread_id = TID2, .parent = foreign_child.handle, .style = WS_CHILD, .atom = atom}, &grandchild));
+    WindowingHandle grandchild_handle = 0;
+    OK(windowing_user_lookup(context, &guest, grandchild.handle, &grandchild_handle));
+    WindowingRectangle grandchild_bounds = {20, 20, 100, 100};
+    OK(windowing_position_user_window(context, &guest, grandchild_handle,
+        (WindowingWindowGeometry){grandchild_bounds, grandchild_bounds, grandchild_bounds, grandchild_bounds, 0},
+        true, false, WINDOWING_STACK_TOP, 0, &surface));
+
+    WindowingUserWindowResult hidden_child = {0};
+    OK(windowing_create_user_window(context, &guest, &(WindowingUserWindowRequest){
+        .thread_id = TID2, .parent = top.handle, .style = WS_CHILD, .atom = atom}, &hidden_child));
+    WindowingHandle hidden_child_handle = 0;
+    OK(windowing_user_lookup(context, &guest, hidden_child.handle, &hidden_child_handle));
+    WindowingRectangle hidden_bounds = {260, 10, 340, 90};
+    OK(windowing_position_user_window(context, &guest, hidden_child_handle,
+        (WindowingWindowGeometry){hidden_bounds, hidden_bounds, hidden_bounds, hidden_bounds, 0},
+        false, true, WINDOWING_STACK_TOP, 0, &surface));
+
+    WindowingUserWindowResult transparent_child = {0};
+    OK(windowing_create_user_window(context, &guest, &(WindowingUserWindowRequest){
+        .thread_id = TID2, .parent = top.handle, .style = WS_CHILD,
+        .extended_style = WS_EX_LAYERED | WS_EX_TRANSPARENT, .atom = atom}, &transparent_child));
+    WindowingHandle transparent_child_handle = 0;
+    OK(windowing_user_lookup(context, &guest, transparent_child.handle, &transparent_child_handle));
+    WindowingRectangle transparent_bounds = {260, 100, 340, 180};
+    OK(windowing_position_user_window(context, &guest, transparent_child_handle,
+        (WindowingWindowGeometry){transparent_bounds, transparent_bounds, transparent_bounds, transparent_bounds, 0},
+        true, false, WINDOWING_STACK_TOP, 0, &surface));
+
+    WindowingCursorPosition position;
+    WindowingMessage message;
+    WindowingMessageFilter tid1_input = {.thread_id = TID1, .categories = WINDOWING_QUEUE_INPUT, .remove = true};
+    WindowingMessageFilter tid2_input = {.thread_id = TID2, .categories = WINDOWING_QUEUE_INPUT, .remove = true};
+
+    const WindowingHardwareInput same_hit = {.origin = WINDOWING_INPUT_HARDWARE, .x = 50, .y = 50,
+        .flags = WINDOWING_MOUSE_MOVE | WINDOWING_MOUSE_ABSOLUTE | WINDOWING_MOUSE_LEFT_DOWN};
+    OK(windowing_send_hardware_input(context, &guest, TID1, &same_hit, &position));
+    OK(windowing_get_message(context, &guest, &tid1_input, &message));
+    CHECK(message.window == top_handle && message.code == WINDOWING_WM_MOUSEMOVE);
+    OK(windowing_get_message(context, &guest, &tid1_input, &message));
+    CHECK(message.window == top_handle && message.code == WINDOWING_WM_LEFT_DOWN);
+    CHECK(windowing_get_message(context, &guest, &tid2_input, &message) == RUNTIME_STATUS_NOT_FOUND);
+
+    const WindowingHardwareInput foreign_hit = {.origin = WINDOWING_INPUT_HARDWARE, .x = 150, .y = 50,
+        .flags = WINDOWING_MOUSE_MOVE | WINDOWING_MOUSE_ABSOLUTE | WINDOWING_MOUSE_LEFT_UP};
+    OK(windowing_send_hardware_input(context, &guest, TID1, &foreign_hit, &position));
+    OK(windowing_get_message(context, &guest, &tid2_input, &message));
+    CHECK(message.window == foreign_child_handle && message.code == WINDOWING_WM_MOUSEMOVE);
+    OK(windowing_get_message(context, &guest, &tid2_input, &message));
+    CHECK(message.window == foreign_child_handle && message.code == WINDOWING_WM_LEFT_UP);
+    CHECK(windowing_get_message(context, &guest, &tid1_input, &message) == RUNTIME_STATUS_NOT_FOUND);
+
+    const WindowingHardwareInput grandchild_hit = {.origin = WINDOWING_INPUT_HARDWARE, .x = 160, .y = 60,
+        .flags = WINDOWING_MOUSE_MOVE | WINDOWING_MOUSE_ABSOLUTE};
+    OK(windowing_send_hardware_input(context, &guest, TID1, &grandchild_hit, &position));
+    OK(windowing_get_message(context, &guest, &tid2_input, &message));
+    CHECK(message.window == foreign_child_handle && message.code == WINDOWING_WM_MOUSEMOVE);
+    CHECK(windowing_get_message(context, &guest, &tid1_input, &message) == RUNTIME_STATUS_NOT_FOUND);
+
+    const WindowingHardwareInput hidden_hit = {.origin = WINDOWING_INPUT_HARDWARE, .x = 300, .y = 50,
+        .flags = WINDOWING_MOUSE_MOVE | WINDOWING_MOUSE_ABSOLUTE};
+    OK(windowing_send_hardware_input(context, &guest, TID1, &hidden_hit, &position));
+    OK(windowing_get_message(context, &guest, &tid1_input, &message));
+    CHECK(message.window == top_handle && message.code == WINDOWING_WM_MOUSEMOVE);
+    CHECK(windowing_get_message(context, &guest, &tid2_input, &message) == RUNTIME_STATUS_NOT_FOUND);
+
+    const WindowingHardwareInput transparent_hit = {.origin = WINDOWING_INPUT_HARDWARE, .x = 300, .y = 140,
+        .flags = WINDOWING_MOUSE_MOVE | WINDOWING_MOUSE_ABSOLUTE};
+    OK(windowing_send_hardware_input(context, &guest, TID1, &transparent_hit, &position));
+    OK(windowing_get_message(context, &guest, &tid1_input, &message));
+    CHECK(message.window == top_handle && message.code == WINDOWING_WM_MOUSEMOVE);
+    CHECK(windowing_get_message(context, &guest, &tid2_input, &message) == RUNTIME_STATUS_NOT_FOUND);
+
+    WindowingCaptureChange capture = {0};
+    OK(windowing_set_capture_window(context, &guest, TID1, top.handle, false, false, &capture));
+    CHECK(capture.window == top.handle);
+    const WindowingHardwareInput captured_hit = {.origin = WINDOWING_INPUT_HARDWARE, .x = 170, .y = 70,
+        .flags = WINDOWING_MOUSE_MOVE | WINDOWING_MOUSE_ABSOLUTE};
+    OK(windowing_send_hardware_input(context, &guest, TID1, &captured_hit, &position));
+    OK(windowing_get_message(context, &guest, &tid1_input, &message));
+    CHECK(message.window == top_handle && message.code == WINDOWING_WM_MOUSEMOVE);
+    CHECK(windowing_get_message(context, &guest, &tid2_input, &message) == RUNTIME_STATUS_NOT_FOUND);
+    OK(windowing_set_capture_window(context, &guest, TID1, 0, false, false, &capture));
+
+    OK(runtime_notify_process_exited(context, &guest));
+}
+
 int main(void)
 {
     RuntimeContext *context = start_runtime();
@@ -1254,6 +1392,7 @@ int main(void)
     test_attach_thread_input_child_and_multiplicity(context);
     test_attach_thread_input_three_thread_graph(context);
     test_attach_thread_input_star_root_exit(context);
+    test_mouse_cross_thread_child_routing(context);
     OK(runtime_destroy(context));
     context = start_runtime();
     test_gyro_gamepad_and_capture(context);
