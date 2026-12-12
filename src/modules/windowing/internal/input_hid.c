@@ -218,9 +218,9 @@ bool windowing_gyro_pointer_active(const WindowingPadProfile *profile, bool hand
 {
     if (!profile)
         return false;
-    uint32_t mode = profile->gyro_mode;
-    bool detached = profile->gyro_detached;
-    uint32_t button = profile->gyro_button;
+    uint32_t mode = __atomic_load_n(&profile->gyro_mode, __ATOMIC_RELAXED);
+    bool detached = __atomic_load_n(&profile->gyro_detached, __ATOMIC_RELAXED);
+    uint32_t button = __atomic_load_n(&profile->gyro_button, __ATOMIC_RELAXED);
     if (mode == 0)
         return false;
     if (detached && handheld)
@@ -292,16 +292,16 @@ static bool gyro_compute_velocity(const WindowingPadProfile *profile, u32 style,
 {
     static const float gyro_deadzone = 0.003f;
     static const float gyro_soft = 0.015f;
-    pthread_once(&gyro_once, gyro_pointer_init);
     if (!windowing_gyro_pointer_active(profile, (style & HidNpadStyleTag_NpadHandheld) != 0, held, toggle_enabled))
         return false;
+    pthread_once(&gyro_once, gyro_pointer_init);
     float vx = 0.0f;
     float vy = 0.0f;
     if (style & HidNpadStyleTag_NpadHandheld) {
         if (!gyro_read_sensor(gyro_handheld, &vx, &vy))
             return false;
     } else if (style & HidNpadStyleTag_NpadJoyDual) {
-        uint32_t joycon = profile->gyro_joycon;
+        uint32_t joycon = __atomic_load_n(&profile->gyro_joycon, __ATOMIC_RELAXED);
         if (joycon == 0) {
             if (!gyro_read_sensor(gyro_handles[1], &vx, &vy))
                 return false;
@@ -330,7 +330,7 @@ static bool gyro_compute_velocity(const WindowingPadProfile *profile, u32 style,
         vx *= ramp;
         vy *= ramp;
     }
-    float scale = (float)profile->gyro_sensitivity / 100.0f;
+    float scale = (float)__atomic_load_n(&profile->gyro_sensitivity, __ATOMIC_RELAXED) / 100.0f;
     vx *= scale;
     vy *= scale;
     if (vx == 0.0f && vy == 0.0f)
@@ -358,13 +358,16 @@ RuntimeStatus windowing_poll_switch_pad(RuntimeContext *context)
     padUpdate(&state->pad);
     u64 held = padGetButtons(&state->pad);
     const u64 gyro_chord = WINDOWING_SWITCH_STICK_LEFT | WINDOWING_SWITCH_STICK_RIGHT;
-    if ((held & gyro_chord) == gyro_chord && !state->gyro_chord_held)
-        state->gyro_enabled = !state->gyro_enabled;
+    if ((held & gyro_chord) == gyro_chord && !state->gyro_chord_held) {
+        bool enabled = !__atomic_load_n(&state->gyro_enabled, __ATOMIC_RELAXED);
+        __atomic_store_n(&state->gyro_enabled, enabled, __ATOMIC_RELAXED);
+    }
     state->gyro_chord_held = (held & gyro_chord) == gyro_chord;
     float gyro_x = 0.0f;
     float gyro_y = 0.0f;
+    bool gyro_enabled = __atomic_load_n(&state->gyro_enabled, __ATOMIC_RELAXED);
     state->gyro_active = gyro_compute_velocity(&state->pad_profile, padGetStyleSet(&state->pad), held,
-                                               state->gyro_enabled, &gyro_x, &gyro_y);
+                                               gyro_enabled, &gyro_x, &gyro_y);
     state->gyro_vx = gyro_x;
     state->gyro_vy = gyro_y;
     HidAnalogStickState left = padGetStickPos(&state->pad, 0), right = padGetStickPos(&state->pad, 1);
@@ -410,7 +413,8 @@ RuntimeStatus windowing_set_pad_profile(RuntimeContext *runtime, const Windowing
         } else {
             state->pad_profile = (WindowingPadProfile){
                 .gyro_joycon = 2,
-                .gyro_sensitivity = 100
+                .gyro_sensitivity = 100,
+                .gyro_detached = false
             };
             state->keyboard_mouse_mode = false;
         }

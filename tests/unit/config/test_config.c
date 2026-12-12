@@ -28,6 +28,12 @@ static void assert_defaults(const CarafeConfig *config)
     assert(config->input.left_deadzone_percent == 5);
     assert(config->input.right_deadzone_percent == 5);
     assert(config->input.keyboard_auto);
+    assert(config->input.gyro_mode == 0);
+    assert(config->input.gyro_button == 0);
+    assert(!config->input.gyro_detached);
+    assert(config->input.gyro_joycon == 2);
+    assert(config->input.gyro_sensitivity == 100);
+    assert(config->input.pointer_visible == 0);
     assert(config->input.keyboard_binding_count == CARAFE_CONFIG_MAX_CONTROLLER_BINDINGS);
     assert(config->input.pad_binding_count == CARAFE_CONFIG_MAX_CONTROLLER_BINDINGS);
     assert(config->input.keyboard_mapping[0].codes[0] == 0x100);
@@ -548,7 +554,60 @@ static void test_legacy_config_import(void)
     assert(config_import_legacy("legacy", &config, NULL) == RUNTIME_STATUS_OK);
     assert(config.graphics.frame_rate_limit == 60 && config.input.left_deadzone_percent == 19);
     assert(remove(changes_path) == 0);
-    assert(remove(program_path) == 0 && remove(keys_path) == 0 && remove(trial_path) == 0);
+    assert(remove(program_path) == 0 && remove(keys_path) == 0);
+}
+
+static void test_gyro_and_pointer_settings_parsing(void)
+{
+    CarafeConfig config, rollback;
+    const char *program_path = "legacy/switch/wine/drive_c/Games/Example Game/bin/Demo.wine-nx.txt";
+    const char *keys_path = "legacy/switch/wine/drive_c/Games/Example Game/bin/Demo.keys.txt";
+    const char *changes_path = "legacy/switch/wine/carafe/changes.txt";
+    static const char keys[] =
+        "gyro-mode = 2\n"
+        "gyro-button = 3\n"
+        "gyro-detached = 1\n"
+        "gyro-joycon = 1\n"
+        "gyro-sensitivity = 250\n"
+        "pointer-visible = 2\n";
+    static const char invalid_keys[] =
+        "gyro-mode = 9\n"
+        "gyro-button = 12\n"
+        "gyro-detached = 2\n"
+        "gyro-joycon = 5\n"
+        "gyro-sensitivity = 5\n"
+        "pointer-visible = 4\n";
+
+    write_legacy_fixture(program_path, "renderer=dxvk\n");
+    write_legacy_fixture(keys_path, keys);
+    assert(config_load_packaged(CARAFE_TEST_PACKAGE, &config) == RUNTIME_STATUS_OK);
+    assert(config_import_legacy("legacy", &config, &rollback) == RUNTIME_STATUS_OK);
+    assert(config.input.gyro_mode == 2);
+    assert(config.input.gyro_button == 3);
+    assert(config.input.gyro_detached);
+    assert(config.input.gyro_joycon == 1);
+    assert(config.input.gyro_sensitivity == 250);
+    assert(config.input.pointer_visible == 2);
+
+    write_legacy_fixture(keys_path, invalid_keys);
+    assert(config_load_packaged(CARAFE_TEST_PACKAGE, &config) == RUNTIME_STATUS_OK);
+    assert(config_import_legacy("legacy", &config, NULL) == RUNTIME_STATUS_OK);
+    assert(config.input.gyro_mode == 0);
+    assert(config.input.gyro_button == 0);
+    assert(!config.input.gyro_detached);
+    assert(config.input.gyro_joycon == 2);
+    assert(config.input.gyro_sensitivity == 100);
+    assert(config.input.pointer_visible == 0);
+
+    write_legacy_fixture(keys_path, keys);
+    write_legacy_fixture(changes_path, "carafe-changes\t1\nkeys\tgyro-mode\t-\nkeys\tgyro-detached\t-\n");
+    assert(config_load_packaged(CARAFE_TEST_PACKAGE, &config) == RUNTIME_STATUS_OK);
+    assert(config_import_legacy("legacy", &config, NULL) == RUNTIME_STATUS_OK);
+    assert(config.input.gyro_mode == 0);
+    assert(!config.input.gyro_detached);
+    assert(config.input.gyro_sensitivity == 250);
+    assert(remove(changes_path) == 0);
+    assert(remove(program_path) == 0 && remove(keys_path) == 0);
 }
 
 static void test_factory_update_after_saving_delta(void)
@@ -603,6 +662,7 @@ int main(void)
     test_packaged_carafe_files();
     test_carafe_validation();
     test_legacy_config_import();
+    test_gyro_and_pointer_settings_parsing();
     test_factory_update_after_saving_delta();
     return 0;
 }

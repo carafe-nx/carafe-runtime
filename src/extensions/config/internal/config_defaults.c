@@ -63,6 +63,7 @@ RuntimeStatus config_defaults(CarafeConfig *out_config)
     out_config->input.right_deadzone_percent = DEFAULT_STICK_DEADZONE_PERCENT;
     out_config->input.gyro_mode = 0;
     out_config->input.gyro_button = 0;
+    out_config->input.gyro_detached = false;
     out_config->input.gyro_joycon = DEFAULT_GYRO_JOYCON;
     out_config->input.gyro_sensitivity = DEFAULT_GYRO_SENSITIVITY_PERCENT;
     out_config->input.pointer_visible = 0;

@@ -907,6 +907,53 @@ static void test_cursor_frame_export(RuntimeContext *context)
     CHECK(frame.pixels[2 * WINDOWING_CURSOR_WIDTH + 1] == UINT32_C(0xffffffff));
     CHECK(frame.pixels[18 * WINDOWING_CURSOR_WIDTH + 7] == UINT32_C(0xff000000));
     CHECK(frame.pixels[18 * WINDOWING_CURSOR_WIDTH + 9] == 0);
+
+    WindowingPadProfile profile = { .pointer_visible = 1 };
+    OK(windowing_set_pad_profile(context, &profile));
+    OK(windowing_set_cursor_visible(context, false));
+    bool shown = false;
+    OK(windowing_cursor_shown(context, &shown));
+    CHECK(shown);
+    OK(windowing_cursor_frame(context, &frame));
+
+    profile.pointer_visible = 2;
+    OK(windowing_set_pad_profile(context, &profile));
+    OK(windowing_set_cursor_visible(context, true));
+    OK(windowing_cursor_shown(context, &shown));
+    CHECK(!shown);
+    CHECK(windowing_cursor_frame(context, &frame) == RUNTIME_STATUS_NOT_FOUND);
+
+    OK(windowing_set_pad_profile(context, NULL));
+    OK(windowing_cursor_shown(context, &shown));
+    CHECK(shown);
+    OK(windowing_cursor_frame(context, &frame));
+}
+
+static void test_gyro_pointer_active_modes(void)
+{
+    WindowingPadProfile profile = { .gyro_mode = 0, .gyro_button = 0, .gyro_detached = false };
+    CHECK(!windowing_gyro_pointer_active(&profile, false, WINDOWING_SWITCH_ZL, true));
+    CHECK(!windowing_gyro_pointer_active(NULL, false, WINDOWING_SWITCH_ZL, true));
+
+    profile.gyro_mode = 1;
+    CHECK(windowing_gyro_pointer_active(&profile, false, 0, true));
+    CHECK(!windowing_gyro_pointer_active(&profile, false, 0, false));
+    CHECK(windowing_gyro_pointer_active(&profile, true, 0, true));
+
+    profile.gyro_detached = true;
+    CHECK(!windowing_gyro_pointer_active(&profile, true, 0, true));
+    CHECK(windowing_gyro_pointer_active(&profile, false, 0, true));
+
+    profile.gyro_mode = 2;
+    profile.gyro_button = 0;
+    CHECK(!windowing_gyro_pointer_active(&profile, false, 0, true));
+    CHECK(windowing_gyro_pointer_active(&profile, false, WINDOWING_SWITCH_ZL, false));
+    CHECK(!windowing_gyro_pointer_active(&profile, true, WINDOWING_SWITCH_ZL, true));
+
+    profile.gyro_detached = false;
+    profile.gyro_button = 3;
+    CHECK(windowing_gyro_pointer_active(&profile, true, WINDOWING_SWITCH_R, false));
+    CHECK(!windowing_gyro_pointer_active(&profile, true, WINDOWING_SWITCH_L, true));
 }
 
 int main(void)
@@ -927,6 +974,7 @@ int main(void)
     test_pointer_clamps_to_scaled_display(context);
     test_touch_hits_scaled_monitor(context);
     test_cursor_frame_export(context);
+    test_gyro_pointer_active_modes();
     OK(runtime_destroy(context));
     context = start_runtime();
     test_floating_keyboard(context);

@@ -362,7 +362,7 @@ RuntimeStatus windowing_pointer_set_position(RuntimeContext *runtime, int32_t x,
 
 bool windowing_cursor_shown_locked(const WindowingState *state)
 {
-    uint32_t mode = state->pad_profile.pointer_visible;
+    uint32_t mode = __atomic_load_n(&state->pad_profile.pointer_visible, __ATOMIC_RELAXED);
     if (mode == 1)
         return true;
     if (mode == 2)
@@ -444,7 +444,7 @@ RuntimeStatus windowing_cursor_frame(RuntimeContext *runtime, WindowingCursorFra
     RuntimeStatus status = windowing_lock_state(runtime, &state);
     if (status != RUNTIME_STATUS_OK)
         return status;
-    if (!state->display.cursor_visible) {
+    if (!windowing_cursor_shown_locked(state)) {
         windowing_unlock_state(state);
         return RUNTIME_STATUS_NOT_FOUND;
     }
