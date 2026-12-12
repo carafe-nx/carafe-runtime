@@ -61,7 +61,8 @@ build_dlls() {
             --disable-winebox64 --disable-winebox64ec \
             --disable-tests --without-x --without-freetype --without-alsa --without-pulse \
             --without-dbus --without-fontconfig --without-udev --without-usb \
-            --without-gstreamer --enable-winegstreamer --without-vulkan
+            --without-gstreamer --enable-winegstreamer --without-vulkan \
+            i386_CFLAGS="-O2 -march=i586 -msse2"
         make -j "$jobs" include/all "${dll_targets[@]}"
     )
 

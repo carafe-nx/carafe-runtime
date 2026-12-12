@@ -6,6 +6,8 @@ import os
 from pathlib import Path, PurePosixPath
 import shutil
 import struct
+import subprocess
+import sys
 from tempfile import TemporaryDirectory, TemporaryFile
 from uuid import uuid4
 import zlib
@@ -132,6 +134,25 @@ class WineLayout:
         self.manifest["files"] = list(self.entries.values())
         write_json(self.manifest_file, self.manifest)
 
+    def refresh_folder(self, folder):
+        prefix = folder.rstrip("/") + "/"
+        updated = False
+        for relative, entry in self.entries.items():
+            if not relative.startswith(prefix):
+                continue
+            path = self.path / relative
+            new_digest = digest(path)
+            if new_digest == entry["sha256"]:
+                continue
+            entry.update(size=path.stat().st_size, sha256=new_digest)
+            if "compressed" in entry:
+                compressed = zlib.compress(path.read_bytes(), 9)
+                entry["compressed"].update(size=len(compressed), sha256=sha256(compressed).hexdigest())
+            updated = True
+        if updated:
+            self.manifest["files"] = list(self.entries.values())
+            write_json(self.manifest_file, self.manifest)
+
 
 def check_header(path, offset, expected):
     with path.open("rb") as source:
@@ -171,6 +192,11 @@ def stage_layout(args):
             copy_file(wrapper / guest_system / name, wine_root / guest_system / name)
         copy_file(wrapper / "licenses" / "dxwrapper.txt", wine_root / "licenses" / "dxwrapper.txt")
     wine.verify()
+    subprocess.run(
+        [sys.executable, str(Path(__file__).with_name("flatten-i386-nops.py")), str(wine_root / guest_system)],
+        check=True,
+    )
+    wine.refresh_folder(guest_system)
 
     if args.loader:
         for name in ("main", "main.npdm"):
@@ -292,7 +318,7 @@ def main():
         stage_layout(args)
         pack_runtime(args.pending / "layout", args.pending / "carafe-runtime.bin")
         publish(args.pending, args.output)
-    except (OSError, ValueError, KeyError) as error:
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Carafe runtime layout: {error}\n")
 
 
