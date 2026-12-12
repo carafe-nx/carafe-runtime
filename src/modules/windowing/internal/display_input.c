@@ -388,10 +388,10 @@ RuntimeStatus windowing_set_cursor_visible(RuntimeContext *runtime, bool visible
     WindowingState *state;
     RuntimeStatus status = windowing_lock_state(runtime, &state);
     if (status == RUNTIME_STATUS_OK) {
-        if (state->display.cursor_visible != visible) {
-            state->display.cursor_visible = visible;
+        bool was_shown = windowing_cursor_shown_locked(state);
+        state->display.cursor_visible = visible;
+        if (was_shown != windowing_cursor_shown_locked(state))
             ++state->display.generation;
-        }
         windowing_unlock_state(state);
     }
     return status;

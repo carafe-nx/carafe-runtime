@@ -66,6 +66,41 @@ typedef struct WindowingInputNotification {
 
 static RuntimeStatus queue_raw_gamepad_input(WindowingState *state, const WindowingGamepad *gamepad);
 
+static void apply_gyro_right_stick(WindowingGamepad *gamepad, float vx, float vy)
+{
+    static const float gyro_stick_gain = 65535.0f;
+    static const float gyro_stick_min = 4600.0f;
+    static const float gyro_stick_min_soft = 0.025f;
+    static const float stick_max = 32767.0f;
+    float gx = vx * gyro_stick_gain;
+    float gy = -vy * gyro_stick_gain;
+    float gmag = sqrtf(gx * gx + gy * gy);
+    float vmag = sqrtf(vx * vx + vy * vy);
+    float smag = sqrtf((float)gamepad->right_x * (float)gamepad->right_x +
+                       (float)gamepad->right_y * (float)gamepad->right_y);
+    if (gmag > 0.0f) {
+        float t = vmag < gyro_stick_min_soft ? vmag / gyro_stick_min_soft : 1.0f;
+        float stick_fade = smag < gyro_stick_min ? 1.0f - smag / gyro_stick_min : 0.0f;
+        float boost = gyro_stick_min * t * stick_fade;
+        float out_mag = boost + gmag * (stick_max - boost) / stick_max;
+        float scale = out_mag / gmag;
+        gx *= scale;
+        gy *= scale;
+    }
+    int rx = (int)gamepad->right_x + (int)gx;
+    int ry = (int)gamepad->right_y + (int)gy;
+    if (rx > 32767)
+        rx = 32767;
+    else if (rx < -32767)
+        rx = -32767;
+    if (ry > 32767)
+        ry = 32767;
+    else if (ry < -32767)
+        ry = -32767;
+    gamepad->right_x = (int16_t)rx;
+    gamepad->right_y = (int16_t)ry;
+}
+
 static void map_gamepad(WindowingState *state, WindowingGamepad *out_pad)
 {
     const WindowingSwitchPad *raw_pad = &state->raw_pad;
@@ -95,6 +130,8 @@ static void map_gamepad(WindowingState *state, WindowingGamepad *out_pad)
     out_pad->left_y = mapped.left_y;
     out_pad->right_x = mapped.right_x;
     out_pad->right_y = mapped.right_y;
+    if (!state->osk.visible && !state->keyboard_mouse_mode && state->gyro_active)
+        apply_gyro_right_stick(out_pad, state->gyro_vx, state->gyro_vy);
 }
 
 static bool gamepad_changed(const WindowingGamepad *previous, const WindowingGamepad *current)
@@ -168,18 +205,42 @@ RuntimeStatus windowing_submit_pad(RuntimeContext *context, const WindowingSwitc
     return status;
 }
 
-static void publish_display_sample(WindowingState *state, const WindowingDisplaySample *sample)
+static void clear_gyro_state(WindowingState *state)
 {
+    state->gyro_active = false;
+    state->gyro_vx = 0.0f;
+    state->gyro_vy = 0.0f;
+    state->gyro_chord_held = false;
+}
+
+static void update_switch_gyro_locked(WindowingState *state, uint64_t held);
+
+static void publish_display_sample(WindowingState *state, const WindowingDisplaySample *sample, bool poll_gyro)
+{
+    bool captured = false;
     WindowingDisplaySample filtered;
     if (state->pad_capture) {
         filtered = *sample;
-        if (state->pad_capture(state->pad_capture_context, &filtered.pad, sample->now_ns))
+        if (state->pad_capture(state->pad_capture_context, &filtered.pad, sample->now_ns)) {
             filtered = (WindowingDisplaySample){.now_ns = sample->now_ns, .pad = {.connected = sample->pad.connected}};
+            captured = true;
+        }
         sample = &filtered;
+    }
+    if (captured || state->osk.visible) {
+        clear_gyro_state(state);
+    } else if (poll_gyro) {
+        update_switch_gyro_locked(state, sample->pad.buttons);
+    } else {
+        state->gyro_active = sample->gyro_active;
+        state->gyro_vx = sample->gyro_active ? sample->gyro_vx : 0.0f;
+        state->gyro_vy = sample->gyro_active ? sample->gyro_vy : 0.0f;
     }
     bool previously_visible = state->osk.visible;
     state->raw_pad = sample->pad;
     windowing_update_display_locked(state, sample);
+    if (!previously_visible && state->osk.visible)
+        clear_gyro_state(state);
     WindowingInputNotification notification = { .observer = state->input_observer };
     if (previously_visible != state->osk.visible) {
         notification.osk = state->osk;
@@ -209,7 +270,7 @@ RuntimeStatus windowing_submit_display_sample(RuntimeContext *context, const Win
     WindowingState *state;
     RuntimeStatus status = windowing_lock_state(context, &state);
     if (status == RUNTIME_STATUS_OK)
-        publish_display_sample(state, sample);
+        publish_display_sample(state, sample, false);
     return status;
 }
 
@@ -341,6 +402,28 @@ static bool gyro_compute_velocity(const WindowingPadProfile *profile, u32 style,
 }
 #endif
 
+static void update_switch_gyro_locked(WindowingState *state, uint64_t held)
+{
+#ifdef __SWITCH__
+    const uint64_t gyro_chord = WINDOWING_SWITCH_STICK_LEFT | WINDOWING_SWITCH_STICK_RIGHT;
+    if ((held & gyro_chord) == gyro_chord && !state->gyro_chord_held) {
+        bool enabled = !__atomic_load_n(&state->gyro_enabled, __ATOMIC_RELAXED);
+        __atomic_store_n(&state->gyro_enabled, enabled, __ATOMIC_RELAXED);
+    }
+    state->gyro_chord_held = (held & gyro_chord) == gyro_chord;
+    float gyro_x = 0.0f;
+    float gyro_y = 0.0f;
+    bool gyro_enabled = __atomic_load_n(&state->gyro_enabled, __ATOMIC_RELAXED);
+    state->gyro_active = gyro_compute_velocity(&state->pad_profile, padGetStyleSet(&state->pad), held,
+                                               gyro_enabled, &gyro_x, &gyro_y);
+    state->gyro_vx = gyro_x;
+    state->gyro_vy = gyro_y;
+#else
+    (void)state;
+    (void)held;
+#endif
+}
+
 RuntimeStatus windowing_poll_switch_pad(RuntimeContext *context)
 {
 #ifdef __SWITCH__
@@ -357,19 +440,6 @@ RuntimeStatus windowing_poll_switch_pad(RuntimeContext *context)
     }
     padUpdate(&state->pad);
     u64 held = padGetButtons(&state->pad);
-    const u64 gyro_chord = WINDOWING_SWITCH_STICK_LEFT | WINDOWING_SWITCH_STICK_RIGHT;
-    if ((held & gyro_chord) == gyro_chord && !state->gyro_chord_held) {
-        bool enabled = !__atomic_load_n(&state->gyro_enabled, __ATOMIC_RELAXED);
-        __atomic_store_n(&state->gyro_enabled, enabled, __ATOMIC_RELAXED);
-    }
-    state->gyro_chord_held = (held & gyro_chord) == gyro_chord;
-    float gyro_x = 0.0f;
-    float gyro_y = 0.0f;
-    bool gyro_enabled = __atomic_load_n(&state->gyro_enabled, __ATOMIC_RELAXED);
-    state->gyro_active = gyro_compute_velocity(&state->pad_profile, padGetStyleSet(&state->pad), held,
-                                               gyro_enabled, &gyro_x, &gyro_y);
-    state->gyro_vx = gyro_x;
-    state->gyro_vy = gyro_y;
     HidAnalogStickState left = padGetStickPos(&state->pad, 0), right = padGetStickPos(&state->pad, 1);
     HidTouchScreenState touch = {0};
     bool touching = hidGetTouchScreenStates(&touch, 1) != 0 && touch.count > 0;
@@ -381,7 +451,7 @@ RuntimeStatus windowing_poll_switch_pad(RuntimeContext *context)
         .touch_y = touching ? (int32_t)touch.touches[0].y : 0,
         .touching = touching
     };
-    publish_display_sample(state, &sample);
+    publish_display_sample(state, &sample, true);
     return status;
 #else
     (void)context;
@@ -719,6 +789,8 @@ RuntimeStatus windowing_set_osk(RuntimeContext *context, bool visible)
     WindowingInputNotification notification = { .observer = state->input_observer };
     if (state->osk.visible != visible) {
         windowing_osk_visibility_locked(state, visible);
+        if (visible)
+            clear_gyro_state(state);
         notification.osk = state->osk;
         notification.osk_changed = true;
         update_gamepad(state, &notification);

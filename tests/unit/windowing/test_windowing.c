@@ -910,7 +910,12 @@ static void test_cursor_frame_export(RuntimeContext *context)
 
     WindowingPadProfile profile = { .pointer_visible = 1 };
     OK(windowing_set_pad_profile(context, &profile));
+    uint64_t generation = 0;
+    OK(windowing_display_generation(context, &generation));
     OK(windowing_set_cursor_visible(context, false));
+    uint64_t unchanged = 0;
+    OK(windowing_display_generation(context, &unchanged));
+    CHECK(unchanged == generation);
     bool shown = false;
     OK(windowing_cursor_shown(context, &shown));
     CHECK(shown);
@@ -918,7 +923,10 @@ static void test_cursor_frame_export(RuntimeContext *context)
 
     profile.pointer_visible = 2;
     OK(windowing_set_pad_profile(context, &profile));
+    OK(windowing_display_generation(context, &generation));
     OK(windowing_set_cursor_visible(context, true));
+    OK(windowing_display_generation(context, &unchanged));
+    CHECK(unchanged == generation);
     OK(windowing_cursor_shown(context, &shown));
     CHECK(!shown);
     CHECK(windowing_cursor_frame(context, &frame) == RUNTIME_STATUS_NOT_FOUND);
@@ -927,6 +935,79 @@ static void test_cursor_frame_export(RuntimeContext *context)
     OK(windowing_cursor_shown(context, &shown));
     CHECK(shown);
     OK(windowing_cursor_frame(context, &frame));
+}
+
+static bool capture_all_pad(void *context, WindowingSwitchPad *pad, uint64_t now_ns)
+{
+    (void)pad;
+    (void)now_ns;
+    return *(const bool *)context;
+}
+
+static void test_gyro_gamepad_and_capture(RuntimeContext *context)
+{
+    WindowingGamepad gamepad = {0};
+    OK(windowing_get_gamepad(context, 0, &gamepad));
+    uint32_t initial_packet = gamepad.packet;
+
+    WindowingDisplaySample sample = {
+        .pad = { .connected = true },
+        .now_ns = 100000000,
+        .gyro_vx = 0.25f,
+        .gyro_vy = -0.10f,
+        .gyro_active = true
+    };
+    OK(windowing_submit_display_sample(context, &sample));
+    OK(windowing_get_gamepad(context, 0, &gamepad));
+    CHECK(gamepad.connected);
+    CHECK(gamepad.packet > initial_packet);
+    CHECK(gamepad.right_x > 0 && gamepad.right_y > 0);
+    uint32_t first_packet = gamepad.packet;
+
+    sample.now_ns += 16000000;
+    sample.gyro_vx = -0.25f;
+    sample.gyro_vy = 0.10f;
+    OK(windowing_submit_display_sample(context, &sample));
+    OK(windowing_get_gamepad(context, 0, &gamepad));
+    CHECK(gamepad.packet > first_packet);
+    CHECK(gamepad.right_x < 0 && gamepad.right_y < 0);
+
+    OK(windowing_set_osk(context, true));
+    sample.now_ns += 16000000;
+    OK(windowing_submit_display_sample(context, &sample));
+    OK(windowing_get_gamepad(context, 0, &gamepad));
+    CHECK(gamepad.connected && !gamepad.buttons && !gamepad.right_x && !gamepad.right_y);
+    float gx = 0.0f, gy = 0.0f;
+    CHECK(windowing_gyro_aim(context, &gx, &gy) == RUNTIME_STATUS_NOT_FOUND);
+
+    OK(windowing_set_osk(context, false));
+    sample.now_ns += 16000000;
+    OK(windowing_submit_display_sample(context, &sample));
+    OK(windowing_get_gamepad(context, 0, &gamepad));
+    CHECK(gamepad.right_x < 0 && gamepad.right_y < 0);
+
+    bool block_pad = true;
+    OK(windowing_capture_pad(context, capture_all_pad, &block_pad));
+    sample.now_ns += 16000000;
+    OK(windowing_submit_display_sample(context, &sample));
+    OK(windowing_get_gamepad(context, 0, &gamepad));
+    CHECK(gamepad.connected && !gamepad.right_x && !gamepad.right_y);
+    CHECK(windowing_gyro_aim(context, &gx, &gy) == RUNTIME_STATUS_NOT_FOUND);
+
+    OK(windowing_capture_pad(context, NULL, NULL));
+    sample.now_ns += 16000000;
+    OK(windowing_submit_display_sample(context, &sample));
+    OK(windowing_get_gamepad(context, 0, &gamepad));
+    CHECK(gamepad.right_x < 0 && gamepad.right_y < 0);
+
+    OK(windowing_set_keyboard_mouse_mode(context, true));
+    sample.now_ns += 16000000;
+    OK(windowing_submit_display_sample(context, &sample));
+    OK(windowing_get_gamepad(context, 0, &gamepad));
+    CHECK(!gamepad.connected && !gamepad.right_x && !gamepad.right_y);
+    OK(windowing_gyro_aim(context, &gx, &gy));
+
+    OK(windowing_set_keyboard_mouse_mode(context, false));
 }
 
 static void test_gyro_pointer_active_modes(void)
@@ -975,6 +1056,9 @@ int main(void)
     test_touch_hits_scaled_monitor(context);
     test_cursor_frame_export(context);
     test_gyro_pointer_active_modes();
+    OK(runtime_destroy(context));
+    context = start_runtime();
+    test_gyro_gamepad_and_capture(context);
     OK(runtime_destroy(context));
     context = start_runtime();
     test_floating_keyboard(context);

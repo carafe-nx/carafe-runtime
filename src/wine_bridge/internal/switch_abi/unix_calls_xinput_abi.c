@@ -1,13 +1,9 @@
 #include "unix_call_abi_internal.h"
 
-#include <math.h>
-
 #include "xinput.h"
 
 #include "windowing.h"
 #include "display_settings_abi.h"
-
-extern int wine_nx_gyro_aim(float *vx, float *vy);
 
 typedef struct XInputStateArguments {
     DWORD index;
@@ -39,45 +35,6 @@ static RuntimeStatus read_gamepad(DWORD index, WindowingGamepad *gamepad)
     return windowing_get_gamepad(runtime, index, gamepad);
 }
 
-static void apply_gyro_right_stick(XINPUT_GAMEPAD *gamepad)
-{
-    static const float gyro_stick_gain = 65535.0f;
-    static const float gyro_stick_min = 4600.0f;
-    static const float gyro_stick_min_soft = 0.025f;
-    static const float stick_max = 32767.0f;
-    float vx = 0.0f;
-    float vy = 0.0f;
-    if (!wine_nx_gyro_aim(&vx, &vy))
-        return;
-    float gx = vx * gyro_stick_gain;
-    float gy = -vy * gyro_stick_gain;
-    float gmag = sqrtf(gx * gx + gy * gy);
-    float vmag = sqrtf(vx * vx + vy * vy);
-    float smag = sqrtf((float)gamepad->sThumbRX * (float)gamepad->sThumbRX +
-                       (float)gamepad->sThumbRY * (float)gamepad->sThumbRY);
-    if (gmag > 0.0f) {
-        float t = vmag < gyro_stick_min_soft ? vmag / gyro_stick_min_soft : 1.0f;
-        float stick_fade = smag < gyro_stick_min ? 1.0f - smag / gyro_stick_min : 0.0f;
-        float boost = gyro_stick_min * t * stick_fade;
-        float out_mag = boost + gmag * (stick_max - boost) / stick_max;
-        float scale = out_mag / gmag;
-        gx *= scale;
-        gy *= scale;
-    }
-    int rx = (int)gamepad->sThumbRX + (int)gx;
-    int ry = (int)gamepad->sThumbRY + (int)gy;
-    if (rx > 32767)
-        rx = 32767;
-    else if (rx < -32767)
-        rx = -32767;
-    if (ry > 32767)
-        ry = 32767;
-    else if (ry < -32767)
-        ry = -32767;
-    gamepad->sThumbRX = (SHORT)rx;
-    gamepad->sThumbRY = (SHORT)ry;
-}
-
 static NTSTATUS xinput_get_state(void *arguments)
 {
     XInputStateArguments *request = arguments;
@@ -93,7 +50,6 @@ static NTSTATUS xinput_get_state(void *arguments)
             .Gamepad = { gamepad.buttons, gamepad.left_trigger, gamepad.right_trigger,
                          gamepad.left_x, gamepad.left_y, gamepad.right_x, gamepad.right_y }
         };
-        apply_gyro_right_stick(&request->state.Gamepad);
     }
     return (NTSTATUS)wine_bridge_runtime_to_ntstatus(status);
 }

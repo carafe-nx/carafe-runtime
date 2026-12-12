@@ -749,7 +749,8 @@ typedef struct WindowingDisplaySample {
     uint64_t now_ns;
     int32_t touch_x, touch_y;
     int32_t wheel, horizontal_wheel;
-    bool touching;
+    float gyro_vx, gyro_vy;
+    bool touching, gyro_active;
 } WindowingDisplaySample;
 
 typedef struct WindowingOskFrame {
