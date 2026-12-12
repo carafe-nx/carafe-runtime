@@ -1,5 +1,7 @@
 #include "user_session_internal.h"
 
+#include <math.h>
+
 enum {
     WINDOWING_VK_LEFT_BUTTON = 0x01,
     WINDOWING_VK_RIGHT_BUTTON = 0x02,
@@ -211,6 +213,134 @@ RuntimeStatus windowing_submit_display_sample(RuntimeContext *context, const Win
     return status;
 }
 
+bool windowing_gyro_pointer_active(const WindowingPadProfile *profile, bool handheld, uint64_t held_buttons,
+                                   bool toggle_enabled)
+{
+    if (!profile)
+        return false;
+    uint32_t mode = profile->gyro_mode;
+    bool detached = profile->gyro_detached;
+    uint32_t button = profile->gyro_button;
+    if (mode == 0)
+        return false;
+    if (detached && handheld)
+        return false;
+    if (mode == 2) {
+        static const uint64_t buttons[] = {
+            WINDOWING_SWITCH_ZL, WINDOWING_SWITCH_ZR, WINDOWING_SWITCH_L, WINDOWING_SWITCH_R,
+            WINDOWING_SWITCH_STICK_LEFT, WINDOWING_SWITCH_STICK_RIGHT,
+            WINDOWING_SWITCH_A, WINDOWING_SWITCH_B, WINDOWING_SWITCH_X, WINDOWING_SWITCH_Y
+        };
+        return (held_buttons & buttons[button % (sizeof(buttons) / sizeof(*buttons))]) != 0;
+    }
+    return toggle_enabled;
+}
+
+RuntimeStatus windowing_gyro_aim(RuntimeContext *context, float *out_x, float *out_y)
+{
+    if (!out_x || !out_y)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingState *state;
+    RuntimeStatus status = windowing_lock_state(context, &state);
+    if (status != RUNTIME_STATUS_OK)
+        return status;
+    if (!state->gyro_active) {
+        windowing_unlock_state(state);
+        return RUNTIME_STATUS_NOT_FOUND;
+    }
+    *out_x = state->gyro_vx;
+    *out_y = state->gyro_vy;
+    windowing_unlock_state(state);
+    return RUNTIME_STATUS_OK;
+}
+
+#ifdef __SWITCH__
+static HidSixAxisSensorHandle gyro_handles[3];
+static HidSixAxisSensorHandle gyro_handheld;
+static pthread_once_t gyro_once = PTHREAD_ONCE_INIT;
+
+static void gyro_pointer_init(void)
+{
+    hidGetSixAxisSensorHandles(&gyro_handles[0], 1, HidNpadIdType_No1, HidNpadStyleTag_NpadFullKey);
+    hidGetSixAxisSensorHandles(&gyro_handles[1], 2, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyDual);
+    hidGetSixAxisSensorHandles(&gyro_handheld, 1, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld);
+    hidStartSixAxisSensor(gyro_handles[0]);
+    hidStartSixAxisSensor(gyro_handles[1]);
+    hidStartSixAxisSensor(gyro_handles[2]);
+    hidStartSixAxisSensor(gyro_handheld);
+}
+
+static bool gyro_read_sensor(HidSixAxisSensorHandle handle, float *out_x, float *out_y)
+{
+    HidSixAxisSensorState states[4];
+    size_t count = hidGetSixAxisSensorStates(handle, states, 4);
+    if (!count)
+        return false;
+    float sum_x = 0.0f;
+    float sum_y = 0.0f;
+    for (size_t index = 0; index < count; ++index) {
+        sum_x -= states[index].angular_velocity.z;
+        sum_y -= states[index].angular_velocity.x;
+    }
+    *out_x = sum_x / (float)count;
+    *out_y = sum_y / (float)count;
+    return true;
+}
+
+static bool gyro_compute_velocity(const WindowingPadProfile *profile, u32 style, u64 held, bool toggle_enabled,
+                                  float *out_x, float *out_y)
+{
+    static const float gyro_deadzone = 0.003f;
+    static const float gyro_soft = 0.015f;
+    pthread_once(&gyro_once, gyro_pointer_init);
+    if (!windowing_gyro_pointer_active(profile, (style & HidNpadStyleTag_NpadHandheld) != 0, held, toggle_enabled))
+        return false;
+    float vx = 0.0f;
+    float vy = 0.0f;
+    if (style & HidNpadStyleTag_NpadHandheld) {
+        if (!gyro_read_sensor(gyro_handheld, &vx, &vy))
+            return false;
+    } else if (style & HidNpadStyleTag_NpadJoyDual) {
+        uint32_t joycon = profile->gyro_joycon;
+        if (joycon == 0) {
+            if (!gyro_read_sensor(gyro_handles[1], &vx, &vy))
+                return false;
+        } else if (joycon == 1) {
+            if (!gyro_read_sensor(gyro_handles[2], &vx, &vy))
+                return false;
+        } else {
+            float lx = 0.0f;
+            float ly = 0.0f;
+            if (!gyro_read_sensor(gyro_handles[1], &lx, &ly) || !gyro_read_sensor(gyro_handles[2], &vx, &vy))
+                return false;
+            vx = (vx + lx) * 0.5f;
+            vy = (vy + ly) * 0.5f;
+        }
+    } else if (style & HidNpadStyleTag_NpadFullKey) {
+        if (!gyro_read_sensor(gyro_handles[0], &vx, &vy))
+            return false;
+    } else {
+        return false;
+    }
+    float magnitude = sqrtf(vx * vx + vy * vy);
+    if (magnitude < gyro_deadzone)
+        return false;
+    if (magnitude < gyro_soft) {
+        float ramp = (magnitude - gyro_deadzone) / (gyro_soft - gyro_deadzone);
+        vx *= ramp;
+        vy *= ramp;
+    }
+    float scale = (float)profile->gyro_sensitivity / 100.0f;
+    vx *= scale;
+    vy *= scale;
+    if (vx == 0.0f && vy == 0.0f)
+        return false;
+    *out_x = vx;
+    *out_y = vy;
+    return true;
+}
+#endif
+
 RuntimeStatus windowing_poll_switch_pad(RuntimeContext *context)
 {
 #ifdef __SWITCH__
@@ -226,11 +356,22 @@ RuntimeStatus windowing_poll_switch_pad(RuntimeContext *context)
         state->pad_initialized = true;
     }
     padUpdate(&state->pad);
+    u64 held = padGetButtons(&state->pad);
+    const u64 gyro_chord = WINDOWING_SWITCH_STICK_LEFT | WINDOWING_SWITCH_STICK_RIGHT;
+    if ((held & gyro_chord) == gyro_chord && !state->gyro_chord_held)
+        state->gyro_enabled = !state->gyro_enabled;
+    state->gyro_chord_held = (held & gyro_chord) == gyro_chord;
+    float gyro_x = 0.0f;
+    float gyro_y = 0.0f;
+    state->gyro_active = gyro_compute_velocity(&state->pad_profile, padGetStyleSet(&state->pad), held,
+                                               state->gyro_enabled, &gyro_x, &gyro_y);
+    state->gyro_vx = gyro_x;
+    state->gyro_vy = gyro_y;
     HidAnalogStickState left = padGetStickPos(&state->pad, 0), right = padGetStickPos(&state->pad, 1);
     HidTouchScreenState touch = {0};
     bool touching = hidGetTouchScreenStates(&touch, 1) != 0 && touch.count > 0;
     const WindowingDisplaySample sample = {
-        .pad = {padGetButtons(&state->pad), (int16_t)left.x, (int16_t)left.y,
+        .pad = {held, (int16_t)left.x, (int16_t)left.y,
                 (int16_t)right.x, (int16_t)right.y, padIsConnected(&state->pad)},
         .now_ns = armTicksToNs(armGetSystemTick()),
         .touch_x = touching ? (int32_t)touch.touches[0].x : 0,
@@ -261,13 +402,20 @@ RuntimeStatus windowing_set_pad_profile(RuntimeContext *runtime, const Windowing
     WindowingState *state;
     RuntimeStatus status = windowing_lock_state(runtime, &state);
     if (status == RUNTIME_STATUS_OK) {
+        uint32_t previous_pointer_visible = state->pad_profile.pointer_visible;
         state->pad_profile_configured = profile != NULL;
         if (profile) {
             state->pad_profile = *profile;
             state->keyboard_mouse_mode = profile->keyboard_mouse;
         } else {
+            state->pad_profile = (WindowingPadProfile){
+                .gyro_joycon = 2,
+                .gyro_sensitivity = 100
+            };
             state->keyboard_mouse_mode = false;
         }
+        if (previous_pointer_visible != state->pad_profile.pointer_visible)
+            ++state->display.generation;
         publish_gamepad(state);
     }
     return status;

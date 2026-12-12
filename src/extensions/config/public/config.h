@@ -112,6 +112,12 @@ typedef struct CarafeConfigInput {
     uint32_t left_deadzone_percent;
     uint32_t right_deadzone_percent;
     bool keyboard_auto;
+    uint32_t gyro_mode;
+    uint32_t gyro_button;
+    bool gyro_detached;
+    uint32_t gyro_joycon;
+    uint32_t gyro_sensitivity;
+    uint32_t pointer_visible;
     uint32_t controller_binding_count;
     CarafeConfigControllerBinding controller_mapping[CARAFE_CONFIG_MAX_CONTROLLER_BINDINGS];
     uint32_t keyboard_binding_count;

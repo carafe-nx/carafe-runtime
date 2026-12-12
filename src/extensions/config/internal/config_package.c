@@ -13,6 +13,12 @@
 enum {
     PACKAGE_LINE_CAPACITY = 4096,
     PACKAGE_STICK_LIMIT = 25,
+    PACKAGE_GYRO_MODE_LIMIT = 2,
+    PACKAGE_GYRO_BUTTON_LIMIT = 9,
+    PACKAGE_GYRO_JOYCON_LIMIT = 2,
+    PACKAGE_POINTER_VISIBLE_LIMIT = 2,
+    PACKAGE_GYRO_SENSITIVITY_MIN = 10,
+    PACKAGE_GYRO_SENSITIVITY_MAX = 500,
     PACKAGE_LAST_KEYBOARD_MOUSE_CODE = 0x10c
 };
 
@@ -346,6 +352,19 @@ static void assign_input_setting(CarafeConfig *config, const char *key, const ch
         input->left_deadzone_percent = number;
     } else if (strcmp(key, "right-deadzone") == 0 && parse_number(value, PACKAGE_STICK_LIMIT, &number)) {
         input->right_deadzone_percent = number;
+    } else if (strcmp(key, "gyro-mode") == 0 && parse_number(value, PACKAGE_GYRO_MODE_LIMIT, &number)) {
+        input->gyro_mode = number;
+    } else if (strcmp(key, "gyro-button") == 0 && parse_number(value, PACKAGE_GYRO_BUTTON_LIMIT, &number)) {
+        input->gyro_button = number;
+    } else if (strcmp(key, "gyro-detached") == 0 && parse_number(value, 1, &number)) {
+        input->gyro_detached = number != 0;
+    } else if (strcmp(key, "gyro-joycon") == 0 && parse_number(value, PACKAGE_GYRO_JOYCON_LIMIT, &number)) {
+        input->gyro_joycon = number;
+    } else if (strcmp(key, "pointer-visible") == 0 && parse_number(value, PACKAGE_POINTER_VISIBLE_LIMIT, &number)) {
+        input->pointer_visible = number;
+    } else if (strcmp(key, "gyro-sensitivity") == 0 && parse_number(value, PACKAGE_GYRO_SENSITIVITY_MAX, &number) &&
+               number >= PACKAGE_GYRO_SENSITIVITY_MIN) {
+        input->gyro_sensitivity = number;
     }
 }
 
@@ -451,6 +470,18 @@ static void remove_legacy_setting(CarafeConfig *config, const CarafeConfig *defa
             config->input.left_deadzone_percent = defaults->input.left_deadzone_percent;
         else if (strcmp(key, "right-deadzone") == 0)
             config->input.right_deadzone_percent = defaults->input.right_deadzone_percent;
+        else if (strcmp(key, "gyro-mode") == 0)
+            config->input.gyro_mode = defaults->input.gyro_mode;
+        else if (strcmp(key, "gyro-button") == 0)
+            config->input.gyro_button = defaults->input.gyro_button;
+        else if (strcmp(key, "gyro-detached") == 0)
+            config->input.gyro_detached = defaults->input.gyro_detached;
+        else if (strcmp(key, "gyro-joycon") == 0)
+            config->input.gyro_joycon = defaults->input.gyro_joycon;
+        else if (strcmp(key, "pointer-visible") == 0)
+            config->input.pointer_visible = defaults->input.pointer_visible;
+        else if (strcmp(key, "gyro-sensitivity") == 0)
+            config->input.gyro_sensitivity = defaults->input.gyro_sensitivity;
         return;
     }
     if (strcmp(key, "frame-limit") == 0)

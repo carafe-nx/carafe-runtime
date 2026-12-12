@@ -304,7 +304,13 @@ RuntimeStatus wine_frontend_pad_profile(const CarafeConfigInput *input, Windowin
     enum { LAST_KEYBOARD_MOUSE_CODE = 0x10c };
     WindowingPadProfile profile = {
         .keyboard_mouse = input->mode == CARAFE_CONFIG_INPUT_KEYBOARD_MOUSE,
-        .left_deadzone = input->left_deadzone_percent, .right_deadzone = input->right_deadzone_percent
+        .left_deadzone = input->left_deadzone_percent, .right_deadzone = input->right_deadzone_percent,
+        .gyro_mode = input->gyro_mode,
+        .gyro_button = input->gyro_button,
+        .gyro_joycon = input->gyro_joycon,
+        .gyro_sensitivity = input->gyro_sensitivity,
+        .pointer_visible = input->pointer_visible,
+        .gyro_detached = input->gyro_detached
     };
     RuntimeStatus status = copy_pad_bindings(input->keyboard_mapping, input->keyboard_binding_count,
                                              profile.keyboard, LAST_KEYBOARD_MOUSE_CODE);

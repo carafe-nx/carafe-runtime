@@ -698,7 +698,8 @@ typedef struct WindowingPadProfile {
     uint16_t keyboard[WINDOWING_PAD_SOURCES][WINDOWING_PAD_CHORD_CAPACITY];
     uint16_t controller[WINDOWING_PAD_SOURCES][WINDOWING_PAD_CHORD_CAPACITY];
     uint32_t left_deadzone, right_deadzone;
-    bool keyboard_mouse;
+    uint32_t gyro_mode, gyro_button, gyro_joycon, gyro_sensitivity, pointer_visible;
+    bool keyboard_mouse, gyro_detached;
 } WindowingPadProfile;
 
 /* Translates a named Switch input source to its profile index, or returns NOT_FOUND. */
@@ -706,6 +707,10 @@ RuntimeStatus windowing_pad_source_index(const char *name, size_t *out_index);
 /* Copies a profile. Zero codes are unbound. NULL restores the built-in mappings. */
 RuntimeStatus windowing_set_pad_profile(RuntimeContext *, const WindowingPadProfile *);
 RuntimeStatus windowing_get_gamepad(RuntimeContext *, uint32_t player_index, WindowingGamepad *);
+bool windowing_gyro_pointer_active(const WindowingPadProfile *profile, bool handheld, uint64_t held_buttons,
+                                   bool toggle_enabled);
+RuntimeStatus windowing_gyro_aim(RuntimeContext *, float *out_x, float *out_y);
+RuntimeStatus windowing_cursor_shown(RuntimeContext *, bool *out_shown);
 
 /* OSK providers use the ordinary key input path for key delivery. Showing
  * the OSK neutralizes gamepad controls without disconnecting the device. */

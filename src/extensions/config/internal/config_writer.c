@@ -230,6 +230,12 @@ static void write_input(ConfigMembers *root, const CarafeConfigInput *config, co
     WRITE_INTEGER(&input, "left_deadzone_percent", left_deadzone_percent);
     WRITE_INTEGER(&input, "right_deadzone_percent", right_deadzone_percent);
     WRITE_FLAG(&input, "keyboardAuto", keyboard_auto);
+    WRITE_INTEGER(&input, "gyro_mode", gyro_mode);
+    WRITE_INTEGER(&input, "gyro_button", gyro_button);
+    WRITE_FLAG(&input, "gyro_detached", gyro_detached);
+    WRITE_INTEGER(&input, "gyro_joycon", gyro_joycon);
+    WRITE_INTEGER(&input, "gyro_sensitivity", gyro_sensitivity);
+    WRITE_INTEGER(&input, "pointer_visible", pointer_visible);
     if (base) {
         write_binding_delta(&input, "controller_overrides", config->controller_mapping,
                             config->controller_binding_count, base->controller_mapping, base->controller_binding_count);

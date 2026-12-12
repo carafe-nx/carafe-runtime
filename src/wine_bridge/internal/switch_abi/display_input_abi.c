@@ -570,6 +570,30 @@ const char *carafeWindowsLocale(void)
     return result;
 }
 
+int wine_nx_cursor_shown(void)
+{
+    RuntimeContext *runtime = wine_bridge_active_runtime();
+    bool shown = true;
+    RuntimeStatus status = windowing_cursor_shown(runtime, &shown);
+    if (status != RUNTIME_STATUS_OK)
+        return 1;
+    return shown ? 1 : 0;
+}
+
+int wine_nx_gyro_aim(float *vx, float *vy)
+{
+    if (!vx || !vy)
+        return 0;
+    RuntimeContext *runtime = wine_bridge_active_runtime();
+    float x = 0.0f;
+    float y = 0.0f;
+    if (windowing_gyro_aim(runtime, &x, &y) != RUNTIME_STATUS_OK)
+        return 0;
+    *vx = x;
+    *vy = y;
+    return 1;
+}
+
 void wine_nx_cursor_show(int visible)
 {
     RuntimeContext *runtime = wine_bridge_active_runtime();

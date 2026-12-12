@@ -91,6 +91,9 @@ static int initialize_windowing(RuntimeContext *context)
         return status;
     }
     state->context = context;
+    state->pad_profile.gyro_joycon = 2;
+    state->pad_profile.gyro_sensitivity = 100;
+    state->gyro_enabled = true;
     windowing_initialize_display(&state->display);
     state->synchronization = synchronization;
 

@@ -6,7 +6,9 @@ enum {
     DEFAULT_DISPLAY_WIDTH = 1280,
     DEFAULT_DISPLAY_HEIGHT = 720,
     DEFAULT_STICK_DEADZONE_PERCENT = 5,
-    DEFAULT_FSR_SHARPNESS_PERCENT = 40
+    DEFAULT_FSR_SHARPNESS_PERCENT = 40,
+    DEFAULT_GYRO_JOYCON = 2,
+    DEFAULT_GYRO_SENSITIVITY_PERCENT = 100
 };
 
 const uint32_t carafe_config_frame_limits[] = {0, 30, 40, 45, 60, 75, 90, 120};
@@ -59,6 +61,11 @@ RuntimeStatus config_defaults(CarafeConfig *out_config)
     out_config->input.keyboard_auto = true;
     out_config->input.left_deadzone_percent = DEFAULT_STICK_DEADZONE_PERCENT;
     out_config->input.right_deadzone_percent = DEFAULT_STICK_DEADZONE_PERCENT;
+    out_config->input.gyro_mode = 0;
+    out_config->input.gyro_button = 0;
+    out_config->input.gyro_joycon = DEFAULT_GYRO_JOYCON;
+    out_config->input.gyro_sensitivity = DEFAULT_GYRO_SENSITIVITY_PERCENT;
+    out_config->input.pointer_visible = 0;
     default_input_bindings(&out_config->input);
 #ifdef __SWITCH__
     strcpy(out_config->save_path, "save:/");

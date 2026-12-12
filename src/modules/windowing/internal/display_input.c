@@ -16,6 +16,7 @@ enum {
     WINDOWING_STICK_MAX = 32767,
     WINDOWING_STICK_DEAD_ZONE = 4000,
     WINDOWING_POINTER_SPEED = 1000,
+    WINDOWING_GYRO_POINTER_SPEED = 9000,
     WINDOWING_LEFT_STICK_KEY_THRESHOLD = 12000,
     WINDOWING_POINTER_INTERVAL_LIMIT_NS = 50000000,
     WINDOWING_NS_PER_SECOND = 1000000000
@@ -106,6 +107,22 @@ static bool step_pointer(WindowingDisplayState *display, const WindowingSwitchPa
     return place_pointer(display, display->x + delta_x, display->y + delta_y);
 }
 
+bool windowing_step_gyro_pointer(WindowingDisplayState *display, float vx, float vy, uint64_t elapsed_ns)
+{
+    if (!elapsed_ns)
+        return false;
+    if (elapsed_ns > WINDOWING_POINTER_INTERVAL_LIMIT_NS)
+        elapsed_ns = WINDOWING_POINTER_INTERVAL_LIMIT_NS;
+    double dt = (double)elapsed_ns / WINDOWING_NS_PER_SECOND;
+    double delta_x = (double)vx * WINDOWING_GYRO_POINTER_SPEED * dt;
+    double delta_y = (double)vy * WINDOWING_GYRO_POINTER_SPEED * dt;
+    if (delta_x == 0.0 && delta_y == 0.0)
+        return false;
+    display->motion_x = clamp_motion(display->motion_x + delta_x);
+    display->motion_y = clamp_motion(display->motion_y + delta_y);
+    return place_pointer(display, display->x + delta_x, display->y + delta_y);
+}
+
 static void mark_key(uint64_t *held, uint32_t key)
 {
     held[key / KEY_BITS_PER_WORD] |= UINT64_C(1) << (key % KEY_BITS_PER_WORD);
@@ -184,7 +201,11 @@ void windowing_update_display_locked(WindowingState *state, const WindowingDispl
             if (held & WINDOWING_SWITCH_B)
                 buttons |= WINDOWING_POINTER_RIGHT;
         }
+        if (state->gyro_active)
+            moved |= windowing_step_gyro_pointer(display, state->gyro_vx, state->gyro_vy, elapsed);
     }
+    if (moved && !display->cursor_visible && windowing_cursor_shown_locked(state))
+        ++display->generation;
     enum { DISPLAY_WHEEL_DELTA = 120, WHEEL_UP = 1u << 0, WHEEL_DOWN = 1u << 1,
            WHEEL_LEFT = 1u << 2, WHEEL_RIGHT = 1u << 3 };
     uint32_t new_wheels = wheels & ~display->pad_wheels;
@@ -339,6 +360,29 @@ RuntimeStatus windowing_pointer_set_position(RuntimeContext *runtime, int32_t x,
     return move_pointer(runtime, x, y, true);
 }
 
+bool windowing_cursor_shown_locked(const WindowingState *state)
+{
+    uint32_t mode = state->pad_profile.pointer_visible;
+    if (mode == 1)
+        return true;
+    if (mode == 2)
+        return false;
+    return state->display.cursor_visible;
+}
+
+RuntimeStatus windowing_cursor_shown(RuntimeContext *runtime, bool *out_shown)
+{
+    if (!out_shown)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    WindowingState *state;
+    RuntimeStatus status = windowing_lock_state(runtime, &state);
+    if (status == RUNTIME_STATUS_OK) {
+        *out_shown = windowing_cursor_shown_locked(state);
+        windowing_unlock_state(state);
+    }
+    return status;
+}
+
 RuntimeStatus windowing_set_cursor_visible(RuntimeContext *runtime, bool visible)
 {
     WindowingState *state;
@@ -448,7 +492,7 @@ RuntimeStatus windowing_draw_display(RuntimeContext *runtime, uint32_t *pixels, 
             bounds = (WindowingRectangle){frame.x, frame.y, frame.x + (int32_t)frame.width,
                                           frame.y + (int32_t)frame.height};
         }
-        if (state->display.cursor_visible) {
+        if (windowing_cursor_shown_locked(state)) {
             WindowingRectangle cursor = draw_cursor(&state->display, pixels, width, height, stride);
             bounds = bounds.right ? (WindowingRectangle){
                 cursor.left < bounds.left ? cursor.left : bounds.left,

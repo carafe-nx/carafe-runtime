@@ -104,7 +104,9 @@ struct WindowingState {
     uint64_t hid_sequence;
     WindowingOskState osk;
     WindowingDisplayState display;
+    float gyro_vx, gyro_vy;
     bool keyboard_mouse_mode, pad_profile_configured;
+    bool gyro_enabled, gyro_chord_held, gyro_active;
 #ifdef __SWITCH__
     PadState pad;
     bool pad_initialized;
@@ -112,6 +114,8 @@ struct WindowingState {
 };
 
 void windowing_initialize_display(WindowingDisplayState *display);
+bool windowing_cursor_shown_locked(const WindowingState *state);
+bool windowing_step_gyro_pointer(WindowingDisplayState *display, float vx, float vy, uint64_t elapsed_ns);
 void windowing_update_display_locked(WindowingState *state, const WindowingDisplaySample *sample);
 void windowing_profile_map_controller(const WindowingPadProfile *profile, WindowingSwitchPad *pad);
 WindowingSwitchPad windowing_profile_map_keyboard(const WindowingPadProfile *profile, const WindowingSwitchPad *pad,
