@@ -236,6 +236,8 @@ RuntimeStatus windowing_set_input_window(RuntimeContext *, GuestProcess *, uint3
 /* Exchanges the calling thread's capture target. A zero window releases capture. */
 RuntimeStatus windowing_set_capture_window(RuntimeContext *, GuestProcess *, uint32_t thread_id, uint32_t window,
                                            bool menu, bool move_size, WindowingCaptureChange *);
+RuntimeStatus windowing_attach_thread_input(RuntimeContext *, GuestProcess *, uint32_t thread_from,
+                                            uint32_t thread_to, bool attach);
 /* Sets layered-window attributes or returns existing attributes. NOT_FOUND indicates no attributes. */
 RuntimeStatus windowing_layered_attributes(RuntimeContext *, GuestProcess *, WindowingHandle window,
                                           bool set, WindowingLayeredAttributes *);

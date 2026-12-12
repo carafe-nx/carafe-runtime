@@ -135,7 +135,7 @@ RuntimeStatus windowing_user_allocate_object_locked(WindowingState *state, size_
 
 void windowing_release_session_object(WindowingState *state, WindowingDesktopLocator *locator)
 {
-    if (!locator->id)
+    if (!locator->offset)
         return;
     WindowingSession *session = state->session;
     SharedObject *object = windowing_user_session_object_locked(session, *locator);

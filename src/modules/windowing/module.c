@@ -137,6 +137,7 @@ static void shutdown_windowing(RuntimeContext *context)
         state->guests = guest->next;
         windowing_destroy_guest(guest);
     }
+    windowing_drop_input_edges_locked(state);
     windowing_destroy_session(state);
     handle_table_destroy(state->handles);
     windowing_unlock_state(state);

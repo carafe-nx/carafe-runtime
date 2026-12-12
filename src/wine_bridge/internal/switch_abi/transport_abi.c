@@ -146,6 +146,7 @@ CHECK_USER_LAYOUT(set_class_info, WireSetClassInfoRequest, WireSetClassInfoReply
 CHECK_USER_LAYOUT(get_desktop_window, WireGetDesktopWindowRequest, WireGetDesktopWindowReply, WIRE_GET_DESKTOP_WINDOW);
 CHECK_USER_LAYOUT(set_user_object_info, WireSetUserObjectInfoRequest, WireSetUserObjectInfoReply,
                   WIRE_SET_USER_OBJECT_INFO);
+CHECK_USER_LAYOUT(attach_thread_input, WireAttachThreadInputRequest, WineBridgeReplyHeader, WIRE_ATTACH_THREAD_INPUT);
 CHECK_USER_LAYOUT(get_thread_input, WireGetThreadInputRequest, WireGetThreadInputReply, WIRE_GET_THREAD_INPUT);
 CHECK_USER_LAYOUT(get_key_state, WireGetKeyStateRequest, WireGetKeyStateReply, WIRE_GET_KEY_STATE);
 CHECK_USER_LAYOUT(set_key_state, WireSetKeyStateRequest, WineBridgeReplyHeader, WIRE_SET_KEY_STATE);

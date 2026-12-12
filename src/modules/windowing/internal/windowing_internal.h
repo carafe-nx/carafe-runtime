@@ -35,6 +35,7 @@ typedef struct WindowingSession WindowingSession;
 typedef struct WindowingClass WindowingClass;
 typedef struct WindowingProperty WindowingProperty;
 typedef struct WindowingAtom WindowingAtom;
+typedef struct WindowingInputEdge WindowingInputEdge;
 
 typedef enum WindowingObjectType {
     WINDOWING_OBJECT_STATION = 1,
@@ -92,6 +93,7 @@ struct WindowingState {
     WindowingPublication *publications;
     WindowingSession *session;
     WindowingAtom *system_atoms, *user_atoms;
+    WindowingInputEdge *input_edges;
     uint64_t clock_ms, next_publication, next_send;
     uint32_t next_input_id;
     WindowingInputObserver input_observer;
@@ -194,6 +196,7 @@ struct WindowingThread {
     WindowingDesktop *key_state_desktop;
     WindowingCaret caret;
     WindowingWindow *active, *focus, *capture;
+    WindowingThread *attached_input;
     bool capture_menu, capture_move_size;
     bool quit_pending;
     uint32_t quit_code;
@@ -261,6 +264,11 @@ void windowing_thread_destroy(WindowingThread *);
 void windowing_update_shared_queue(WindowingThread *);
 void windowing_update_shared_hooks(WindowingThread *);
 void windowing_update_shared_input(WindowingThread *);
+WindowingThread *windowing_resolve_input_thread(WindowingThread *);
+RuntimeStatus windowing_attach_thread_input_locked(WindowingState *, WindowingGuest *, uint32_t, uint32_t);
+RuntimeStatus windowing_detach_thread_input_locked(WindowingState *, uint32_t, uint32_t, bool);
+void windowing_attach_parent_thread_locked(WindowingWindow *, bool);
+void windowing_drop_input_edges_locked(WindowingState *);
 void windowing_set_desktop_key(WindowingDesktop *, uint8_t key, bool down);
 void windowing_release_session_object(WindowingState *, WindowingDesktopLocator *);
 void windowing_destroy_session(WindowingState *);

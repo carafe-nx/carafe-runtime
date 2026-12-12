@@ -62,9 +62,11 @@ RuntimeStatus windowing_reparent_locked(WindowingWindow *window, WindowingWindow
                     windowing_is_descendant(parent, window))))
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     if (window->parent != parent) {
+        windowing_attach_parent_thread_locked(window, false);
         unlink_sibling(window);
         window->parent = parent;
         link_sibling(window, parent ? &parent->children : &window->thread->desktop->roots);
+        windowing_attach_parent_thread_locked(window, true);
         windowing_queue_refresh(window->thread, 0);
     }
     return RUNTIME_STATUS_OK;
@@ -117,6 +119,7 @@ RuntimeStatus windowing_create_window_locked(WindowingGuest *guest, const Window
     window->surface_bounds = request->bounds;
     window->visible = request->visible;
     link_window(guest, window, parent);
+    windowing_attach_parent_thread_locked(window, true);
     *out_window = window;
     return RUNTIME_STATUS_OK;
 }
@@ -168,6 +171,7 @@ RuntimeStatus windowing_get_window(RuntimeContext *context, GuestProcess *proces
 
 static void destroy_window(WindowingWindow *window)
 {
+    windowing_attach_parent_thread_locked(window, false);
     windowing_tree_drop_surfaces_locked(window);
     unlink_sibling(window);
     *window->previous_link = window->next;
@@ -206,6 +210,7 @@ void windowing_detach_foreign_children(WindowingWindow *window)
     for (WindowingWindow *child = window->children; child;) {
         WindowingWindow *next = child->sibling;
         if (child->thread != window->thread) {
+            windowing_attach_parent_thread_locked(child, false);
             unlink_sibling(child);
             child->parent = NULL;
             link_sibling(child, &child->thread->desktop->roots);

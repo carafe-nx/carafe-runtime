@@ -3569,6 +3569,40 @@ static void test_wire_user(RuntimeContext *runtime, const TestGuest *parent)
     RAW(connection, PROTOCOL_SET_CAPTURE_WINDOW, release_capture, capture);
     CHECK(capture[0] == child[0] && !capture[1]);
 
+    GuestObjectHandle peer_thread = {0};
+    OK(processes_guest_thread_create(runtime, guest.object.id, guest.object.id,
+                                     &(GuestThreadCreateInfo){.access = GUEST_THREAD_QUERY_LIMITED_ACCESS},
+                                     &peer_thread));
+    WineBridgeConnection *attached_peer = NULL;
+    OK(wine_bridge_connect(runtime, guest.object.id, GUEST_CURRENT_PROCESS_HANDLE, peer_thread.id, &attached_peer));
+    uint32_t peer_tid = wine_bridge_connection_thread(attached_peer);
+    CHECK(peer_tid == peer_thread.id);
+    expect_raw(attached_peer, PROTOCOL_SET_DESKTOP, desktop, 1, NULL, 0, desktop_result, 4, NULL, 0, NT_SUCCESS, 0);
+    const uint32_t peer_arg[] = {peer_tid};
+    uint32_t peer_input[4], peer_after[4];
+    RAW(attached_peer, WIRE_GET_THREAD_INPUT, peer_arg, peer_input);
+    CHECK(peer_input[0] && memcmp(peer_input, thread_input, sizeof(thread_input)));
+    expect_raw(attached_peer, PROTOCOL_SET_FOCUS_WINDOW, child, 1, NULL, 0, previous_input, 2,
+               NULL, 0, NT_ACCESS_DENIED, 0);
+    const uint32_t attach_req[] = {peer_tid, thread[0], 1};
+    expect_raw(attached_peer, WIRE_ATTACH_THREAD_INPUT, attach_req, 3, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    uint64_t peer_locator[2], peer_shared_id = 0;
+    memcpy(peer_locator, peer_input, sizeof(peer_locator));
+    memcpy(&peer_shared_id, session_bytes + peer_locator[1] + sizeof(uint64_t), sizeof(peer_shared_id));
+    CHECK(peer_shared_id == 0);
+    RAW(attached_peer, WIRE_GET_THREAD_INPUT, peer_arg, peer_after);
+    CHECK(!memcmp(peer_after, thread_input, sizeof(thread_input)));
+    expect_raw(attached_peer, PROTOCOL_SET_FOCUS_WINDOW, child, 1, NULL, 0, previous_input, 2,
+               NULL, 0, NT_SUCCESS, 0);
+    const uint32_t detach_req[] = {peer_tid, thread[0], 0};
+    expect_raw(attached_peer, WIRE_ATTACH_THREAD_INPUT, detach_req, 3, NULL, 0, NULL, 0, NULL, 0, NT_SUCCESS, 0);
+    RAW(attached_peer, WIRE_GET_THREAD_INPUT, peer_arg, peer_after);
+    CHECK(peer_after[0] && memcmp(peer_after, thread_input, sizeof(thread_input)));
+    expect_raw(attached_peer, PROTOCOL_SET_FOCUS_WINDOW, child, 1, NULL, 0, previous_input, 2,
+               NULL, 0, NT_ACCESS_DENIED, 0);
+    OK(wine_bridge_disconnect(attached_peer));
+    OK(processes_guest_thread_exit(runtime, peer_thread.id, 0));
+
     uint32_t layered_attributes[4];
     expect_raw(connection, PROTOCOL_GET_LAYERED_ATTRIBUTES, child, 1, NULL, 0, layered_attributes, 4,
                NULL, 0, NT_INVALID_WINDOW_HANDLE, 0);

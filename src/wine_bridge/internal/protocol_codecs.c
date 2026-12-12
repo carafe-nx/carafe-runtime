@@ -228,6 +228,7 @@ static const WireLayout wire_layouts[] = {
     [WIRE_REGISTER_HOTKEY] = {sizeof(WireRegisterHotkeyRequest), sizeof(WireRegisterHotkeyReply), wine_wire_user},
     [WIRE_UNREGISTER_HOTKEY] = {sizeof(WireUnregisterHotkeyRequest), sizeof(WireUnregisterHotkeyReply), wine_wire_user},
     [WIRE_SET_USER_OBJECT_INFO] = {sizeof(WireSetUserObjectInfoRequest), sizeof(WireSetUserObjectInfoReply), wine_wire_user},
+    [WIRE_ATTACH_THREAD_INPUT] = {sizeof(WireAttachThreadInputRequest), sizeof(WineBridgeReplyHeader), wine_wire_user},
     [WIRE_GET_THREAD_INPUT] = {sizeof(WireGetThreadInputRequest), sizeof(WireGetThreadInputReply), wine_wire_user},
     [WIRE_CREATE_CLASS] = {sizeof(WireCreateClassRequest), sizeof(WireCreateClassReply), wine_wire_user},
     [WIRE_DESTROY_CLASS] = {sizeof(WireDestroyClassRequest), sizeof(WireDestroyClassReply), wine_wire_user},

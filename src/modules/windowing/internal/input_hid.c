@@ -1030,7 +1030,8 @@ static WindowingWindow *hardware_target(WindowingThread *caller, WindowingWindow
                                         int32_t x, int32_t y)
 {
     WindowingDesktop *desktop = caller->desktop;
-    WindowingThread *foreground = desktop->foreground ? desktop->foreground->thread : caller;
+    WindowingThread *foreground = windowing_resolve_input_thread(desktop->foreground ?
+                                                                 desktop->foreground->thread : caller);
     if (keyboard) {
         if (explicit_window)
             return explicit_window;

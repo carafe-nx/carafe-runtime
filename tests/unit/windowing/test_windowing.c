@@ -1037,6 +1037,200 @@ static void test_gyro_pointer_active_modes(void)
     CHECK(!windowing_gyro_pointer_active(&profile, true, WINDOWING_SWITCH_L, true));
 }
 
+static uint64_t read_shared_object_id(RuntimeContext *context, WindowingDesktopLocator locator)
+{
+    static const uint16_t session_name[] = u"\\KernelObjects\\__wine_session";
+    MemoryMappedSection *mapping = NULL;
+    OK(memory_mapping_open(context, (MemoryMappingName){session_name, sizeof(session_name) / sizeof(*session_name) - 1},
+                           false, &mapping));
+    void *data = NULL;
+    OK(memory_mapping_server_view(mapping, &data));
+    uint64_t id = 0;
+    memcpy(&id, (const unsigned char *)data + locator.offset + sizeof(uint64_t), sizeof(id));
+    memory_mapping_release(mapping);
+    return id;
+}
+
+static void test_attach_thread_input_two_threads(RuntimeContext *context)
+{
+    GuestProcess guest = { 510 };
+    bind_guest(context, &guest);
+    enum { TID1 = 1101, TID2 = 1102 };
+    WindowingDesktopLocator atom_locator;
+    uint32_t atom = 0;
+    OK(windowing_register_class(context, &guest, &(WindowingClassRegistration){.atom = 61}, &atom, &atom_locator));
+    WindowingUserWindowResult win1 = {0}, win2 = {0};
+    OK(windowing_create_user_window(context, &guest, &(WindowingUserWindowRequest){.thread_id = TID1, .atom = atom},
+                                    &win1));
+    OK(windowing_create_user_window(context, &guest, &(WindowingUserWindowRequest){.thread_id = TID2, .atom = atom},
+                                    &win2));
+
+    WindowingDesktopLocator loc1 = {0}, loc2 = {0};
+    OK(windowing_input_locator(context, &guest, TID1, TID1, &loc1));
+    OK(windowing_input_locator(context, &guest, TID2, TID2, &loc2));
+    CHECK(loc1.id && loc2.id && loc1.id != loc2.id);
+    CHECK(read_shared_object_id(context, loc1) == loc1.id);
+
+    uint32_t prev = 0;
+    CHECK(windowing_set_input_window(context, &guest, TID2, win1.handle, false, &prev) == RUNTIME_STATUS_PERMISSION_DENIED);
+
+    OK(windowing_attach_thread_input(context, &guest, TID1, TID2, true));
+    WindowingDesktopLocator merged1 = {0}, merged2 = {0};
+    OK(windowing_input_locator(context, &guest, TID1, TID1, &merged1));
+    OK(windowing_input_locator(context, &guest, TID2, TID2, &merged2));
+    CHECK(merged1.id == loc2.id && merged2.id == loc2.id && merged1.offset == loc2.offset);
+    CHECK(read_shared_object_id(context, loc1) == 0);
+
+    OK(windowing_set_input_window(context, &guest, TID2, win1.handle, true, &prev));
+    OK(windowing_set_input_window(context, &guest, TID2, win1.handle, false, &prev));
+    WindowingCaptureChange capture = {0};
+    OK(windowing_set_capture_window(context, &guest, TID2, win1.handle, false, false, &capture));
+    CHECK(capture.window == win1.handle);
+
+    OK(windowing_attach_thread_input(context, &guest, TID1, TID2, false));
+    WindowingDesktopLocator split1 = {0}, split2 = {0};
+    OK(windowing_input_locator(context, &guest, TID1, TID1, &split1));
+    OK(windowing_input_locator(context, &guest, TID2, TID2, &split2));
+    CHECK(split1.id && split2.id && split1.id != split2.id);
+    CHECK(read_shared_object_id(context, split1) == split1.id);
+    CHECK(windowing_set_input_window(context, &guest, TID2, win1.handle, false, &prev) == RUNTIME_STATUS_PERMISSION_DENIED);
+    OK(runtime_notify_process_exited(context, &guest));
+}
+
+static void test_attach_thread_input_child_and_multiplicity(RuntimeContext *context)
+{
+    GuestProcess guest = { 511 };
+    bind_guest(context, &guest);
+    enum { TID1 = 1111, TID2 = 1112, TID3 = 1113, WS_CHILD = 0x40000000 };
+    uint32_t desktop_top = 0, desktop_msg = 0;
+    OK(windowing_get_desktop_windows(context, &guest, TID1, &desktop_top, &desktop_msg));
+    WindowingDesktopLocator atom_locator;
+    uint32_t atom = 0;
+    OK(windowing_register_class(context, &guest, &(WindowingClassRegistration){.atom = 62}, &atom, &atom_locator));
+
+    WindowingUserWindowResult parent1 = {0}, parent3 = {0};
+    OK(windowing_create_user_window(context, &guest, &(WindowingUserWindowRequest){
+        .thread_id = TID1, .parent = desktop_top, .atom = atom}, &parent1));
+    OK(windowing_create_user_window(context, &guest, &(WindowingUserWindowRequest){
+        .thread_id = TID2, .parent = desktop_top, .atom = atom}, &parent3));
+    WindowingDesktopLocator loc1 = {0}, loc2 = {0};
+    OK(windowing_input_locator(context, &guest, TID1, TID1, &loc1));
+    OK(windowing_input_locator(context, &guest, TID2, TID2, &loc2));
+    CHECK(loc1.id && loc2.id && loc1.id != loc2.id);
+
+    WindowingUserWindowResult msg_win = {0};
+    OK(windowing_create_user_window(context, &guest, &(WindowingUserWindowRequest){
+        .thread_id = TID2, .parent = desktop_msg, .atom = atom}, &msg_win));
+    OK(windowing_input_locator(context, &guest, TID2, TID2, &loc2));
+    CHECK(loc1.id != loc2.id);
+
+    WindowingUserWindowResult child1 = {0}, child2 = {0};
+    OK(windowing_create_user_window(context, &guest, &(WindowingUserWindowRequest){
+        .thread_id = TID2, .parent = parent1.handle, .style = WS_CHILD, .atom = atom}, &child1));
+    OK(windowing_create_user_window(context, &guest, &(WindowingUserWindowRequest){
+        .thread_id = TID2, .parent = parent1.handle, .style = WS_CHILD, .atom = atom}, &child2));
+    OK(windowing_input_locator(context, &guest, TID2, TID2, &loc2));
+    CHECK(loc2.id == loc1.id);
+
+    WindowingHandle handle1 = 0, handle2 = 0;
+    OK(windowing_user_lookup(context, &guest, child1.handle, &handle1));
+    OK(windowing_destroy_window(context, &guest, handle1));
+    OK(windowing_input_locator(context, &guest, TID2, TID2, &loc2));
+    CHECK(loc2.id == loc1.id);
+
+    OK(windowing_create_user_window(context, &guest, &(WindowingUserWindowRequest){
+        .thread_id = TID3, .parent = desktop_top, .atom = atom}, &parent3));
+    uint32_t old_parent = 0, full_parent = 0;
+    OK(windowing_set_user_parent(context, &guest, child2.handle, parent3.handle, &old_parent, &full_parent));
+    WindowingDesktopLocator loc3 = {0};
+    OK(windowing_input_locator(context, &guest, TID3, TID3, &loc3));
+    OK(windowing_input_locator(context, &guest, TID2, TID2, &loc2));
+    CHECK(loc2.id == loc3.id && loc2.id != loc1.id);
+
+    OK(windowing_user_lookup(context, &guest, child2.handle, &handle2));
+    OK(windowing_destroy_window(context, &guest, handle2));
+    OK(windowing_input_locator(context, &guest, TID2, TID2, &loc2));
+    CHECK(loc2.id && loc2.id != loc3.id && loc2.id != loc1.id);
+    OK(runtime_notify_process_exited(context, &guest));
+}
+
+static void test_attach_thread_input_three_thread_graph(RuntimeContext *context)
+{
+    GuestProcess guest = { 512 };
+    bind_guest(context, &guest);
+    enum { TID_A = 1121, TID_B = 1122, TID_C = 1123 };
+    WindowingDesktopLocator atom_locator;
+    uint32_t atom = 0;
+    OK(windowing_register_class(context, &guest, &(WindowingClassRegistration){.atom = 63}, &atom, &atom_locator));
+    WindowingUserWindowResult win_b = {0};
+    OK(windowing_create_user_window(context, &guest, &(WindowingUserWindowRequest){.thread_id = TID_B, .atom = atom},
+                                    &win_b));
+
+    WindowingDesktopLocator loc_a = {0}, loc_b = {0}, loc_c = {0};
+    OK(windowing_input_locator(context, &guest, TID_A, TID_A, &loc_a));
+    OK(windowing_input_locator(context, &guest, TID_B, TID_B, &loc_b));
+    OK(windowing_input_locator(context, &guest, TID_C, TID_C, &loc_c));
+
+    OK(windowing_attach_thread_input(context, &guest, TID_B, TID_A, true));
+    OK(windowing_attach_thread_input(context, &guest, TID_C, TID_B, true));
+    OK(windowing_input_locator(context, &guest, TID_B, TID_B, &loc_b));
+    OK(windowing_input_locator(context, &guest, TID_C, TID_C, &loc_c));
+    CHECK(loc_b.id == loc_a.id && loc_c.id == loc_a.id);
+
+    OK(windowing_attach_thread_input(context, &guest, TID_C, TID_B, false));
+    WindowingDesktopLocator after_a = {0}, after_b = {0}, after_c = {0};
+    OK(windowing_input_locator(context, &guest, TID_A, TID_A, &after_a));
+    OK(windowing_input_locator(context, &guest, TID_B, TID_B, &after_b));
+    OK(windowing_input_locator(context, &guest, TID_C, TID_C, &after_c));
+    CHECK(after_a.id == loc_a.id && after_b.id == loc_a.id);
+    CHECK(after_c.id && after_c.id != loc_a.id);
+    CHECK(read_shared_object_id(context, after_c) == after_c.id);
+
+    OK(windowing_attach_thread_input(context, &guest, TID_C, TID_B, true));
+    uint32_t prev = 0;
+    OK(windowing_set_input_window(context, &guest, TID_B, win_b.handle, false, &prev));
+    OK(windowing_exit_thread(context, &guest, TID_A));
+    CHECK(read_shared_object_id(context, loc_a) == 0);
+    WindowingDesktopLocator live_b = {0}, live_c = {0};
+    OK(windowing_input_locator(context, &guest, TID_B, TID_B, &live_b));
+    OK(windowing_input_locator(context, &guest, TID_C, TID_C, &live_c));
+    CHECK(live_b.id && live_b.id == live_c.id && live_b.id != loc_a.id);
+    CHECK(read_shared_object_id(context, live_b) == live_b.id);
+    OK(windowing_set_input_window(context, &guest, TID_C, win_b.handle, false, &prev));
+    CHECK(prev == win_b.handle);
+    OK(runtime_notify_process_exited(context, &guest));
+}
+
+static void test_attach_thread_input_star_root_exit(RuntimeContext *context)
+{
+    GuestProcess guest = { 513 };
+    bind_guest(context, &guest);
+    enum { TID_A = 1131, TID_B = 1132, TID_C = 1133 };
+    WindowingDesktopLocator atom_locator;
+    uint32_t atom = 0;
+    OK(windowing_register_class(context, &guest, &(WindowingClassRegistration){.atom = 64}, &atom, &atom_locator));
+    WindowingUserWindowResult win_b = {0};
+    OK(windowing_create_user_window(context, &guest, &(WindowingUserWindowRequest){.thread_id = TID_B, .atom = atom},
+                                    &win_b));
+
+    OK(windowing_attach_thread_input(context, &guest, TID_B, TID_A, true));
+    OK(windowing_attach_thread_input(context, &guest, TID_C, TID_A, true));
+    uint32_t prev = 0;
+    OK(windowing_set_input_window(context, &guest, TID_A, win_b.handle, false, &prev));
+
+    OK(windowing_exit_thread(context, &guest, TID_A));
+    WindowingDesktopLocator loc_b = {0}, loc_c = {0};
+    OK(windowing_input_locator(context, &guest, TID_B, TID_B, &loc_b));
+    OK(windowing_input_locator(context, &guest, TID_C, TID_C, &loc_c));
+    CHECK(loc_b.id && loc_c.id && loc_b.id != loc_c.id);
+
+    OK(windowing_set_input_window(context, &guest, TID_B, 0, false, &prev));
+    CHECK(prev == win_b.handle);
+    OK(windowing_set_input_window(context, &guest, TID_C, 0, false, &prev));
+    CHECK(prev == 0);
+    OK(runtime_notify_process_exited(context, &guest));
+}
+
 int main(void)
 {
     RuntimeContext *context = start_runtime();
@@ -1056,6 +1250,10 @@ int main(void)
     test_touch_hits_scaled_monitor(context);
     test_cursor_frame_export(context);
     test_gyro_pointer_active_modes();
+    test_attach_thread_input_two_threads(context);
+    test_attach_thread_input_child_and_multiplicity(context);
+    test_attach_thread_input_three_thread_graph(context);
+    test_attach_thread_input_star_root_exit(context);
     OK(runtime_destroy(context));
     context = start_runtime();
     test_gyro_gamepad_and_capture(context);

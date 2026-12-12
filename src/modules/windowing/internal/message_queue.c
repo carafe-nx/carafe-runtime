@@ -236,6 +236,8 @@ void windowing_queue_drop_window(WindowingWindow *window)
 
 void windowing_thread_destroy(WindowingThread *thread)
 {
+    windowing_detach_thread_input_locked(thread->guest->state, thread->thread_id, 0, true);
+    thread->attached_input = NULL;
     WindowingThread **link = &thread->guest->threads;
     while (*link != thread) {
         link = &(*link)->next;

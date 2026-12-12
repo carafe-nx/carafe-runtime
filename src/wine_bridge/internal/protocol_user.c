@@ -181,6 +181,10 @@ WineBridgeNtStatus wine_wire_user(WireFrame *frame)
     case WIRE_GET_CLASS_INFO: return wire_user_class_value(frame, false);
     case WIRE_SET_CLASS_INFO: return wire_user_class_value(frame, true);
     case WIRE_SET_USER_OBJECT_INFO: return wire_user_object_info(frame);
+    case WIRE_ATTACH_THREAD_INPUT:
+        return wire_status(windowing_attach_thread_input(frame->connection->runtime, frame->connection->process,
+            frame->input.attach_thread_input.tid_from, frame->input.attach_thread_input.tid_to,
+            frame->input.attach_thread_input.attach != 0));
     case WIRE_GET_THREAD_INPUT: return wire_user_shared_thread_object(frame, true);
     case WIRE_GET_KEY_STATE:
         return wire_status(windowing_get_key_state(frame->connection->runtime, frame->connection->process,

@@ -153,6 +153,7 @@ enum {
     WIRE_SET_USER_OBJECT_INFO = 185,
     WIRE_REGISTER_HOTKEY = 186,
     WIRE_UNREGISTER_HOTKEY = 187,
+    WIRE_ATTACH_THREAD_INPUT = 188,
     WIRE_GET_THREAD_INPUT = 189,
     WIRE_GET_KEY_STATE = 191,
     WIRE_SET_KEY_STATE = 192,
@@ -2146,6 +2147,14 @@ typedef struct WireSetUserObjectInfoReply {
 } WireSetUserObjectInfoReply;
 _Static_assert(sizeof(WireSetUserObjectInfoReply) == 16, "set_user_object_info reply wire size");
 
+typedef struct WireAttachThreadInputRequest {
+    WineBridgeRequestHeader header;
+    uint32_t tid_from;
+    uint32_t tid_to;
+    int32_t attach;
+} WireAttachThreadInputRequest;
+_Static_assert(sizeof(WireAttachThreadInputRequest) == 24, "attach_thread_input request wire size");
+
 typedef struct WireGetThreadInputRequest {
     WineBridgeRequestHeader header;
     uint32_t thread_id;
@@ -2531,6 +2540,7 @@ typedef union WireFixedRequest {
     WireSetWindowInfoRequest set_window_info;
     WireSetWindowFnidRequest set_window_fnid;
     WireSetUserObjectInfoRequest set_user_object_info;
+    WireAttachThreadInputRequest attach_thread_input;
     WireGetThreadInputRequest get_thread_input;
     WireGetKeyStateRequest get_key_state;
     WireSetKeyStateRequest set_key_state;
