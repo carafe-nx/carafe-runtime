@@ -1,0 +1,21 @@
+Carafe: when the server has no committed range for a SEC_RESERVE view, VirtualQuery reported
+RegionSize 0 and the Malie wrapper memory walk looped forever. Describe the rest of the view from
+the page bits instead, as Windows never reports an empty region.
+LGPL-2.1-or-later, as the file it changes.
+
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3019,6 +3019,13 @@
+         }
+         SERVER_END_REQ;
+ 
++#ifdef __SWITCH__
++        if (!size && offset < view->size)
++        {
++            size = min( view->size - offset, max_size );
++            return get_vprot_range_size( base, size, vprot_mask, vprot );
++        }
++#endif
+         if (!size || !(vprot_mask & ~VPROT_COMMITTED)) return size;
+     }
+     else size = min( view->size - offset, max_size );
