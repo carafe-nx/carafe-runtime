@@ -357,6 +357,8 @@ static ssize_t write_bucketed(CachedDevice *device, struct _reent *reentrancy, C
         result = file_system_write_window(&handle->window, device->native, reentrancy, descriptor, buffer, length);
         if (!was_active && handle->window.data != NULL)
             register_writer(device, stripe, handle);
+        else if (was_active && !handle->window.data)
+            devoptab_unregister_writer(device, stripe, handle);
     }
     devoptab_release_mutex(&stripe->mutex);
     if (!bufferable)

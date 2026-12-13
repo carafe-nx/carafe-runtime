@@ -263,6 +263,8 @@ ssize_t devoptab_cache_read(CachedDevice *device, struct _reent *reentrancy, voi
     if (!collection.slice_count && !count) {
         count = read_uncached(device, reentrancy, handle, descriptor, buffer, length);
         devoptab_release_mutex(cursor);
+        if (count > 0)
+            devoptab_pool_record_bytes_read((uint64_t)count);
         return count;
     }
     devoptab_release_mutex(cursor);
