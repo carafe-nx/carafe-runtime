@@ -2,7 +2,9 @@
 #include <assert.h>
 #include <errno.h>
 #include <malloc.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <switch.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -22,10 +24,14 @@ static size_t mapped_bytes;
 static size_t largest_piece;
 static size_t smallest_piece;
 static size_t map_count;
+static size_t alias_map_count;
 static size_t refuse_after;
 static size_t cleanup_errors;
 static bool virtmem_locked;
 static bool refuse_reservation;
+static bool verify_zero_code_pages = true;
+static int anonymous_descriptor = -1;
+static void *anonymous_source;
 static unsigned int native_find_count;
 static const uint64_t wide_profile_end = UINT64_C(0x8000000000);
 static uint64_t aslr_start = MEMORY_LOW_BASE;
@@ -149,6 +155,8 @@ Result svcGetInfo(uint64_t *value, InfoType type, Handle handle, uint64_t id)
         [InfoType_AslrRegionSize] = aslr_end - aslr_start,
         [InfoType_HeapRegionAddress] = COMPACT_STACK_END,
         [InfoType_HeapRegionSize] = 0x80000000,
+        [InfoType_AliasRegionAddress] = 0x5fc00000,
+        [InfoType_AliasRegionSize] = 0,
         [InfoType_StackRegionAddress] = COMPACT_GUEST_START,
         [InfoType_StackRegionSize] = COMPACT_STACK_END - COMPACT_GUEST_START
     };
@@ -174,8 +182,10 @@ Result svcMapProcessCodeMemory(Handle handle, uint64_t address, uint64_t source,
     if (map_count == refuse_after)
         return (KernelError_InvalidMemoryState << 9) | Module_Kernel;
     const unsigned char *data = (const unsigned char *)(uintptr_t)source;
-    for (size_t page = 0; page < size; page += MEMORY_PAGE_SIZE)
-        assert(data[page] == 0);
+    if (verify_zero_code_pages) {
+        for (size_t page = 0; page < size; page += MEMORY_PAGE_SIZE)
+            assert(data[page] == 0);
+    }
     mapped_bytes += size;
     map_count++;
     if (size > largest_piece)
@@ -200,33 +210,33 @@ Result svcSetProcessMemoryPermission(Handle handle, uint64_t address, size_t siz
 
 Result svcMapProcessMemory(void *address, Handle handle, uint64_t source, size_t size)
 {
-    (void)address;
-    (void)handle;
-    (void)source;
-    (void)size;
-    abort();
+    assert(handle == CUR_PROCESS_HANDLE && address && source && size);
+    alias_map_count++;
+    return 0;
 }
 
 Result svcUnmapProcessMemory(void *address, Handle handle, uint64_t source, size_t size)
 {
-    (void)address;
-    (void)handle;
-    (void)source;
-    (void)size;
-    abort();
+    assert(handle == CUR_PROCESS_HANDLE && address && source && size && alias_map_count > 0);
+    alias_map_count--;
+    return 0;
+}
+
+bool memory_switch_is_anonymous(int descriptor)
+{
+    return descriptor == anonymous_descriptor;
 }
 
 void *memory_switch_anonymous_lock_source(int descriptor)
 {
-    (void)descriptor;
-    abort();
+    assert(descriptor == anonymous_descriptor && anonymous_source);
+    return anonymous_source;
 }
 
 void memory_switch_anonymous_unlock_source(int descriptor, uint64_t anchor)
 {
-    (void)descriptor;
+    assert(descriptor == anonymous_descriptor);
     (void)anchor;
-    abort();
 }
 
 void armDCacheFlush(void *address, size_t size)
@@ -399,6 +409,79 @@ static void test_fragmented_commit(size_t ceiling, size_t size, bool fail_partwa
     assert(reservations && !reservations->next && reservations->address == COMPACT_GUEST_START);
 }
 
+static void test_readonly_file_section_without_alias_region(RuntimeMemoryState *state)
+{
+    FILE *backing_file = tmpfile();
+    assert(backing_file);
+    unsigned char file_page[MEMORY_PAGE_SIZE];
+    memset(file_page, 0x5a, sizeof(file_page));
+    assert(fwrite(file_page, 1, sizeof(file_page), backing_file) == sizeof(file_page));
+    assert(fflush(backing_file) == 0);
+    int file_descriptor = fileno(backing_file);
+    assert(file_descriptor >= 0);
+
+    MemorySwitchSection *file_section = NULL;
+    assert(memory_switch_section_create(file_descriptor, MEMORY_PAGE_SIZE, &file_section) == RUNTIME_STATUS_OK);
+    assert(file_section);
+
+    MemoryAllocationRegion *file_region = NULL;
+    const MemoryPlacement file_placement = {.address = COMPACT_GUEST_START};
+    assert(memory_claim_region(&state->root, &file_placement, 0, MEMORY_PAGE_SIZE, &file_region) == RUNTIME_STATUS_OK);
+    verify_zero_code_pages = false;
+    assert(memory_switch_shared_attach(file_region, file_section, 0, MEMORY_PROTECTION_READ) == RUNTIME_STATUS_OK);
+    verify_zero_code_pages = true;
+    assert(file_region->shared_copy != NULL && !file_region->shared_aliased);
+    assert(memory_switch_shared_detach(file_region, false) == RUNTIME_STATUS_OK);
+    assert(memory_drop_region(file_region) == RUNTIME_STATUS_OK);
+    memory_switch_section_destroy(state, file_section);
+    fclose(backing_file);
+}
+
+static void test_rw_anonymous_section_without_alias_region(RuntimeMemoryState *state)
+{
+    anonymous_source = __real_memalign(MEMORY_PAGE_SIZE, MEMORY_PAGE_SIZE);
+    assert(anonymous_source);
+    memset(anonymous_source, 0, MEMORY_PAGE_SIZE);
+    anonymous_descriptor = 1234;
+
+    MemorySwitchSection *anon_section = NULL;
+    assert(memory_switch_section_create(anonymous_descriptor, MEMORY_PAGE_SIZE, &anon_section) == RUNTIME_STATUS_OK);
+    assert(anon_section);
+
+    MemoryAllocationRegion *anon_region = NULL;
+    const MemoryPlacement anon_placement = {.address = COMPACT_GUEST_START + MEMORY_PAGE_SIZE};
+    assert(memory_claim_region(&state->root, &anon_placement, 0, MEMORY_PAGE_SIZE, &anon_region) == RUNTIME_STATUS_OK);
+    assert(memory_switch_shared_attach(anon_region,
+                                       anon_section,
+                                       0,
+                                       MEMORY_PROTECTION_READ | MEMORY_PROTECTION_WRITE) == RUNTIME_STATUS_OK);
+    assert(anon_region->shared_aliased && alias_map_count == 1);
+    assert(memory_switch_shared_detach(anon_region, false) == RUNTIME_STATUS_OK);
+    assert(!anon_region->shared_aliased && alias_map_count == 0);
+    assert(memory_drop_region(anon_region) == RUNTIME_STATUS_OK);
+    memory_switch_section_destroy(state, anon_section);
+    free(anonymous_source);
+    anonymous_source = NULL;
+    anonymous_descriptor = -1;
+}
+
+static void test_shared_sections_without_alias_region(void)
+{
+    uint64_t alias_size = 1;
+    assert(R_SUCCEEDED(svcGetInfo(&alias_size, InfoType_AliasRegionSize, CUR_PROCESS_HANDLE, 0)));
+    assert(alias_size == 0);
+
+    RuntimeMemoryState state = {0};
+    init_state(&state);
+    backing_ceiling = SIZE_MAX;
+
+    test_readonly_file_section_without_alias_region(&state);
+    test_rw_anonymous_section_without_alias_region(&state);
+
+    assert(!state.heap.backing_bytes && !mapped_bytes);
+    memory_low_window_close(&state);
+}
+
 int main(void)
 {
     test_wide_profile(MEMORY_LOW_BASE);
@@ -409,5 +492,6 @@ int main(void)
     test_fragmented_commit(BACKING_UNIT, LARGE_COMMIT_SIZE, false);
     test_fragmented_commit(MEMORY_PAGE_SIZE, BACKING_UNIT, false);
     test_fragmented_commit(MEMORY_PAGE_SIZE, BACKING_UNIT, true);
+    test_shared_sections_without_alias_region();
     return 0;
 }

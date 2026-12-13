@@ -66,16 +66,10 @@ static bool code_memory_available(void)
         envIsSyscallHinted(MEMORY_SVC_UNMAP_PROCESS_CODE);
 }
 
-static bool alias_region_available(void)
-{
-    uint64_t size = 0;
-    return R_SUCCEEDED(svcGetInfo(&size, InfoType_AliasRegionSize, CUR_PROCESS_HANDLE, 0)) && size > 0;
-}
-
 static bool section_alias_available(void)
 {
     return code_memory_available() && envIsSyscallHinted(MEMORY_SVC_MAP_PROCESS) &&
-        envIsSyscallHinted(MEMORY_SVC_UNMAP_PROCESS) && alias_region_available();
+        envIsSyscallHinted(MEMORY_SVC_UNMAP_PROCESS);
 }
 
 static RuntimeStatus kernel_range_available(MemoryAddressRange requested, bool top_down, uint64_t *out_resume)
