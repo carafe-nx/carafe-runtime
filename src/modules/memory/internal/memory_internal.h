@@ -171,7 +171,19 @@ RuntimeStatus memory_platform_alias_map(MemoryAllocationRegion *region, size_t o
 RuntimeStatus memory_platform_alias_unmap(MemoryAllocationRegion *region);
 
 RuntimeStatus memory_register_server(ServerBus *bus);
+typedef struct MemoryImageSharedSlice {
+    uint64_t shared_offset;
+    uint64_t file_offset;
+    size_t file_size;
+} MemoryImageSharedSlice;
+
+typedef struct MemoryImageSharedSections {
+    uint64_t total_size;
+    size_t count;
+    MemoryImageSharedSlice *slices;
+} MemoryImageSharedSections;
+
 RuntimeStatus memory_image_read_version(int descriptor, MemoryImageInfo *image, uint8_t **version,
-                                        uint32_t *version_size);
+                                        uint32_t *version_size, MemoryImageSharedSections *shared);
 
 #endif

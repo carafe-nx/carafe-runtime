@@ -228,9 +228,30 @@ static WineBridgeNtStatus get_mapping_info(WireFrame *frame)
             }
         }
     }
+    reply->shared_file = 0;
     if ((!input->access || (section_access(input->access) & WIRE_SECTION_MAP_ACCESS)) &&
-        frame->reply->capacity >= reply->total)
+        frame->reply->capacity >= reply->total) {
         answer = wire_status(wire_stage_mapping_fd(frame, input->handle, info.descriptor));
+        if (answer == WINE_BRIDGE_STATUS_SUCCESS && (info.flags & MEMORY_SEC_IMAGE) &&
+            (!input->access || (section_access(input->access) & (WIRE_SECTION_MAP_READ | WIRE_SECTION_MAP_WRITE)))) {
+            MemoryMappedSection *shared = NULL;
+            RuntimeStatus shared_status = memory_mapping_retain_shared(handle.mapping, &shared);
+            if (shared_status == RUNTIME_STATUS_OK) {
+                WireHandle shared_handle = {
+                    .kind = WIRE_HANDLE_MAPPING,
+                    .access = WIRE_SECTION_MAP_READ | WIRE_SECTION_MAP_WRITE,
+                    .mapping = shared
+                };
+                shared_status = wire_publish(frame, shared_handle, false, &reply->shared_file);
+                if (shared_status != RUNTIME_STATUS_OK) {
+                    memory_mapping_release(shared);
+                    answer = wire_status(shared_status);
+                }
+            } else if (shared_status != RUNTIME_STATUS_NOT_FOUND) {
+                answer = wire_status(shared_status);
+            }
+        }
+    }
     memory_mapping_release(handle.mapping);
     return answer;
 }

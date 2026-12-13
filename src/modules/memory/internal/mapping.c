@@ -26,6 +26,7 @@ struct MemoryMappedSection {
     uint8_t *committed;
     uint8_t *version;
     void *server_view;
+    MemoryMappedSection *shared_image;
 #ifdef __SWITCH__
     MemorySwitchSection *shared;
 #endif
@@ -94,6 +95,8 @@ static void release_mapping(MemoryMappedSection *mapping)
 #endif
     if (mapping->info.descriptor >= 0 && close(mapping->info.descriptor))
         memory_report_cleanup(RUNTIME_STATUS_IO_ERROR);
+    if (mapping->shared_image)
+        release_mapping(mapping->shared_image);
     free(mapping->committed);
     free(mapping->version);
     free(mapping);
@@ -107,6 +110,22 @@ RuntimeStatus memory_mapping_retain(MemoryMappedSection *mapping)
     bool retained = retain_mapping(mapping);
     memory_unlock();
     return retained ? RUNTIME_STATUS_OK : RUNTIME_STATUS_LIMIT_REACHED;
+}
+
+RuntimeStatus memory_mapping_retain_shared(MemoryMappedSection *mapping, MemoryMappedSection **out_shared)
+{
+    if (!mapping || !out_shared)
+        return RUNTIME_STATUS_INVALID_ARGUMENT;
+    *out_shared = NULL;
+    memory_lock();
+    RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
+    if (mapping->shared_image) {
+        status = retain_mapping(mapping->shared_image) ? RUNTIME_STATUS_OK : RUNTIME_STATUS_LIMIT_REACHED;
+        if (status == RUNTIME_STATUS_OK)
+            *out_shared = mapping->shared_image;
+    }
+    memory_unlock();
+    return status;
 }
 
 void memory_mapping_release(MemoryMappedSection *mapping)
@@ -158,6 +177,117 @@ static bool round_mapping_size(uint64_t size, uint64_t *rounded)
     return true;
 }
 
+static int create_memory_descriptor(uint64_t size);
+
+static MemoryMappedSection *find_shared_image_mapping(RuntimeMemoryState *state, int descriptor)
+{
+#ifndef __SWITCH__
+    struct stat requested;
+    if (fstat(descriptor, &requested) || !requested.st_ino)
+        return NULL;
+#endif
+    for (MemoryMappedSection *candidate = state->mappings; candidate; candidate = candidate->next) {
+        if (!(candidate->info.flags & MEMORY_SEC_IMAGE) || !candidate->shared_image ||
+            candidate->info.descriptor < 0)
+            continue;
+#ifdef __SWITCH__
+        if (memory_switch_same_descriptor(descriptor, candidate->info.descriptor))
+            return candidate->shared_image;
+#else
+        struct stat existing;
+        if (!fstat(candidate->info.descriptor, &existing) &&
+            requested.st_dev == existing.st_dev && requested.st_ino == existing.st_ino)
+            return candidate->shared_image;
+#endif
+    }
+    return NULL;
+}
+
+static RuntimeStatus copy_shared_slice(int source, int destination, const MemoryImageSharedSlice *slice,
+                                       uint8_t *buffer)
+{
+    if (!slice->file_size)
+        return RUNTIME_STATUS_OK;
+    size_t file_size = slice->file_size;
+    size_t remaining = file_size;
+    uint64_t read_offset = slice->file_offset;
+    while (remaining) {
+        ssize_t count = pread(source, buffer + file_size - remaining, remaining, (off_t)read_offset);
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count == 0 && remaining < 0x200) {
+            file_size -= remaining;
+            break;
+        }
+        if (count <= 0)
+            return RUNTIME_STATUS_IO_ERROR;
+        remaining -= (size_t)count;
+        read_offset += (uint64_t)count;
+    }
+    size_t written = 0;
+    while (written < file_size) {
+        ssize_t count = pwrite(destination, buffer + written, file_size - written,
+                               (off_t)(slice->shared_offset + written));
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0)
+            return RUNTIME_STATUS_IO_ERROR;
+        written += (size_t)count;
+    }
+    return RUNTIME_STATUS_OK;
+}
+
+static RuntimeStatus create_shared_image_mapping(RuntimeMemoryState *state, int source_descriptor,
+                                                 const MemoryImageSharedSections *shared,
+                                                 MemoryMappedSection **out_shared)
+{
+    *out_shared = NULL;
+    if (!shared->total_size)
+        return RUNTIME_STATUS_OK;
+    MemoryMappedSection *existing = find_shared_image_mapping(state, source_descriptor);
+    if (existing) {
+        if (!retain_mapping(existing))
+            return RUNTIME_STATUS_LIMIT_REACHED;
+        *out_shared = existing;
+        return RUNTIME_STATUS_OK;
+    }
+    size_t max_file_size = 0;
+    for (size_t index = 0; index < shared->count; ++index)
+        if (shared->slices[index].file_size > max_file_size)
+            max_file_size = shared->slices[index].file_size;
+    uint8_t *buffer = max_file_size ? malloc(max_file_size) : NULL;
+    if (max_file_size && !buffer)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    MemoryMappedSection *shared_mapping = calloc(1, sizeof(*shared_mapping));
+    if (!shared_mapping) {
+        free(buffer);
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    }
+    shared_mapping->state = state;
+    shared_mapping->references = 1;
+    shared_mapping->info = (MemoryMappingInfo){
+        .size = shared->total_size,
+        .flags = MEMORY_SEC_COMMIT,
+        .descriptor = create_memory_descriptor(shared->total_size),
+        .descriptor_access = MEMORY_MAPPING_READ_DATA | MEMORY_MAPPING_WRITE_DATA
+    };
+    RuntimeStatus status = shared_mapping->info.descriptor < 0 ? descriptor_status(errno) : RUNTIME_STATUS_OK;
+    for (size_t index = 0; status == RUNTIME_STATUS_OK && index < shared->count; ++index)
+        status = copy_shared_slice(source_descriptor, shared_mapping->info.descriptor,
+                                   &shared->slices[index], buffer);
+    free(buffer);
+    if (status != RUNTIME_STATUS_OK) {
+        if (shared_mapping->info.descriptor >= 0 && close(shared_mapping->info.descriptor))
+            memory_report_cleanup(RUNTIME_STATUS_IO_ERROR);
+        free(shared_mapping);
+        return status;
+    }
+    shared_mapping->next = state->mappings;
+    state->mappings = shared_mapping;
+    *out_shared = shared_mapping;
+    return RUNTIME_STATUS_OK;
+}
+
 static RuntimeStatus initialize_mapping_file(const MemoryMappingCreate *request, MemoryMappedSection *mapping)
 {
     MemoryMappingInfo *info = &mapping->info;
@@ -167,8 +297,13 @@ static RuntimeStatus initialize_mapping_file(const MemoryMappingCreate *request,
     if (!S_ISREG(status.st_mode) || status.st_size < 0)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
     if (info->flags & MEMORY_SEC_IMAGE) {
+        MemoryImageSharedSections shared = {0};
         RuntimeStatus result = memory_image_read_version(request->descriptor, &info->image, &mapping->version,
-                                                         &info->version_size);
+                                                         &info->version_size, &shared);
+        if (result == RUNTIME_STATUS_OK)
+            result = create_shared_image_mapping(mapping->state, request->descriptor, &shared,
+                                                 &mapping->shared_image);
+        free(shared.slices);
         if (result != RUNTIME_STATUS_OK)
             return result;
         info->size = info->image.map_size;
@@ -261,16 +396,19 @@ RuntimeStatus memory_mapping_create(RuntimeContext *runtime, const MemoryMapping
         } else {
             size_t name_bytes = (request->name.units + request->file_name.units) * sizeof(uint16_t);
             MemoryMappedSection *mapping = calloc(1, sizeof(*mapping) + name_bytes);
+            if (mapping)
+                mapping->state = state;
             status = mapping ? initialize_mapping(mapping, request) : RUNTIME_STATUS_OUT_OF_MEMORY;
             if (status == RUNTIME_STATUS_OK) {
                 mapping->name = copy_name(mapping->names, request->name);
                 mapping->info.file_name = copy_name(mapping->names + request->name.units, request->file_name);
-                mapping->state = state;
                 mapping->references = 1;
                 mapping->next = state->mappings;
                 state->mappings = mapping;
                 *out_mapping = mapping;
             } else if (mapping) {
+                if (mapping->shared_image)
+                    release_mapping(mapping->shared_image);
                 free(mapping->committed);
                 free(mapping->version);
                 free(mapping);

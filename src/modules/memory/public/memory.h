@@ -272,6 +272,7 @@ RuntimeStatus memory_mapping_create(RuntimeContext *runtime, const MemoryMapping
 RuntimeStatus memory_mapping_open(RuntimeContext *runtime, MemoryMappingName name, bool case_insensitive,
                                   MemoryMappedSection **out_mapping);
 RuntimeStatus memory_mapping_retain(MemoryMappedSection *mapping);
+RuntimeStatus memory_mapping_retain_shared(MemoryMappedSection *mapping, MemoryMappedSection **out_shared);
 void memory_mapping_release(MemoryMappedSection *mapping);
 
 /* The descriptor, filename and DWORD-aligned PE version resource are borrowed

@@ -50,11 +50,13 @@ enum {
     PE_DIRECTORY_RELOCATION = 5,
     PE_DIRECTORY_LOAD_CONFIG = 10,
     PE_DIRECTORY_MANAGED = 14,
+    PE_SECTION_VIRTUAL_SIZE = 8,
     PE_SECTION_VIRTUAL_ADDRESS = 12,
     PE_SECTION_RAW_SIZE = 16,
     PE_SECTION_RAW_OFFSET = 20,
     PE_SECTION_FLAGS = 36,
     PE_SECTION_EXECUTABLE = 0x20000000,
+    PE_SECTOR_ALIGN = 0x1ff,
     PE_RELOCATIONS_STRIPPED = 1,
     PE_DLL_DYNAMIC_BASE = 0x40,
     PE_CLR_HEADER_SIZE = 20,
@@ -80,6 +82,9 @@ enum {
 };
 
 #define PE_RESOURCE_SUBDIRECTORY UINT32_C(0x80000000)
+#define PE_SECTION_SHARED UINT32_C(0x10000000)
+#define PE_SECTION_WRITE UINT32_C(0x80000000)
+#define PE_SECTION_SHARED_WRITE (PE_SECTION_SHARED | PE_SECTION_WRITE)
 
 typedef struct ImageHeaders {
     int descriptor;
@@ -415,11 +420,68 @@ static RuntimeStatus read_nt_headers(ImageHeaders *headers, uint64_t offset, Mem
     return status == RUNTIME_STATUS_OK ? decode_optional_header(headers, image) : status;
 }
 
+static RuntimeStatus read_shared_sections(const ImageHeaders *headers, uint32_t alignment,
+                                          MemoryImageSharedSections *shared)
+{
+    *shared = (MemoryImageSharedSections){0};
+    size_t count = 0;
+    for (size_t index = 0; index < headers->section_count; ++index) {
+        const uint8_t *section = image_section(headers, index);
+        if ((little_u32(section + PE_SECTION_FLAGS) & PE_SECTION_SHARED_WRITE) == PE_SECTION_SHARED_WRITE)
+            ++count;
+    }
+    if (!count)
+        return RUNTIME_STATUS_OK;
+    MemoryImageSharedSlice *slices = calloc(count, sizeof(*slices));
+    if (!slices)
+        return RUNTIME_STATUS_OUT_OF_MEMORY;
+    uint64_t align_mask = (alignment > MEMORY_PAGE_SIZE ? alignment : MEMORY_PAGE_SIZE) - 1;
+    uint64_t total_size = 0;
+    size_t written = 0;
+    for (size_t index = 0; index < headers->section_count; ++index) {
+        const uint8_t *section = image_section(headers, index);
+        if ((little_u32(section + PE_SECTION_FLAGS) & PE_SECTION_SHARED_WRITE) != PE_SECTION_SHARED_WRITE)
+            continue;
+        uint32_t virtual_size = little_u32(section + PE_SECTION_VIRTUAL_SIZE);
+        uint32_t raw_size = little_u32(section + PE_SECTION_RAW_SIZE);
+        uint32_t raw_offset = little_u32(section + PE_SECTION_RAW_OFFSET);
+        uint64_t map_base = virtual_size ? virtual_size : raw_size;
+        uint64_t map_size = (map_base + align_mask) & ~align_mask;
+        if (!map_size)
+            continue;
+        if (map_size > (uint64_t)INT64_MAX - (MEMORY_PAGE_SIZE - 1) - total_size) {
+            free(slices);
+            return RUNTIME_STATUS_INVALID_ARGUMENT;
+        }
+        uint64_t file_start = (uint64_t)raw_offset & ~(uint64_t)PE_SECTOR_ALIGN;
+        uint64_t file_size = ((uint64_t)raw_size + ((uint64_t)raw_offset & PE_SECTOR_ALIGN) +
+                              PE_SECTOR_ALIGN) & ~(uint64_t)PE_SECTOR_ALIGN;
+        if (file_size > map_size)
+            file_size = map_size;
+        slices[written++] = (MemoryImageSharedSlice){
+            .shared_offset = total_size,
+            .file_offset = file_start,
+            .file_size = (raw_offset && file_size) ? (size_t)file_size : 0
+        };
+        total_size += map_size;
+    }
+    if (!total_size) {
+        free(slices);
+        return RUNTIME_STATUS_OK;
+    }
+    shared->total_size = total_size;
+    shared->count = written;
+    shared->slices = slices;
+    return RUNTIME_STATUS_OK;
+}
+
 RuntimeStatus memory_image_read_version(int descriptor, MemoryImageInfo *out_image, uint8_t **version,
-                                        uint32_t *version_size)
+                                        uint32_t *version_size, MemoryImageSharedSections *shared)
 {
     if (descriptor < 0 || !out_image)
         return RUNTIME_STATUS_INVALID_ARGUMENT;
+    if (shared)
+        *shared = (MemoryImageSharedSections){0};
     struct stat status;
     if (fstat(descriptor, &status))
         return RUNTIME_STATUS_IO_ERROR;
@@ -437,10 +499,16 @@ RuntimeStatus memory_image_read_version(int descriptor, MemoryImageInfo *out_ima
     result = read_nt_headers(&headers, nt_offset, &image);
     if (result == RUNTIME_STATUS_OK) {
         read_wine_signature(&headers, nt_offset, &image);
-        if (version) {
+        if (shared)
+            result = read_shared_sections(&headers, image.alignment, shared);
+        if (result == RUNTIME_STATUS_OK && version) {
             *version = NULL;
             *version_size = 0;
             result = read_version_resource(&headers, &image, version, version_size);
+        }
+        if (result != RUNTIME_STATUS_OK && shared) {
+            free(shared->slices);
+            *shared = (MemoryImageSharedSections){0};
         }
     }
     free(headers.optional);
@@ -451,5 +519,5 @@ RuntimeStatus memory_image_read_version(int descriptor, MemoryImageInfo *out_ima
 
 RuntimeStatus memory_image_read(int descriptor, MemoryImageInfo *out_image)
 {
-    return memory_image_read_version(descriptor, out_image, NULL, NULL);
+    return memory_image_read_version(descriptor, out_image, NULL, NULL, NULL);
 }

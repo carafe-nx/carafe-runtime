@@ -2263,6 +2263,90 @@ static void write_mapping_pe(int descriptor, GuestMachine machine)
     CHECK(write(descriptor, file, sizeof(file)) == (ssize_t)sizeof(file));
 }
 
+static void write_shared_pe32(int descriptor)
+{
+    uint8_t file[0x600] = {0};
+    file[0] = 'M';
+    file[1] = 'Z';
+    write_pe_value(file + 60, 0x80, 4);
+    write_pe_value(file + 0x80, 0x4550, 4);
+    write_pe_value(file + 0x84, 0x014c, 2);
+    write_pe_value(file + 0x86, 2, 2);
+    uint16_t optional_size = 96 + 16 * 8;
+    write_pe_value(file + 0x94, optional_size, 2);
+    write_pe_value(file + 0x96, 0x0102, 2);
+    uint8_t *optional = file + 0x98;
+    write_pe_value(optional, 0x010b, 2);
+    write_pe_value(optional + 16, 0x1000, 4);
+    write_pe_value(optional + 28, 0x400000, 4);
+    write_pe_value(optional + 32, 0x1000, 4);
+    write_pe_value(optional + 56, 0x3000, 4);
+    write_pe_value(optional + 60, 0x200, 4);
+    write_pe_value(optional + 68, 3, 2);
+    write_pe_value(optional + 92, 16, 4);
+    uint8_t *text = optional + optional_size;
+    memcpy(text, ".text\0\0\0", 8);
+    write_pe_value(text + 8, 0x200, 4);
+    write_pe_value(text + 12, 0x1000, 4);
+    write_pe_value(text + 16, 0x200, 4);
+    write_pe_value(text + 20, 0x200, 4);
+    write_pe_value(text + 36, 0x60000020, 4);
+    uint8_t *mydata = text + 40;
+    memcpy(mydata, ".mydata\0", 8);
+    write_pe_value(mydata + 8, 0x100, 4);
+    write_pe_value(mydata + 12, 0x2000, 4);
+    write_pe_value(mydata + 16, 0x200, 4);
+    write_pe_value(mydata + 20, 0x400, 4);
+    write_pe_value(mydata + 36, 0xd0000040, 4);
+    memcpy(file + 0x400, "GAMEMAKER-SHARED", 16);
+    CHECK(write(descriptor, file, sizeof(file)) == (ssize_t)sizeof(file));
+}
+
+static void test_shared_pe_sections(RuntimeContext *runtime, const TestGuest *guest)
+{
+    WineBridgeConnection *connection = guest->connection;
+    char host_path[] = "/tmp/carafe-shared-pe-XXXXXX";
+    int descriptor = mkstemp(host_path);
+    CHECK(descriptor >= 0);
+    write_shared_pe32(descriptor);
+    CHECK(!close(descriptor));
+    char nt_path[FILE_SYSTEM_PATH_CAPACITY];
+    CHECK(file_system_host_to_nt(runtime, host_path, nt_path, sizeof(nt_path)) == FILE_SYSTEM_SUCCESS);
+    uint32_t file = raw_open_file(connection, nt_path, FILE_SYSTEM_READ_DATA, FILE_SYSTEM_OPEN_NON_DIRECTORY);
+    uint32_t mapping = create_wire_mapping(connection, file, 5, MEMORY_SEC_IMAGE, 0, NULL);
+    raw_close(connection, file);
+    CHECK(unlink(host_path) == 0);
+
+    uint32_t query_only[] = {mapping, 1, 0};
+    uint32_t reply[8];
+    uint8_t data[512];
+    expect_raw(connection, PROTOCOL_GET_MAPPING_INFO, query_only, 3, NULL, 0, reply, 8, data, sizeof(data),
+               NT_SUCCESS, 96 + (uint32_t)(strlen(nt_path) * sizeof(uint16_t)));
+    CHECK(!reply[3]);
+
+    uint32_t info[] = {mapping, 4, 0};
+    expect_raw(connection, PROTOCOL_GET_MAPPING_INFO, info, 3, NULL, 0, reply, 8, data, sizeof(data),
+               NT_SUCCESS, 96 + (uint32_t)(strlen(nt_path) * sizeof(uint16_t)));
+    uint32_t shared_file = reply[3];
+    CHECK(shared_file != 0);
+    int image_fd = take_mapping_fd(connection, mapping);
+    CHECK(!close(image_fd));
+
+    uint32_t fd_request[] = {shared_file};
+    uint32_t fd_reply[4];
+    RAW(connection, WINE_BRIDGE_REQUEST_GET_HANDLE_FD, fd_request, fd_reply);
+    CHECK(fd_reply[0] == 1 && fd_reply[2] == (FILE_SYSTEM_READ_DATA | FILE_SYSTEM_WRITE_DATA));
+    int shared_fd = -1;
+    CHECK(wine_bridge_take_fd(connection, shared_file, &shared_fd) == RUNTIME_STATUS_OK && shared_fd >= 0);
+    char shared_bytes[16];
+    CHECK(pread(shared_fd, shared_bytes, sizeof(shared_bytes), 0) == (ssize_t)sizeof(shared_bytes));
+    CHECK(!memcmp(shared_bytes, "GAMEMAKER-SHARED", sizeof(shared_bytes)));
+    CHECK(!close(shared_fd));
+
+    raw_close(connection, shared_file);
+    raw_close(connection, mapping);
+}
+
 static void test_wire_file_mapping(RuntimeContext *runtime, const TestGuest *guest, uint32_t flags,
                                    GuestMachine machine)
 {
@@ -4264,6 +4348,7 @@ int main(void)
     test_wire_file_mapping(runtime, &root, MEMORY_SEC_RESERVE, GUEST_MACHINE_X64);
     test_wire_file_mapping_coherence(runtime, &root);
     test_wire_file_mapping(runtime, &root, MEMORY_SEC_IMAGE, GUEST_MACHINE_X86);
+    test_shared_pe_sections(runtime, &root);
     test_wire_file_mapping(runtime, &root, MEMORY_SEC_IMAGE, GUEST_MACHINE_X64);
     test_wire_completion_wait(runtime, &root);
     test_wire_registry(runtime, &root);
