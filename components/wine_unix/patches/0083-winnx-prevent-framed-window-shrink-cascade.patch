@@ -1,0 +1,15 @@
+Carafe: pass SWP_NOSENDCHANGING when repositioning a framed game window after fitting the screen
+so WM_GETMINMAXINFO does not clamp outer height to SM_CYSCREEN + 12 and trigger a shrink cascade.
+LGPL-2.1-or-later, as the file it changes.
+
+--- a/dlls/win32u/winnx_drv.c
++++ b/dlls/win32u/winnx_drv.c
+@@ -857,7 +857,7 @@
+     int width, height, screen_width, screen_height;
+     RECT client, window;
+     HWND game;
+-    UINT flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
++    UINT flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
+     LONG ret;
+     char line[160];
+ 
