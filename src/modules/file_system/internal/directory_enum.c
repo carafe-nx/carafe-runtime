@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "file_system_internal.h"
+#include "game_pak.h"
 
 enum {
     FILE_SYSTEM_DOS_STAR = '<',
@@ -151,6 +152,14 @@ static FileSystemStatus restart_enumeration(FileSystemOpenFile *file)
     FileSystemStatus status = file_system_close_lower_directory(file);
     if (status != FILE_SYSTEM_SUCCESS)
         return status;
+    file->pak_dir_cursor = 0;
+    file->pak_current_child = UINT32_MAX;
+    file->pak_dir_exhausted = false;
+    if (!file->directory) {
+        file->directory_exhausted = false;
+        file->directory_dots = 0;
+        return FILE_SYSTEM_SUCCESS;
+    }
 #ifdef __SWITCH__
     DIR *replacement = opendir(file->path);
     if (!replacement)
@@ -245,31 +254,64 @@ static FileSystemStatus advance_directory_layer(FileSystemState *state, FileSyst
     return FILE_SYSTEM_SUCCESS;
 }
 
+static FileSystemStatus next_pak_name(FileSystemState *state, FileSystemOpenFile *file, const char **name)
+{
+    if (!file->pak || !file->pak_is_dir || file->pak_dir_exhausted)
+        return FILE_SYSTEM_NO_MORE_FILES;
+    const GamePakEntry *dir_entry = game_pak_entry(file->pak, file->pak_entry_index);
+    if (!dir_entry || dir_entry->kind != GAME_PAK_ENTRY_DIR) {
+        file->pak_dir_exhausted = true;
+        return FILE_SYSTEM_NO_MORE_FILES;
+    }
+    while (file->pak_dir_cursor < dir_entry->child_count) {
+        uint32_t child_index = dir_entry->first_child + file->pak_dir_cursor++;
+        const char *child_name = game_pak_entry_name(file->pak, child_index, NULL);
+        if (!child_name)
+            continue;
+        if (file->directory) {
+            if (file_system_pak_entry_whited_out(state, file->path, child_name))
+                continue;
+            if (file_system_pak_entry_shadowed(state, file->path, child_name))
+                continue;
+        }
+        file->pak_current_child = child_index;
+        *name = child_name;
+        return FILE_SYSTEM_SUCCESS;
+    }
+    file->pak_dir_exhausted = true;
+    return FILE_SYSTEM_NO_MORE_FILES;
+}
+
 static FileSystemStatus next_name(FileSystemState *state, FileSystemOpenFile *file, const char **name)
 {
+    file->pak_current_child = UINT32_MAX;
     if (file->directory_dots < 2) {
         *name = file->directory_dots++ == 0 ? "." : "..";
         return FILE_SYSTEM_SUCCESS;
     }
-    if (file->directory_exhausted)
-        return FILE_SYSTEM_NO_MORE_FILES;
-    for (;;) {
-        DIR *directory = file->lower_directory ? file->lower_directory : file->directory;
-        errno = 0;
-        struct dirent *entry = readdir(directory);
-        if (entry) {
-            if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
-                continue;
-            *name = entry->d_name;
-            return FILE_SYSTEM_SUCCESS;
+    if (file->directory && !file->directory_exhausted) {
+        for (;;) {
+            DIR *directory = file->lower_directory ? file->lower_directory : file->directory;
+            errno = 0;
+            struct dirent *entry = readdir(directory);
+            if (entry) {
+                if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..") ||
+                    !strncmp(entry->d_name, ".wh.", 4))
+                    continue;
+                *name = entry->d_name;
+                return FILE_SYSTEM_SUCCESS;
+            }
+            int error = file_system_directory_error(errno);
+            if (error)
+                return file_system_status_from_errno(error);
+            FileSystemStatus status = advance_directory_layer(state, file);
+            if (status == FILE_SYSTEM_NO_MORE_FILES)
+                break;
+            if (status != FILE_SYSTEM_SUCCESS)
+                return status;
         }
-        int error = file_system_directory_error(errno);
-        if (error)
-            return file_system_status_from_errno(error);
-        FileSystemStatus status = advance_directory_layer(state, file);
-        if (status != FILE_SYSTEM_SUCCESS)
-            return status;
     }
+    return next_pak_name(state, file, name);
 }
 
 static FileSystemStatus check_layer_visibility(FileSystemState *state, const FileSystemOpenFile *file,
@@ -287,6 +329,23 @@ static FileSystemStatus check_layer_visibility(FileSystemState *state, const Fil
 static FileSystemStatus entry_info(FileSystemState *state, const FileSystemOpenFile *file, const char *name,
                                     FileSystemInfo *output)
 {
+    if (file->pak_current_child != UINT32_MAX) {
+        struct stat info;
+        game_pak_stat_entry(file->pak, file->pak_current_child, &info);
+        file_system_make_info(&info, output);
+        return FILE_SYSTEM_SUCCESS;
+    }
+    if (!file->directory && file->pak && (!strcmp(name, ".") || !strcmp(name, ".."))) {
+        uint32_t target_index = file->pak_entry_index;
+        if (!strcmp(name, "..")) {
+            const GamePakEntry *cur = game_pak_entry(file->pak, file->pak_entry_index);
+            target_index = (cur && cur->parent_index != GAME_PAK_NO_PARENT) ? cur->parent_index : 0;
+        }
+        struct stat info;
+        game_pak_stat_entry(file->pak, target_index, &info);
+        file_system_make_info(&info, output);
+        return FILE_SYSTEM_SUCCESS;
+    }
     char path[FILE_SYSTEM_PATH_CAPACITY];
     const char *directory = file->lower_directory_path ? file->lower_directory_path : file->path;
     size_t length = strlen(directory);
@@ -325,7 +384,7 @@ static FileSystemStatus entry_info(FileSystemState *state, const FileSystemOpenF
 FileSystemStatus file_system_enumerate(FileSystemState *state, FileSystemOpenFile *file,
                                        const FileSystemRequest *request, uint64_t *out_count)
 {
-    if (!file->directory)
+    if (!file->directory && !(file->pak && file->pak_is_dir))
         return FILE_SYSTEM_NOT_A_DIRECTORY;
     if (!(file->access & FILE_SYSTEM_READ_DATA))
         return FILE_SYSTEM_ACCESS_DENIED;

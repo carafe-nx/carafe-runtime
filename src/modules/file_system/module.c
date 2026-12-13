@@ -82,6 +82,7 @@ FileSystemStatus file_system_set_roots(RuntimeContext *runtime, const char *driv
             state->drive_c_read_layers[1] = FILE_SYSTEM_SWITCH_ROMFS_DRIVE_C;
         }
 #endif
+            file_system_release_game_pak_locked(state);
             file_system_invalidate_stats(state);
         }
     }
@@ -167,6 +168,7 @@ void file_system_stop(RuntimeContext *runtime)
     report_cleanup(runtime, file_system_commit_mutations(state));
     *slot = state->next;
     file_system_destroy_routes(state);
+    file_system_release_game_pak_locked(state);
     file_system_destroy_cache(state);
     free(state->drive_c);
     free(state->drive_z);

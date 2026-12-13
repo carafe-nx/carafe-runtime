@@ -15,6 +15,7 @@
 #endif
 
 #include "file_system_internal.h"
+#include "game_pak.h"
 #include "logging.h"
 #include "memory.h"
 
@@ -152,7 +153,11 @@ static RuntimeStatus initialize_backing(FileSystemSectionBacking *backing, FileS
     bool writable = (protection & MEMORY_PROTECTION_WRITE) != 0;
     if (size > file_size && !writable)
         return RUNTIME_STATUS_PERMISSION_DENIED;
-    backing->descriptor = fcntl(file->descriptor, F_DUPFD_CLOEXEC, 0);
+    if (writable && file->pak)
+        return RUNTIME_STATUS_PERMISSION_DENIED;
+    backing->descriptor = file->descriptor >= 0
+        ? fcntl(file->descriptor, F_DUPFD_CLOEXEC, 0)
+        : game_pak_export_host_fd(file->pak, file->pak_entry_index);
     if (backing->descriptor < 0)
         return file_system_status_to_runtime(file_system_status_from_errno(errno));
     if (size > file_size && ftruncate(backing->descriptor, (off_t)size)) {
@@ -202,8 +207,14 @@ static RuntimeStatus make_backing(FileSystemState *state, FileSystemOpenFile *fi
                                   MemoryProtection protection, void **out_backing)
 {
     struct stat info;
-    if (fstat(file->descriptor, &info))
-        return file_system_status_to_runtime(file_system_status_from_errno(errno));
+    if (file->descriptor >= 0) {
+        if (fstat(file->descriptor, &info))
+            return file_system_status_to_runtime(file_system_status_from_errno(errno));
+    } else if (file->pak && !file->pak_is_dir) {
+        game_pak_stat_entry(file->pak, file->pak_entry_index, &info);
+    } else {
+        return RUNTIME_STATUS_NOT_FOUND;
+    }
     uint64_t file_size = (uint64_t)info.st_size;
     if (size > file_size && file_system_range_conflict(state, file, file_size, size - file_size, 0, true, false))
         return RUNTIME_STATUS_BUSY;
@@ -247,7 +258,7 @@ static RuntimeStatus acquire_backing(void *context, GuestProcess *process, Serve
         return RUNTIME_STATUS_NOT_FOUND;
     FileSystemOpenFile *file = file_system_find_open(state, process, handle);
     RuntimeStatus status = RUNTIME_STATUS_NOT_FOUND;
-    if (file && file->descriptor >= 0) {
+    if (file && (file->descriptor >= 0 || (file->pak && !file->pak_is_dir))) {
         status = RUNTIME_STATUS_PERMISSION_DENIED;
         if ((file->access & FILE_SYSTEM_READ_DATA) &&
             (!(protection & MEMORY_PROTECTION_WRITE) || (file->access & FILE_SYSTEM_WRITE_DATA))) {

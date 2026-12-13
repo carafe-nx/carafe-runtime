@@ -1,4 +1,4 @@
-add_executable(test_file_system test_file_system.c)
+add_executable(test_file_system test_file_system.c test_game_pak.c)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(save_worker_dir "${PROJECT_SOURCE_DIR}/src/modules/file_system/internal")
     set(native_lookup_dir "${PROJECT_SOURCE_DIR}/src/wine_bridge/internal")

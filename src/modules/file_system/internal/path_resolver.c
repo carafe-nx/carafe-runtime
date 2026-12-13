@@ -1,9 +1,12 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "file_system_internal.h"
+#include "game_pak.h"
 #include "romfs_index.h"
 
 static const char resource_device[] = "\\Device\\CarafeResources";
@@ -246,13 +249,22 @@ FileSystemStatus file_system_prepare_save_parent(FileSystemState *state, GuestPr
         return FILE_SYSTEM_NAME_TOO_LONG;
     char lower[FILE_SYSTEM_PATH_CAPACITY];
     status = file_system_resolve_path(state, process, parent_name, false, lower, sizeof(lower));
-    if (status != FILE_SYSTEM_SUCCESS)
+    if (status == FILE_SYSTEM_SUCCESS) {
+        struct stat info;
+        if (stat(lower, &info))
+            return file_system_status_from_errno(errno);
+        if (!S_ISDIR(info.st_mode))
+            return FILE_SYSTEM_NOT_A_DIRECTORY;
+    } else if (status == FILE_SYSTEM_NAME_NOT_FOUND || status == FILE_SYSTEM_PATH_NOT_FOUND) {
+        uint32_t pak_index = 0;
+        if (!file_system_pak_lookup_relative(state, relative, &pak_index))
+            return status;
+        const GamePakEntry *entry = game_pak_entry(state->game_pak, pak_index);
+        if (!entry || entry->kind != GAME_PAK_ENTRY_DIR)
+            return FILE_SYSTEM_NOT_A_DIRECTORY;
+    } else {
         return status;
-    struct stat info;
-    if (stat(lower, &info))
-        return file_system_status_from_errno(errno);
-    if (!S_ISDIR(info.st_mode))
-        return FILE_SYSTEM_NOT_A_DIRECTORY;
+    }
     char upper[FILE_SYSTEM_PATH_CAPACITY];
     memcpy(upper, state->drive_c, strlen(state->drive_c) + 1);
     char *component = relative;
@@ -279,13 +291,18 @@ static FileSystemStatus resolve_layered_drive_c(FileSystemState *state, const ch
                                                 char *output, size_t capacity)
 {
     FileSystemStatus missing = FILE_SYSTEM_PATH_NOT_FOUND;
+    bool whited_out = false;
     for (size_t index = 0; index <= FILE_SYSTEM_DRIVE_C_READ_LAYER_COUNT; ++index) {
+        if (index > 0 && whited_out)
+            break;
         const char *root = drive_c_layer(state, index);
         if (!root)
             continue;
         FileSystemStatus status = normalize_relative(path, relative, FILE_SYSTEM_PATH_CAPACITY);
         if (status != FILE_SYSTEM_SUCCESS)
             return status;
+        if (index == 0 && *relative)
+            whited_out = file_system_is_whited_out(state, relative, NULL);
         status = resolve_components(state, root, relative, output, capacity);
         if (status != FILE_SYSTEM_SUCCESS && status != FILE_SYSTEM_PATH_NOT_FOUND &&
             status != FILE_SYSTEM_NAME_NOT_FOUND)
@@ -517,4 +534,279 @@ FileSystemStatus file_system_host_to_nt(RuntimeContext *runtime, const char *pat
     FileSystemStatus status = file_system_reverse_path(state, path, out_path, capacity);
     file_system_unlock_state();
     return status;
+}
+
+void file_system_release_game_pak_locked(FileSystemState *state)
+{
+    if (!state)
+        return;
+    if (state->game_pak) {
+        game_pak_release(state->game_pak);
+        state->game_pak = NULL;
+    }
+    state->game_pak_probed = false;
+    memset(state->game_pak_layers, 0, sizeof(state->game_pak_layers));
+}
+
+static void try_mount_pak_in_layer(FileSystemState *state, const char *layer)
+{
+    static const char *const suffixes[] = {"game.pak", "game/game.pak"};
+    static const char *const prefixes[] = {"", "game"};
+    for (size_t index = 0; index < 2; ++index) {
+        char candidate[FILE_SYSTEM_PATH_CAPACITY];
+        size_t layer_len = strlen(layer);
+        const char *sep = layer_len && layer[layer_len - 1] != '/' ? "/" : "";
+        int written = snprintf(candidate, sizeof(candidate), "%s%s%s", layer, sep, suffixes[index]);
+        if (written < 0 || (size_t)written >= sizeof(candidate))
+            continue;
+        GamePak *pak = NULL;
+        if (game_pak_open(candidate, prefixes[index], &pak) == RUNTIME_STATUS_OK) {
+            state->game_pak = pak;
+            return;
+        }
+    }
+}
+
+void file_system_ensure_game_pak_locked(FileSystemState *state)
+{
+    if (!state)
+        return;
+    if (state->game_pak_probed &&
+        memcmp(state->game_pak_layers, state->drive_c_read_layers, sizeof(state->game_pak_layers)) == 0)
+        return;
+    if (state->game_pak) {
+        game_pak_release(state->game_pak);
+        state->game_pak = NULL;
+    }
+    for (size_t index = 0; index < FILE_SYSTEM_DRIVE_C_READ_LAYER_COUNT; ++index) {
+        if (state->drive_c_read_layers[index]) {
+            try_mount_pak_in_layer(state, state->drive_c_read_layers[index]);
+            if (state->game_pak)
+                break;
+        }
+    }
+#ifdef __SWITCH__
+    if (!state->game_pak) {
+        GamePak *pak = NULL;
+        if (game_pak_open("romfs:/game.pak", "game", &pak) == RUNTIME_STATUS_OK)
+            state->game_pak = pak;
+    }
+#endif
+    memcpy(state->game_pak_layers, state->drive_c_read_layers, sizeof(state->game_pak_layers));
+    state->game_pak_probed = true;
+}
+
+bool file_system_drive_c_relative(const FileSystemState *state, const char *path, char *out_relative, size_t capacity)
+{
+    if (!state || !path || !out_relative || !capacity)
+        return false;
+    const char *nt = file_system_nt_namespace(path);
+    if (file_system_uppercase((unsigned char)nt[0]) == 'C' && nt[1] == ':' && (!nt[2] || separator(nt[2])))
+        return normalize_relative(nt + 2, out_relative, capacity) == FILE_SYSTEM_SUCCESS;
+    const char *suffix = NULL;
+    if (state->drive_c && root_suffix(path, state->drive_c, &suffix))
+        return normalize_relative(suffix, out_relative, capacity) == FILE_SYSTEM_SUCCESS;
+    for (size_t index = 0; index < FILE_SYSTEM_DRIVE_C_READ_LAYER_COUNT; ++index) {
+        if (state->drive_c_read_layers[index] && root_suffix(path, state->drive_c_read_layers[index], &suffix))
+            return normalize_relative(suffix, out_relative, capacity) == FILE_SYSTEM_SUCCESS;
+    }
+    return false;
+}
+
+static bool format_whiteout_path(const char *parent_dir, const char *name, char *output, size_t capacity)
+{
+    char lower[FILE_SYSTEM_NAME_CAPACITY];
+    size_t lower_len = 0;
+    if (!file_system_utf8_to_lower(name, lower, sizeof(lower), &lower_len))
+        return false;
+    size_t dir_len = strlen(parent_dir);
+    const char *sep = dir_len && parent_dir[dir_len - 1] != '/' ? "/" : "";
+    int written = snprintf(output, capacity, "%s%s.wh.%s", parent_dir, sep, lower);
+    return written > 0 && (size_t)written < capacity;
+}
+
+static bool format_opaque_path(const char *dir_path, char *output, size_t capacity)
+{
+    size_t dir_len = strlen(dir_path);
+    const char *sep = dir_len && dir_path[dir_len - 1] != '/' ? "/" : "";
+    int written = snprintf(output, capacity, "%s%s.wh..wh..opq", dir_path, sep);
+    return written > 0 && (size_t)written < capacity;
+}
+
+bool file_system_is_whited_out(FileSystemState *state, const char *relative, bool *out_parent_opaque)
+{
+    if (out_parent_opaque)
+        *out_parent_opaque = false;
+    if (!state || !state->drive_c || !relative || !*relative)
+        return false;
+    char save_dir[FILE_SYSTEM_PATH_CAPACITY];
+    size_t root_len = strlen(state->drive_c);
+    if (root_len >= sizeof(save_dir))
+        return false;
+    memcpy(save_dir, state->drive_c, root_len + 1);
+    char copy[FILE_SYSTEM_PATH_CAPACITY];
+    size_t rel_len = strlen(relative);
+    if (rel_len >= sizeof(copy))
+        return false;
+    memcpy(copy, relative, rel_len + 1);
+
+    char *component = copy;
+    while (component && *component) {
+        char *next = strchr(component, '/');
+        if (next)
+            *next++ = '\0';
+        char wh_path[FILE_SYSTEM_PATH_CAPACITY];
+        struct stat info;
+        if (format_whiteout_path(save_dir, component, wh_path, sizeof(wh_path)) &&
+            stat(wh_path, &info) == 0)
+            return true;
+        if (!next)
+            break;
+        if (case_match_component(state, save_dir, sizeof(save_dir), component, false) != FILE_SYSTEM_SUCCESS)
+            return false;
+        char opq_path[FILE_SYSTEM_PATH_CAPACITY];
+        if (format_opaque_path(save_dir, opq_path, sizeof(opq_path)) && stat(opq_path, &info) == 0) {
+            if (out_parent_opaque)
+                *out_parent_opaque = true;
+            return true;
+        }
+        component = next;
+    }
+    return false;
+}
+
+FileSystemStatus file_system_create_whiteout(FileSystemState *state, const char *relative)
+{
+    if (!state || !state->drive_c || !relative || !*relative)
+        return FILE_SYSTEM_CANNOT_DELETE;
+    char save_dir[FILE_SYSTEM_PATH_CAPACITY];
+    size_t root_len = strlen(state->drive_c);
+    if (root_len >= sizeof(save_dir))
+        return FILE_SYSTEM_NAME_TOO_LONG;
+    memcpy(save_dir, state->drive_c, root_len + 1);
+    char copy[FILE_SYSTEM_PATH_CAPACITY];
+    size_t rel_len = strlen(relative);
+    if (rel_len >= sizeof(copy))
+        return FILE_SYSTEM_NAME_TOO_LONG;
+    memcpy(copy, relative, rel_len + 1);
+    char *last_slash = strrchr(copy, '/');
+    const char *leaf = last_slash ? last_slash + 1 : copy;
+    if (last_slash) {
+        *last_slash = '\0';
+        char *component = copy;
+        while (component && *component) {
+            char *next = strchr(component, '/');
+            if (next)
+                *next++ = '\0';
+            FileSystemStatus status = case_match_component(state, save_dir, sizeof(save_dir), component, true);
+            if (status == FILE_SYSTEM_SUCCESS)
+                status = ensure_save_directory(state, save_dir);
+            if (status != FILE_SYSTEM_SUCCESS)
+                return status;
+            component = next;
+        }
+    }
+    char wh_path[FILE_SYSTEM_PATH_CAPACITY];
+    if (!format_whiteout_path(save_dir, leaf, wh_path, sizeof(wh_path)))
+        return FILE_SYSTEM_NAME_TOO_LONG;
+    int fd = open(wh_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0)
+        return file_system_status_from_errno(errno);
+    close(fd);
+    file_system_note_mutation(state, wh_path);
+    file_system_invalidate_stats(state);
+    return FILE_SYSTEM_SUCCESS;
+}
+
+void file_system_remove_whiteout(FileSystemState *state, const char *relative, bool is_directory)
+{
+    if (!state || !state->drive_c || !relative || !*relative)
+        return;
+    char save_dir[FILE_SYSTEM_PATH_CAPACITY];
+    size_t root_len = strlen(state->drive_c);
+    if (root_len >= sizeof(save_dir))
+        return;
+    memcpy(save_dir, state->drive_c, root_len + 1);
+    char copy[FILE_SYSTEM_PATH_CAPACITY];
+    size_t rel_len = strlen(relative);
+    if (rel_len >= sizeof(copy))
+        return;
+    memcpy(copy, relative, rel_len + 1);
+    char *last_slash = strrchr(copy, '/');
+    const char *leaf = last_slash ? last_slash + 1 : copy;
+    if (last_slash) {
+        *last_slash = '\0';
+        char *component = copy;
+        while (component && *component) {
+            char *next = strchr(component, '/');
+            if (next)
+                *next++ = '\0';
+            if (case_match_component(state, save_dir, sizeof(save_dir), component, false) != FILE_SYSTEM_SUCCESS)
+                return;
+            component = next;
+        }
+    }
+    char wh_path[FILE_SYSTEM_PATH_CAPACITY];
+    if (!format_whiteout_path(save_dir, leaf, wh_path, sizeof(wh_path)))
+        return;
+    if (unlink(wh_path) == 0) {
+        file_system_note_mutation(state, wh_path);
+        file_system_invalidate_stats(state);
+        if (is_directory &&
+            case_match_component(state, save_dir, sizeof(save_dir), leaf, false) == FILE_SYSTEM_SUCCESS) {
+            char opq_path[FILE_SYSTEM_PATH_CAPACITY];
+            if (format_opaque_path(save_dir, opq_path, sizeof(opq_path))) {
+                int fd = open(opq_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+                if (fd >= 0) {
+                    close(fd);
+                    file_system_note_mutation(state, opq_path);
+                }
+            }
+        }
+    }
+}
+
+bool file_system_pak_lookup_relative(FileSystemState *state, const char *relative, uint32_t *out_entry_index)
+{
+    file_system_ensure_game_pak_locked(state);
+    if (!state->game_pak || !relative)
+        return false;
+    if (file_system_is_whited_out(state, relative, NULL))
+        return false;
+    const char *pak_path = NULL;
+    if (!game_pak_strip_prefix(state->game_pak, relative, &pak_path))
+        return false;
+    return game_pak_lookup(state->game_pak, pak_path, out_entry_index);
+}
+
+bool file_system_pak_is_opaque_dir(FileSystemState *state, const char *save_dir_path)
+{
+    (void)state;
+    if (!save_dir_path)
+        return false;
+    char opq_path[FILE_SYSTEM_PATH_CAPACITY];
+    struct stat info;
+    return format_opaque_path(save_dir_path, opq_path, sizeof(opq_path)) && stat(opq_path, &info) == 0;
+}
+
+bool file_system_pak_entry_whited_out(FileSystemState *state, const char *save_dir_path, const char *name)
+{
+    (void)state;
+    if (!save_dir_path || !name)
+        return false;
+    char wh_path[FILE_SYSTEM_PATH_CAPACITY];
+    struct stat info;
+    return format_whiteout_path(save_dir_path, name, wh_path, sizeof(wh_path)) && stat(wh_path, &info) == 0;
+}
+
+bool file_system_pak_entry_shadowed(FileSystemState *state, const char *save_dir_path, const char *name)
+{
+    if (!save_dir_path || !name)
+        return false;
+    char candidate[FILE_SYSTEM_PATH_CAPACITY];
+    size_t len = strlen(save_dir_path);
+    if (len >= sizeof(candidate))
+        return false;
+    memcpy(candidate, save_dir_path, len + 1);
+    return case_match_component(state, candidate, sizeof(candidate), name, false) == FILE_SYSTEM_SUCCESS;
 }

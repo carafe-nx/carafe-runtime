@@ -59,7 +59,7 @@ static FileSystemStatus prepare_writers(FileSystemState *state)
 
 FileSystemStatus file_system_suspend_descriptor(FileSystemOpenFile *file)
 {
-    if (file->descriptor < 0)
+    if (file->descriptor < 0 || file->pak)
         return FILE_SYSTEM_SUCCESS;
     off_t offset = lseek(file->descriptor, 0, SEEK_CUR);
     if (offset == (off_t)-1)

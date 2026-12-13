@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include "file_operations_internal.h"
+#include "game_pak.h"
 
 static FileSystemOpenFile **open_slot(FileSystemState *state, GuestProcess *process, ServerHandle handle)
 {
@@ -28,6 +29,8 @@ FileSystemStatus file_system_destroy_open_file_locked(FileSystemOpenFile *file)
         status = file_system_status_from_errno(errno);
     if (file->descriptor >= 0 && close(file->descriptor))
         status = file_system_status_from_errno(errno);
+    game_pak_release(file->pak);
+    file->pak = NULL;
     file_system_release_locks(file);
     free(file->pending_delete);
     free(file->path);
@@ -80,29 +83,49 @@ static FileSystemStatus open_file(FileSystemState *state, GuestProcess *process,
     return FILE_SYSTEM_SUCCESS;
 }
 
-static FileSystemStatus directory_is_empty(const char *path)
+static FileSystemStatus directory_is_empty(FileSystemState *state, const FileSystemOpenFile *file)
 {
-    DIR *directory = opendir(path);
-    if (!directory)
-        return file_system_status_from_errno(errno);
     FileSystemStatus status = FILE_SYSTEM_SUCCESS;
-    for (;;) {
-        errno = 0;
-        struct dirent *entry = readdir(directory);
-        if (!entry) {
-            int error = file_system_directory_error(errno);
-            if (error)
-                status = file_system_status_from_errno(error);
-            break;
+    if (file->directory) {
+        DIR *directory = opendir(file->path);
+        if (!directory)
+            return file_system_status_from_errno(errno);
+        for (;;) {
+            errno = 0;
+            struct dirent *entry = readdir(directory);
+            if (!entry) {
+                int error = file_system_directory_error(errno);
+                if (error)
+                    status = file_system_status_from_errno(error);
+                break;
+            }
+            if (strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..") &&
+                strncmp(entry->d_name, ".wh.", 4)) {
+                status = FILE_SYSTEM_DIRECTORY_NOT_EMPTY;
+                break;
+            }
         }
-        if (strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..")) {
-            status = FILE_SYSTEM_DIRECTORY_NOT_EMPTY;
-            break;
+        if (closedir(directory) && status == FILE_SYSTEM_SUCCESS)
+            status = file_system_status_from_errno(errno);
+        if (status != FILE_SYSTEM_SUCCESS)
+            return status;
+    }
+    if (file->pak && file->pak_is_dir && !file_system_pak_is_opaque_dir(state, file->path)) {
+        const GamePakEntry *dir_entry = game_pak_entry(file->pak, file->pak_entry_index);
+        if (dir_entry && dir_entry->kind == GAME_PAK_ENTRY_DIR) {
+            for (uint32_t i = 0; i < dir_entry->child_count; ++i) {
+                const char *child_name = game_pak_entry_name(file->pak, dir_entry->first_child + i, NULL);
+                if (!child_name)
+                    continue;
+                if (file->directory &&
+                    (file_system_pak_entry_whited_out(state, file->path, child_name) ||
+                     file_system_pak_entry_shadowed(state, file->path, child_name)))
+                    continue;
+                return FILE_SYSTEM_DIRECTORY_NOT_EMPTY;
+            }
         }
     }
-    if (closedir(directory) && status == FILE_SYSTEM_SUCCESS)
-        status = file_system_status_from_errno(errno);
-    return status;
+    return FILE_SYSTEM_SUCCESS;
 }
 
 static FileSystemStatus set_delete(FileSystemState *state, FileSystemOpenFile *file, bool pending)
@@ -118,8 +141,8 @@ static FileSystemStatus set_delete(FileSystemState *state, FileSystemOpenFile *f
         return FILE_SYSTEM_SUCCESS;
     if (!strcmp(file->path, state->drive_c) || !strcmp(file->path, state->drive_z))
         return FILE_SYSTEM_CANNOT_DELETE;
-    if (file->directory) {
-        FileSystemStatus status = directory_is_empty(file->path);
+    if (file->directory || (file->pak && file->pak_is_dir)) {
+        FileSystemStatus status = directory_is_empty(state, file);
         if (status != FILE_SYSTEM_SUCCESS)
             return status;
     }
@@ -140,9 +163,17 @@ static FileSystemStatus delete_on_close(FileSystemState *state, FileSystemOpenFi
             return FILE_SYSTEM_SUCCESS;
         }
     }
+    char relative[FILE_SYSTEM_PATH_CAPACITY];
+    bool has_relative = file_system_drive_c_relative(state, file->pending_delete, relative, sizeof(relative));
+    uint32_t pak_index = 0;
+    bool in_pak = file->pak != NULL ||
+        (has_relative && state->game_pak && file_system_pak_lookup_relative(state, relative, &pak_index));
     struct stat info;
-    if (stat(file->pending_delete, &info))
-        return errno == ENOENT ? FILE_SYSTEM_SUCCESS : file_system_status_from_errno(errno);
+    if (stat(file->pending_delete, &info)) {
+        if (errno != ENOENT)
+            return file_system_status_from_errno(errno);
+        return in_pak ? file_system_create_whiteout(state, relative) : FILE_SYSTEM_SUCCESS;
+    }
     if (file->identity.valid && !file_system_identity_equal(file->identity, file_system_identity(&info)))
         return FILE_SYSTEM_SUCCESS;
     FileSystemStatus status = FILE_SYSTEM_SUCCESS;
@@ -162,7 +193,9 @@ static FileSystemStatus delete_on_close(FileSystemState *state, FileSystemOpenFi
         return status;
     }
     file_system_note_mutation(state, file->pending_delete);
-    return FILE_SYSTEM_SUCCESS;
+    if (in_pak)
+        status = file_system_create_whiteout(state, relative);
+    return status;
 }
 
 static bool save_writers_open(const FileSystemState *state)
@@ -256,7 +289,7 @@ static FileSystemStatus dispatch_disk(FileSystemState *state, FileSystemOpenFile
     default:
         break;
     }
-    if (file->directory)
+    if (file->directory || (file->pak && file->pak_is_dir))
         return FILE_SYSTEM_FILE_IS_A_DIRECTORY;
     switch (operation) {
     case FILE_SYSTEM_OP_READ:

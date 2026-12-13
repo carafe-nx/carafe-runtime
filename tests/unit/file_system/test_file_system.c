@@ -938,6 +938,8 @@ void test_save_lifecycle(RuntimeContext *runtime);
 void test_restart_save_commit(RuntimeContext *runtime);
 #endif
 
+void test_game_pak(RuntimeContext *runtime, const char *root_dir, const char *drive_c);
+
 int main(void)
 {
     Fixture fixture = {0};
@@ -966,6 +968,7 @@ int main(void)
     test_export_descriptor(&fixture);
     test_devices(&fixture);
     test_overlay(&fixture);
+    test_game_pak(fixture.runtime, fixture.root, fixture.drive_c);
     remove_fixture(&fixture);
     return EXIT_SUCCESS;
 }

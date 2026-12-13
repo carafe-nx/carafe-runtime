@@ -71,6 +71,12 @@ typedef struct FileSystemOpenFile {
     FileSystemRangeLock *locks;
     FileSystemDeviceRoute *route;
     void *device;
+    struct GamePak *pak;
+    uint32_t pak_entry_index;
+    bool pak_is_dir;
+    uint32_t pak_dir_cursor;
+    uint32_t pak_current_child;
+    bool pak_dir_exhausted;
 } FileSystemOpenFile;
 
 typedef struct FileSystemReadBlock {
@@ -123,6 +129,9 @@ typedef struct FileSystemState {
 #endif
     FileSystemSectionBacking *sections;
     size_t writable_section_count;
+    struct GamePak *game_pak;
+    bool game_pak_probed;
+    const char *game_pak_layers[FILE_SYSTEM_DRIVE_C_READ_LAYER_COUNT];
 } FileSystemState;
 
 RuntimeStatus file_system_start(RuntimeContext *runtime);
@@ -135,6 +144,16 @@ RuntimeStatus file_system_register_backing(RuntimeContext *runtime);
 FileSystemStatus file_system_reverse_path(FileSystemState *state, const char *path, char *output, size_t capacity);
 bool file_system_has_section(const FileSystemState *state, const FileSystemOpenFile *file);
 FileSystemStatus file_system_prepare_save_parent(FileSystemState *state, GuestProcess *process, const char *path);
+void file_system_ensure_game_pak_locked(FileSystemState *state);
+void file_system_release_game_pak_locked(FileSystemState *state);
+bool file_system_drive_c_relative(const FileSystemState *state, const char *path, char *out_relative, size_t capacity);
+bool file_system_is_whited_out(FileSystemState *state, const char *relative, bool *out_parent_opaque);
+FileSystemStatus file_system_create_whiteout(FileSystemState *state, const char *relative);
+void file_system_remove_whiteout(FileSystemState *state, const char *relative, bool is_directory);
+bool file_system_pak_lookup_relative(FileSystemState *state, const char *relative, uint32_t *out_entry_index);
+bool file_system_pak_is_opaque_dir(FileSystemState *state, const char *save_dir_path);
+bool file_system_pak_entry_shadowed(FileSystemState *state, const char *save_dir_path, const char *name);
+bool file_system_pak_entry_whited_out(FileSystemState *state, const char *save_dir_path, const char *name);
 
 FileSystemStatus file_system_status_from_errno(int error);
 static inline int file_system_directory_error(int error)
@@ -155,6 +174,7 @@ bool file_system_path_absolute(const char *path);
 bool file_system_utf8_equal(const char *first, const char *second);
 bool file_system_utf8_prefix(const char *path, const char *prefix, const char **out_suffix);
 bool file_system_valid_utf8(const char *text);
+bool file_system_utf8_to_lower(const char *text, char *out_text, size_t capacity, size_t *out_length);
 bool file_system_utf8_to_utf16(const char *text, uint16_t *out_text, size_t capacity, size_t *out_length);
 uint32_t file_system_uppercase(uint32_t character);
 uint32_t file_system_lowercase(uint32_t character);

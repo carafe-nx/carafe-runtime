@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include "file_operations_internal.h"
+#include "game_pak.h"
 
 typedef struct FileSystemRenameUpdate {
     struct FileSystemRenameUpdate *next;
@@ -163,6 +164,85 @@ static FileSystemStatus rename_checked(FileSystemState *state, const char *old_p
     return status;
 }
 
+static FileSystemStatus rename_pak_file(FileSystemState *state, FileSystemOpenFile *file,
+                                          const char *old_path, const char *new_path, bool replace_disk)
+{
+    static const char temp_suffix[] = ".carafe-pak-XXXXXX";
+    char temp_path[FILE_SYSTEM_PATH_CAPACITY];
+    const char *separator = strrchr(new_path, '/');
+    if (!separator)
+        return FILE_SYSTEM_NAME_INVALID;
+    size_t parent_length = (size_t)(separator - new_path) + 1;
+    if (sizeof(temp_suffix) > sizeof(temp_path) - parent_length)
+        return FILE_SYSTEM_NAME_TOO_LONG;
+    memcpy(temp_path, new_path, parent_length);
+    memcpy(temp_path + parent_length, temp_suffix, sizeof(temp_suffix));
+    int fd = mkstemp(temp_path);
+    if (fd < 0)
+        return file_system_status_from_errno(errno);
+    enum { PAK_RENAME_BUFFER_SIZE = 32 * 1024 };
+    unsigned char *buffer = malloc(PAK_RENAME_BUFFER_SIZE);
+    FileSystemStatus status = buffer ? FILE_SYSTEM_SUCCESS : FILE_SYSTEM_NO_MEMORY;
+    uint64_t offset = 0;
+    while (status == FILE_SYSTEM_SUCCESS) {
+        size_t count = 0;
+        status = game_pak_read(file->pak, file->pak_entry_index, offset, buffer, PAK_RENAME_BUFFER_SIZE, &count);
+        if (status != FILE_SYSTEM_SUCCESS || count == 0)
+            break;
+        size_t written = 0;
+        while (written < count) {
+            ssize_t n = write(fd, buffer + written, count - written);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0) {
+                status = n < 0 ? file_system_status_from_errno(errno) : FILE_SYSTEM_IO_DEVICE_ERROR;
+                break;
+            }
+            written += (size_t)n;
+        }
+        offset += count;
+    }
+    free(buffer);
+    if (close(fd) && status == FILE_SYSTEM_SUCCESS)
+        status = file_system_status_from_errno(errno);
+    if (status != FILE_SYSTEM_SUCCESS) {
+        unlink(temp_path);
+        return status;
+    }
+    bool moved = false;
+    status = rename_host(temp_path, new_path, replace_disk, &moved);
+    if (status != FILE_SYSTEM_SUCCESS) {
+        unlink(temp_path);
+        return status;
+    }
+    struct stat info;
+    if (stat(new_path, &info))
+        return file_system_status_from_errno(errno);
+    char *replacement = strdup(new_path);
+    if (!replacement)
+        return FILE_SYSTEM_NO_MEMORY;
+    char old_relative[FILE_SYSTEM_PATH_CAPACITY];
+    if (file_system_drive_c_relative(state, old_path, old_relative, sizeof(old_relative)))
+        (void)file_system_create_whiteout(state, old_relative);
+    char new_relative[FILE_SYSTEM_PATH_CAPACITY];
+    if (file_system_drive_c_relative(state, new_path, new_relative, sizeof(new_relative)))
+        file_system_remove_whiteout(state, new_relative, false);
+    file_system_invalidate_path_stats(state, old_path);
+    file_system_invalidate_path_stats(state, new_path);
+    file_system_note_mutation(state, new_path);
+    free(file->path);
+    file->path = replacement;
+    file->identity = file_system_identity(&info);
+    if (file->descriptor >= 0) {
+        close(file->descriptor);
+        file->descriptor = -1;
+    }
+    game_pak_release(file->pak);
+    file->pak = NULL;
+    file->pak_entry_index = 0;
+    return FILE_SYSTEM_SUCCESS;
+}
+
 FileSystemStatus file_system_rename_file_locked(FileSystemState *state, FileSystemOpenFile *file,
                                                 const FileSystemRequest *request)
 {
@@ -175,8 +255,14 @@ FileSystemStatus file_system_rename_file_locked(FileSystemState *state, FileSyst
     FileSystemStatus status = file_system_drain_writes(state);
     if (status != FILE_SYSTEM_SUCCESS)
         return status;
+    file_system_ensure_game_pak_locked(state);
     char path[FILE_SYSTEM_PATH_CAPACITY];
     status = file_system_resolve_path(state, file->process, request->arguments.rename.path, true, path, sizeof(path));
+    if (status == FILE_SYSTEM_PATH_NOT_FOUND && (state->drive_c_read_layers[0] || state->game_pak)) {
+        status = file_system_prepare_save_parent(state, file->process, request->arguments.rename.path);
+        if (status == FILE_SYSTEM_SUCCESS)
+            status = file_system_resolve_path(state, file->process, request->arguments.rename.path, true, path, sizeof(path));
+    }
     if (status != FILE_SYSTEM_SUCCESS)
         return status;
     struct stat info;
@@ -187,15 +273,54 @@ FileSystemStatus file_system_rename_file_locked(FileSystemState *state, FileSyst
             return FILE_SYSTEM_SUCCESS;
         if (!request->arguments.rename.replace)
             return FILE_SYSTEM_NAME_COLLISION;
-        if (S_ISDIR(info.st_mode) || file->directory)
+        if (S_ISDIR(info.st_mode) || file->directory || (file->pak && file->pak_is_dir))
             return FILE_SYSTEM_ACCESS_DENIED;
         for (FileSystemOpenFile *other = state->files; other; other = other->next) {
             if (file_system_same_file(other, &target))
                 return FILE_SYSTEM_ACCESS_DENIED;
         }
         replace = true;
-    } else if (errno != ENOENT) {
+    } else if (errno == ENOENT) {
+        char target_rel[FILE_SYSTEM_PATH_CAPACITY];
+        uint32_t target_pak_idx = 0;
+        if (state->game_pak && file_system_drive_c_relative(state, path, target_rel, sizeof(target_rel)) &&
+            file_system_pak_lookup_relative(state, target_rel, &target_pak_idx)) {
+            const GamePakEntry *target_entry = game_pak_entry(state->game_pak, target_pak_idx);
+            FileSystemOpenFile target = {.path = path, .identity = game_pak_identity(target_pak_idx)};
+            if (file_system_same_file(file, &target))
+                return FILE_SYSTEM_SUCCESS;
+            if (!request->arguments.rename.replace)
+                return FILE_SYSTEM_NAME_COLLISION;
+            if ((target_entry && target_entry->kind == GAME_PAK_ENTRY_DIR) ||
+                file->directory || (file->pak && file->pak_is_dir))
+                return FILE_SYSTEM_ACCESS_DENIED;
+            for (FileSystemOpenFile *other = state->files; other; other = other->next) {
+                if (file_system_same_file(other, &target))
+                    return FILE_SYSTEM_ACCESS_DENIED;
+            }
+        }
+    } else {
         return file_system_status_from_errno(errno);
     }
-    return rename_checked(state, file->path, path, replace);
+    if (file->pak && !file->pak_is_dir)
+        return rename_pak_file(state, file, file->path, path, replace);
+    if (file->pak && file->pak_is_dir && !file->directory)
+        return FILE_SYSTEM_ACCESS_DENIED;
+    char old_path[FILE_SYSTEM_PATH_CAPACITY];
+    size_t old_len = strlen(file->path);
+    if (old_len >= sizeof(old_path))
+        return FILE_SYSTEM_NAME_TOO_LONG;
+    memcpy(old_path, file->path, old_len + 1);
+    status = rename_checked(state, file->path, path, replace);
+    if (status == FILE_SYSTEM_SUCCESS) {
+        char old_rel[FILE_SYSTEM_PATH_CAPACITY];
+        uint32_t dummy = 0;
+        if (state->game_pak && file_system_drive_c_relative(state, old_path, old_rel, sizeof(old_rel)) &&
+            file_system_pak_lookup_relative(state, old_rel, &dummy))
+            (void)file_system_create_whiteout(state, old_rel);
+        char new_rel[FILE_SYSTEM_PATH_CAPACITY];
+        if (file_system_drive_c_relative(state, path, new_rel, sizeof(new_rel)))
+            file_system_remove_whiteout(state, new_rel, file->directory != NULL);
+    }
+    return status;
 }

@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include "file_operations_internal.h"
+#include "game_pak.h"
 
 void file_system_make_info(const struct stat *info, FileSystemInfo *output)
 {
@@ -19,6 +20,10 @@ FileSystemStatus file_system_current_info_locked(FileSystemState *state, FileSys
     FileSystemStatus status = file_system_drain_writes(state);
     if (status != FILE_SYSTEM_SUCCESS)
         return status;
+    if (file->pak && !file->directory) {
+        game_pak_stat_entry(file->pak, file->pak_entry_index, output);
+        return FILE_SYSTEM_SUCCESS;
+    }
     int result = file->descriptor < 0 ? file_system_cached_stat(state, file->path, output) :
                                        fstat(file->descriptor, output);
     return result ? file_system_status_from_errno(errno) : FILE_SYSTEM_SUCCESS;
@@ -57,9 +62,9 @@ FileSystemStatus file_system_export_descriptor(RuntimeContext *runtime, GuestPro
     FileSystemStatus status = FILE_SYSTEM_SUCCESS;
     if (!file)
         status = FILE_SYSTEM_INVALID_HANDLE;
-    else if (file->directory)
+    else if (file->directory || (file->pak && file->pak_is_dir))
         status = FILE_SYSTEM_FILE_IS_A_DIRECTORY;
-    else if (file->descriptor < 0 || file->route)
+    else if (file->route || (file->descriptor < 0 && !(file->pak && !file->pak_is_dir)))
         status = FILE_SYSTEM_INVALID_DEVICE_REQUEST;
     else if (required_access & ~file->access)
         status = FILE_SYSTEM_ACCESS_DENIED;
@@ -71,7 +76,9 @@ FileSystemStatus file_system_export_descriptor(RuntimeContext *runtime, GuestPro
 #ifdef __SWITCH__
         out_descriptor->descriptor = dup(file->descriptor);
 #else
-        out_descriptor->descriptor = fcntl(file->descriptor, F_DUPFD_CLOEXEC, 0);
+        out_descriptor->descriptor = file->descriptor >= 0
+            ? fcntl(file->descriptor, F_DUPFD_CLOEXEC, 0)
+            : game_pak_export_host_fd(file->pak, file->pak_entry_index);
 #endif
         if (out_descriptor->descriptor < 0) {
             status = file_system_status_from_errno(errno);
@@ -137,8 +144,21 @@ FileSystemStatus file_system_query_path_locked(FileSystemState *state, GuestProc
     FileSystemStatus status = file_system_drain_writes(state);
     if (status != FILE_SYSTEM_SUCCESS)
         return status;
+    file_system_ensure_game_pak_locked(state);
     char path[FILE_SYSTEM_PATH_CAPACITY];
     status = file_system_resolve_path(state, process, name, false, path, sizeof(path));
+    if (status == FILE_SYSTEM_NAME_NOT_FOUND || status == FILE_SYSTEM_PATH_NOT_FOUND ||
+        status == FILE_SYSTEM_NAME_TOO_LONG) {
+        char relative[FILE_SYSTEM_PATH_CAPACITY];
+        uint32_t pak_index = 0;
+        if (state->game_pak && file_system_drive_c_relative(state, name, relative, sizeof(relative)) &&
+            file_system_pak_lookup_relative(state, relative, &pak_index)) {
+            struct stat info;
+            game_pak_stat_entry(state->game_pak, pak_index, &info);
+            file_system_make_info(&info, output);
+            return FILE_SYSTEM_SUCCESS;
+        }
+    }
     if (status != FILE_SYSTEM_SUCCESS)
         return status;
     struct stat info;
@@ -167,7 +187,9 @@ FileSystemStatus file_system_read_file_locked(FileSystemState *state, FileSystem
     if (file_system_range_conflict(state, file, offset, size, request->arguments.read.key, false, false))
         return FILE_SYSTEM_FILE_LOCK_CONFLICT;
     size_t count;
-    FileSystemStatus status = file_system_cache_read(state, file, offset, buffer, size, &count);
+    FileSystemStatus status = (file->pak && !file->pak_is_dir)
+        ? game_pak_read(file->pak, file->pak_entry_index, offset, buffer, size, &count)
+        : file_system_cache_read(state, file, offset, buffer, size, &count);
     if (use_position)
         file->position += count;
     result->information = count;

@@ -1,3 +1,5 @@
+#include <string.h>
+
 #include "file_system_internal.h"
 
 typedef struct FileSystemCaseRange {
@@ -505,6 +507,53 @@ bool file_system_valid_utf8(const char *text)
         if (next_character(&text) == FILE_SYSTEM_INVALID_UTF8)
             return false;
     }
+    return true;
+}
+
+static size_t write_utf8_codepoint(uint32_t character, char *output)
+{
+    if (character < 0x80) {
+        output[0] = (char)character;
+        return 1;
+    }
+    if (character < 0x800) {
+        output[0] = (char)(0xc0 | (character >> 6));
+        output[1] = (char)(0x80 | (character & 0x3f));
+        return 2;
+    }
+    if (character < 0x10000) {
+        output[0] = (char)(0xe0 | (character >> 12));
+        output[1] = (char)(0x80 | ((character >> 6) & 0x3f));
+        output[2] = (char)(0x80 | (character & 0x3f));
+        return 3;
+    }
+    output[0] = (char)(0xf0 | (character >> 18));
+    output[1] = (char)(0x80 | ((character >> 12) & 0x3f));
+    output[2] = (char)(0x80 | ((character >> 6) & 0x3f));
+    output[3] = (char)(0x80 | (character & 0x3f));
+    return 4;
+}
+
+bool file_system_utf8_to_lower(const char *text, char *out_text, size_t capacity, size_t *out_length)
+{
+    if (!text || !out_text || !capacity)
+        return false;
+    size_t length = 0;
+    while (*text) {
+        uint32_t character = next_character(&text);
+        if (character == FILE_SYSTEM_INVALID_UTF8)
+            return false;
+        character = file_system_lowercase(character);
+        char encoded[4];
+        size_t bytes = write_utf8_codepoint(character, encoded);
+        if (bytes >= capacity - length)
+            return false;
+        memcpy(out_text + length, encoded, bytes);
+        length += bytes;
+    }
+    out_text[length] = '\0';
+    if (out_length)
+        *out_length = length;
     return true;
 }
 
