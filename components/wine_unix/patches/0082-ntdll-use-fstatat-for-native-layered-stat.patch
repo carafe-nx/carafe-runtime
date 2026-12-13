@@ -1,0 +1,80 @@
+Carafe: route ntdll get_file_info and NtQueryVolumeInformationFile stat calls through fstatat so
+native layered paths and game.pak entries resolve, and skip POSIX mount-point probing on
+CARAFE_WINE_RUNTIME where virtual devices use distinct st_dev values.
+LGPL-2.1-or-later, as the file it changes.
+
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -1852,51 +1852,63 @@
+ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG *reparse_tag )
+ {
+     char buffer[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
++#ifndef CARAFE_WINE_RUNTIME
+     size_t len = strlen( path );
+     char *parent_path;
++#endif
+     char attr_data[65];
+     int attr_len, ret;
+ 
+     *attr = 0;
++#ifdef CARAFE_WINE_RUNTIME
++    ret = fstatat( AT_FDCWD, path, st, AT_SYMLINK_NOFOLLOW );
++#else
+     ret = lstat( path, st );
+ #ifdef __SWITCH__
+     if (ret == -1 && errno == EIO) ret = horizon_stat_open_file( path, st );
+ #endif
++#endif
+     if (ret == -1) return ret;
+     if (reparse_tag) *reparse_tag = 0;
+     if (S_ISLNK( st->st_mode ))
+     {
++#ifdef CARAFE_WINE_RUNTIME
++        ret = fstatat( AT_FDCWD, path, st, 0 );
++#else
+         ret = stat( path, st );
++#endif
+         if (ret == -1) return ret;
+         /* is a symbolic link and a directory, consider these "reparse points" */
+         if (S_ISDIR( st->st_mode ))
+         {
+             *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
+             if (reparse_tag) *reparse_tag = IO_REPARSE_TAG_LX_SYMLINK;
+         }
+     }
++#ifndef CARAFE_WINE_RUNTIME
+     else if (S_ISDIR( st->st_mode ) &&
+ #ifdef __SWITCH__
+              /* libnx reports inode 0 for every file, so each directory would
+               * match its parent and look like a mount point. */
+              st->st_ino &&
+ #endif
+              (parent_path = malloc( len + 4 )))
+     {
+         struct stat parent_st;
+ 
+         /* consider mount points to be reparse points (IO_REPARSE_TAG_MOUNT_POINT) */
+         strcpy( parent_path, path );
+         strcat( parent_path, "/.." );
+         if (!stat( parent_path, &parent_st )
+                 && (st->st_dev != parent_st.st_dev || st->st_ino == parent_st.st_ino))
+         {
+             *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
+             if (reparse_tag) *reparse_tag = IO_REPARSE_TAG_MOUNT_POINT;
+         }
+ 
+         free( parent_path );
+     }
++#endif
+     *attr |= get_file_attributes( st );
+ 
+     attr_len = xattr_get( path, XATTR_REPARSE, buffer, sizeof(buffer) );
+@@ -2355,7 +2365,7 @@
+ #ifdef CARAFE_WINE_RUNTIME
+     extern int horizon_statvfs( const char *path, struct statvfs *info );
+ 
+-    if (!(ret = stat( unix_name, &st ))) ret = horizon_statvfs( unix_name, &stfs );
++    if (!(ret = fstatat( AT_FDCWD, unix_name, &st, 0 ))) ret = horizon_statvfs( unix_name, &stfs );
+ #else
+     if (!(ret = stat( unix_name, &st ))) ret = statvfs( unix_name, &stfs );
+ #endif
