@@ -178,6 +178,7 @@ enum {
     WIRE_SET_CLIPBOARD_DATA = 211,
     WIRE_GET_CLIPBOARD_DATA = 212,
     WIRE_GET_CLIPBOARD_INFO = 216,
+    WIRE_OPEN_TOKEN = 221,
     WIRE_GET_TOKEN_SID = 229,
     WIRE_GET_DIRECTORY_ENTRIES = 242,
     WIRE_GET_OBJECT_INFO = 246,
@@ -367,6 +368,23 @@ _Static_assert(sizeof(WireSendHardwareMessageRequest) == 64 && sizeof(WireSendHa
                sizeof(WireAcceptHardwareMessageRequest) == 16 && sizeof(WireHardwareMessageData) == 48,
                "hardware message wire size");
 _Static_assert(sizeof(WireSetCursorRequest) == 48 && sizeof(WireSetCursorReply) == 56, "set_cursor wire size");
+
+typedef struct WireOpenTokenRequest {
+    WineBridgeRequestHeader header;
+    uint32_t handle;
+    uint32_t access;
+    uint32_t attributes;
+    uint32_t flags;
+    uint32_t padding;
+} WireOpenTokenRequest;
+_Static_assert(sizeof(WireOpenTokenRequest) == 32, "open_token_request wire size");
+
+typedef struct WireOpenTokenReply {
+    WineBridgeReplyHeader header;
+    uint32_t token;
+    uint32_t padding;
+} WireOpenTokenReply;
+_Static_assert(sizeof(WireOpenTokenReply) == 16, "open_token_reply wire size");
 
 typedef struct WireGetTokenSidRequest {
     WineBridgeRequestHeader header;
@@ -2583,6 +2601,7 @@ typedef union WireFixedRequest {
     WireGetKeyValueRequest get_key_value;
     WireEnumKeyValueRequest enum_key_value;
     WireDeleteKeyValueRequest delete_key_value;
+    WireOpenTokenRequest open_token;
     WireGetTokenSidRequest get_token_sid;
     WireCreateTimerRequest create_timer;
     WireOpenTimerRequest open_timer;
@@ -2731,6 +2750,7 @@ typedef union WireFixedReply {
     WireGetKeyValueReply get_key_value;
     WireEnumKeyValueReply enum_key_value;
     WireDeleteKeyValueReply delete_key_value;
+    WireOpenTokenReply open_token;
     WireGetTokenSidReply get_token_sid;
     WireCreateTimerReply create_timer;
     WireOpenTimerReply open_timer;

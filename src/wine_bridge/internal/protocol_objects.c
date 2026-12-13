@@ -15,6 +15,8 @@ WineBridgeNtStatus wine_wire_objects(WireFrame *frame)
     switch (opcode) {
     case WIRE_ALLOCATE_LOCALLY_UNIQUE_ID:
         return wire_object_allocate_locally_unique_id(frame);
+    case WIRE_OPEN_TOKEN:
+        return wire_object_open_token(frame);
     case WIRE_GET_TOKEN_SID:
         return wire_object_local_user_token_sid(frame);
     case WIRE_GET_OBJECT_INFO:

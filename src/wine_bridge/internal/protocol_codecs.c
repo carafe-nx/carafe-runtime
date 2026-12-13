@@ -152,6 +152,7 @@ static const WireLayout wire_layouts[] = {
     [WIRE_GET_KEY_VALUE] = {sizeof(WireGetKeyValueRequest), sizeof(WireGetKeyValueReply), wine_wire_objects},
     [WIRE_ENUM_KEY_VALUE] = {sizeof(WireEnumKeyValueRequest), sizeof(WireEnumKeyValueReply), wine_wire_objects},
     [WIRE_DELETE_KEY_VALUE] = {sizeof(WireDeleteKeyValueRequest), sizeof(WireDeleteKeyValueReply), wine_wire_objects},
+    [WIRE_OPEN_TOKEN] = {sizeof(WireOpenTokenRequest), sizeof(WireOpenTokenReply), wine_wire_objects},
     [WIRE_GET_TOKEN_SID] = {sizeof(WireGetTokenSidRequest), sizeof(WireGetTokenSidReply), wine_wire_objects},
     [WIRE_ALLOCATE_LOCALLY_UNIQUE_ID] = {sizeof(WireAllocateLuidRequest), sizeof(WireAllocateLuidReply),
                                          wine_wire_objects},

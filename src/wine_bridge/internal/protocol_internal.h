@@ -310,7 +310,8 @@ typedef enum WireHandleKind {
     WIRE_HANDLE_KEY,
     WIRE_HANDLE_STATION,
     WIRE_HANDLE_DESKTOP,
-    WIRE_HANDLE_OBJECT_DIRECTORY
+    WIRE_HANDLE_OBJECT_DIRECTORY,
+    WIRE_HANDLE_TOKEN
 } WireHandleKind;
 
 typedef struct WireObjectDirectory WireObjectDirectory;

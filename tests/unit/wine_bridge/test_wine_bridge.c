@@ -895,6 +895,7 @@ enum {
     PROTOCOL_CREATE_KEY = 86,
     PROTOCOL_ENUM_KEY = 90,
     PROTOCOL_OPEN_KEY = 87,
+    PROTOCOL_OPEN_TOKEN = 221,
     PROTOCOL_GET_TOKEN_SID = 229,
     PROTOCOL_SET_VALUE = 91,
     PROTOCOL_ENUM_VALUE = 93,
@@ -2915,6 +2916,25 @@ static void test_wire_registry(RuntimeContext *runtime, const TestGuest *guest)
                NT_SUCCESS, sizeof(sid));
     CHECK(sid_reply[0] == sizeof(sid) && !memcmp(sid, expected_sid, sizeof(sid)));
     expect_raw(connection, PROTOCOL_GET_TOKEN_SID, invalid_token, 3, NULL, 0, sid_reply, 2, sid, sizeof(sid),
+               NT_INVALID_HANDLE, 0);
+
+    const uint32_t open_process_token[] = {UINT32_C(0xffffffff), 8, 0, 0, 0};
+    uint32_t open_token_reply[2];
+    expect_raw(connection, PROTOCOL_OPEN_TOKEN, open_process_token, 5, NULL, 0, open_token_reply, 2, NULL, 0,
+               NT_SUCCESS, 0);
+    CHECK(open_token_reply[0] != 0);
+    const uint32_t opened_token_sid[] = {open_token_reply[0], 1, 0};
+    expect_raw(connection, PROTOCOL_GET_TOKEN_SID, opened_token_sid, 3, NULL, 0, sid_reply, 2, sid, sizeof(sid),
+               NT_SUCCESS, sizeof(sid));
+    CHECK(sid_reply[0] == sizeof(sid) && !memcmp(sid, expected_sid, sizeof(sid)));
+    raw_close(connection, open_token_reply[0]);
+    expect_raw(connection, PROTOCOL_GET_TOKEN_SID, opened_token_sid, 3, NULL, 0, sid_reply, 2, sid, sizeof(sid),
+               NT_INVALID_HANDLE, 0);
+    const uint32_t open_thread_token[] = {UINT32_C(0xfffffffe), 8, 0, 1, 0};
+    expect_raw(connection, PROTOCOL_OPEN_TOKEN, open_thread_token, 5, NULL, 0, open_token_reply, 2, NULL, 0,
+               UINT32_C(0xc000007c), 0);
+    const uint32_t open_bad_token[] = {0x12345678, 8, 0, 0, 0};
+    expect_raw(connection, PROTOCOL_OPEN_TOKEN, open_bad_token, 5, NULL, 0, open_token_reply, 2, NULL, 0,
                NT_INVALID_HANDLE, 0);
 
     uint8_t attributes[128];

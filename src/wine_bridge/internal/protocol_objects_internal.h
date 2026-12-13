@@ -128,6 +128,7 @@ WineBridgeNtStatus wire_object_select_wait(WireFrame *frame);
 __attribute__((visibility("hidden")))
 WineBridgeNtStatus wire_object_registry_request(WireFrame *frame);
 __attribute__((visibility("hidden")))
+WineBridgeNtStatus wire_object_open_token(WireFrame *frame);
 WineBridgeNtStatus wire_object_local_user_token_sid(WireFrame *frame);
 __attribute__((visibility("hidden")))
 WineBridgeNtStatus wire_object_allocate_locally_unique_id(WireFrame *frame);
