@@ -345,6 +345,22 @@ int fstatat(int descriptor, const char *path, struct stat *info, int flags)
     return result;
 }
 
+static int open_pak_fallback(RuntimeContext *runtime, const char *path, int flags, bool *handled)
+{
+    *handled = false;
+    struct stat pak_info;
+    if (!file_system_native_pak_stat(runtime, path, &pak_info))
+        return -1;
+    *handled = true;
+    if (S_ISDIR(pak_info.st_mode))
+        return create_directory_descriptor(path);
+    if (flags & O_DIRECTORY) {
+        errno = ENOTDIR;
+        return -1;
+    }
+    return file_system_native_pak_open(runtime, path);
+}
+
 static int open_resolved(const char *path, int flags, mode_t mode)
 {
     int descriptor = -1;
@@ -359,15 +375,26 @@ static int open_resolved(const char *path, int flags, mode_t mode)
             return descriptor;
     }
     int open_error = errno;
-    FileSystemNativeEntryType entry = file_system_lookup_entry_type(wine_bridge_active_runtime(), path);
+    RuntimeContext *runtime = wine_bridge_active_runtime();
+    FileSystemNativeEntryType entry = file_system_lookup_entry_type(runtime, path);
     if (entry == FILE_SYSTEM_NATIVE_ENTRY_DIRECTORY)
         return create_directory_descriptor(path);
     if (entry == FILE_SYSTEM_NATIVE_ENTRY_MISSING || entry == FILE_SYSTEM_NATIVE_ENTRY_FILE) {
+        bool handled = false;
+        descriptor = open_pak_fallback(runtime, path, flags, &handled);
+        if (handled)
+            return descriptor;
         errno = flags & O_DIRECTORY ? (entry == FILE_SYSTEM_NATIVE_ENTRY_MISSING ? ENOENT : ENOTDIR) : open_error;
         return -1;
     }
     struct stat info;
     if (stat(path, &info) != 0) {
+        if (errno == ENOENT) {
+            bool handled = false;
+            descriptor = open_pak_fallback(runtime, path, flags, &handled);
+            if (handled)
+                return descriptor;
+        }
         if (!(flags & O_DIRECTORY))
             errno = open_error;
         return -1;

@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "native_file_lookup.h"
 
@@ -75,6 +76,18 @@ int wine_native_file_lookup(RuntimeContext *runtime, const char *path, bool from
         int error = file_system_native_layer_path(runtime, path, from_read_layer, layer, resolved,
                                                   FILE_SYSTEM_PATH_CAPACITY);
         if (error) {
+            if (error == ENOENT) {
+                struct stat pak_info;
+                if (file_system_native_pak_stat(runtime, path, info ? info : &pak_info)) {
+                    size_t length = strlen(path);
+                    if (length >= FILE_SYSTEM_PATH_CAPACITY) {
+                        errno = ENAMETOOLONG;
+                        return -1;
+                    }
+                    memcpy(resolved, path, length + 1);
+                    return 0;
+                }
+            }
             errno = error;
             return -1;
         }
@@ -91,9 +104,18 @@ FILE *wine_native_open_read_file(RuntimeContext *runtime, const char *path)
     if (file || errno != ENOENT)
         return file;
     char physical_path[FILE_SYSTEM_PATH_CAPACITY];
-    if (wine_native_file_lookup(runtime, path, false, false, NULL, physical_path))
+    if (!wine_native_file_lookup(runtime, path, false, false, NULL, physical_path)) {
+        file = fopen(physical_path, "rb");
+        if (file || errno != ENOENT)
+            return file;
+    }
+    int descriptor = file_system_native_pak_open(runtime, path);
+    if (descriptor < 0)
         return NULL;
-    return fopen(physical_path, "rb");
+    file = fdopen(descriptor, "rb");
+    if (!file)
+        close(descriptor);
+    return file;
 }
 
 DIR *wine_native_open_directory(RuntimeContext *runtime, const char *path, unsigned *next_layer)

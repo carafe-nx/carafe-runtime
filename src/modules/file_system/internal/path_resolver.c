@@ -230,7 +230,7 @@ static FileSystemStatus ensure_save_directory(FileSystemState *state, const char
 
 FileSystemStatus file_system_prepare_save_parent(FileSystemState *state, GuestProcess *process, const char *path)
 {
-    if (!state->drive_c_read_layers[0] || state->overlay.resolve)
+    if ((!state->drive_c_read_layers[0] || state->overlay.resolve) && !state->game_pak)
         return FILE_SYSTEM_PATH_NOT_FOUND;
     path = file_system_nt_namespace(path);
     if (file_system_uppercase((unsigned char)path[0]) != 'C' || path[1] != ':')
@@ -809,4 +809,72 @@ bool file_system_pak_entry_shadowed(FileSystemState *state, const char *save_dir
         return false;
     memcpy(candidate, save_dir_path, len + 1);
     return case_match_component(state, candidate, sizeof(candidate), name, false) == FILE_SYSTEM_SUCCESS;
+}
+
+static bool native_pak_lookup_locked(FileSystemState *state, const char *path, uint32_t *out_entry_index)
+{
+    if (!state || !path)
+        return false;
+    const char *suffix = NULL;
+    for (size_t index = 0; index <= FILE_SYSTEM_DRIVE_C_READ_LAYER_COUNT; ++index) {
+        const char *root = drive_c_layer(state, index);
+        if (root && native_root_suffix(path, root, &suffix))
+            break;
+    }
+    if (!suffix)
+        return false;
+    char relative[FILE_SYSTEM_PATH_CAPACITY];
+    if (normalize_relative(suffix, relative, sizeof(relative)) != FILE_SYSTEM_SUCCESS)
+        return false;
+    return file_system_pak_lookup_relative(state, relative, out_entry_index);
+}
+
+bool file_system_native_pak_stat(RuntimeContext *runtime, const char *path, struct stat *out_info)
+{
+    if (!runtime || !path || !out_info)
+        return false;
+    FileSystemState *state = file_system_lock_state(runtime);
+    if (!state)
+        return false;
+    uint32_t entry_index = 0;
+    bool found = native_pak_lookup_locked(state, path, &entry_index);
+    if (found)
+        game_pak_stat_entry(state->game_pak, entry_index, out_info);
+    file_system_unlock_state();
+    return found;
+}
+
+int file_system_native_pak_open(RuntimeContext *runtime, const char *path)
+{
+    if (!runtime || !path) {
+        errno = EINVAL;
+        return -1;
+    }
+    FileSystemState *state = file_system_lock_state(runtime);
+    if (!state) {
+        errno = ENOENT;
+        return -1;
+    }
+    uint32_t entry_index = 0;
+    int descriptor = -1;
+    int open_errno = ENOENT;
+    if (native_pak_lookup_locked(state, path, &entry_index)) {
+        const GamePakEntry *entry = game_pak_entry(state->game_pak, entry_index);
+        if (!entry) {
+            open_errno = ENOENT;
+        } else if (entry->kind == GAME_PAK_ENTRY_DIR) {
+            open_errno = EISDIR;
+        } else {
+#ifdef __SWITCH__
+            descriptor = game_pak_open_fd(state->game_pak, entry_index);
+#else
+            descriptor = game_pak_export_host_fd(state->game_pak, entry_index);
+#endif
+            open_errno = descriptor < 0 ? errno : 0;
+        }
+    }
+    file_system_unlock_state();
+    if (descriptor < 0)
+        errno = open_errno;
+    return descriptor;
 }

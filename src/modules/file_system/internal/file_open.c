@@ -323,7 +323,7 @@ static FileSystemStatus open_disk(FileSystemState *state, FileSystemOpenFile *fi
     bool is_drive_c = file_system_uppercase((unsigned char)windows_path[0]) == 'C' && windows_path[1] == ':';
     file->layered_directory = state->drive_c_read_layers[0] && !state->overlay.resolve && is_drive_c;
     char relative[FILE_SYSTEM_PATH_CAPACITY];
-    bool has_relative = is_drive_c && !state->overlay.resolve &&
+    bool has_relative = is_drive_c &&
         file_system_drive_c_relative(state, request->path, relative, sizeof(relative));
     bool whited_out = has_relative && file_system_is_whited_out(state, relative, NULL);
     uint32_t pak_index = 0;
@@ -349,7 +349,8 @@ static FileSystemStatus open_disk(FileSystemState *state, FileSystemOpenFile *fi
         int written = snprintf(path, sizeof(path), "%s%s%s", state->drive_c, sep, relative);
         status = (written > 0 && (size_t)written < sizeof(path)) ? FILE_SYSTEM_SUCCESS : FILE_SYSTEM_NAME_TOO_LONG;
     }
-    if (status == FILE_SYSTEM_PATH_NOT_FOUND && modifying && file->layered_directory) {
+    if (status == FILE_SYSTEM_PATH_NOT_FOUND && modifying &&
+        (file->layered_directory || (is_drive_c && state->game_pak))) {
         status = file_system_prepare_save_parent(state, file->process, request->path);
         if (status == FILE_SYSTEM_SUCCESS)
             status = file_system_resolve_path(state, file->process, request->path, true, path, sizeof(path));

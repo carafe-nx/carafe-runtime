@@ -2,6 +2,7 @@
 #define CARAFE_FILE_SYSTEM_H
 
 #include <stdbool.h>
+#include <sys/stat.h>
 
 #include "server_bus.h"
 
@@ -307,6 +308,8 @@ FileSystemStatus file_system_nt_to_host(RuntimeContext *runtime, GuestProcess *p
  * Returns an errno value, with ENOENT indicating that the layer does not exist. */
 int file_system_native_layer_path(RuntimeContext *runtime, const char *path, bool from_read_layer,
                                   unsigned layer, char *out_path, size_t capacity);
+bool file_system_native_pak_stat(RuntimeContext *runtime, const char *path, struct stat *out_info);
+int file_system_native_pak_open(RuntimeContext *runtime, const char *path);
 /* Returns the device root for a native C: layer, or the borrowed path for other volumes. */
 const char *file_system_native_volume_path(const char *path);
 FileSystemStatus file_system_host_to_nt(RuntimeContext *runtime, const char *path, char *out_path, size_t capacity);
