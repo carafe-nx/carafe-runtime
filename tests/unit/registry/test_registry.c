@@ -232,10 +232,18 @@ static void test_user_shell_folders_defaults(void)
         "\\Registry\\User\\S-1-5-21-0-0-0-1000\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders";
     const char *shell_path =
         "\\Registry\\User\\S-1-5-21-0-0-0-1000\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders";
+    const char *default_user_shell_path =
+        "\\Registry\\User\\.Default\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders";
+    const char *machine_user_shell_path =
+        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders";
+    const char *machine_shell_path =
+        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders";
     static const uint16_t documents[] = u"C:\\users\\steamuser\\Documents";
     static const uint16_t appdata[] = u"C:\\users\\steamuser\\AppData\\Roaming";
     static const uint16_t local_appdata[] = u"C:\\users\\steamuser\\AppData\\Local";
     static const uint16_t saved_games[] = u"C:\\users\\steamuser\\Saved Games";
+    static const uint16_t common_appdata[] = u"C:\\ProgramData";
+    static const uint16_t common_documents[] = u"C:\\users\\Public\\Documents";
 
     RegistryStore *store;
     CHECK_OK(registry_store_create(NULL, &store));
@@ -249,6 +257,22 @@ static void test_user_shell_folders_defaults(void)
     RegistryKey shell = open_key(store, REGISTRY_ABSOLUTE_PATH, shell_path);
     expect_value(store, shell, name("Personal"), REGISTRY_REG_SZ, documents, sizeof(documents));
     expect_value(store, shell, name("AppData"), REGISTRY_REG_SZ, appdata, sizeof(appdata));
+
+    RegistryKey default_shell = open_key(store, REGISTRY_ABSOLUTE_PATH, default_user_shell_path);
+    expect_value(store, default_shell, name("Personal"), REGISTRY_REG_SZ, documents, sizeof(documents));
+    expect_value(store, default_shell, name("Local AppData"), REGISTRY_REG_SZ, local_appdata, sizeof(local_appdata));
+
+    RegistryKey machine_user_shell = open_key(store, REGISTRY_ABSOLUTE_PATH, machine_user_shell_path);
+    expect_value(store, machine_user_shell, name("Common AppData"), REGISTRY_REG_SZ,
+                 common_appdata, sizeof(common_appdata));
+    expect_value(store, machine_user_shell, name("Common Documents"), REGISTRY_REG_SZ,
+                 common_documents, sizeof(common_documents));
+
+    RegistryKey machine_shell = open_key(store, REGISTRY_ABSOLUTE_PATH, machine_shell_path);
+    expect_value(store, machine_shell, name("Common AppData"), REGISTRY_REG_SZ,
+                 common_appdata, sizeof(common_appdata));
+    expect_value(store, machine_shell, name("Common Documents"), REGISTRY_REG_SZ,
+                 common_documents, sizeof(common_documents));
     registry_store_release(store);
 }
 
@@ -280,12 +304,12 @@ static void test_keys_and_names(void)
     CHECK(output.size == 6 && !memcmp(text, "Action", output.size) && info.key == action);
     uint16_t wide_text[4];
     output = (RegistryNameBuffer){wide_text, 1, 0, REGISTRY_UTF16};
-    CHECK_STATUS(registry_enum_key(store, software, 2, &output, &info), RUNTIME_STATUS_LIMIT_REACHED);
+    CHECK_STATUS(registry_enum_key(store, software, 3, &output, &info), RUNTIME_STATUS_LIMIT_REACHED);
     CHECK(output.size == 2 && info.key == cyrillic);
     output.capacity = 4;
-    CHECK_OK(registry_enum_key(store, software, 2, &output, &info));
+    CHECK_OK(registry_enum_key(store, software, 3, &output, &info));
     CHECK(wide_text[0] == 0x0401 && wide_text[1] == 0x0436);
-    CHECK_STATUS(registry_enum_key(store, software, 4, &output, &info), RUNTIME_STATUS_NOT_FOUND);
+    CHECK_STATUS(registry_enum_key(store, software, 5, &output, &info), RUNTIME_STATUS_NOT_FOUND);
 
     RegistryKey child = create_key(store, action, "Leaf", 0);
     CHECK_STATUS(registry_delete_key(store, action), RUNTIME_STATUS_BUSY);
@@ -297,6 +321,7 @@ static void test_keys_and_names(void)
     CHECK(open_key(store, software, "ACTION") == replacement);
     registry_store_release(store);
 }
+
 
 typedef struct ValueCase {
     const char *name;
@@ -364,6 +389,7 @@ static void test_value_enumeration(void)
     registry_store_release(store);
 }
 
+
 static void set_link(RegistryStore *store, RegistryKey link, const char *target_path)
 {
     unsigned char data[256] = {0};
@@ -400,6 +426,7 @@ static void test_symbolic_links(void)
     CHECK(open_key(store, machine, "Target") == target);
     registry_store_release(store);
 }
+
 
 static void registry_loaded(void *context, RegistryStore *store)
 {

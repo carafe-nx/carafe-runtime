@@ -6,6 +6,24 @@ static const char classes_hive_name[] = "classes.reg";
 static const char system_hive_name[] = "system.reg";
 static const char user_hive_name[] = "user.reg";
 static const char default_user_hive_name[] = "userdef.reg";
+static const char machine_defaults[] =
+    "WINE REGISTRY Version 2\n"
+    "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Explorer\\\\User Shell Folders]\n"
+    "\"Common AppData\"=\"C:\\\\ProgramData\"\n"
+    "\"Common Desktop\"=\"C:\\\\users\\\\Public\\\\Desktop\"\n"
+    "\"Common Documents\"=\"C:\\\\users\\\\Public\\\\Documents\"\n"
+    "\"CommonMusic\"=\"C:\\\\users\\\\Public\\\\Music\"\n"
+    "\"CommonPictures\"=\"C:\\\\users\\\\Public\\\\Pictures\"\n"
+    "\"CommonVideo\"=\"C:\\\\users\\\\Public\\\\Videos\"\n"
+    "\"{3D644C9B-1FB8-4f30-9B45-F670235F79C0}\"=\"C:\\\\users\\\\Public\\\\Downloads\"\n"
+    "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Explorer\\\\Shell Folders]\n"
+    "\"Common AppData\"=\"C:\\\\ProgramData\"\n"
+    "\"Common Desktop\"=\"C:\\\\users\\\\Public\\\\Desktop\"\n"
+    "\"Common Documents\"=\"C:\\\\users\\\\Public\\\\Documents\"\n"
+    "\"CommonMusic\"=\"C:\\\\users\\\\Public\\\\Music\"\n"
+    "\"CommonPictures\"=\"C:\\\\users\\\\Public\\\\Pictures\"\n"
+    "\"CommonVideo\"=\"C:\\\\users\\\\Public\\\\Videos\"\n"
+    "\"{3D644C9B-1FB8-4f30-9B45-F670235F79C0}\"=\"C:\\\\users\\\\Public\\\\Downloads\"\n";
 static const char user_defaults[] =
     "WINE REGISTRY Version 2\n"
     "[Software\\\\Wine\\\\Drivers]\n"
@@ -15,12 +33,17 @@ static const char user_defaults[] =
     "\"Cache\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\Local\\\\Microsoft\\\\Windows\\\\INetCache\"\n"
     "\"Cookies\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\Local\\\\Microsoft\\\\Windows\\\\INetCookies\"\n"
     "\"Desktop\"=\"C:\\\\users\\\\steamuser\\\\Desktop\"\n"
+    "\"Favorites\"=\"C:\\\\users\\\\steamuser\\\\Favorites\"\n"
     "\"History\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\Local\\\\Microsoft\\\\Windows\\\\History\"\n"
     "\"Local AppData\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\Local\"\n"
     "\"My Music\"=\"C:\\\\users\\\\steamuser\\\\Music\"\n"
     "\"My Pictures\"=\"C:\\\\users\\\\steamuser\\\\Pictures\"\n"
     "\"My Video\"=\"C:\\\\users\\\\steamuser\\\\Videos\"\n"
     "\"Personal\"=\"C:\\\\users\\\\steamuser\\\\Documents\"\n"
+    "\"Recent\"=\"C:\\\\users\\\\steamuser\\\\Recent\"\n"
+    "\"SendTo\"=\"C:\\\\users\\\\steamuser\\\\SendTo\"\n"
+    "\"Start Menu\"=\"C:\\\\users\\\\steamuser\\\\Start Menu\"\n"
+    "\"Templates\"=\"C:\\\\users\\\\steamuser\\\\Templates\"\n"
     "\"{374DE290-123F-4565-9164-39C4925E467B}\"=\"C:\\\\users\\\\steamuser\\\\Downloads\"\n"
     "\"{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}\"=\"C:\\\\users\\\\steamuser\\\\Saved Games\"\n"
     "\"{A520A1A4-1780-4FF6-BD18-167343C5AF16}\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\LocalLow\"\n"
@@ -29,12 +52,17 @@ static const char user_defaults[] =
     "\"Cache\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\Local\\\\Microsoft\\\\Windows\\\\INetCache\"\n"
     "\"Cookies\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\Local\\\\Microsoft\\\\Windows\\\\INetCookies\"\n"
     "\"Desktop\"=\"C:\\\\users\\\\steamuser\\\\Desktop\"\n"
+    "\"Favorites\"=\"C:\\\\users\\\\steamuser\\\\Favorites\"\n"
     "\"History\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\Local\\\\Microsoft\\\\Windows\\\\History\"\n"
     "\"Local AppData\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\Local\"\n"
     "\"My Music\"=\"C:\\\\users\\\\steamuser\\\\Music\"\n"
     "\"My Pictures\"=\"C:\\\\users\\\\steamuser\\\\Pictures\"\n"
     "\"My Video\"=\"C:\\\\users\\\\steamuser\\\\Videos\"\n"
     "\"Personal\"=\"C:\\\\users\\\\steamuser\\\\Documents\"\n"
+    "\"Recent\"=\"C:\\\\users\\\\steamuser\\\\Recent\"\n"
+    "\"SendTo\"=\"C:\\\\users\\\\steamuser\\\\SendTo\"\n"
+    "\"Start Menu\"=\"C:\\\\users\\\\steamuser\\\\Start Menu\"\n"
+    "\"Templates\"=\"C:\\\\users\\\\steamuser\\\\Templates\"\n"
     "\"{374DE290-123F-4565-9164-39C4925E467B}\"=\"C:\\\\users\\\\steamuser\\\\Downloads\"\n"
     "\"{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}\"=\"C:\\\\users\\\\steamuser\\\\Saved Games\"\n"
     "\"{A520A1A4-1780-4FF6-BD18-167343C5AF16}\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\LocalLow\"\n";
@@ -196,6 +224,9 @@ static RuntimeStatus load_base_hives(RegistryStore *store)
         status = make_base_path(store, REGISTRY_LOCAL_USER_PATH "\\Software", NULL, &base_path);
     }
     if (status == RUNTIME_STATUS_OK) {
+        status = registry_parse_hive(store, machine, machine_defaults, sizeof(machine_defaults) - 1);
+    }
+    if (status == RUNTIME_STATUS_OK) {
         status = read_base_hive(store, machine, classes_hive_name);
     }
     if (status == RUNTIME_STATUS_OK) {
@@ -206,6 +237,9 @@ static RuntimeStatus load_base_hives(RegistryStore *store)
     }
     if (status == RUNTIME_STATUS_OK) {
         status = read_base_hive(store, user, user_hive_name);
+    }
+    if (status == RUNTIME_STATUS_OK) {
+        status = registry_parse_hive(store, default_user, user_defaults, sizeof(user_defaults) - 1);
     }
     if (status == RUNTIME_STATUS_OK) {
         status = read_base_hive(store, default_user, default_user_hive_name);

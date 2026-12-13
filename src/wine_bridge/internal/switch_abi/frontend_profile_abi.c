@@ -110,14 +110,26 @@ RuntimeStatus wine_frontend_prepare_wine_profile(void)
 {
     static const char *const directories[] = {
         "save:/switch", "save:/switch/wine", SWITCH_WINE_DRIVE_C,
+        SWITCH_WINE_DRIVE_C "/Program Files", SWITCH_WINE_DRIVE_C "/Program Files (x86)",
         SWITCH_WINE_DRIVE_C "/windows", SWITCH_WINE_DRIVE_C "/windows/temp",
         SWITCH_WINE_DRIVE_C "/ProgramData", SWITCH_WINE_DRIVE_C "/users",
-        SWITCH_WINE_DRIVE_C "/users/Public", SWITCH_WINE_DRIVE_C "/users/Public/Documents",
+        SWITCH_WINE_DRIVE_C "/users/Public", SWITCH_WINE_DRIVE_C "/users/Public/Desktop",
+        SWITCH_WINE_DRIVE_C "/users/Public/Documents", SWITCH_WINE_DRIVE_C "/users/Public/Downloads",
+        SWITCH_WINE_DRIVE_C "/users/Public/Music", SWITCH_WINE_DRIVE_C "/users/Public/Pictures",
+        SWITCH_WINE_DRIVE_C "/users/Public/Videos",
         SWITCH_WINE_USER_HOME, SWITCH_WINE_USER_HOME "/AppData", SWITCH_WINE_USER_HOME "/AppData/Local",
+        SWITCH_WINE_USER_HOME "/AppData/Local/Temp",
+        SWITCH_WINE_USER_HOME "/AppData/Local/Microsoft",
+        SWITCH_WINE_USER_HOME "/AppData/Local/Microsoft/Windows",
+        SWITCH_WINE_USER_HOME "/AppData/Local/Microsoft/Windows/INetCache",
+        SWITCH_WINE_USER_HOME "/AppData/Local/Microsoft/Windows/INetCookies",
+        SWITCH_WINE_USER_HOME "/AppData/Local/Microsoft/Windows/History",
         SWITCH_WINE_USER_HOME "/AppData/LocalLow", SWITCH_WINE_USER_HOME "/AppData/Roaming",
         SWITCH_WINE_USER_HOME "/Desktop", SWITCH_WINE_USER_HOME "/Documents", SWITCH_WINE_USER_HOME "/Downloads",
-        SWITCH_WINE_USER_HOME "/Music", SWITCH_WINE_USER_HOME "/Pictures", SWITCH_WINE_USER_HOME "/Saved Games",
-        SWITCH_WINE_USER_HOME "/Videos"
+        SWITCH_WINE_USER_HOME "/Favorites", SWITCH_WINE_USER_HOME "/Music", SWITCH_WINE_USER_HOME "/Pictures",
+        SWITCH_WINE_USER_HOME "/Recent", SWITCH_WINE_USER_HOME "/Saved Games",
+        SWITCH_WINE_USER_HOME "/SendTo", SWITCH_WINE_USER_HOME "/Start Menu",
+        SWITCH_WINE_USER_HOME "/Templates", SWITCH_WINE_USER_HOME "/Videos"
     };
     for (size_t index = 0; index < ARRAY_SIZE(directories); ++index) {
         if (!ensure_directory(directories[index])) {
