@@ -18,22 +18,44 @@ and [docs/development.md](docs/development.md) before changing any code.
    compatible types, explicit ownership, no hidden macro magic) so individual modules can later
    be replaced by Rust `staticlib` crates one by one.
 
-## Clean Code rules (Robert C. Martin)
+## Clean Code & Clean Architecture (Robert C. Martin, C11)
 
-- **Full, descriptive names.** Use clear domain names (`file_system`, `named_pipes`,
-  `guest_process`, `window_station`), never cryptic abbreviations (`fs`, `np`, `gp`, `ws`).
-- **Small, single-responsibility functions.** Keep functions focused on one level of abstraction.
-  Prefer early returns over nested `if`/`else` blocks.
-- **No magic numbers.** Name protocol opcodes, flags, buffer limits, and NTSTATUS codes with
-  explicit constants or enums.
-- **Explicit error handling.** Return explicit status codes (`RuntimeStatus` / NTSTATUS); never
-  silently ignore failed allocations, locks, or I/O.
+### Naming
+
+- **Full, descriptive domain names:** name variables, parameters, functions, and fields for what
+  they represent (`cursor_x`, `row_index`, `entry_count`, `descriptor`, `buffer_size`,
+  `file_system`, `named_pipes`, `guest_process`, `window_station`).
+- **Zero single-letter or cryptic names:** never introduce `x`, `y`, `i`, `p`, `d`, `rc`, `fs`,
+  `np`, or `ws` in new or modified code.
+
+### Functions
+
+- **Single responsibility, one level of abstraction:** each function performs one cohesive task;
+  extract sub-steps into well-named helpers.
+- **Measurable bounds:** function body `<= 60` lines; block nesting depth `<= 3`; parameter count
+  `<= 5` (group larger parameter sets into an explicit `struct`).
+- **Flat control flow:** prefer early returns and guard clauses over nested `if`/`else` ladders.
+- **No boolean behavior flags:** split functions that take a `bool` mode switch into two distinct
+  functions with clear names.
+- **Command-Query Separation:** queries return state without mutating it; commands mutate state
+  and return an explicit `RuntimeStatus` or `NTSTATUS`. Never silently ignore failed allocations,
+  locks, or I/O.
 - **Strict compiler hygiene:** C11 (`-std=c11 -Wall -Wextra -Werror`), zero warnings.
+
+### Files, Modules & SOLID
+
+- **File size:** keep every new `.c` file `<= 500` lines; split cohesive responsibilities into
+  dedicated files inside `internal/`.
+- **Dependency Rule:** callers and `wine_bridge` depend only on a module's domain contract in
+  `public/<module>.h`, never on `internal/` headers, storage formats, or backing layers such as
+  `game.pak`.
+- **DRY & no magic numbers:** extract duplicated conditional branches into shared helpers; name all
+  protocol opcodes, flags, buffer limits, and `NTSTATUS` codes with explicit constants or enums.
 
 ## Comments policy
 
-- **No comments in `.c` implementation files.** Code must be self-explanatory through naming and
-  structure. Do not add explanatory `//` or `/* */` comments inside function bodies.
+- **Zero comments in `.c` implementation files:** code must be self-explanatory through naming and
+  structure. Never add `//` or `/* */` comments in `.c` files.
 - **Public headers (`public/<name>.h`) only:** concise contract comments describing what a
   function or type does, its parameters, ownership, and error returns. No history, rationale,
   ticket IDs, or "otherwise it would..." commentary.
@@ -47,10 +69,12 @@ and [docs/development.md](docs/development.md) before changing any code.
 - **External components:** never edit upstream checkouts directly; put patches for `fex`, `dxvk`,
   `dxwrapper`, and `wine_pe` into `components/<name>/patches/`.
 
-## Verification requirements
+## Definition of Done
 
-Every non-trivial change must be verified at the appropriate level before completion:
-1. Host unit tests for touched modules (`tests/`).
-2. Clean Docker build producing `layout/` and `symbols/`.
-3. Live verification in `Carafe Lab` (and `Carafe Probe` for Windows/D3D9 API changes) before
-   claiming runtime compatibility.
+A branch is ready only when every applicable gate passes:
+1. `py -3 scripts/check-boundaries.py` passes with zero boundary, comment, or line-ending errors.
+2. `py -3 scripts/check-quality.py` passes with zero regressions against `scripts/quality-baseline.json`.
+3. Host `ctest` suite passes (`CARAFE_HOST_TESTS=ON`), including boundary and quality checks.
+4. Clean Docker build produces `layout/` and `symbols/` with zero compiler warnings.
+5. For Switch, memory, or filesystem changes: live verification in `Carafe Lab` on target and
+   reference games (and `Carafe Probe` for Windows/D3D9 API changes).

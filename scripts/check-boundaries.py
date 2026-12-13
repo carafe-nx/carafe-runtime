@@ -46,10 +46,24 @@ def read_text(file):
     return data.decode("utf-8-sig", errors="surrogateescape")
 
 
-def module_owner(relative):
+def module_owner(root, relative):
     parts = relative.parts
     if len(parts) >= 4 and parts[0] == "src" and parts[1] in MODULE_GROUPS:
         return parts[:3]
+    if len(parts) >= 3 and parts[0] == "src" and parts[1] in {"core", "wine_bridge"}:
+        return parts[:2]
+    if len(parts) == 2 and parts[0] == "src" and parts[1] == "main.c":
+        return ("src", "main")
+    if len(parts) >= 4 and parts[0] == "tests" and parts[1] == "unit":
+        unit_name = parts[2]
+        if unit_name in {"core", "wine_bridge"}:
+            return ("src", unit_name)
+        for group in MODULE_GROUPS:
+            if (root / "src" / group / unit_name).is_dir():
+                return ("src", group, unit_name)
+        return parts[:3]
+    if len(parts) >= 2 and parts[0] == "tests":
+        return parts[:2]
     return None
 
 
@@ -87,8 +101,13 @@ def private_module(root, file, owner, header):
         if not candidate.is_relative_to(root):
             continue
         relative = candidate.relative_to(root)
-        included_owner = module_owner(relative)
-        if included_owner and relative.parts[3] == "internal" and owner != included_owner:
+        included_owner = module_owner(root, relative)
+        if (
+            included_owner
+            and len(relative.parts) > len(included_owner)
+            and relative.parts[len(included_owner)] == "internal"
+            and owner != included_owner
+        ):
             return "/".join(included_owner)
         if candidate.is_file():
             return None
@@ -96,7 +115,7 @@ def private_module(root, file, owner, header):
 
 
 def check_source(root, file, relative, source):
-    owner = module_owner(relative)
+    owner = module_owner(root, relative)
     check_comments = relative.suffix.lower() == ".c" and relative.parts[0] in {"src", "tests"}
     if not check_comments and (not owner or relative.suffix.lower() not in C_SUFFIXES):
         return

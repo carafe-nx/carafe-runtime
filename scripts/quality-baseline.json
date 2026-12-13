@@ -1,0 +1,321 @@
+{
+  "src/extensions/config/internal/config_loader.c": {
+    "file_length": 386
+  },
+  "src/extensions/config/internal/config_package.c": {
+    "file_length": 166,
+    "max_nesting": 1
+  },
+  "src/extensions/overlay/internal/cover_art.c": {
+    "single_letter_vars": 2
+  },
+  "src/extensions/overlay/internal/overlay_error_screen.c": {
+    "function_length": 1,
+    "max_nesting": 1,
+    "single_letter_vars": 10
+  },
+  "src/extensions/overlay/internal/overlay_font.c": {
+    "file_length": 411,
+    "single_letter_vars": 22
+  },
+  "src/extensions/overlay/internal/overlay_hud.c": {
+    "single_letter_vars": 4
+  },
+  "src/extensions/overlay/internal/overlay_keyboard.c": {
+    "single_letter_vars": 6
+  },
+  "src/extensions/overlay/internal/overlay_loading_art.c": {
+    "function_length": 1,
+    "single_letter_vars": 8
+  },
+  "src/extensions/overlay/internal/overlay_loading_screen.c": {
+    "file_length": 159,
+    "single_letter_vars": 24
+  },
+  "src/extensions/overlay/internal/overlay_menu_catalog.c": {
+    "function_length": 1,
+    "max_nesting": 1,
+    "single_letter_vars": 11
+  },
+  "src/extensions/overlay/internal/overlay_menu_config.c": {
+    "file_length": 57,
+    "max_nesting": 1,
+    "single_letter_vars": 6
+  },
+  "src/extensions/overlay/internal/overlay_menu_controls.c": {
+    "function_length": 1,
+    "max_nesting": 1,
+    "single_letter_vars": 22
+  },
+  "src/extensions/overlay/internal/overlay_menu_input.c": {
+    "single_letter_vars": 2
+  },
+  "src/extensions/overlay/internal/overlay_menu_model.c": {
+    "single_letter_vars": 6
+  },
+  "src/extensions/overlay/internal/overlay_menu_options.c": {
+    "function_length": 1,
+    "single_letter_vars": 23
+  },
+  "src/extensions/overlay/internal/overlay_menu_registry_editor.c": {
+    "function_length": 1,
+    "single_letter_vars": 14
+  },
+  "src/extensions/overlay/internal/overlay_menu_registry_view.c": {
+    "function_length": 1,
+    "max_nesting": 1,
+    "single_letter_vars": 15
+  },
+  "src/extensions/overlay/internal/overlay_menu_screen.c": {
+    "function_length": 1,
+    "single_letter_vars": 16
+  },
+  "src/extensions/overlay/internal/overlay_ui.c": {
+    "single_letter_vars": 49
+  },
+  "src/extensions/overlay/internal/settings_menu.c": {
+    "single_letter_vars": 2
+  },
+  "src/extensions/overlay/internal/surface_renderer.c": {
+    "single_letter_vars": 4
+  },
+  "src/modules/async_io/internal/async_queue.c": {
+    "file_length": 54
+  },
+  "src/modules/async_io/module.c": {
+    "file_length": 60
+  },
+  "src/modules/audio/internal/audio_engine.c": {
+    "file_length": 354
+  },
+  "src/modules/file_system/internal/devoptab_cache.c": {
+    "file_length": 828,
+    "function_length": 2,
+    "max_nesting": 3,
+    "single_letter_vars": 122
+  },
+  "src/modules/file_system/internal/file_open.c": {
+    "function_length": 1
+  },
+  "src/modules/file_system/internal/file_operations.c": {
+    "single_letter_vars": 1
+  },
+  "src/modules/file_system/internal/file_rename.c": {
+    "function_length": 2,
+    "single_letter_vars": 1
+  },
+  "src/modules/file_system/internal/game_pak.c": {
+    "file_length": 232,
+    "function_length": 1,
+    "single_letter_vars": 6
+  },
+  "src/modules/file_system/internal/path_resolver.c": {
+    "file_length": 380,
+    "max_nesting": 1
+  },
+  "src/modules/file_system/internal/unicode.c": {
+    "file_length": 80
+  },
+  "src/modules/graphics/internal/compositor_switch.c": {
+    "single_letter_vars": 2
+  },
+  "src/modules/graphics/internal/display.c": {
+    "single_letter_vars": 2
+  },
+  "src/modules/graphics/internal/vulkan_bridge.c": {
+    "file_length": 62
+  },
+  "src/modules/graphics/module.c": {
+    "max_nesting": 1
+  },
+  "src/modules/logging/module.c": {
+    "file_length": 87,
+    "max_nesting": 2
+  },
+  "src/modules/memory/internal/address_space.c": {
+    "file_length": 114
+  },
+  "src/modules/memory/internal/mapping.c": {
+    "file_length": 422,
+    "max_nesting": 1
+  },
+  "src/modules/memory/internal/pe_image.c": {
+    "file_length": 23
+  },
+  "src/modules/memory/internal/platform_switch.c": {
+    "file_length": 520
+  },
+  "src/modules/named_pipes/internal/pipe_namespace.c": {
+    "file_length": 289
+  },
+  "src/modules/networking/internal/backend_switch.c": {
+    "file_length": 110,
+    "max_nesting": 1
+  },
+  "src/modules/networking/internal/nsi_switch.c": {
+    "function_length": 1
+  },
+  "src/modules/networking/internal/socket_table.c": {
+    "file_length": 530
+  },
+  "src/modules/processes/internal/handle_inheritance.c": {
+    "file_length": 20
+  },
+  "src/modules/processes/internal/process_table.c": {
+    "file_length": 293,
+    "max_nesting": 1
+  },
+  "src/modules/processes/internal/thread_table.c": {
+    "file_length": 257,
+    "max_nesting": 1
+  },
+  "src/modules/registry/internal/key_tree.c": {
+    "file_length": 493
+  },
+  "src/modules/registry/internal/registry_notifications.c": {
+    "single_letter_vars": 1
+  },
+  "src/modules/registry/internal/registry_package.c": {
+    "file_length": 524
+  },
+  "src/modules/registry/internal/registry_store.c": {
+    "max_nesting": 1
+  },
+  "src/modules/registry/internal/registry_title.c": {
+    "max_nesting": 1
+  },
+  "src/modules/synchronization/internal/wait_engine.c": {
+    "file_length": 152
+  },
+  "src/modules/windowing/internal/display_input.c": {
+    "file_length": 9,
+    "function_length": 1,
+    "single_letter_vars": 12
+  },
+  "src/modules/windowing/internal/floating_keyboard.c": {
+    "single_letter_vars": 6
+  },
+  "src/modules/windowing/internal/input_hid.c": {
+    "file_length": 783,
+    "function_length": 1,
+    "max_nesting": 1,
+    "single_letter_vars": 5
+  },
+  "src/modules/windowing/internal/message_queue.c": {
+    "file_length": 97
+  },
+  "src/modules/windowing/internal/message_queue_timers.c": {
+    "max_nesting": 1
+  },
+  "src/modules/windowing/internal/pad_profile.c": {
+    "single_letter_vars": 2
+  },
+  "src/modules/windowing/internal/user_session_input.c": {
+    "file_length": 485,
+    "function_length": 1,
+    "max_nesting": 2,
+    "single_letter_vars": 2
+  },
+  "src/modules/windowing/internal/user_session_windows.c": {
+    "file_length": 101,
+    "single_letter_vars": 2
+  },
+  "src/modules/windowing/internal/window_tree_hit_test.c": {
+    "single_letter_vars": 6
+  },
+  "src/modules/windowing/internal/window_tree_paint.c": {
+    "file_length": 106
+  },
+  "src/wine_bridge/internal/bridge_lifecycle.c": {
+    "file_length": 21
+  },
+  "src/wine_bridge/internal/hid_devices.c": {
+    "function_length": 1
+  },
+  "src/wine_bridge/internal/native_file_lookup.c": {
+    "max_nesting": 1
+  },
+  "src/wine_bridge/internal/protocol_io_file.c": {
+    "function_length": 1
+  },
+  "src/wine_bridge/internal/protocol_io_network.c": {
+    "file_length": 773,
+    "function_length": 3,
+    "single_letter_vars": 5
+  },
+  "src/wine_bridge/internal/protocol_mapping.c": {
+    "function_length": 1,
+    "max_nesting": 1
+  },
+  "src/wine_bridge/internal/protocol_objects.c": {
+    "function_length": 1
+  },
+  "src/wine_bridge/internal/protocol_objects_handles.c": {
+    "function_length": 1
+  },
+  "src/wine_bridge/internal/protocol_objects_process.c": {
+    "file_length": 213
+  },
+  "src/wine_bridge/internal/protocol_objects_registry.c": {
+    "function_length": 1
+  },
+  "src/wine_bridge/internal/protocol_objects_select.c": {
+    "function_length": 1
+  },
+  "src/wine_bridge/internal/protocol_user.c": {
+    "function_length": 1
+  },
+  "src/wine_bridge/internal/protocol_user_messages.c": {
+    "file_length": 415,
+    "function_length": 2
+  },
+  "src/wine_bridge/internal/protocol_user_scopes.c": {
+    "function_length": 1
+  },
+  "src/wine_bridge/internal/protocol_wire_handles.c": {
+    "file_length": 195
+  },
+  "src/wine_bridge/internal/switch_abi/display_input_abi.c": {
+    "file_length": 325,
+    "single_letter_vars": 12
+  },
+  "src/wine_bridge/internal/switch_abi/display_settings_abi.c": {
+    "file_length": 485,
+    "function_length": 1
+  },
+  "src/wine_bridge/internal/switch_abi/frontend_abi.c": {
+    "file_length": 178,
+    "function_length": 2
+  },
+  "src/wine_bridge/internal/switch_abi/frontend_child_abi.c": {
+    "file_length": 211
+  },
+  "src/wine_bridge/internal/switch_abi/frontend_child_process_abi.c": {
+    "function_length": 1
+  },
+  "src/wine_bridge/internal/switch_abi/frontend_parameters_abi.c": {
+    "function_length": 1
+  },
+  "src/wine_bridge/internal/switch_abi/mem_sync_proc_abi.c": {
+    "file_length": 249
+  },
+  "src/wine_bridge/internal/switch_abi/transport_abi.c": {
+    "file_length": 52
+  },
+  "src/wine_bridge/internal/switch_abi/unix_calls_audio_abi.c": {
+    "file_length": 126
+  },
+  "src/wine_bridge/internal/switch_abi/unix_calls_audio_stream_abi.c": {
+    "file_length": 1,
+    "max_nesting": 1
+  },
+  "src/wine_bridge/internal/switch_abi/unix_calls_media_abi.c": {
+    "file_length": 114
+  },
+  "src/wine_bridge/internal/switch_abi/unix_calls_media_codecs_abi.c": {
+    "file_length": 83
+  },
+  "src/wine_bridge/internal/switch_abi/unix_calls_media_parser_abi.c": {
+    "file_length": 114
+  }
+}

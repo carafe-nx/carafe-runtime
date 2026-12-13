@@ -88,6 +88,17 @@ if(CARAFE_HOST_TESTS)
     if(CMAKE_CROSSCOMPILING)
         message(FATAL_ERROR "CARAFE_HOST_TESTS requires a native build")
     endif()
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
     enable_testing()
+    add_test(
+        NAME check_boundaries
+        COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-boundaries.py"
+            --root "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    add_test(
+        NAME check_quality
+        COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-quality.py"
+            --root "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
     add_subdirectory(tests/unit)
 endif()
