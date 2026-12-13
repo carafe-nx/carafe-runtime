@@ -159,20 +159,6 @@ unsigned int horizon_registry_flush_key(unsigned int handle)
     return wine_bridge_server_call(connection, &request, &reply);
 }
 
-static int stat_resolved_path(const char *path, struct stat *info, bool no_follow)
-{
-    FileSystemNativeEntryType entry = file_system_lookup_entry_type(wine_bridge_active_runtime(), path);
-    if (entry == FILE_SYSTEM_NATIVE_ENTRY_DIRECTORY) {
-        *info = (struct stat){.st_mode = S_IFDIR | S_IRWXU | S_IRWXG | S_IRWXO, .st_nlink = 1};
-        return 0;
-    }
-    if (entry == FILE_SYSTEM_NATIVE_ENTRY_MISSING) {
-        errno = ENOENT;
-        return -1;
-    }
-    return no_follow ? lstat(path, info) : stat(path, info);
-}
-
 static int close_directory_descriptor(struct _reent *reentrancy, void *data)
 {
     (void)reentrancy;
@@ -184,7 +170,8 @@ static int close_directory_descriptor(struct _reent *reentrancy, void *data)
 static int stat_directory_descriptor(struct _reent *reentrancy, void *data, struct stat *info)
 {
     const WineDirectoryDescriptor *directory = data;
-    int result = stat_resolved_path(directory->path, info, false);
+    const FileSystemNativeStatOptions options = {.out_info = info};
+    int result = file_system_native_stat(wine_bridge_active_runtime(), directory->path, &options);
     if (result < 0)
         reentrancy->_errno = errno;
     return result;
@@ -345,65 +332,38 @@ int fstatat(int descriptor, const char *path, struct stat *info, int flags)
     return result;
 }
 
-static int open_pak_fallback(RuntimeContext *runtime, const char *path, int flags, bool *handled)
+static int open_resolved_directory(RuntimeContext *runtime, const char *path)
 {
-    *handled = false;
-    struct stat pak_info;
-    if (!file_system_native_pak_stat(runtime, path, &pak_info))
+    struct stat info;
+    const FileSystemNativeStatOptions options = {.out_info = &info};
+    if (file_system_native_stat(runtime, path, &options) < 0)
         return -1;
-    *handled = true;
-    if (S_ISDIR(pak_info.st_mode))
-        return create_directory_descriptor(path);
-    if (flags & O_DIRECTORY) {
+    if (!S_ISDIR(info.st_mode)) {
         errno = ENOTDIR;
         return -1;
     }
-    return file_system_native_pak_open(runtime, path);
+    return create_directory_descriptor(path);
 }
 
 static int open_resolved(const char *path, int flags, mode_t mode)
 {
-    int descriptor = -1;
+    RuntimeContext *runtime = wine_bridge_active_runtime();
     if (flags & O_DIRECTORY) {
         if ((flags & (O_ACCMODE | O_CREAT | O_TRUNC)) != O_RDONLY) {
             errno = EINVAL;
             return -1;
         }
-    } else {
-        descriptor = flags & O_CREAT ? open(path, flags, mode) : open(path, flags);
-        if (descriptor >= 0 || (flags & (O_ACCMODE | O_CREAT | O_TRUNC)) != O_RDONLY)
+        return open_resolved_directory(runtime, path);
+    }
+    if ((flags & (O_ACCMODE | O_CREAT | O_TRUNC)) == O_RDONLY) {
+        int descriptor = file_system_open_native_read(runtime, path);
+        if (descriptor >= 0)
             return descriptor;
-    }
-    int open_error = errno;
-    RuntimeContext *runtime = wine_bridge_active_runtime();
-    FileSystemNativeEntryType entry = file_system_lookup_entry_type(runtime, path);
-    if (entry == FILE_SYSTEM_NATIVE_ENTRY_DIRECTORY)
-        return create_directory_descriptor(path);
-    if (entry == FILE_SYSTEM_NATIVE_ENTRY_MISSING || entry == FILE_SYSTEM_NATIVE_ENTRY_FILE) {
-        bool handled = false;
-        descriptor = open_pak_fallback(runtime, path, flags, &handled);
-        if (handled)
-            return descriptor;
-        errno = flags & O_DIRECTORY ? (entry == FILE_SYSTEM_NATIVE_ENTRY_MISSING ? ENOENT : ENOTDIR) : open_error;
+        if (errno == EISDIR)
+            return create_directory_descriptor(path);
         return -1;
     }
-    struct stat info;
-    if (stat(path, &info) != 0) {
-        if (errno == ENOENT) {
-            bool handled = false;
-            descriptor = open_pak_fallback(runtime, path, flags, &handled);
-            if (handled)
-                return descriptor;
-        }
-        if (!(flags & O_DIRECTORY))
-            errno = open_error;
-        return -1;
-    }
-    if (!S_ISDIR(info.st_mode)) {
-        errno = flags & O_DIRECTORY ? ENOTDIR : open_error;
-        return -1;
-    }
-    return create_directory_descriptor(path);
+    return flags & O_CREAT ? open(path, flags, mode) : open(path, flags);
 }
 
 int openat(int descriptor, const char *path, int flags, ...)
@@ -420,12 +380,6 @@ int openat(int descriptor, const char *path, int flags, ...)
     const char *target = resolve_at(descriptor, path, resolved, sizeof(resolved));
     if (!target)
         return -1;
-    char visible[FILE_SYSTEM_PATH_CAPACITY];
-    if ((flags & (O_ACCMODE | O_CREAT | O_TRUNC)) == O_RDONLY) {
-        if (wine_native_file_lookup(wine_bridge_active_runtime(), target, false, false, NULL, visible))
-            return -1;
-        target = visible;
-    }
     return open_resolved(target, flags, mode);
 }
 

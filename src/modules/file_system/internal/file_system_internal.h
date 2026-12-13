@@ -254,5 +254,8 @@ FileSystemStatus file_system_cache_read(FileSystemState *state, const FileSystem
 FileSystemStatus file_system_cache_write(FileSystemState *state, const FileSystemOpenFile *file,
                                           uint64_t offset, const void *buffer, size_t size, size_t *out_count);
 FileSystemStatus file_system_drain_writes(FileSystemState *state);
+bool file_system_native_pak_lookup_locked(FileSystemState *state, const char *path, uint32_t *out_entry_index);
+typedef FileSystemNativeEntryType (*FileSystemEntryTypeLookup)(RuntimeContext *runtime, const char *path);
+void file_system_set_entry_type_lookup(FileSystemEntryTypeLookup lookup);
 
 #endif

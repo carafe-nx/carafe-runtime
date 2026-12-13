@@ -308,8 +308,36 @@ FileSystemStatus file_system_nt_to_host(RuntimeContext *runtime, GuestProcess *p
  * Returns an errno value, with ENOENT indicating that the layer does not exist. */
 int file_system_native_layer_path(RuntimeContext *runtime, const char *path, bool from_read_layer,
                                   unsigned layer, char *out_path, size_t capacity);
-bool file_system_native_pak_stat(RuntimeContext *runtime, const char *path, struct stat *out_info);
-int file_system_native_pak_open(RuntimeContext *runtime, const char *path);
+
+typedef enum FileSystemNativeLookupScope {
+    FILE_SYSTEM_NATIVE_SCOPE_WRITABLE_FIRST = 0,
+    FILE_SYSTEM_NATIVE_SCOPE_READ_LAYER = 1
+} FileSystemNativeLookupScope;
+
+typedef enum FileSystemNativeSymlinkMode {
+    FILE_SYSTEM_NATIVE_FOLLOW_SYMLINKS = 0,
+    FILE_SYSTEM_NATIVE_NO_FOLLOW = 1
+} FileSystemNativeSymlinkMode;
+
+typedef struct FileSystemNativeStatOptions {
+    FileSystemNativeLookupScope scope;
+    FileSystemNativeSymlinkMode symlink_mode;
+    struct stat *out_info;
+    char *out_resolved;
+    size_t capacity;
+} FileSystemNativeStatOptions;
+
+/* Resolves a native path across writable and read layers, filling optional stat info
+ * and resolved backing path. Returns 0 on success or -1 with errno set. */
+int file_system_native_stat(RuntimeContext *runtime, const char *path,
+                            const FileSystemNativeStatOptions *options);
+
+/* Opens a native path for read-only access across writable and read layers.
+ * Returns an owned POSIX file descriptor, or -1 with errno set (EISDIR for directories). */
+int file_system_open_native_read(RuntimeContext *runtime, const char *path);
+
+/* Resolves a romfs:/ path into out_type and maps the status to 0 or a POSIX errno value. */
+int file_system_romfs_lookup_errno(char *path, size_t capacity, FileSystemNativeEntryType *out_type);
 /* Returns the device root for a native C: layer, or the borrowed path for other volumes. */
 const char *file_system_native_volume_path(const char *path);
 FileSystemStatus file_system_host_to_nt(RuntimeContext *runtime, const char *path, char *out_path, size_t capacity);

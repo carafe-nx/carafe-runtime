@@ -557,6 +557,52 @@ void test_game_pak(RuntimeContext *runtime, const char *root_dir, const char *dr
     CHECK(r.io.information == sizeof(data_long) - 1 && memcmp(read_buf, data_long, sizeof(data_long) - 1) == 0);
     pak_close(runtime, h_deep);
 
+    char native_subfile[FILE_SYSTEM_PATH_CAPACITY];
+    char native_dir[FILE_SYSTEM_PATH_CAPACITY];
+    char native_resolved[FILE_SYSTEM_PATH_CAPACITY];
+    snprintf(native_subfile, sizeof(native_subfile), "%s/Dir/SubFile.BIN", drive_c);
+    snprintf(native_dir, sizeof(native_dir), "%s/Dir", drive_c);
+    struct stat native_stat_info = {0};
+    const FileSystemNativeStatOptions stat_options = {
+        .out_info = &native_stat_info,
+        .out_resolved = native_resolved,
+        .capacity = sizeof(native_resolved)
+    };
+    CHECK(file_system_native_stat(runtime, native_subfile, &stat_options) == 0);
+    CHECK(S_ISREG(native_stat_info.st_mode) && (size_t)native_stat_info.st_size == sizeof(data_a));
+
+    char small_resolved[8];
+    const FileSystemNativeStatOptions small_options = {
+        .out_info = &native_stat_info,
+        .out_resolved = small_resolved,
+        .capacity = sizeof(small_resolved)
+    };
+    CHECK(file_system_native_stat(runtime, native_subfile, &small_options) == -1 && errno == ENAMETOOLONG);
+
+    char read_layer_dir[FILE_SYSTEM_PATH_CAPACITY];
+    char read_layer_override[FILE_SYSTEM_PATH_CAPACITY];
+    written = snprintf(read_layer_dir, sizeof(read_layer_dir), "%s/Dir", pak_layer);
+    CHECK(written > 0 && (size_t)written < sizeof(read_layer_dir));
+    written = snprintf(read_layer_override, sizeof(read_layer_override), "%s/Dir/SubFile.BIN", pak_layer);
+    CHECK(written > 0 && (size_t)written < sizeof(read_layer_override));
+    CHECK(!mkdir(read_layer_dir, 0700));
+    FILE *override_file = fopen(read_layer_override, "wb");
+    CHECK(override_file && fwrite("LAYER_OVR", 1, 9, override_file) == 9 && !fclose(override_file));
+    CHECK(file_system_native_stat(runtime, native_subfile, &stat_options) == 0);
+    CHECK(strcmp(native_resolved, read_layer_override) == 0 && native_stat_info.st_size == 9);
+    int override_fd = file_system_open_native_read(runtime, native_subfile);
+    CHECK(override_fd >= 0);
+    CHECK(read(override_fd, read_buf, 9) == 9 && memcmp(read_buf, "LAYER_OVR", 9) == 0);
+    close(override_fd);
+    CHECK(!unlink(read_layer_override) && !rmdir(read_layer_dir));
+
+    int native_fd = file_system_open_native_read(runtime, native_subfile);
+    CHECK(native_fd >= 0);
+    CHECK(read(native_fd, read_buf, sizeof(data_a)) == (ssize_t)sizeof(data_a));
+    CHECK(memcmp(read_buf, data_a, sizeof(data_a)) == 0);
+    close(native_fd);
+    CHECK(file_system_open_native_read(runtime, native_dir) == -1 && errno == EISDIR);
+
     ServerHandle h_cow = pak_open(runtime, "C:\\Dir\\SubFile.BIN", PAK_READ_WRITE,
                                   FILE_SYSTEM_OPEN_NON_DIRECTORY, FILE_SYSTEM_OPEN_EXISTING, FILE_SYSTEM_SUCCESS);
     const char patch[] = "PATCHED!";
@@ -597,6 +643,15 @@ void test_game_pak(RuntimeContext *runtime, const char *root_dir, const char *dr
     pak_close(runtime, h_del);
     pak_open(runtime, "C:\\Dir\\TruncMe.dat", FILE_SYSTEM_READ_DATA,
              FILE_SYSTEM_OPEN_NON_DIRECTORY, FILE_SYSTEM_OPEN_EXISTING, FILE_SYSTEM_NAME_NOT_FOUND);
+
+    char native_truncme[FILE_SYSTEM_PATH_CAPACITY];
+    snprintf(native_truncme, sizeof(native_truncme), "%s/Dir/TruncMe.dat", drive_c);
+    CHECK(file_system_native_stat(runtime, native_truncme, &stat_options) == -1 && errno == ENOENT);
+    CHECK(file_system_open_native_read(runtime, native_truncme) == -1 && errno == ENOENT);
+    native_fd = file_system_open_native_read(runtime, native_subfile);
+    CHECK(native_fd >= 0);
+    CHECK(read(native_fd, read_buf, 16) == 16 && memcmp(read_buf + 4, patch, 8) == 0);
+    close(native_fd);
 
     ServerHandle h_dir = pak_open(runtime, "C:\\Dir", FILE_SYSTEM_READ_DATA,
                                   FILE_SYSTEM_OPEN_DIRECTORY, FILE_SYSTEM_OPEN_EXISTING, FILE_SYSTEM_SUCCESS);

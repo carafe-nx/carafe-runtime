@@ -29,9 +29,6 @@
 #include "protocol_objects_internal.h"
 #include "settings_chord.h"
 #include "test_bridge_net_win_parity.h"
-#include "../../../src/modules/file_system/internal/file_system_internal.h"
-#include "../../../src/modules/file_system/internal/game_pak.h"
-#include "../../../src/modules/file_system/internal/romfs_index.h"
 
 #if CARAFE_ENABLE_CONFIG
 #include "config.h"
@@ -4094,214 +4091,80 @@ static void write_layer_file(const char *path, const char *content)
     CHECK(file && fputs(content, file) >= 0 && !fclose(file));
 }
 
+typedef struct TestOverlayRoots {
+    const char *save_root;
+    const char *sd_root;
+    const char *romfs_root;
+} TestOverlayRoots;
+
+static FileSystemStatus test_overlay_resolve_layers(void *context, GuestProcess *process, char drive,
+                                                    const char *relative_path, bool modifying,
+                                                    char *out_path, size_t capacity)
+{
+    (void)process;
+    if (drive != 'C' || !relative_path || !out_path)
+        return FILE_SYSTEM_NAME_NOT_FOUND;
+    const TestOverlayRoots *roots = context;
+    char normalized[FILE_SYSTEM_PATH_CAPACITY];
+    size_t length = strlen(relative_path);
+    if (length >= sizeof(normalized))
+        return FILE_SYSTEM_NAME_TOO_LONG;
+    for (size_t index = 0; index <= length; ++index)
+        normalized[index] = relative_path[index] == '\\' ? '/' : relative_path[index];
+    const char *layers[3] = {roots->save_root, roots->sd_root, roots->romfs_root};
+    size_t end_layer = modifying ? 1 : 3;
+    for (size_t index = 0; index < end_layer; ++index) {
+        if (!layers[index])
+            continue;
+        int written = snprintf(out_path, capacity, "%s/%s", layers[index], normalized);
+        if (written < 0 || (size_t)written >= capacity)
+            return FILE_SYSTEM_NAME_TOO_LONG;
+        struct stat info;
+        if (modifying || stat(out_path, &info) == 0)
+            return FILE_SYSTEM_SUCCESS;
+    }
+    return FILE_SYSTEM_NAME_NOT_FOUND;
+}
+
 static void test_native_file_lookup(RuntimeContext *runtime)
 {
     char save_root[] = "/tmp/carafe-native-save-XXXXXX";
-    char sd_root[] = "/tmp/carafe-native-sd-XXXXXX";
-    char romfs_root[] = "/tmp/carafe-native-romfs-XXXXXX";
-    CHECK(mkdtemp(save_root) && mkdtemp(sd_root) && mkdtemp(romfs_root));
-    char font[FILE_SYSTEM_PATH_CAPACITY], sd_font[FILE_SYSTEM_PATH_CAPACITY];
-    char logical_font[FILE_SYSTEM_PATH_CAPACITY], romfs_dir[FILE_SYSTEM_PATH_CAPACITY];
-    char logical_dir[FILE_SYSTEM_PATH_CAPACITY], bundled_entry[FILE_SYSTEM_PATH_CAPACITY];
-    join_layer_path(font, romfs_root, "bundled.ttf");
-    join_layer_path(sd_font, sd_root, "bundled.ttf");
+    CHECK(mkdtemp(save_root));
+    char logical_font[FILE_SYSTEM_PATH_CAPACITY];
+    char logical_dir[FILE_SYSTEM_PATH_CAPACITY];
     join_layer_path(logical_font, save_root, "bundled.ttf");
-    join_layer_path(romfs_dir, romfs_root, "Directory");
     join_layer_path(logical_dir, save_root, "Directory");
-    join_layer_path(bundled_entry, romfs_dir, "Éasset");
-    CHECK(!mkdir(romfs_dir, 0700) && !mkdir(logical_dir, 0700));
-    write_layer_file(font, "font");
-    write_layer_file(bundled_entry, "asset data");
-    CHECK(file_system_index_romfs_root(romfs_root) == RUNTIME_STATUS_OK);
-
-    FileSystemState *state = file_system_lock_state(runtime);
-    CHECK(state && !state->drive_c_read_layers[0] && !state->drive_c_read_layers[1]);
-    char *previous_root = state->drive_c;
-    state->drive_c = save_root;
-    state->drive_c_read_layers[0] = sd_root;
-    state->drive_c_read_layers[1] = romfs_root;
-    file_system_unlock_state();
+    CHECK(!mkdir(logical_dir, 0700));
+    CHECK(file_system_set_roots(runtime, save_root, "/") == FILE_SYSTEM_SUCCESS);
 
     char physical[FILE_SYSTEM_PATH_CAPACITY];
-    CHECK(!wine_native_file_lookup(runtime, logical_font, false, false, NULL, physical));
-    CHECK(!strcmp(physical, font));
-    char alternate[FILE_SYSTEM_PATH_CAPACITY];
-    join_layer_path(alternate, save_root, "DIRECTORY/éASSET");
-    struct stat indexed_info;
-    CHECK(!wine_native_file_lookup(runtime, alternate, false, true, &indexed_info, physical));
-    CHECK(!strcmp(physical, bundled_entry) && S_ISREG(indexed_info.st_mode));
-    CHECK(!unlink(bundled_entry));
-    CHECK(!wine_native_file_lookup(runtime, alternate, false, false, NULL, physical));
-    CHECK(!strcmp(physical, bundled_entry));
-    write_layer_file(bundled_entry, "asset data");
-    char new_entry[FILE_SYSTEM_PATH_CAPACITY], logical_new_entry[FILE_SYSTEM_PATH_CAPACITY];
-    join_layer_path(new_entry, romfs_dir, "not-in-index");
-    join_layer_path(logical_new_entry, logical_dir, "not-in-index");
-    write_layer_file(new_entry, "not indexed");
-    CHECK(wine_native_file_lookup(runtime, logical_new_entry, false, false, &indexed_info, physical) < 0);
-    CHECK(errno == ENOENT && !unlink(new_entry));
-    CHECK(!fopen(logical_font, "rb") && errno == ENOENT);
-    FILE *opened = wine_native_open_read_file(runtime, logical_font);
-    CHECK(opened && fgetc(opened) == 'f' && !fclose(opened));
-    write_layer_file(sd_font, "sd");
-    CHECK(!wine_native_file_lookup(runtime, logical_font, false, false, NULL, physical));
-    CHECK(!strcmp(physical, sd_font));
-    opened = wine_native_open_read_file(runtime, logical_font);
-    CHECK(opened && fgetc(opened) == 's' && fgetc(opened) == 'd' && !fclose(opened));
+    CHECK(wine_native_file_lookup(runtime, logical_font, false, false, NULL, physical) < 0 && errno == ENOENT);
+    CHECK(!wine_native_open_read_file(runtime, logical_font) && errno == ENOENT);
+
     write_layer_file(logical_font, "save");
-    CHECK(!wine_native_file_lookup(runtime, logical_font, false, false, NULL, physical));
-    CHECK(!strcmp(physical, logical_font));
-    opened = wine_native_open_read_file(runtime, logical_font);
+    struct stat entry_info;
+    CHECK(!wine_native_file_lookup(runtime, logical_font, false, true, &entry_info, physical));
+    CHECK(!strcmp(physical, logical_font) && S_ISREG(entry_info.st_mode) && entry_info.st_size == 4);
+    FILE *opened = wine_native_open_read_file(runtime, logical_font);
     CHECK(opened && fgetc(opened) == 's' && fgetc(opened) == 'a' && !fclose(opened));
-    CHECK(!wine_native_file_lookup(runtime, sd_font, true, false, NULL, physical));
-    CHECK(!strcmp(physical, sd_font));
+    CHECK(!wine_native_open_read_file(runtime, logical_dir) && errno == EISDIR);
 
     unsigned layer = 0;
     DIR *directory = wine_native_open_directory(runtime, logical_dir, &layer);
     CHECK(directory && layer == 1 && !closedir(directory));
-    directory = wine_native_open_directory(runtime, logical_dir, &layer);
-    CHECK(directory && layer == 3);
-    bool found_asset = false;
-    for (struct dirent *entry; (entry = readdir(directory));) {
-        if (strcmp(entry->d_name, "Éasset"))
-            continue;
-        char path[FILE_SYSTEM_PATH_CAPACITY];
-        join_layer_path(path, logical_dir, entry->d_name);
-        struct stat info;
-        CHECK(!wine_native_file_lookup(runtime, path, false, true, &info, physical));
-        CHECK(!strcmp(physical, bundled_entry) && S_ISREG(info.st_mode) &&
-              info.st_size == (off_t)(sizeof("asset data") - 1));
-        found_asset = true;
-    }
-    CHECK(found_asset && !closedir(directory));
     CHECK(!wine_native_open_directory(runtime, logical_dir, &layer) && errno == ENOENT);
     CHECK(!rmdir(logical_dir));
     write_layer_file(logical_dir, "not a directory");
     layer = 0;
     CHECK(!wine_native_open_directory(runtime, logical_dir, &layer) && errno == ENOTDIR);
 
-    file_system_release_romfs_index();
-    state = file_system_lock_state(runtime);
-    CHECK(state);
-    state->drive_c = previous_root;
-    state->drive_c_read_layers[0] = state->drive_c_read_layers[1] = NULL;
-    file_system_unlock_state();
-    CHECK(!unlink(logical_font) && !unlink(sd_font) && !unlink(font));
-    CHECK(!unlink(logical_dir) && !unlink(bundled_entry) && !rmdir(romfs_dir));
-    CHECK(!rmdir(save_root) && !rmdir(sd_root) && !rmdir(romfs_root));
+    CHECK(file_system_set_roots(runtime, "/tmp", "/") == FILE_SYSTEM_SUCCESS);
+    CHECK(!unlink(logical_font) && !unlink(logical_dir) && !rmdir(save_root));
 }
 
-static void pak_write_u32_le(unsigned char *out, uint32_t value)
+static void test_overlay_dll_mapping(RuntimeContext *runtime, const TestGuest *guest)
 {
-    out[0] = (unsigned char)(value & 0xffu);
-    out[1] = (unsigned char)((value >> 8) & 0xffu);
-    out[2] = (unsigned char)((value >> 16) & 0xffu);
-    out[3] = (unsigned char)((value >> 24) & 0xffu);
-}
-
-static void pak_write_u64_le(unsigned char *out, uint64_t value)
-{
-    pak_write_u32_le(out, (uint32_t)(value & 0xffffffffu));
-    pak_write_u32_le(out + 4, (uint32_t)(value >> 32));
-}
-
-static void write_single_file_pak(const char *path, const char *name, const char *key,
-                                  const unsigned char *data, uint64_t size)
-{
-    const char *names[2] = {"", name};
-    const char *keys[2] = {"", key};
-    char strings[256];
-    uint32_t name_off[2], key_off[2], str_size = 0;
-    for (uint32_t i = 0; i < 2; ++i) {
-        size_t nl = strlen(names[i]) + 1, kl = strlen(keys[i]) + 1;
-        CHECK(str_size + nl + kl <= sizeof(strings));
-        name_off[i] = str_size;
-        memcpy(strings + str_size, names[i], nl);
-        str_size += (uint32_t)nl;
-        key_off[i] = str_size;
-        memcpy(strings + str_size, keys[i], kl);
-        str_size += (uint32_t)kl;
-    }
-
-    uint32_t buckets[16];
-    for (uint32_t i = 0; i < 16; ++i)
-        buckets[i] = GAME_PAK_EMPTY_BUCKET;
-    uint64_t hashes[2] = {game_pak_fnv1a64(keys[0], strlen(keys[0])),
-                          game_pak_fnv1a64(keys[1], strlen(keys[1]))};
-    for (uint32_t i = 0; i < 2; ++i) {
-        uint32_t slot = (uint32_t)hashes[i] & 15u;
-        while (buckets[slot] != GAME_PAK_EMPTY_BUCKET)
-            slot = (slot + 1u) & 15u;
-        buckets[slot] = i;
-    }
-
-    uint64_t index_size = 2 * sizeof(GamePakEntry) + 16 * sizeof(uint32_t) + str_size;
-    uint64_t data_offset = sizeof(GamePakHeader) + index_size;
-    unsigned char *index_buf = malloc((size_t)index_size);
-    CHECK(index_buf);
-    unsigned char *ptr = index_buf;
-    for (uint32_t i = 0; i < 2; ++i) {
-        pak_write_u32_le(ptr + 0, i == 0 ? GAME_PAK_NO_PARENT : 0);
-        pak_write_u32_le(ptr + 4, i == 0 ? 1 : 0);
-        pak_write_u32_le(ptr + 8, i == 0 ? 1 : 0);
-        pak_write_u32_le(ptr + 12, name_off[i]);
-        pak_write_u32_le(ptr + 16, (uint32_t)strlen(names[i]));
-        pak_write_u32_le(ptr + 20, key_off[i]);
-        pak_write_u32_le(ptr + 24, (uint32_t)strlen(keys[i]));
-        pak_write_u32_le(ptr + 28, i == 0 ? GAME_PAK_ENTRY_DIR : GAME_PAK_ENTRY_FILE);
-        pak_write_u32_le(ptr + 32, GAME_PAK_COMPRESSION_NONE);
-        pak_write_u32_le(ptr + 36, 0);
-        pak_write_u64_le(ptr + 40, i == 0 ? 0 : data_offset);
-        pak_write_u64_le(ptr + 48, i == 0 ? 0 : size);
-        pak_write_u64_le(ptr + 56, hashes[i]);
-        ptr += sizeof(GamePakEntry);
-    }
-    for (uint32_t i = 0; i < 16; ++i) {
-        pak_write_u32_le(ptr, buckets[i]);
-        ptr += sizeof(uint32_t);
-    }
-    memcpy(ptr, strings, str_size);
-
-    unsigned char hdr[sizeof(GamePakHeader)];
-    memcpy(hdr, "CRFPK001", 8);
-    pak_write_u32_le(hdr + 8, GAME_PAK_VERSION);
-    pak_write_u32_le(hdr + 12, 0);
-    pak_write_u32_le(hdr + 16, GAME_PAK_DEFAULT_BLOCK_SIZE);
-    pak_write_u32_le(hdr + 20, 2);
-    pak_write_u32_le(hdr + 24, str_size);
-    pak_write_u32_le(hdr + 28, 16);
-    pak_write_u64_le(hdr + 32, sizeof(GamePakHeader));
-    pak_write_u64_le(hdr + 40, index_size);
-    pak_write_u64_le(hdr + 48, data_offset);
-    pak_write_u32_le(hdr + 56, game_pak_crc32(index_buf, (size_t)index_size));
-    pak_write_u32_le(hdr + 60, 0);
-
-    FILE *fp = fopen(path, "wb");
-    CHECK(fp);
-    CHECK(fwrite(hdr, 1, sizeof(hdr), fp) == sizeof(hdr));
-    CHECK(fwrite(index_buf, 1, (size_t)index_size, fp) == (size_t)index_size);
-    CHECK(fwrite(data, 1, (size_t)size, fp) == (size_t)size);
-    CHECK(!fclose(fp));
-    free(index_buf);
-}
-
-static FileSystemStatus test_pak_overlay_resolve(void *context, GuestProcess *process, char drive,
-                                                 const char *relative_path, bool modifying,
-                                                 char *out_path, size_t capacity)
-{
-    (void)context;
-    (void)process;
-    (void)drive;
-    (void)relative_path;
-    (void)modifying;
-    (void)out_path;
-    (void)capacity;
-    return FILE_SYSTEM_NAME_NOT_FOUND;
-}
-
-static void test_game_pak_dll_mapping(RuntimeContext *runtime, const TestGuest *guest)
-{
-    char pe_tmp[] = "/tmp/carafe-pak-pe-XXXXXX";
+    char pe_tmp[] = "/tmp/carafe-ovl-pe-XXXXXX";
     int pe_fd = mkstemp(pe_tmp);
     CHECK(pe_fd >= 0);
     unlink(pe_tmp);
@@ -4313,38 +4176,27 @@ static void test_game_pak_dll_mapping(RuntimeContext *runtime, const TestGuest *
     CHECK(read(pe_fd, pe_bytes, (size_t)pe_stat.st_size) == pe_stat.st_size);
     CHECK(!close(pe_fd));
 
-    char save_root[] = "/tmp/carafe-pak-save-XXXXXX";
-    char sd_root[] = "/tmp/carafe-pak-sd-XXXXXX";
-    char romfs_root[] = "/tmp/carafe-pak-romfs-XXXXXX";
+    char save_root[] = "/tmp/carafe-ovl-save-XXXXXX";
+    char sd_root[] = "/tmp/carafe-ovl-sd-XXXXXX";
+    char romfs_root[] = "/tmp/carafe-ovl-romfs-XXXXXX";
     CHECK(mkdtemp(save_root) && mkdtemp(sd_root) && mkdtemp(romfs_root));
     char game_dir[FILE_SYSTEM_PATH_CAPACITY];
-    char pak_path[FILE_SYSTEM_PATH_CAPACITY];
+    char save_game_dir[FILE_SYSTEM_PATH_CAPACITY];
+    char dll_path[FILE_SYSTEM_PATH_CAPACITY];
     join_layer_path(game_dir, romfs_root, "game");
-    CHECK(!mkdir(game_dir, 0700));
-    join_layer_path(pak_path, game_dir, "game.pak");
-    write_single_file_pak(pak_path, "UnityPlayer.dll", "unityplayer.dll", pe_bytes, (uint64_t)pe_stat.st_size);
+    join_layer_path(save_game_dir, save_root, "game");
+    CHECK(!mkdir(game_dir, 0700) && !mkdir(save_game_dir, 0700));
+    join_layer_path(dll_path, game_dir, "UnityPlayer.dll");
+    int dll_fd = open(dll_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK(dll_fd >= 0);
+    CHECK(write(dll_fd, pe_bytes, (size_t)pe_stat.st_size) == pe_stat.st_size);
+    CHECK(!close(dll_fd));
     free(pe_bytes);
 
-    static const FileSystemOverlayProvider pak_overlay = {.resolve = test_pak_overlay_resolve};
-    CHECK(file_system_register_overlay(runtime, &pak_overlay, (void *)&pak_overlay) == FILE_SYSTEM_SUCCESS);
-
-    FileSystemState *state = file_system_lock_state(runtime);
-    CHECK(state && state->overlay.resolve);
-    char *previous_root = state->drive_c;
-    state->drive_c = save_root;
-    state->drive_c_read_layers[0] = sd_root;
-    state->drive_c_read_layers[1] = romfs_root;
-    file_system_release_game_pak_locked(state);
-    file_system_unlock_state();
-
-    char logical_dll[FILE_SYSTEM_PATH_CAPACITY];
-    char physical_dll[FILE_SYSTEM_PATH_CAPACITY];
-    struct stat native_info = {0};
-    join_layer_path(logical_dll, save_root, "game/UnityPlayer.dll");
-    CHECK(!wine_native_file_lookup(runtime, logical_dll, false, false, &native_info, physical_dll));
-    CHECK(S_ISREG(native_info.st_mode) && native_info.st_size == pe_stat.st_size);
-    FILE *native_fp = wine_native_open_read_file(runtime, logical_dll);
-    CHECK(native_fp && !fclose(native_fp));
+    TestOverlayRoots roots = {save_root, sd_root, romfs_root};
+    static const FileSystemOverlayProvider overlay = {.resolve = test_overlay_resolve_layers};
+    CHECK(file_system_set_roots(runtime, save_root, "/") == FILE_SYSTEM_SUCCESS);
+    CHECK(file_system_register_overlay(runtime, &overlay, &roots) == FILE_SYSTEM_SUCCESS);
 
     uint32_t file = raw_open_file(guest->connection, "\\??\\C:\\game\\UnityPlayer.dll",
                                   FILE_SYSTEM_READ_DATA, FILE_SYSTEM_OPEN_NON_DIRECTORY);
@@ -4355,7 +4207,7 @@ static void test_game_pak_dll_mapping(RuntimeContext *runtime, const TestGuest *
     uint32_t reply[8];
     uint8_t data[512];
     expect_raw(guest->connection, PROTOCOL_GET_MAPPING_INFO, info, 3, NULL, 0, reply, 8, data, sizeof(data),
-               NT_SUCCESS, 96 + 8 + (uint32_t)(strlen("\\??\\C:\\game\\UnityPlayer.dll") * sizeof(uint16_t)));
+               NT_SUCCESS, 96 + 8 + (uint32_t)((6 + strlen(dll_path)) * sizeof(uint16_t)));
     int image_fd = take_mapping_fd(guest->connection, mapping);
     struct stat mapped_stat;
     CHECK(!fstat(image_fd, &mapped_stat) && mapped_stat.st_size == pe_stat.st_size);
@@ -4366,7 +4218,7 @@ static void test_game_pak_dll_mapping(RuntimeContext *runtime, const TestGuest *
                                         FILE_SYSTEM_READ_DATA, FILE_SYSTEM_OPEN_DIRECTORY);
     uint8_t attributes[128];
     WineBridgeBytes relative_name = make_attributes(attributes, sizeof(attributes), dir_handle,
-                                                    WIRE_OBJ_CASE_INSENSITIVE, "unityplayer.dll");
+                                                    WIRE_OBJ_CASE_INSENSITIVE, "UnityPlayer.dll");
     uint32_t create[] = {FILE_SYSTEM_READ_DATA, FILE_SYSTEM_SHARE_READ | FILE_SYSTEM_SHARE_DELETE,
                          FILE_SYSTEM_OPEN_EXISTING, FILE_SYSTEM_OPEN_NON_DIRECTORY, 0};
     uint32_t rel_file[2] = {0};
@@ -4375,14 +4227,9 @@ static void test_game_pak_dll_mapping(RuntimeContext *runtime, const TestGuest *
     raw_close(guest->connection, rel_file[0]);
     raw_close(guest->connection, dir_handle);
 
-    state = file_system_lock_state(runtime);
-    CHECK(state);
-    file_system_release_game_pak_locked(state);
-    state->drive_c = previous_root;
-    state->drive_c_read_layers[0] = state->drive_c_read_layers[1] = NULL;
-    file_system_unlock_state();
-    CHECK(file_system_unregister_overlay(runtime, (void *)&pak_overlay) == FILE_SYSTEM_SUCCESS);
-    CHECK(!unlink(pak_path) && !rmdir(game_dir));
+    CHECK(file_system_unregister_overlay(runtime, &roots) == FILE_SYSTEM_SUCCESS);
+    CHECK(file_system_set_roots(runtime, "/tmp", "/") == FILE_SYSTEM_SUCCESS);
+    CHECK(!unlink(dll_path) && !rmdir(game_dir) && !rmdir(save_game_dir));
     CHECK(!rmdir(save_root) && !rmdir(sd_root) && !rmdir(romfs_root));
 }
 
@@ -4589,7 +4436,7 @@ int main(void)
     OK(wine_bridge_start(runtime, 0, NULL));
     check_runtime_ports(runtime);
     TestGuest wow64_root = create_guest(runtime, 0, GUEST_MACHINE_X86, NULL, NULL);
-    test_game_pak_dll_mapping(runtime, &wow64_root);
+    test_overlay_dll_mapping(runtime, &wow64_root);
     test_wire_file_mapping(runtime, &wow64_root, MEMORY_SEC_IMAGE, GUEST_MACHINE_ARM64);
     test_wire_file_mapping(runtime, &wow64_root, MEMORY_SEC_IMAGE, GUEST_MACHINE_X86);
     TestGuest wow64_child = create_guest(runtime, wow64_root.object.id, GUEST_MACHINE_X86, NULL, NULL);

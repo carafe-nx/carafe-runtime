@@ -142,6 +142,7 @@ void test_horizon_reparse_probe(void)
 {
     static const char path[] = "save:/switch/wine/drive_c/users/default/Saved Games?";
     char resolved[FILE_SYSTEM_PATH_CAPACITY];
+    file_system_set_entry_type_lookup(file_system_lookup_entry_type);
     CHECK(file_system_native_entry_type(path) == FILE_SYSTEM_NATIVE_ENTRY_MISSING);
     CHECK(wine_native_file_lookup(NULL, path, false, false, NULL, resolved) == -1 && errno == ENOENT);
     CHECK(wine_native_file_lookup(NULL, "save:/switch/wine/drive_c/users", false, false, NULL, resolved) == 0);
@@ -912,5 +913,6 @@ void test_device_read_cache(RuntimeContext *runtime)
     check_associative_slots_and_direct_threshold();
     CHECK(devoptab_list[1] == &native_sd && devoptab_list[2] == &native_romfs);
     devoptab_list[1] = devoptab_list[2] = NULL;
+    file_system_set_entry_type_lookup(NULL);
     CHECK(!rmdir("sdmc:") && !rmdir("romfs:") && !rmdir("save:") && !fchdir(cwd) && !close(cwd) && !rmdir(directory));
 }

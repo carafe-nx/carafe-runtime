@@ -3,6 +3,7 @@ carafe_add_module(
     SOURCES
         module.c
         internal/path_resolver.c
+        internal/native_lookup.c
         internal/game_pak.c
         internal/romfs_index.c
         internal/directory_enum.c
