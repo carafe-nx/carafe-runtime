@@ -387,10 +387,52 @@ static void test_pak_stress(const char *dir)
     unlink(path);
 }
 
+static void test_pak_positional_and_truncated_reads(const char *dir)
+{
+    char pak_path[FILE_SYSTEM_PATH_CAPACITY];
+    snprintf(pak_path, sizeof(pak_path), "%s/positional.pak", dir);
+
+    unsigned char payload[512];
+    for (size_t index = 0; index < sizeof(payload); ++index)
+        payload[index] = (unsigned char)((index * 29u + 7u) & 0xffu);
+
+    PakBuilderEntry entries[2] = {
+        {.parent_index = GAME_PAK_NO_PARENT, .first_child = 1, .child_count = 1, .name = "", .key = "", .kind = GAME_PAK_ENTRY_DIR},
+        {.parent_index = 0, .name = "Payload.bin", .key = "payload.bin", .kind = GAME_PAK_ENTRY_FILE,
+         .data = payload, .size = sizeof(payload)}
+    };
+    write_test_pak(pak_path, entries, 2);
+
+    GamePak *pak = NULL;
+    CHECK(game_pak_open(pak_path, "", &pak) == RUNTIME_STATUS_OK && pak);
+    uint32_t entry_index = 0;
+    CHECK(game_pak_lookup(pak, "payload.bin", &entry_index));
+
+    unsigned char read_buffer[sizeof(payload)];
+    size_t bytes_read = 0;
+    CHECK(game_pak_read(pak, entry_index, 300, read_buffer, 100, &bytes_read) == FILE_SYSTEM_SUCCESS);
+    CHECK(bytes_read == 100 && memcmp(read_buffer, payload + 300, 100) == 0);
+    CHECK(game_pak_read(pak, entry_index, 40, read_buffer, 80, &bytes_read) == FILE_SYSTEM_SUCCESS);
+    CHECK(bytes_read == 80 && memcmp(read_buffer, payload + 40, 80) == 0);
+    CHECK(game_pak_read(pak, entry_index, 480, read_buffer, 100, &bytes_read) == FILE_SYSTEM_SUCCESS);
+    CHECK(bytes_read == 32 && memcmp(read_buffer, payload + 480, 32) == 0);
+
+    struct stat info;
+    CHECK(stat(pak_path, &info) == 0 && info.st_size > 256);
+    CHECK(truncate(pak_path, info.st_size - 256) == 0);
+    CHECK(game_pak_read(pak, entry_index, 0, read_buffer, sizeof(payload), &bytes_read) ==
+          FILE_SYSTEM_IO_DEVICE_ERROR);
+    CHECK(bytes_read == 0);
+
+    game_pak_close(pak);
+    unlink(pak_path);
+}
+
 void test_game_pak(RuntimeContext *runtime, const char *root_dir, const char *drive_c)
 {
     test_pak_negative_cases(root_dir);
     test_pak_stress(root_dir);
+    test_pak_positional_and_truncated_reads(root_dir);
 
     char pak_layer[FILE_SYSTEM_PATH_CAPACITY];
     snprintf(pak_layer, sizeof(pak_layer), "%s/PakLayer", root_dir);

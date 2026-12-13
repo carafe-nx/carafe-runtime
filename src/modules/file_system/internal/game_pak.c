@@ -284,23 +284,39 @@ uint64_t game_pak_fnv1a64(const void *data, size_t size)
     return hash;
 }
 
-static bool pread_exact(int descriptor, void *buffer, size_t size, uint64_t offset)
+static FileSystemStatus read_descriptor_at(int descriptor, uint64_t offset, void *buffer, size_t size,
+                                           size_t *out_done)
 {
-    if (offset > (uint64_t)INT64_MAX || size > (size_t)INT64_MAX - offset)
-        return false;
+    *out_done = 0;
+#ifdef __SWITCH__
+    FileSystemStatus status = file_system_native_read(descriptor, offset, buffer, size, out_done);
+    if (status == FILE_SYSTEM_SUCCESS && *out_done < size)
+        return FILE_SYSTEM_IO_DEVICE_ERROR;
+    return status;
+#else
     size_t done = 0;
     while (done < size) {
         ssize_t count = pread(descriptor, (unsigned char *)buffer + done, size - done, (off_t)(offset + done));
         if (count < 0) {
             if (errno == EINTR)
                 continue;
-            return false;
+            return file_system_status_from_errno(errno);
         }
         if (count == 0)
-            return false;
+            return FILE_SYSTEM_IO_DEVICE_ERROR;
         done += (size_t)count;
     }
-    return true;
+    *out_done = done;
+    return FILE_SYSTEM_SUCCESS;
+#endif
+}
+
+static bool pread_exact(int descriptor, void *buffer, size_t size, uint64_t offset)
+{
+    if (offset > (uint64_t)INT64_MAX || size > (size_t)INT64_MAX - offset)
+        return false;
+    size_t done = 0;
+    return read_descriptor_at(descriptor, offset, buffer, size, &done) == FILE_SYSTEM_SUCCESS && done == size;
 }
 
 static bool valid_header(const GamePakHeader *header, uint64_t file_size)
@@ -705,28 +721,12 @@ FileSystemStatus game_pak_read(const GamePak *pak, uint32_t entry_index, uint64_
         return FILE_SYSTEM_IO_DEVICE_ERROR;
 #endif
     size_t done = 0;
-    FileSystemStatus status = FILE_SYSTEM_SUCCESS;
-    while (done < to_read) {
-        ssize_t count = pread(pak->descriptor, (unsigned char *)buffer + done, to_read - done,
-                              (off_t)(disk_offset + done));
-        if (count < 0) {
-            if (errno == EINTR)
-                continue;
-            status = file_system_status_from_errno(errno);
-            break;
-        }
-        if (count == 0) {
-            status = FILE_SYSTEM_IO_DEVICE_ERROR;
-            break;
-        }
-        done += (size_t)count;
-    }
+    FileSystemStatus status = read_descriptor_at(pak->descriptor, disk_offset, buffer, to_read, &done);
 #ifdef __SWITCH__
     if (pthread_mutex_unlock(&((GamePak *)pak)->read_mutex))
         abort();
 #endif
-    if (status != FILE_SYSTEM_SUCCESS)
-        return status;
-    *out_count = done;
-    return FILE_SYSTEM_SUCCESS;
+    if (status == FILE_SYSTEM_SUCCESS)
+        *out_count = done;
+    return status;
 }
