@@ -800,21 +800,25 @@ static void test_negative_pak_probe_cache(RuntimeContext *runtime, const char *r
     file_system_invalidate_stats(state);
     file_system_unlock_state();
 
-    pak_exec(runtime, FILE_SYSTEM_OP_QUERY_PATH,
-        (FileSystemRequest){.arguments.query_path = "C:\\Games\\NoPakGame\\Data\\missing.dat"},
-        FILE_SYSTEM_PATH_NOT_FOUND);
+    for (unsigned int file_index = 0; file_index < 40; ++file_index) {
+        char query_path[FILE_SYSTEM_PATH_CAPACITY];
+        snprintf(query_path, sizeof(query_path), "C:\\Games\\NoPakGame\\Data\\file_%02u.dat", file_index);
+        pak_exec(runtime, FILE_SYSTEM_OP_QUERY_PATH,
+            (FileSystemRequest){.arguments.query_path = query_path},
+            FILE_SYSTEM_PATH_NOT_FOUND);
+    }
 
     state = file_system_lock_state(runtime);
     CHECK(state && state->game_pak == NULL);
-    CHECK(state->game_pak_missed_count == 4);
+    CHECK(state->game_pak_missed_count == 3);
     file_system_unlock_state();
 
     pak_exec(runtime, FILE_SYSTEM_OP_QUERY_PATH,
-        (FileSystemRequest){.arguments.query_path = "C:\\Games\\NoPakGame\\Data\\missing.dat"},
+        (FileSystemRequest){.arguments.query_path = "C:\\gAmEs\\nOpAkGaMe\\dAtA\\other.dat"},
         FILE_SYSTEM_PATH_NOT_FOUND);
 
     state = file_system_lock_state(runtime);
-    CHECK(state && state->game_pak_missed_count == 4);
+    CHECK(state && state->game_pak_missed_count == 3);
     state->drive_c_read_layers[0] = NULL;
     file_system_release_game_pak_locked(state);
     file_system_invalidate_stats(state);

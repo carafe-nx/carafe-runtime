@@ -283,7 +283,7 @@ FileSystemStatus file_system_rename_file_locked(FileSystemState *state, FileSyst
     } else if (errno == ENOENT) {
         char target_rel[FILE_SYSTEM_PATH_CAPACITY];
         uint32_t target_pak_idx = 0;
-        if (state->game_pak && file_system_drive_c_relative(state, path, target_rel, sizeof(target_rel)) &&
+        if (file_system_drive_c_relative(state, path, target_rel, sizeof(target_rel)) &&
             file_system_pak_lookup_relative(state, target_rel, &target_pak_idx)) {
             const GamePakEntry *target_entry = game_pak_entry(state->game_pak, target_pak_idx);
             FileSystemOpenFile target = {.path = path, .identity = game_pak_identity(target_pak_idx)};
@@ -315,7 +315,7 @@ FileSystemStatus file_system_rename_file_locked(FileSystemState *state, FileSyst
     if (status == FILE_SYSTEM_SUCCESS) {
         char old_rel[FILE_SYSTEM_PATH_CAPACITY];
         uint32_t dummy = 0;
-        if (state->game_pak && file_system_drive_c_relative(state, old_path, old_rel, sizeof(old_rel)) &&
+        if (file_system_drive_c_relative(state, old_path, old_rel, sizeof(old_rel)) &&
             file_system_pak_lookup_relative(state, old_rel, &dummy))
             (void)file_system_create_whiteout(state, old_rel);
         char new_rel[FILE_SYSTEM_PATH_CAPACITY];

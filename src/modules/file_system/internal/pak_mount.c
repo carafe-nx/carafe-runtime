@@ -71,9 +71,48 @@ static void try_mount_pak_in_layer(FileSystemState *state, const char *layer)
     }
 }
 
+static uint64_t hash_prefix_case_insensitive(const char *prefix)
+{
+    char lower[FILE_SYSTEM_PATH_CAPACITY];
+    size_t lower_length = 0;
+    if (file_system_utf8_to_lower(prefix, lower, sizeof(lower), &lower_length))
+        return game_pak_fnv1a64(lower, lower_length);
+    return game_pak_fnv1a64(prefix, strlen(prefix));
+}
+
+static bool format_dir_candidate(const char *root, const char *prefix, char *candidate, size_t capacity)
+{
+    size_t root_len = strlen(root);
+    const char *root_sep = root_len && root[root_len - 1] != '/' ? "/" : "";
+    int written = snprintf(candidate, capacity, "%s%s%s", root, root_sep, prefix);
+    return written > 0 && (size_t)written < capacity;
+}
+
+static bool root_prefix_is_directory(FileSystemState *state, const char *root, const char *prefix)
+{
+    static const char romfs_prefix[] = "romfs:/";
+    char candidate[FILE_SYSTEM_PATH_CAPACITY];
+    if (!format_dir_candidate(root, prefix, candidate, sizeof(candidate)))
+        return false;
+    if (strncmp(candidate, romfs_prefix, sizeof(romfs_prefix) - 1) == 0)
+        return file_system_romfs_entry_type(candidate) == FILE_SYSTEM_NATIVE_ENTRY_DIRECTORY;
+    struct stat info;
+    return file_system_cached_stat(state, candidate, &info) == 0 && S_ISDIR(info.st_mode);
+}
+
+static bool prefix_is_directory_anywhere(FileSystemState *state, const char *prefix)
+{
+    for (size_t index = 0; index < FILE_SYSTEM_DRIVE_C_READ_LAYER_COUNT; ++index) {
+        const char *layer = state->drive_c_read_layers[index];
+        if (layer && root_prefix_is_directory(state, layer, prefix))
+            return true;
+    }
+    return state->drive_c && root_prefix_is_directory(state, state->drive_c, prefix);
+}
+
 static bool try_mount_pak_at_prefix_locked(FileSystemState *state, const char *prefix)
 {
-    uint64_t hash = game_pak_fnv1a64(prefix, strlen(prefix));
+    uint64_t hash = hash_prefix_case_insensitive(prefix);
     if (prefix_hash_is_missed(state, hash))
         return false;
     for (size_t index = 0; index < FILE_SYSTEM_DRIVE_C_READ_LAYER_COUNT; ++index) {
@@ -87,7 +126,7 @@ static bool try_mount_pak_at_prefix_locked(FileSystemState *state, const char *p
     return false;
 }
 
-static void truncate_to_max_depth(char *prefix, size_t max_depth)
+static bool truncate_to_max_depth(char *prefix, size_t max_depth)
 {
     size_t depth = 0;
     for (char *cursor = prefix; *cursor; ++cursor) {
@@ -96,9 +135,19 @@ static void truncate_to_max_depth(char *prefix, size_t max_depth)
         ++depth;
         if (depth >= max_depth) {
             *cursor = '\0';
-            return;
+            return true;
         }
     }
+    return false;
+}
+
+static void strip_last_component(char *prefix)
+{
+    char *last_slash = strrchr(prefix, '/');
+    if (last_slash)
+        *last_slash = '\0';
+    else
+        prefix[0] = '\0';
 }
 
 static void probe_game_pak_ancestors_locked(FileSystemState *state, const char *relative)
@@ -112,14 +161,13 @@ static void probe_game_pak_ancestors_locked(FileSystemState *state, const char *
     memcpy(prefix, relative, length + 1);
     while (length > 0 && prefix[length - 1] == '/')
         prefix[--length] = '\0';
-    truncate_to_max_depth(prefix, FILE_SYSTEM_GAME_PAK_MAX_PROBE_DEPTH);
+    bool truncated = truncate_to_max_depth(prefix, FILE_SYSTEM_GAME_PAK_MAX_PROBE_DEPTH);
+    if (!truncated && *prefix && !prefix_is_directory_anywhere(state, prefix))
+        strip_last_component(prefix);
     while (*prefix) {
         if (try_mount_pak_at_prefix_locked(state, prefix))
             return;
-        char *last_slash = strrchr(prefix, '/');
-        if (!last_slash)
-            break;
-        *last_slash = '\0';
+        strip_last_component(prefix);
     }
 }
 
