@@ -226,6 +226,32 @@ static void test_audio_driver_default(void)
     registry_store_release(store);
 }
 
+static void test_user_shell_folders_defaults(void)
+{
+    const char *user_shell_path =
+        "\\Registry\\User\\S-1-5-21-0-0-0-1000\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders";
+    const char *shell_path =
+        "\\Registry\\User\\S-1-5-21-0-0-0-1000\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders";
+    static const uint16_t documents[] = u"C:\\users\\steamuser\\Documents";
+    static const uint16_t appdata[] = u"C:\\users\\steamuser\\AppData\\Roaming";
+    static const uint16_t local_appdata[] = u"C:\\users\\steamuser\\AppData\\Local";
+    static const uint16_t saved_games[] = u"C:\\users\\steamuser\\Saved Games";
+
+    RegistryStore *store;
+    CHECK_OK(registry_store_create(NULL, &store));
+    RegistryKey user_shell = open_key(store, REGISTRY_ABSOLUTE_PATH, user_shell_path);
+    expect_value(store, user_shell, name("Personal"), REGISTRY_REG_SZ, documents, sizeof(documents));
+    expect_value(store, user_shell, name("AppData"), REGISTRY_REG_SZ, appdata, sizeof(appdata));
+    expect_value(store, user_shell, name("Local AppData"), REGISTRY_REG_SZ, local_appdata, sizeof(local_appdata));
+    expect_value(store, user_shell, name("{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}"), REGISTRY_REG_SZ,
+                 saved_games, sizeof(saved_games));
+
+    RegistryKey shell = open_key(store, REGISTRY_ABSOLUTE_PATH, shell_path);
+    expect_value(store, shell, name("Personal"), REGISTRY_REG_SZ, documents, sizeof(documents));
+    expect_value(store, shell, name("AppData"), REGISTRY_REG_SZ, appdata, sizeof(appdata));
+    registry_store_release(store);
+}
+
 static void test_keys_and_names(void)
 {
     RegistryStore *store;
@@ -1019,6 +1045,7 @@ static void test_trial_without_legacy_storage(void)
 int main(void)
 {
     test_audio_driver_default();
+    test_user_shell_folders_defaults();
     test_keys_and_names();
     test_value_enumeration();
     test_symbolic_links();

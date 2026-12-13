@@ -9,7 +9,35 @@ static const char default_user_hive_name[] = "userdef.reg";
 static const char user_defaults[] =
     "WINE REGISTRY Version 2\n"
     "[Software\\\\Wine\\\\Drivers]\n"
-    "\"Audio\"=\"nxaudio\"\n";
+    "\"Audio\"=\"nxaudio\"\n"
+    "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Explorer\\\\User Shell Folders]\n"
+    "\"AppData\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\Roaming\"\n"
+    "\"Cache\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\Local\\\\Microsoft\\\\Windows\\\\INetCache\"\n"
+    "\"Cookies\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\Local\\\\Microsoft\\\\Windows\\\\INetCookies\"\n"
+    "\"Desktop\"=\"C:\\\\users\\\\steamuser\\\\Desktop\"\n"
+    "\"History\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\Local\\\\Microsoft\\\\Windows\\\\History\"\n"
+    "\"Local AppData\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\Local\"\n"
+    "\"My Music\"=\"C:\\\\users\\\\steamuser\\\\Music\"\n"
+    "\"My Pictures\"=\"C:\\\\users\\\\steamuser\\\\Pictures\"\n"
+    "\"My Video\"=\"C:\\\\users\\\\steamuser\\\\Videos\"\n"
+    "\"Personal\"=\"C:\\\\users\\\\steamuser\\\\Documents\"\n"
+    "\"{374DE290-123F-4565-9164-39C4925E467B}\"=\"C:\\\\users\\\\steamuser\\\\Downloads\"\n"
+    "\"{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}\"=\"C:\\\\users\\\\steamuser\\\\Saved Games\"\n"
+    "\"{A520A1A4-1780-4FF6-BD18-167343C5AF16}\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\LocalLow\"\n"
+    "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Explorer\\\\Shell Folders]\n"
+    "\"AppData\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\Roaming\"\n"
+    "\"Cache\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\Local\\\\Microsoft\\\\Windows\\\\INetCache\"\n"
+    "\"Cookies\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\Local\\\\Microsoft\\\\Windows\\\\INetCookies\"\n"
+    "\"Desktop\"=\"C:\\\\users\\\\steamuser\\\\Desktop\"\n"
+    "\"History\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\Local\\\\Microsoft\\\\Windows\\\\History\"\n"
+    "\"Local AppData\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\Local\"\n"
+    "\"My Music\"=\"C:\\\\users\\\\steamuser\\\\Music\"\n"
+    "\"My Pictures\"=\"C:\\\\users\\\\steamuser\\\\Pictures\"\n"
+    "\"My Video\"=\"C:\\\\users\\\\steamuser\\\\Videos\"\n"
+    "\"Personal\"=\"C:\\\\users\\\\steamuser\\\\Documents\"\n"
+    "\"{374DE290-123F-4565-9164-39C4925E467B}\"=\"C:\\\\users\\\\steamuser\\\\Downloads\"\n"
+    "\"{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}\"=\"C:\\\\users\\\\steamuser\\\\Saved Games\"\n"
+    "\"{A520A1A4-1780-4FF6-BD18-167343C5AF16}\"=\"C:\\\\users\\\\steamuser\\\\AppData\\\\LocalLow\"\n";
 
 bool registry_mutex_initialize(RegistryMutex *mutex)
 {

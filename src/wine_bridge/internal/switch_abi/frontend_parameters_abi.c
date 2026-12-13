@@ -163,6 +163,7 @@ RuntimeStatus wine_frontend_configure_peb(const WineFrontendLaunch *launch, TEB 
         u"TMP=C:\\windows\\temp\0"
         u"USERNAME=steamuser\0"
         u"USERPROFILE=C:\\users\\steamuser\0"
+        u"WINEUSERNAME=steamuser\0"
         u"windir=C:\\windows\0";
     static const WCHAR system_dll_path[] = u";C:\\windows\\system32;C:\\windows";
     const WCHAR *renderer_dll_path = u"";
