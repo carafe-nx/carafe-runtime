@@ -88,12 +88,6 @@
   "src/modules/audio/internal/audio_engine.c": {
     "file_length": 354
   },
-  "src/modules/file_system/internal/devoptab_cache.c": {
-    "file_length": 828,
-    "function_length": 2,
-    "max_nesting": 3,
-    "single_letter_vars": 122
-  },
   "src/modules/file_system/internal/file_open.c": {
     "function_length": 1
   },
@@ -110,7 +104,7 @@
     "single_letter_vars": 6
   },
   "src/modules/file_system/internal/path_resolver.c": {
-    "file_length": 380,
+    "file_length": 330,
     "max_nesting": 1
   },
   "src/modules/file_system/internal/unicode.c": {
@@ -143,7 +137,7 @@
     "file_length": 23
   },
   "src/modules/memory/internal/platform_switch.c": {
-    "file_length": 520
+    "file_length": 514
   },
   "src/modules/named_pipes/internal/pipe_namespace.c": {
     "file_length": 289
@@ -231,9 +225,6 @@
   },
   "src/wine_bridge/internal/hid_devices.c": {
     "function_length": 1
-  },
-  "src/wine_bridge/internal/native_file_lookup.c": {
-    "max_nesting": 1
   },
   "src/wine_bridge/internal/protocol_io_file.c": {
     "function_length": 1
