@@ -167,7 +167,7 @@ static FileSystemStatus delete_on_close(FileSystemState *state, FileSystemOpenFi
     bool has_relative = file_system_drive_c_relative(state, file->pending_delete, relative, sizeof(relative));
     uint32_t pak_index = 0;
     bool in_pak = file->pak != NULL ||
-        (has_relative && state->game_pak && file_system_pak_lookup_relative(state, relative, &pak_index));
+        (has_relative && file_system_pak_lookup_relative(state, relative, &pak_index));
     struct stat info;
     if (stat(file->pending_delete, &info)) {
         if (errno != ENOENT)

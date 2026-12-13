@@ -327,7 +327,7 @@ static FileSystemStatus open_disk(FileSystemState *state, FileSystemOpenFile *fi
         file_system_drive_c_relative(state, request->path, relative, sizeof(relative));
     bool whited_out = has_relative && file_system_is_whited_out(state, relative, NULL);
     uint32_t pak_index = 0;
-    bool pak_found = has_relative && !whited_out && state->game_pak &&
+    bool pak_found = has_relative && !whited_out &&
         file_system_pak_lookup_relative(state, relative, &pak_index);
 
     if (file->layered_directory && request->disposition == FILE_SYSTEM_CREATE_NEW &&
@@ -350,7 +350,7 @@ static FileSystemStatus open_disk(FileSystemState *state, FileSystemOpenFile *fi
         status = (written > 0 && (size_t)written < sizeof(path)) ? FILE_SYSTEM_SUCCESS : FILE_SYSTEM_NAME_TOO_LONG;
     }
     if (status == FILE_SYSTEM_PATH_NOT_FOUND && modifying &&
-        (file->layered_directory || (is_drive_c && state->game_pak))) {
+        (file->layered_directory || (is_drive_c && (pak_found || state->game_pak)))) {
         status = file_system_prepare_save_parent(state, file->process, request->path);
         if (status == FILE_SYSTEM_SUCCESS)
             status = file_system_resolve_path(state, file->process, request->path, true, path, sizeof(path));

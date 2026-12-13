@@ -25,7 +25,9 @@ enum {
     FILE_SYSTEM_READ_BLOCK = 128 * 1024,
     FILE_SYSTEM_DIRECT_IO = 2 * FILE_SYSTEM_READ_BLOCK,
     FILE_SYSTEM_DIRECT_WRITE = 64 * 1024,
-    FILE_SYSTEM_WRITE_CAPACITY = 1024 * 1024
+    FILE_SYSTEM_WRITE_CAPACITY = 1024 * 1024,
+    FILE_SYSTEM_GAME_PAK_MISSED_CAPACITY = 32,
+    FILE_SYSTEM_GAME_PAK_MAX_PROBE_DEPTH = 4
 };
 
 typedef struct FileSystemDeviceRoute {
@@ -132,6 +134,9 @@ typedef struct FileSystemState {
     struct GamePak *game_pak;
     bool game_pak_probed;
     const char *game_pak_layers[FILE_SYSTEM_DRIVE_C_READ_LAYER_COUNT];
+    uint64_t game_pak_missed_hashes[FILE_SYSTEM_GAME_PAK_MISSED_CAPACITY];
+    size_t game_pak_missed_cursor;
+    size_t game_pak_missed_count;
 } FileSystemState;
 
 RuntimeStatus file_system_start(RuntimeContext *runtime);

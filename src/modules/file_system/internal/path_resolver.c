@@ -536,66 +536,6 @@ FileSystemStatus file_system_host_to_nt(RuntimeContext *runtime, const char *pat
     return status;
 }
 
-void file_system_release_game_pak_locked(FileSystemState *state)
-{
-    if (!state)
-        return;
-    if (state->game_pak) {
-        game_pak_release(state->game_pak);
-        state->game_pak = NULL;
-    }
-    state->game_pak_probed = false;
-    memset(state->game_pak_layers, 0, sizeof(state->game_pak_layers));
-}
-
-static void try_mount_pak_in_layer(FileSystemState *state, const char *layer)
-{
-    static const char *const suffixes[] = {"game.pak", "game/game.pak"};
-    static const char *const prefixes[] = {"", "game"};
-    for (size_t index = 0; index < 2; ++index) {
-        char candidate[FILE_SYSTEM_PATH_CAPACITY];
-        size_t layer_len = strlen(layer);
-        const char *sep = layer_len && layer[layer_len - 1] != '/' ? "/" : "";
-        int written = snprintf(candidate, sizeof(candidate), "%s%s%s", layer, sep, suffixes[index]);
-        if (written < 0 || (size_t)written >= sizeof(candidate))
-            continue;
-        GamePak *pak = NULL;
-        if (game_pak_open(candidate, prefixes[index], &pak) == RUNTIME_STATUS_OK) {
-            state->game_pak = pak;
-            return;
-        }
-    }
-}
-
-void file_system_ensure_game_pak_locked(FileSystemState *state)
-{
-    if (!state)
-        return;
-    if (state->game_pak_probed &&
-        memcmp(state->game_pak_layers, state->drive_c_read_layers, sizeof(state->game_pak_layers)) == 0)
-        return;
-    if (state->game_pak) {
-        game_pak_release(state->game_pak);
-        state->game_pak = NULL;
-    }
-    for (size_t index = 0; index < FILE_SYSTEM_DRIVE_C_READ_LAYER_COUNT; ++index) {
-        if (state->drive_c_read_layers[index]) {
-            try_mount_pak_in_layer(state, state->drive_c_read_layers[index]);
-            if (state->game_pak)
-                break;
-        }
-    }
-#ifdef __SWITCH__
-    if (!state->game_pak) {
-        GamePak *pak = NULL;
-        if (game_pak_open("romfs:/game.pak", "game", &pak) == RUNTIME_STATUS_OK)
-            state->game_pak = pak;
-    }
-#endif
-    memcpy(state->game_pak_layers, state->drive_c_read_layers, sizeof(state->game_pak_layers));
-    state->game_pak_probed = true;
-}
-
 bool file_system_drive_c_relative(const FileSystemState *state, const char *path, char *out_relative, size_t capacity)
 {
     if (!state || !path || !out_relative || !capacity)
@@ -764,19 +704,6 @@ void file_system_remove_whiteout(FileSystemState *state, const char *relative, b
             }
         }
     }
-}
-
-bool file_system_pak_lookup_relative(FileSystemState *state, const char *relative, uint32_t *out_entry_index)
-{
-    file_system_ensure_game_pak_locked(state);
-    if (!state->game_pak || !relative)
-        return false;
-    if (file_system_is_whited_out(state, relative, NULL))
-        return false;
-    const char *pak_path = NULL;
-    if (!game_pak_strip_prefix(state->game_pak, relative, &pak_path))
-        return false;
-    return game_pak_lookup(state->game_pak, pak_path, out_entry_index);
 }
 
 bool file_system_pak_is_opaque_dir(FileSystemState *state, const char *save_dir_path)

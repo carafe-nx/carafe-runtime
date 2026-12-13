@@ -151,7 +151,7 @@ FileSystemStatus file_system_query_path_locked(FileSystemState *state, GuestProc
         status == FILE_SYSTEM_NAME_TOO_LONG) {
         char relative[FILE_SYSTEM_PATH_CAPACITY];
         uint32_t pak_index = 0;
-        if (state->game_pak && file_system_drive_c_relative(state, name, relative, sizeof(relative)) &&
+        if (file_system_drive_c_relative(state, name, relative, sizeof(relative)) &&
             file_system_pak_lookup_relative(state, relative, &pak_index)) {
             struct stat info;
             game_pak_stat_entry(state->game_pak, pak_index, &info);

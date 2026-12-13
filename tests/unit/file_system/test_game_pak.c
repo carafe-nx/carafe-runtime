@@ -693,3 +693,138 @@ void test_game_pak(RuntimeContext *runtime, const char *root_dir, const char *dr
     for (uint32_t i = 6; i < count; ++i)
         free(entries[i].key);
 }
+
+static void test_ancestor_pak_mount(RuntimeContext *runtime, const char *root)
+{
+    char layer_dir[FILE_SYSTEM_PATH_CAPACITY];
+    char games_dir[FILE_SYSTEM_PATH_CAPACITY];
+    char slug_dir[FILE_SYSTEM_PATH_CAPACITY];
+    char pak_file[FILE_SYSTEM_PATH_CAPACITY];
+    CHECK(snprintf(layer_dir, sizeof(layer_dir), "%s/ancestor_layer", root) < (int)sizeof(layer_dir));
+    CHECK(snprintf(games_dir, sizeof(games_dir), "%s/ancestor_layer/Games", root) < (int)sizeof(games_dir));
+    CHECK(snprintf(slug_dir, sizeof(slug_dir), "%s/ancestor_layer/Games/A_Short_Hike", root) < (int)sizeof(slug_dir));
+    CHECK(snprintf(pak_file, sizeof(pak_file), "%s/ancestor_layer/Games/A_Short_Hike/game.pak", root) < (int)sizeof(pak_file));
+    CHECK(mkdir(layer_dir, 0700) == 0);
+    CHECK(mkdir(games_dir, 0700) == 0);
+    CHECK(mkdir(slug_dir, 0700) == 0);
+
+    static const unsigned char boot_data[] = "boot-ok";
+    PakBuilderEntry entries[3] = {
+        {GAME_PAK_NO_PARENT, 1, 1, "", "", GAME_PAK_ENTRY_DIR, NULL, 0, 0, 0, 0, 0},
+        {0, 2, 1, "AShortHike_Data", "ashorthike_data", GAME_PAK_ENTRY_DIR, NULL, 0, 0, 0, 0, 0},
+        {1, 0, 0, "boot.config", "ashorthike_data/boot.config", GAME_PAK_ENTRY_FILE,
+         boot_data, sizeof(boot_data) - 1, 0, 0, 0, 0},
+    };
+    write_test_pak(pak_file, entries, 3);
+
+    FileSystemState *state = file_system_lock_state(runtime);
+    CHECK(state);
+    state->drive_c_read_layers[0] = layer_dir;
+    state->drive_c_read_layers[1] = NULL;
+    file_system_release_game_pak_locked(state);
+    file_system_invalidate_stats(state);
+    file_system_unlock_state();
+
+    FileSystemReply query_reply = pak_exec(runtime, FILE_SYSTEM_OP_QUERY_PATH,
+        (FileSystemRequest){.arguments.query_path = "C:\\Games\\A_Short_Hike\\AShortHike_Data"},
+        FILE_SYSTEM_SUCCESS);
+    CHECK(query_reply.value.info.directory);
+
+    state = file_system_lock_state(runtime);
+    CHECK(state && state->game_pak != NULL);
+    CHECK(strcmp(game_pak_mount_prefix(state->game_pak), "Games/A_Short_Hike") == 0);
+    file_system_unlock_state();
+
+    ServerHandle boot_handle = pak_open(runtime, "C:\\Games\\A_Short_Hike\\AShortHike_Data\\boot.config",
+        FILE_SYSTEM_READ_DATA, FILE_SYSTEM_OPEN_NON_DIRECTORY, FILE_SYSTEM_OPEN_EXISTING, FILE_SYSTEM_SUCCESS);
+    unsigned char read_buffer[16];
+    FileSystemReply read_reply = pak_exec(runtime, FILE_SYSTEM_OP_READ,
+        (FileSystemRequest){.handle = boot_handle, .arguments.read = {read_buffer, sizeof(boot_data) - 1, 0, 0}},
+        FILE_SYSTEM_SUCCESS);
+    CHECK(read_reply.io.information == sizeof(boot_data) - 1);
+    CHECK(memcmp(read_buffer, boot_data, sizeof(boot_data) - 1) == 0);
+    pak_close(runtime, boot_handle);
+
+    ServerHandle root_handle = pak_open(runtime, "C:\\Games\\A_Short_Hike", FILE_SYSTEM_READ_DATA,
+        FILE_SYSTEM_OPEN_DIRECTORY, FILE_SYSTEM_OPEN_EXISTING, FILE_SYSTEM_SUCCESS);
+    FileSystemDirectoryEntry root_entries[4];
+    FileSystemReply enum_root = pak_exec(runtime, FILE_SYSTEM_OP_ENUMERATE,
+        (FileSystemRequest){.handle = root_handle, .arguments.enumerate = {NULL, 0, root_entries, 4, true}},
+        FILE_SYSTEM_SUCCESS);
+    bool saw_data_dir = false;
+    for (uint64_t entry_index = 0; entry_index < enum_root.io.information; ++entry_index) {
+        if (root_entries[entry_index].name_length == 15)
+            saw_data_dir = true;
+    }
+    CHECK(saw_data_dir);
+    pak_close(runtime, root_handle);
+
+    ServerHandle data_handle = pak_open(runtime, "C:\\Games\\A_Short_Hike\\AShortHike_Data", FILE_SYSTEM_READ_DATA,
+        FILE_SYSTEM_OPEN_DIRECTORY, FILE_SYSTEM_OPEN_EXISTING, FILE_SYSTEM_SUCCESS);
+    FileSystemDirectoryEntry data_entries[4];
+    FileSystemReply enum_data = pak_exec(runtime, FILE_SYSTEM_OP_ENUMERATE,
+        (FileSystemRequest){.handle = data_handle, .arguments.enumerate = {NULL, 0, data_entries, 4, true}},
+        FILE_SYSTEM_SUCCESS);
+    bool saw_boot = false;
+    for (uint64_t entry_index = 0; entry_index < enum_data.io.information; ++entry_index) {
+        if (data_entries[entry_index].name_length == 11)
+            saw_boot = true;
+    }
+    CHECK(saw_boot);
+    pak_close(runtime, data_handle);
+
+    state = file_system_lock_state(runtime);
+    CHECK(state);
+    state->drive_c_read_layers[0] = NULL;
+    file_system_release_game_pak_locked(state);
+    file_system_invalidate_stats(state);
+    file_system_unlock_state();
+
+    unlink(pak_file);
+    rmdir(slug_dir);
+    rmdir(games_dir);
+    rmdir(layer_dir);
+}
+
+static void test_negative_pak_probe_cache(RuntimeContext *runtime, const char *root)
+{
+    char layer_dir[FILE_SYSTEM_PATH_CAPACITY];
+    snprintf(layer_dir, sizeof(layer_dir), "%s/no_pak_layer", root);
+    CHECK(mkdir(layer_dir, 0700) == 0);
+
+    FileSystemState *state = file_system_lock_state(runtime);
+    CHECK(state);
+    state->drive_c_read_layers[0] = layer_dir;
+    state->drive_c_read_layers[1] = NULL;
+    file_system_release_game_pak_locked(state);
+    file_system_invalidate_stats(state);
+    file_system_unlock_state();
+
+    pak_exec(runtime, FILE_SYSTEM_OP_QUERY_PATH,
+        (FileSystemRequest){.arguments.query_path = "C:\\Games\\NoPakGame\\Data\\missing.dat"},
+        FILE_SYSTEM_PATH_NOT_FOUND);
+
+    state = file_system_lock_state(runtime);
+    CHECK(state && state->game_pak == NULL);
+    CHECK(state->game_pak_missed_count == 4);
+    file_system_unlock_state();
+
+    pak_exec(runtime, FILE_SYSTEM_OP_QUERY_PATH,
+        (FileSystemRequest){.arguments.query_path = "C:\\Games\\NoPakGame\\Data\\missing.dat"},
+        FILE_SYSTEM_PATH_NOT_FOUND);
+
+    state = file_system_lock_state(runtime);
+    CHECK(state && state->game_pak_missed_count == 4);
+    state->drive_c_read_layers[0] = NULL;
+    file_system_release_game_pak_locked(state);
+    file_system_invalidate_stats(state);
+    file_system_unlock_state();
+
+    rmdir(layer_dir);
+}
+
+void test_game_pak_suite_extended(RuntimeContext *runtime, const char *root)
+{
+    test_ancestor_pak_mount(runtime, root);
+    test_negative_pak_probe_cache(runtime, root);
+}
